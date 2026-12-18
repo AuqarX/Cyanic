@@ -1471,6 +1471,7 @@ private struct MyProfileImmersiveBackground: View {
 struct ListeningReportPage: View {
     private var stats = ListeningStatsStore.shared
     @State private var range: ListeningReportRange = .week
+    @State private var weekOffset = 0
     @State private var snapshot: ListeningReportSnapshot?
     @State private var backgroundIsLight = false
     @Environment(\.colorScheme) private var colorScheme
@@ -1492,7 +1493,7 @@ struct ListeningReportPage: View {
                     OfficialRankSections()
                         .padding(.horizontal, Theme.Spacing.page)
                 } else {
-                    ListeningReportContent(snapshot: effectiveSnapshot, range: $range)
+                    ListeningReportContent(snapshot: effectiveSnapshot, range: $range, weekOffset: $weekOffset)
                 }
                 PlayerClearanceSpacer()
             }
@@ -1506,6 +1507,7 @@ struct ListeningReportPage: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarColorScheme(effectiveColorScheme, for: .navigationBar)
         .task(id: range) { rebuildSnapshot() }
+        .onChange(of: weekOffset) { rebuildSnapshot() }
         .onChange(of: stats.events.count) { rebuildSnapshot() }
         .onChange(of: stats.totalSeconds) { rebuildSnapshot() }
     }
@@ -1529,11 +1531,11 @@ struct ListeningReportPage: View {
 
     /// 首帧 task 未跑时同步兜底，避免空白一帧。
     private var effectiveSnapshot: ListeningReportSnapshot {
-        snapshot ?? ListeningReportSnapshot.make(stats: stats, range: range)
+        snapshot ?? ListeningReportSnapshot.make(stats: stats, range: range, weekOffset: weekOffset)
     }
 
     private func rebuildSnapshot() {
-        snapshot = ListeningReportSnapshot.make(stats: stats, range: range)
+        snapshot = ListeningReportSnapshot.make(stats: stats, range: range, weekOffset: weekOffset)
     }
 }
 
@@ -1547,19 +1549,24 @@ private enum ListeningReportRange: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .week: return "近 7 天"
+        case .week: return "本周"
         case .month: return "近 30 天"
         case .year: return "今年"
         }
     }
 
-    /// 区间 [start, end)：end 恒为明天零点（包含今天）。
-    func bounds(now: Date = Date()) -> (start: Date, end: Date) {
+    /// 区间 [start, end)：周视图为日历周（周日起，
+    /// 与官方周报同口径），weekOffset 0=本周、-1=上周；
+    /// 其余范围 end 恒为明天零点（包含今天）。
+    func bounds(now: Date = Date(), weekOffset: Int = 0) -> (start: Date, end: Date) {
         let cal = Calendar.current
         let tomorrow = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: now)) ?? now
         switch self {
         case .week:
-            return (cal.date(byAdding: .day, value: -6, to: cal.startOfDay(for: now)) ?? now, tomorrow)
+            let today = cal.startOfDay(for: now)
+            let weekday = cal.component(.weekday, from: today)
+            let sunday = cal.date(byAdding: .day, value: -(weekday - 1) + weekOffset * 7, to: today) ?? today
+            return (sunday, cal.date(byAdding: .day, value: 7, to: sunday) ?? tomorrow)
         case .month:
             return (cal.date(byAdding: .day, value: -29, to: cal.startOfDay(for: now)) ?? now, tomorrow)
         case .year:
@@ -1569,12 +1576,19 @@ private enum ListeningReportRange: String, CaseIterable, Identifiable {
         }
     }
 
-    /// 上一周期（环比对照）：等长紧邻区间；今年对去年同期。
-    func previousBounds(now: Date = Date()) -> (start: Date, end: Date) {
+    /// 上一周期（环比对照）：等长紧邻区间；周视图
+    /// 按已流逝天数对齐上周同段（半周不比整周）；
+    /// 今年对去年同期。
+    func previousBounds(now: Date = Date(), weekOffset: Int = 0) -> (start: Date, end: Date) {
         let cal = Calendar.current
-        let current = bounds(now: now)
+        let current = bounds(now: now, weekOffset: weekOffset)
         switch self {
-        case .week, .month:
+        case .week:
+            let today = cal.startOfDay(for: now)
+            let elapsed = min(7, max(1, (cal.dateComponents([.day], from: current.start, to: today).day ?? 0) + 1))
+            let prevStart = cal.date(byAdding: .day, value: -7, to: current.start) ?? current.start
+            return (prevStart, cal.date(byAdding: .day, value: elapsed, to: prevStart) ?? current.start)
+        case .month:
             let length = current.end.timeIntervalSince(current.start)
             return (current.start.addingTimeInterval(-length), current.start)
         case .year:
@@ -1628,7 +1642,6 @@ private struct ListeningReportSnapshot {
     var averageMinutes: Double
     var peakBarMinutes: Double
     var bars: [Bar]
-    var barAverageMinutes: Double
     var platformShares: [PlatformShare]
     var hourBuckets: [Double]
     var peakWindowText: String?
@@ -1639,13 +1652,20 @@ private struct ListeningReportSnapshot {
     var hasEvents: Bool
     var coverageStart: Date?
     var eventsByBar: [Date: [TrackStat]]
+    /// 本周期已听天数 / 已流逝天数（「已听 X/N 天」）。
+    var daysListened: Int
+    var periodDayCount: Int
+    /// 周期标签（周视图「12.13 - 12.19」）。
+    var periodLabel: String
+    /// 今日收听（去重、最近在前，全量）。
+    var todayTracks: [Track]
 
     @MainActor
-    static func make(stats: ListeningStatsStore, range: ListeningReportRange) -> ListeningReportSnapshot {
+    static func make(stats: ListeningStatsStore, range: ListeningReportRange, weekOffset: Int = 0) -> ListeningReportSnapshot {
         let cal = Calendar.current
         let now = Date()
-        let bounds = range.bounds(now: now)
-        let previous = range.previousBounds(now: now)
+        let bounds = range.bounds(now: now, weekOffset: weekOffset)
+        let previous = range.previousBounds(now: now, weekOffset: weekOffset)
         let rangeSeconds = stats.seconds(from: bounds.start, to: bounds.end)
         let previousSeconds = stats.seconds(from: previous.start, to: previous.end)
         let delta: Double? = previousSeconds > 0
@@ -1682,8 +1702,6 @@ private struct ListeningReportSnapshot {
                                 isCurrent: month == cal.component(.month, from: now)))
             }
         }
-        let barAverage = bars.isEmpty ? 0 : bars.reduce(0) { $0 + $1.minutes } / Double(bars.count)
-
         // 逐曲聚合：歌曲 / 歌手 / 平台 / 时段。
         var trackGroups: [String: TrackStat] = [:]
         var artistGroups: [String: ArtistStat] = [:]
@@ -1803,7 +1821,20 @@ private struct ListeningReportSnapshot {
 
         let coverURL = topTracks.first?.track.album.picUrl.flatMap { URL(string: $0) }
             ?? PlayerService.shared.currentTrack?.album.picUrl.flatMap { URL(string: $0) }
-        let dayCount = max(1.0, bounds.end.timeIntervalSince(bounds.start) / 86400)
+        let elapsedDays: Int
+        switch range {
+        case .week:
+            elapsedDays = min(7, max(1, (cal.dateComponents([.day], from: bounds.start, to: cal.startOfDay(for: now)).day ?? 0) + 1))
+        case .month:
+            elapsedDays = 30
+        case .year:
+            elapsedDays = cal.ordinality(of: .day, in: .year, for: now) ?? 1
+        }
+        // 日均分母：周视图按已流逝天数（日历周未流逝
+        // 的未来日不稀释日均）。
+        let dayCount = range == .week
+            ? Double(elapsedDays)
+            : max(1.0, bounds.end.timeIntervalSince(bounds.start) / 86400)
         let coverageStart: Date? = range == .year
             ? stats.daily.keys.sorted().first.flatMap { key in
                 guard key.count == 8,
@@ -1814,6 +1845,39 @@ private struct ListeningReportSnapshot {
             }
             : nil
 
+        let daysListened: Int
+        if range == .year {
+            var counted = 0
+            var cursor = bounds.start
+            while cursor < bounds.end {
+                if stats.minutes(on: cursor) > 0 { counted += 1 }
+                cursor = cal.date(byAdding: .day, value: 1, to: cursor) ?? bounds.end
+            }
+            daysListened = counted
+        } else {
+            daysListened = bars.prefix(elapsedDays).filter { $0.minutes > 0 }.count
+        }
+        let periodLabel: String
+        switch range {
+        case .week:
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "M.d"
+            let lastDay = cal.date(byAdding: .day, value: 6, to: bounds.start) ?? bounds.start
+            periodLabel = "\(fmt.string(from: bounds.start)) - \(fmt.string(from: lastDay))"
+        case .month:
+            periodLabel = "近 30 天"
+        case .year:
+            periodLabel = "今年"
+        }
+        var todaySeen = Set<String>()
+        var todayTracks: [Track] = []
+        for event in stats.events.reversed() where cal.isDateInToday(event.startedAt) {
+            if todaySeen.insert(event.track.playbackKey).inserted {
+                todayTracks.append(event.track)
+            }
+        }
+
         return ListeningReportSnapshot(
             range: range,
             rangeSeconds: rangeSeconds,
@@ -1822,7 +1886,6 @@ private struct ListeningReportSnapshot {
             averageMinutes: rangeSeconds / 60 / dayCount,
             peakBarMinutes: bars.map(\.minutes).max() ?? 0,
             bars: bars,
-            barAverageMinutes: barAverage,
             platformShares: platformShares,
             hourBuckets: hourBuckets,
             peakWindowText: peakWindowText,
@@ -1832,7 +1895,11 @@ private struct ListeningReportSnapshot {
             coverURL: coverURL,
             hasEvents: !events.isEmpty,
             coverageStart: coverageStart,
-            eventsByBar: eventsByBar
+            eventsByBar: eventsByBar,
+            daysListened: daysListened,
+            periodDayCount: range == .week ? 7 : elapsedDays,
+            periodLabel: periodLabel,
+            todayTracks: todayTracks
         )
     }
 
@@ -1875,18 +1942,24 @@ private struct ListeningReportSnapshot {
 private struct ListeningReportContent: View {
     var snapshot: ListeningReportSnapshot
     @Binding var range: ListeningReportRange
+    @Binding var weekOffset: Int
 
     private var stats = ListeningStatsStore.shared
     private var player = PlayerService.shared
+    private var favorites = FavoritesStore.shared
+    private var cloudFavorites = CloudFavoriteStore.shared
     @State private var selectedBar: Date?
     @State private var barsShown = false
+    @State private var showTodayList = false
+    @State private var didAppear = false
     @State private var shareImage: ReportShareImage?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
 
-    init(snapshot: ListeningReportSnapshot, range: Binding<ListeningReportRange>) {
+    init(snapshot: ListeningReportSnapshot, range: Binding<ListeningReportRange>, weekOffset: Binding<Int>) {
         self.snapshot = snapshot
         self._range = range
+        self._weekOffset = weekOffset
     }
 
     var body: some View {
@@ -1897,6 +1970,7 @@ private struct ListeningReportContent: View {
             smallMetrics
             platformSection
             chartSection
+            todaySection
             hourSection
             artistSection
             OfficialRankSections()
@@ -1904,14 +1978,32 @@ private struct ListeningReportContent: View {
         }
         .padding(.horizontal, Theme.Spacing.page)
         .onAppear {
+            if !didAppear {
+                didAppear = true
+                resetSelection()
+            }
             barsShown = false
             withAnimation(Theme.Animation.gated(Theme.Animation.emphasis, reduceMotion: reduceMotion)) {
                 barsShown = true
             }
         }
-        .onChange(of: range) { selectedBar = nil }
+        .onChange(of: snapshot.periodLabel) { resetSelection() }
         .sheet(item: $shareImage) { item in
             ReportShareSheet(image: item.image)
+        }
+        .sheet(isPresented: $showTodayList) {
+            todayListSheet
+        }
+    }
+
+    /// 气泡默认选中：本周视图默认今日柱，其余范围
+    /// 默认不选中（点柱后气泡跟随）。
+    private func resetSelection() {
+        if snapshot.range == .week, weekOffset == 0,
+           let today = snapshot.bars.first(where: { $0.isCurrent }) {
+            selectedBar = today.date
+        } else {
+            selectedBar = nil
         }
     }
 
@@ -2132,7 +2224,11 @@ private struct ListeningReportContent: View {
     private var chartSection: some View {
         sectionTitle("聆听分布")
         VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
-            barChart
+            if snapshot.range == .week {
+                periodSwitcher
+            }
+            periodHeader
+            capsuleChart
             if let coverage = snapshot.coverageStart, snapshot.range == .year {
                 Text("本机记录自 \(coverageText(coverage)) 起，此前月份无数据")
                     .font(AppFont.font(.caption2))
@@ -2149,66 +2245,211 @@ private struct ListeningReportContent: View {
         return "\(cal.component(.month, from: date))月\(cal.component(.day, from: date))日"
     }
 
-    private var barChart: some View {
-        let peak = max(snapshot.bars.map(\.minutes).max() ?? 1, 1)
-        let chartHeight: CGFloat = 110
-        return VStack(spacing: Theme.Spacing.md) {
-            ZStack(alignment: .bottom) {
-                HStack(alignment: .bottom, spacing: snapshot.bars.count > 14 ? 3 : Theme.Spacing.md) {
-                    ForEach(snapshot.bars) { bar in
-                        barColumn(bar, peak: peak, chartHeight: chartHeight)
+    /// 周期条（周视图）：左右箭头切周，下一周到
+    /// 本周为止禁用。
+    private var periodSwitcher: some View {
+        HStack {
+            Button {
+                withAnimation(Theme.Animation.gated(Theme.Animation.springStandard, reduceMotion: reduceMotion)) {
+                    weekOffset -= 1
+                }
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("上一周")
+            Spacer()
+            Text(snapshot.periodLabel)
+                .font(AppFont.font(.subheadline, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+            Spacer()
+            Button {
+                withAnimation(Theme.Animation.gated(Theme.Animation.springStandard, reduceMotion: reduceMotion)) {
+                    weekOffset += 1
+                }
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(weekOffset >= 0)
+            .opacity(weekOffset >= 0 ? 0.25 : 1)
+            .accessibilityLabel("下一周")
+        }
+    }
+
+    /// 周期大数字（图表卡口径，与英雄区累计不冲突）。
+    private var periodHeader: some View {
+        let totalMinutes = Int(snapshot.rangeSeconds / 60)
+        let hours = totalMinutes / 60
+        let minutes = totalMinutes % 60
+        return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Text(periodTitle)
+                .font(AppFont.font(size: 24, weight: .bold))
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                VStack(alignment: .trailing, spacing: Theme.Spacing.micro) {
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    if hours > 0 {
+                        Text("\(hours)")
+                            .font(AppFont.font(size: 34, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                        Text("小时")
+                            .font(AppFont.font(.subheadline, weight: .semibold))
+                        Text("\(minutes)")
+                            .font(AppFont.font(size: 34, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                        Text("分")
+                            .font(AppFont.font(.subheadline, weight: .semibold))
+                    } else {
+                        Text("\(minutes)")
+                            .font(AppFont.font(size: 34, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                        Text("分钟")
+                            .font(AppFont.font(.subheadline, weight: .semibold))
                     }
                 }
-                if snapshot.barAverageMinutes > 0 {
-                    averageLine(peak: peak, chartHeight: chartHeight)
-                }
-            }
-            .frame(height: chartHeight + 16, alignment: .bottom)
-            HStack(spacing: snapshot.bars.count > 14 ? 3 : Theme.Spacing.md) {
-                ForEach(snapshot.bars) { bar in
-                    Text(bar.label)
-                        .font(AppFont.font(size: 9, weight: bar.isCurrent ? .bold : .medium))
-                        .foregroundStyle(bar.isCurrent ? Theme.accent : Color.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
-                        .frame(maxWidth: .infinity)
+                .contentTransition(.numericText())
+                Text("已听 \(snapshot.daysListened)/\(snapshot.periodDayCount) 天")
+                    .font(AppFont.font(.footnote))
+                    .foregroundStyle(.secondary)
                 }
             }
         }
     }
 
-    private func barColumn(_ bar: ListeningReportSnapshot.Bar, peak: Double, chartHeight: CGFloat) -> some View {
-        let ratio = peak > 0 ? min(bar.minutes / peak, 1) : 0
-        let active = selectedBar == bar.date
-        let showValue = snapshot.bars.count <= 12 || active || bar.isCurrent
-        return VStack(spacing: Theme.Spacing.xs) {
-            Group {
-                if showValue && bar.minutes > 0 {
-                    Text(shortDuration(bar.minutes))
-                        .font(AppFont.font(size: 8, weight: .semibold, design: .rounded))
-                        .foregroundStyle(active ? Theme.accent : Color.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
-                } else {
-                    Color.clear
+    private var periodTitle: String {
+        switch snapshot.range {
+        case .week: return weekOffset == 0 ? "本周收听时长" : "该周收听时长"
+        case .month: return "近 30 天收听时长"
+        case .year: return "今年收听时长"
+        }
+    }
+
+    /// 纵轴刻度：峰值向上取整到小时档（0.5/1/1.5/2/3…），
+    /// 三档网格线（0 / 中值 / 峰值档）。
+    private var axisTopHours: Double {
+        let peakHours = (snapshot.bars.map(\.minutes).max() ?? 0) / 60
+        let steps: [Double] = [0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 12, 15, 20, 24, 30, 40, 50, 60, 80, 100, 120, 160, 200, 240, 300, 400, 500, 600]
+        return steps.first { $0 >= max(peakHours, 0.5) } ?? 600
+    }
+
+    private func axisLabel(_ hours: Double) -> String {
+        if hours <= 0 { return "0分钟" }
+        if hours < 1 { return "\(Int((hours * 60).rounded()))分钟" }
+        if hours == hours.rounded() { return "\(Int(hours))小时" }
+        return "\(hours)小时"
+    }
+
+    /// 胶囊柱图（官方周报形态）：全圆角宽柱、低值
+    /// 退化为圆点、三档网格线、选中气泡带尾巴。
+    private var capsuleChart: some View {
+        let plotHeight: CGFloat = 150
+        let bubbleZone: CGFloat = 62
+        let axisWidth: CGFloat = 46
+        let topHours = axisTopHours
+        return GeometryReader { geo in
+            let plotWidth = max(geo.size.width - axisWidth, 10)
+            let count = max(snapshot.bars.count, 1)
+            let slot = plotWidth / CGFloat(count)
+            let barWidth = min(slot * 0.68, snapshot.bars.count > 14 ? 10 : 40)
+            ZStack(alignment: .topLeading) {
+                // 网格线与刻度
+                ForEach([0.0, 0.5, 1.0], id: \.self) { frac in
+                    let y = bubbleZone + plotHeight * (1 - CGFloat(frac))
+                    Text(axisLabel(topHours * frac))
+                        .font(AppFont.font(size: 10))
+                        .foregroundStyle(.secondary)
+                        .frame(width: axisWidth - 6, alignment: .trailing)
+                        .offset(x: 0, y: y - 7)
+                    Rectangle()
+                        .fill(Color.primary.opacity(frac == 0 ? 0.14 : 0.07))
+                        .frame(width: plotWidth, height: 1)
+                        .offset(x: axisWidth, y: y)
+                }
+                // 柱体
+                ForEach(Array(snapshot.bars.enumerated()), id: \.element.id) { index, bar in
+                    capsuleBar(bar, slot: slot, barWidth: barWidth,
+                               plotHeight: plotHeight, topHours: topHours)
+                        .offset(x: axisWidth + slot * CGFloat(index), y: bubbleZone)
+                }
+                // 选中气泡
+                if let selected = selectedBarIndex {
+                    chartBubble(index: selected, slot: slot, barWidth: barWidth,
+                                plotWidth: plotWidth, plotHeight: plotHeight,
+                                bubbleZone: bubbleZone, topHours: topHours)
+                        .offset(x: axisWidth, y: 0)
+                }
+                // 横轴标签
+                ForEach(Array(snapshot.bars.enumerated()), id: \.element.id) { index, bar in
+                    Group {
+                        if snapshot.range == .week && bar.isCurrent {
+                            Text("今")
+                                .font(AppFont.font(size: 10, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 18, height: 18)
+                                .background(Theme.accent, in: Circle())
+                        } else if snapshot.bars.count <= 14 || index % 5 == 0 || bar.isCurrent {
+                            Text(bar.label)
+                                .font(AppFont.font(size: 10, weight: bar.isCurrent ? .bold : .medium))
+                                .foregroundStyle(bar.isCurrent ? Theme.accent : Color.secondary)
+                        } else {
+                            Color.clear
+                        }
+                    }
+                    .frame(width: slot, height: 20)
+                    .offset(x: axisWidth + slot * CGFloat(index), y: bubbleZone + plotHeight + 4)
                 }
             }
-            .frame(height: 10)
-            RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
-                .fill(LinearGradient(
-                    colors: bar.minutes > 0
-                        ? [Theme.accent.opacity(bar.isCurrent || active ? 1 : 0.78),
-                           Theme.accent.opacity(bar.isCurrent || active ? 0.55 : 0.28)]
-                        : [Color.primary.opacity(0.08), Color.primary.opacity(0.04)],
-                    startPoint: .top, endPoint: .bottom))
-                .frame(height: barsShown ? max(6, chartHeight * ratio) : 6)
-                .overlay {
-                    RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
-                        .strokeBorder(active ? Theme.accent : Color.white.opacity(0.08),
-                                      lineWidth: active ? 2 : 1)
-                }
         }
-        .frame(maxWidth: .infinity)
+        .frame(height: bubbleZone + plotHeight + 28)
+    }
+
+    private var selectedBarIndex: Int? {
+        guard let selectedBar else { return nil }
+        return snapshot.bars.firstIndex { $0.date == selectedBar }
+    }
+
+    private func capsuleBar(_ bar: ListeningReportSnapshot.Bar, slot: CGFloat,
+                            barWidth: CGFloat, plotHeight: CGFloat, topHours: Double) -> some View {
+        let ratio = topHours > 0 ? min(bar.minutes / 60 / topHours, 1) : 0
+        let height = plotHeight * CGFloat(ratio)
+        let active = selectedBar == bar.date
+        let highlighted = bar.isCurrent || active
+        return ZStack(alignment: .bottom) {
+            Color.clear
+                .frame(width: slot, height: plotHeight)
+            if bar.minutes > 0 {
+                if height < barWidth {
+                    // 低值日退化为圆点（官方周报形态）。
+                    Circle()
+                        .fill(Theme.accent.opacity(highlighted ? 0.85 : 0.45))
+                        .frame(width: barWidth, height: barWidth)
+                        .overlay {
+                            Color.clear.compatGlass(in: Circle())
+                        }
+                } else {
+                    Capsule()
+                        .fill(LinearGradient(
+                            colors: highlighted
+                                ? [Theme.accent, Theme.accent.opacity(0.62)]
+                                : [Theme.accent.opacity(0.55), Theme.accent.opacity(0.30)],
+                            startPoint: .top, endPoint: .bottom))
+                        .frame(width: barWidth, height: barsShown ? height : barWidth)
+                        .gatedAnimation(Theme.Animation.springStandard, value: snapshot.periodLabel)
+                        .overlay {
+                            Color.clear.compatGlass(in: Capsule())
+                        }
+                }
+            }
+        }
+        .frame(width: slot, height: plotHeight)
         .contentShape(Rectangle())
         .onTapGesture {
             withAnimation(Theme.Animation.gated(Theme.Animation.springStandard, reduceMotion: reduceMotion)) {
@@ -2218,21 +2459,158 @@ private struct ListeningReportContent: View {
         .accessibilityLabel("\(bar.label) \(minutesText(bar.minutes))")
     }
 
-    private func averageLine(peak: Double, chartHeight: CGFloat) -> some View {
-        let ratio = peak > 0 ? min(snapshot.barAverageMinutes / peak, 1) : 0
-        return VStack(spacing: Theme.Spacing.micro) {
-            HStack {
-                Spacer()
-                Text("\(snapshot.range == .year ? "月均" : "日均") \(shortDuration(snapshot.barAverageMinutes))")
-                    .font(AppFont.font(size: 8, weight: .medium))
-                    .foregroundStyle(.secondary)
+    /// 白色气泡（带尾巴指向柱顶）：今日/周X + 听歌时长。
+    private func chartBubble(index: Int, slot: CGFloat, barWidth: CGFloat, plotWidth: CGFloat,
+                             plotHeight: CGFloat, bubbleZone: CGFloat, topHours: Double) -> some View {
+        let bar = snapshot.bars[index]
+        let ratio = topHours > 0 ? min(bar.minutes / 60 / topHours, 1) : 0
+        // 圆点柱按圆点实际高度算顶（尾巴不埋进圆点）。
+        let effectiveHeight = bar.minutes > 0 ? max(plotHeight * CGFloat(ratio), barWidth) : 0
+        let barTop = bubbleZone + plotHeight - effectiveHeight
+        let centerX = slot * CGFloat(index) + slot / 2
+        let bubbleWidth: CGFloat = 108
+        let bubbleX = min(max(centerX - bubbleWidth / 2, 0), max(plotWidth - bubbleWidth, 0))
+        let bubbleY = max(barTop - 58, 0)
+        return ZStack(alignment: .topLeading) {
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 3) {
+                    Image(systemName: "headphones")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(bubbleTitle(bar))
+                        .font(AppFont.font(size: 12, weight: .semibold))
+                }
+                HStack(spacing: 3) {
+                    Text("听歌")
+                        .font(AppFont.font(size: 11))
+                        .foregroundStyle(.secondary)
+                    Text(bubbleDuration(bar.minutes))
+                        .font(AppFont.font(size: 13, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                }
             }
-            Rectangle()
-                .fill(Color.secondary.opacity(0.55))
-                .frame(height: 1)
+            .foregroundStyle(Color.black.opacity(0.85))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(width: bubbleWidth, alignment: .leading)
+            .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .shadow(color: Color.black.opacity(0.18), radius: 6, y: 2)
+            .offset(x: bubbleX, y: bubbleY)
+            // 尾巴：指向柱顶的小三角。
+            TriangleTail()
+                .fill(Color.white)
+                .frame(width: 12, height: 12)
+                .offset(x: centerX - 6, y: bubbleY + 46)
         }
-        .padding(.bottom, chartHeight * ratio)
         .allowsHitTesting(false)
+    }
+
+    private func bubbleTitle(_ bar: ListeningReportSnapshot.Bar) -> String {
+        if bar.isCurrent { return "今日" }
+        switch snapshot.range {
+        case .week: return "周\(bar.label)"
+        case .month:
+            let cal = Calendar.current
+            return "\(cal.component(.month, from: bar.date))月\(cal.component(.day, from: bar.date))日"
+        case .year: return bar.label
+        }
+    }
+
+    private func bubbleDuration(_ minutes: Double) -> String {
+        let total = Int(minutes.rounded())
+        if total >= 60 { return "\(total / 60)时\(total % 60)分" }
+        return "\(total)分"
+    }
+
+    // MARK: - 今日收听
+
+    @ViewBuilder
+    private var todaySection: some View {
+        if snapshot.range == .week, weekOffset == 0, !snapshot.todayTracks.isEmpty {
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                HStack(spacing: Theme.Spacing.sm) {
+                    Image(systemName: "headphones")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("今日收听")
+                        .font(AppFont.font(.headline, weight: .semibold))
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text("\(snapshot.todayTracks.count)")
+                        .font(AppFont.font(size: 30, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                    Text("首歌曲")
+                        .font(AppFont.font(.subheadline, weight: .semibold))
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: Theme.Spacing.md) {
+                        ForEach(Array(snapshot.todayTracks.prefix(5).enumerated()), id: \.offset) { index, track in
+                            Button {
+                                player.play(tracks: snapshot.todayTracks, source: .none, startAtIndex: index)
+                            } label: {
+                                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(200)
+                                                 ?? track.album.picUrl.flatMap { URL(string: $0) },
+                                                 animated: false) {
+                                    RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous)
+                                        .fill(Theme.accent.opacity(0.16))
+                                }
+                                .frame(width: 56, height: 56)
+                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("播放\(track.name)")
+                        }
+                        Button {
+                            showTodayList = true
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 56, height: 56)
+                                .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("今日全部歌曲")
+                    }
+                }
+            }
+            .padding(Theme.Spacing.page)
+            .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        }
+    }
+
+    private var todayListSheet: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(spacing: Theme.Spacing.micro) {
+                    let currentKey = player.currentTrack?.playbackKey
+                    ForEach(Array(snapshot.todayTracks.enumerated()), id: \.offset) { index, track in
+                        let rowKey = track.playbackKey
+                        let isCurrent = rowKey == currentKey
+                        TrackRow(
+                            track: track,
+                            playbackKey: rowKey,
+                            index: index + 1,
+                            style: .compact,
+                            trailingText: nil,
+                            isCurrent: isCurrent,
+                            isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
+                            servedQuality: isCurrent ? player.servedQuality : nil,
+                            isLocallyFavorite: favorites.contains(key: rowKey),
+                            isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
+                            onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
+                        ) {
+                            player.play(tracks: snapshot.todayTracks, source: .none, startAtIndex: index)
+                            showTodayList = false
+                        }
+                        .equatable()
+                    }
+                }
+                .padding(.horizontal, Theme.Spacing.page)
+                .padding(.vertical, Theme.Spacing.md)
+            }
+            .navigationTitle("今日收听")
+            .navigationBarTitleDisplayMode(.inline)
+        }
     }
 
     @ViewBuilder
@@ -2491,13 +2869,6 @@ private struct ListeningReportContent: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Theme.Spacing.page)
             .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-    }
-
-    private func shortDuration(_ minutes: Double) -> String {
-        if minutes >= 60 {
-            return String(format: "%.1fh", minutes / 60)
-        }
-        return "\(Int(minutes.rounded()))m"
     }
 
     private func minutesText(_ minutes: Double) -> String {
@@ -2837,6 +3208,18 @@ private struct OfficialRankSections: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Theme.Spacing.page)
             .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+    }
+}
+
+/// 气泡尾巴小三角（指向柱顶）。
+private struct TriangleTail: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
+        path.closeSubpath()
+        return path
     }
 }
 
