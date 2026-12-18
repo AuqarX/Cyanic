@@ -345,7 +345,7 @@ enum AutoMixSelfChecks {
               forced.neutralLoudnessDB == 240 && forced.clashTimbreDistance == 2
                   && forced.keyConfidenceThreshold == 2 && forced.maxBPMDeltaRatio == 0.25
                   && forced.maxRateDeviation == 0.08)
-        let forcedNoTempo = values(forceBeatMatch: true, tempoMatch: false)
+        let forcedNoTempo = values(tempoMatch: false, forceBeatMatch: true)
             .plannerConfig(outgoingBPM: 120)
         check("forceBeatMatch.tempoSwitchWins",
               forcedNoTempo.maxRateDeviation == 0 && !forcedNoTempo.tempoRampEnabled)
