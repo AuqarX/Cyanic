@@ -266,6 +266,11 @@ struct LikedSongsView: View {
 
     var body: some View {
         GeometryReader { geometry in
+            // 顶栏分享内容与菜单项在页面层算一次（详情页
+            // 滑动治理）：折叠进度逐帧变化时顶栏闭包
+            // 不再重建 URL、菜单数组与导出文本。
+            let topBarShareContent = likedShareContent
+            let topBarMenuItems = menuItems
             // 与六个沉浸详情页同一骨架：融合背景真全屏，滚动区
             // 全出血，顶栏锚定状态栏+6，内容留在安全区内。
             ZStack(alignment: .top) {
@@ -309,8 +314,8 @@ struct LikedSongsView: View {
                     title: "我喜欢的音乐",
                     collapseProgress: progress,
                     showsActions: true,
-                    shareContent: likedShareContent,
-                    menuItems: menuItems,
+                    shareContent: topBarShareContent,
+                    menuItems: topBarMenuItems,
                     onBack: { dismiss() },
                     searchPlaceholder: "搜索红心歌曲",
                     searchAccessibilityLabel: "搜索红心歌曲",
@@ -782,6 +787,14 @@ struct LocalPlaylistDetailView: View {
 
     var body: some View {
         GeometryReader { geometry in
+            // 顶栏分享内容与菜单项在页面层算一次（详情页
+            // 滑动治理）：折叠进度逐帧变化时顶栏闭包
+            // 不再重建 URL、菜单数组与导出文本。
+            let topBarShareContent = OfficialShareContent(
+                                        url: nil, title: playlist?.name ?? "歌单", coverURL: nil,
+                                        fallbackText: playlist.map { store.exportText($0) } ?? ""
+                                    )
+            let topBarMenuItems = menuItems
             // 与六个沉浸详情页同一骨架：封面融合背景真全屏，
             // 滚动区全出血，顶栏锚定状态栏+6。官方同步镜像
             // 到本地的云端歌单（各平台）与自建本地歌单共用本页。
@@ -812,11 +825,8 @@ struct LocalPlaylistDetailView: View {
                     title: playlist?.name ?? "",
                     collapseProgress: progress,
                     showsActions: playlist != nil,
-                    shareContent: OfficialShareContent(
-                        url: nil, title: playlist?.name ?? "歌单", coverURL: nil,
-                        fallbackText: playlist.map { store.exportText($0) } ?? ""
-                    ),
-                    menuItems: menuItems,
+                    shareContent: topBarShareContent,
+                    menuItems: topBarMenuItems,
                     onBack: { dismiss() },
                     searchPlaceholder: "搜索此歌单",
                     searchAccessibilityLabel: "搜索此歌单",

@@ -382,6 +382,16 @@ struct PlaylistDetailView: View {
 
     var body: some View {
         GeometryReader { geometry in
+            // 顶栏分享内容与菜单项在页面层算一次（详情页
+            // 滑动治理）：折叠进度逐帧变化时顶栏闭包
+            // 不再重建 URL、菜单数组与导出文本。
+            let topBarShareContent = OfficialShareLinkBuilder.playlistContent(
+                                        platform: .wy,
+                                        id: model.detail.map { String($0.id) } ?? "",
+                                        title: model.detail?.name ?? "网易云音乐",
+                                        coverURL: model.detail?.coverImgUrl?.resizedImageURL(512)
+                                    )
+            let topBarMenuItems = menuItems
             // 内容层尊重安全区：只有背景（ArtistFusedBackground 内部
             // ignoresSafeArea）与滚动区帧（detailFullBleedScroll）
             // 延伸到屏幕边缘，顶栏与内容留在安全区内。
@@ -417,13 +427,8 @@ struct PlaylistDetailView: View {
                     title: model.detail?.name ?? "",
                     collapseProgress: progress,
                     showsActions: model.detail != nil,
-                    shareContent: OfficialShareLinkBuilder.playlistContent(
-                        platform: .wy,
-                        id: model.detail.map { String($0.id) } ?? "",
-                        title: model.detail?.name ?? "网易云音乐",
-                        coverURL: model.detail?.coverImgUrl?.resizedImageURL(512)
-                    ),
-                    menuItems: menuItems,
+                    shareContent: topBarShareContent,
+                    menuItems: topBarMenuItems,
                     onBack: { dismiss() },
                     searchPlaceholder: "在歌单中搜索",
                     searchAccessibilityLabel: "搜索歌单内歌曲",

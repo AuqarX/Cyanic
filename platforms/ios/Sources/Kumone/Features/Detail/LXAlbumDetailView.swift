@@ -98,6 +98,17 @@ struct LXAlbumDetailView: View {
 
     var body: some View {
         GeometryReader { geometry in
+            // 顶栏分享内容与菜单项在页面层算一次（详情页
+            // 滑动治理）：折叠进度逐帧变化时顶栏闭包
+            // 不再重建 URL、菜单数组与导出文本。
+            let topBarShareContent = OfficialShareLinkBuilder.albumContent(
+                                        platform: source,
+                                        id: albumID ?? "",
+                                        title: albumName,
+                                        coverURL: backgroundURL,
+                                        artistName: artistName.isEmpty ? nil : artistName
+                                    )
+            let topBarMenuItems = menuItems
             // 内容层尊重安全区：只有背景（ArtistFusedBackground 内部
             // ignoresSafeArea）与滚动区帧（detailFullBleedScroll）
             // 延伸到屏幕边缘，顶栏与内容留在安全区内。
@@ -124,14 +135,8 @@ struct LXAlbumDetailView: View {
                     title: albumName,
                     collapseProgress: progress,
                     showsActions: true,
-                    shareContent: OfficialShareLinkBuilder.albumContent(
-                        platform: source,
-                        id: albumID ?? "",
-                        title: albumName,
-                        coverURL: backgroundURL,
-                        artistName: artistName.isEmpty ? nil : artistName
-                    ),
-                    menuItems: menuItems,
+                    shareContent: topBarShareContent,
+                    menuItems: topBarMenuItems,
                     onBack: { dismiss() },
                     searchPlaceholder: "在专辑中搜索",
                     searchAccessibilityLabel: "搜索专辑内歌曲",

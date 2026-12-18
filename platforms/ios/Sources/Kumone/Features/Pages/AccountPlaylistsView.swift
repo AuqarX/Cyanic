@@ -261,6 +261,14 @@ struct AccountPlaylistTracksView: View {
 
     var body: some View {
         GeometryReader { geometry in
+            // 顶栏分享内容与菜单项在页面层算一次（详情页
+            // 滑动治理）：折叠进度逐帧变化时顶栏闭包
+            // 不再重建 URL、菜单数组与导出文本。
+            let topBarShareContent = shareContent ?? OfficialShareContent(
+                                        url: nil, title: title, coverURL: coverURL,
+                                        fallbackText: platformName.map { "\(title) - \($0)" } ?? title
+                                    )
+            let topBarMenuItems = menuItems
             ZStack(alignment: .top) {
                 pageBackground
 
@@ -310,11 +318,8 @@ struct AccountPlaylistTracksView: View {
                     title: title,
                     collapseProgress: progress,
                     showsActions: true,
-                    shareContent: shareContent ?? OfficialShareContent(
-                        url: nil, title: title, coverURL: coverURL,
-                        fallbackText: platformName.map { "\(title) - \($0)" } ?? title
-                    ),
-                    menuItems: menuItems,
+                    shareContent: topBarShareContent,
+                    menuItems: topBarMenuItems,
                     onBack: { dismiss() },
                     searchPlaceholder: "在歌单中搜索",
                     searchAccessibilityLabel: "搜索歌单内歌曲",

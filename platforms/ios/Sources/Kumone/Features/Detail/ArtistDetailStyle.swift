@@ -650,14 +650,27 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
                     proxy.frame(in: .scrollView(axis: .vertical))
                 } action: { frame in
                     if baseline == nil { baseline = frame.minY }
-                    if abs((minY ?? frame.minY) - frame.minY) > 0.5 {
-                        minY = frame.minY
-                    }
                     if abs(height - frame.height) > 0.5 {
                         height = frame.height
                     }
                     if abs(width - frame.width) > 0.5 {
                         width = frame.width
+                    }
+                    // 写入饱和钳制（详情页滑动治理）：变换在
+                    // delta ≤ -0.75 图高时全部饱和（溶入
+                    // 0.6、位移封顶 0.714、缩放 0.5），
+                    // 过冲侧缩放 0.55 封顶、位移线性段
+                    // 在 1.0 图高内恒等；钳制后大图滚出
+                    // 屏幕的整段列表滚动不再逐帧写状态
+                    // 失效本子树，视觉数值逐项不变。
+                    var storedMinY = frame.minY
+                    if let baseline, height > 0 {
+                        storedMinY = min(
+                            max(storedMinY, baseline - height * 0.75),
+                            baseline + height)
+                    }
+                    if abs((minY ?? storedMinY) - storedMinY) > 0.5 {
+                        minY = storedMinY
                     }
                 }
                 // 清晰层与模糊层交叉（#138 P3 预烘焙）：
@@ -671,7 +684,10 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
                 // 挂载，首帧无额外图层成本。
                 .opacity((1 - blurProgress) * (1 - fadeProgress))
                 .overlay {
-                    if blurProgress > 0.001 {
+                    // 溶入完成（fadeProgress = 1）后两层
+                    // 不透明度恒 0，模糊层整层卸下，不再
+                    // 参与后续滚动帧的图层合成。
+                    if blurProgress > 0.001, fadeProgress < 0.999 {
                         Group {
                             if let usablePrebaked, let blurredContent {
                                 blurredContent(usablePrebaked)
@@ -797,8 +813,21 @@ private struct DetailHeroFadeModifier: ViewModifier {
                         // 避免转场中途采样造成淡出时序偏移。
                         baselineGlobalMinY = sample.globalMinY
                     }
-                    if abs((scrollMinY ?? sample.scrollMinY) - sample.scrollMinY) > 0.5 {
-                        scrollMinY = sample.scrollMinY
+                    // 写入饱和钳制（详情页滑动治理）：
+                    // 淡出进度在屏幕顶边 ≤ endY 时恒 1、
+                    // ≥ startY 时恒 0，钳制带外不再逐帧
+                    // 写状态；基线校准仍用原始采样。
+                    var storedScrollMinY = sample.scrollMinY
+                    if let baseline = baselineScrollMinY {
+                        let rawScreenTop = baselineGlobalMinY
+                            + (sample.scrollMinY - baseline)
+                        let clampedScreenTop = min(
+                            max(rawScreenTop, endY - 40), startY + 160)
+                        storedScrollMinY = baseline
+                            + (clampedScreenTop - baselineGlobalMinY)
+                    }
+                    if abs((scrollMinY ?? storedScrollMinY) - storedScrollMinY) > 0.5 {
+                        scrollMinY = storedScrollMinY
                     }
                 }
                 .opacity(1 - fadeProgress)
@@ -897,8 +926,12 @@ private struct DetailHeroTitleMorphModifier: ViewModifier {
                 .onScrollGeometryChange(for: CGFloat.self, of: { geometry in
                     geometry.contentOffset.y + geometry.contentInsets.top
                 }) { _, offset in
-                    if abs(scrollOffset - offset) > 0.5 {
-                        scrollOffset = offset
+                    // scrollOffset 只作静止位判定（≤0.5），
+                    // 跨阈才写：滚动全程不再逐帧失效本
+                    // 子树（详情页滑动治理）。
+                    let atRest = offset <= 0.5
+                    if (scrollOffset <= 0.5) != atRest {
+                        scrollOffset = atRest ? 0 : 1
                     }
                 }
                 .onGeometryChange(for: FrameSample.self) { proxy in
@@ -928,8 +961,22 @@ private struct DetailHeroTitleMorphModifier: ViewModifier {
                         baselineGlobalMinY = sample.globalMinY
                         baselineGlobalMidX = sample.globalMidX
                     }
-                    if abs((scrollMinY ?? sample.scrollMinY) - sample.scrollMinY) > 0.5 {
-                        scrollMinY = sample.scrollMinY
+                    // 写入饱和钳制（详情页滑动治理）：形变
+                    // 在屏幕顶边 ≤95 饱和、交叉淡化在
+                    // ≤-15 饱和、顶边 ≥175 时行程恒 0；
+                    // 钳制带 [-40, 200] 外不再逐帧写状态，
+                    // 基线校准仍用原始采样，视觉不变。
+                    var storedScrollMinY = sample.scrollMinY
+                    if let baseline = baselineScrollMinY {
+                        let rawScreenTop = baselineGlobalMinY
+                            + (sample.scrollMinY - baseline)
+                        let clampedScreenTop = min(
+                            max(rawScreenTop, -40), 200)
+                        storedScrollMinY = baseline
+                            + (clampedScreenTop - baselineGlobalMinY)
+                    }
+                    if abs((scrollMinY ?? storedScrollMinY) - storedScrollMinY) > 0.5 {
+                        scrollMinY = storedScrollMinY
                     }
                     if abs(height - sample.height) > 0.5 {
                         height = sample.height
