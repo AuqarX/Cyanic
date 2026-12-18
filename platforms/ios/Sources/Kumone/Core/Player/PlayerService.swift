@@ -2173,6 +2173,9 @@ final class PlayerService {
         runtimeStarted = true
 
         #if os(iOS)
+        // 后台下载会话尽早接回（Coda 借鉴 #5）：系统
+        // 唤醒交付的完成事件在此补投。
+        BackgroundDownloadService.shared.activate()
         do {
             let mixOptions: AVAudioSession.CategoryOptions = UserDefaults.standard.bool(forKey: "moumusic.mixWithOthers") ? [.mixWithOthers] : []
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: Self.audioSessionMode, options: mixOptions)

@@ -159,16 +159,25 @@ enum GitHubFetchService {
         for channel in channels(for: url) {
             let started = Date()
             do {
-                var request = URLRequest(url: channel.url)
-                request.timeoutInterval = 8
-                request.setValue("Cyanic LX source importer", forHTTPHeaderField: "User-Agent")
-                request.setValue("text/plain, application/json, application/javascript, */*",
-                                 forHTTPHeaderField: "Accept")
-                let (data, response) = try await URLSession.shared.data(for: request)
-                guard let http = response as? HTTPURLResponse,
-                      (200..<300).contains(http.statusCode) else {
-                    failures.append("\(channel.name)：HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1)")
-                    continue
+                // 后台会话抓取（Coda 借鉴 #5）：插件源
+                // 更新走 background URLSession，App 被
+                // 杀后系统续传、完成落结果区，下次同步
+                // 命中；通道顺序与失败语义不变。通道
+                // 8 秒预算以任务组超时实现（后台任务
+                // 本身继续，迟到结果仍入结果区）。
+                let data = try await withThrowingTaskGroup(of: Data.self) { group in
+                    group.addTask {
+                        try await BackgroundDownloadService.shared.fetchFile(url: channel.url)
+                    }
+                    group.addTask {
+                        try await Task.sleep(for: .seconds(8))
+                        throw FetchError(summary: "通道超时")
+                    }
+                    guard let result = try await group.next() else {
+                        throw FetchError(summary: "通道超时")
+                    }
+                    group.cancelAll()
+                    return result
                 }
                 guard !data.isEmpty else {
                     failures.append("\(channel.name)：返回为空")

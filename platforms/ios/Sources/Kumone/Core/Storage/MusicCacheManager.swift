@@ -181,6 +181,25 @@ actor MusicCacheManager {
         var lastPlayedAt: Date
     }
 
+    /// 后台下载待入册记录（Coda 借鉴 #5）：下载由
+    /// background URLSession 执行，入册所需元数据
+    /// 先行落盘，App 被杀后凭本记录完成校验入册。
+    struct PendingCacheDownload: Codable, Sendable {
+        let id: String
+        let playbackKey: String
+        let title: String
+        let artist: String
+        let quality: String
+        let servedQuality: String?
+        let providerLabel: String?
+        let sourceLabel: String?
+        let platform: String?
+        let streamURLString: String
+        let trackDuration: Double
+        var generation: Int
+        let requestedAt: Date
+    }
+
     struct Summary: Sendable {
         let byteCount: Int64
         let songCount: Int
@@ -196,6 +215,7 @@ actor MusicCacheManager {
     private var entries: [String: Entry] = [:]
     private var loaded = false
     private var inFlight: Set<String> = []
+    private var pendingDownloads: [String: PendingCacheDownload] = [:]
     /// Bumped by `clearAll` so a download that finishes after a
     /// clear cannot resurrect entries the user just deleted.
     private var generation = 0
@@ -304,7 +324,7 @@ actor MusicCacheManager {
             markPlayed(existing)
             return
         }
-        guard !inFlight.contains(id) else { return }
+        guard !inFlight.contains(id), pendingDownloads[id] == nil else { return }
         inFlight.insert(id)
         defer { inFlight.remove(id) }
         let startGeneration = generation
@@ -339,62 +359,11 @@ actor MusicCacheManager {
             }
         }
         EnergyDiagnostics.shared.noteCacheDownloadStarted()
-        let downloaded: (URL, URLResponse)
-        do {
-            downloaded = try await Self.downloadLowPriority(from: streamURL)
-        } catch {
-            return
-        }
-        let temporaryURL = downloaded.0
-        defer { try? fileManager.removeItem(at: temporaryURL) }
-        guard generation == startGeneration else { return }
-        if let http = downloaded.1 as? HTTPURLResponse,
-           !(200..<300).contains(http.statusCode) {
-            return
-        }
-        guard let ext = Self.cacheableExtension(url: streamURL, response: downloaded.1) else {
-            return
-        }
-        let size = (try? temporaryURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-        guard size > 0, Int64(size) <= limit else { return }
-
-        try? fileManager.createDirectory(at: Self.cacheDirectory,
-                                         withIntermediateDirectories: true)
-        let staging = Self.cacheDirectory
-            .appendingPathComponent("\(UUID().uuidString).\(ext).part")
-        do {
-            try fileManager.moveItem(at: temporaryURL, to: staging)
-        } catch {
-            return
-        }
-        defer { try? fileManager.removeItem(at: staging) }
-
-        // Validate the staged file before it becomes an entry:
-        // playable, positive duration, and not a short preview
-        // standing in for the full track.
-        let asset = AVURLAsset(url: staging)
-        let playable = (try? await asset.load(.isPlayable)) ?? false
-        let duration = (try? await asset.load(.duration).seconds) ?? 0
-        guard playable, duration > 0, duration.isFinite else { return }
-        if track.duration > 45, duration < max(45, track.duration * 0.65) {
-            return
-        }
-        // Re-check against the current cap: the limit may have
-        // shrunk while downloading, and the new file must fit
-        // it before trim evicts others around it.
-        let currentLimit = effectiveLimitBytes()
-        guard generation == startGeneration, currentLimit > 0,
-              Int64(size) <= currentLimit else { return }
-
-        let fileName = "\(UUID().uuidString).\(ext)"
-        let destination = Self.cacheDirectory.appendingPathComponent(fileName)
-        do {
-            try fileManager.moveItem(at: staging, to: destination)
-        } catch {
-            return
-        }
-        let now = Date()
-        entries[id] = Entry(
+        // 后台会话下载（Coda 借鉴 #5）：待入册记录
+        // 先落盘再入队，App 被杀后系统续传并唤醒
+        // 交付，finalizeBackgroundDownload 完成
+        // 校验入册（校验口径与旧前台下载一致）。
+        pendingDownloads[id] = PendingCacheDownload(
             id: id,
             playbackKey: track.playbackKey,
             title: track.name,
@@ -404,6 +373,113 @@ actor MusicCacheManager {
             providerLabel: providerLabel,
             sourceLabel: sourceLabel,
             platform: platform,
+            streamURLString: streamURL.absoluteString,
+            trackDuration: track.duration,
+            generation: startGeneration,
+            requestedAt: Date()
+        )
+        savePending()
+        BackgroundDownloadService.shared.enqueueMusicCacheDownload(entryID: id, url: streamURL)
+    }
+
+    /// 待入册对账（复核 P1-3）：暂存已到位的立即
+    /// 入册；无暂存且无在途任务的重新入队（直链
+    /// 过期会在入册校验被拒后自愈）；超过 24 小时
+    /// 的丢弃。
+    private func reconcilePendingDownloads() async {
+        guard !pendingDownloads.isEmpty else { return }
+        let live = await BackgroundDownloadService.shared.liveMusicCacheEntryIDs()
+        var changed = false
+        for pending in Array(pendingDownloads.values) {
+            if fileManager.fileExists(atPath: BackgroundDownloadService.stagingURL(entryID: pending.id).path) {
+                await finalizeBackgroundDownload(entryID: pending.id)
+            } else if Date().timeIntervalSince(pending.requestedAt) > 24 * 3600 {
+                pendingDownloads[pending.id] = nil
+                changed = true
+            } else if !live.contains(pending.id),
+                      let url = URL(string: pending.streamURLString) {
+                BackgroundDownloadService.shared.enqueueMusicCacheDownload(entryID: pending.id, url: url)
+            }
+        }
+        if changed { savePending() }
+    }
+
+    private var finalizingEntryIDs: Set<String> = []
+
+    /// 后台下载完成后的入册（Coda 借鉴 #5）：读
+    /// 暂存文件与响应侧车，跑与旧前台路径相同的
+    /// 校验（状态码、容器、大小、可播、时长、
+    /// 上限复查），通过后移入缓存目录并写条目。
+    func finalizeBackgroundDownload(entryID: String) async {
+        ensureLoaded()
+        // 同 entryID 防双跑（复核 P2）：对账派发与
+        // 完成事件派发可能并发进入。
+        guard !finalizingEntryIDs.contains(entryID) else { return }
+        finalizingEntryIDs.insert(entryID)
+        defer { finalizingEntryIDs.remove(entryID) }
+        guard let pending = pendingDownloads[entryID] else {
+            // 记录已清（clearAll 竞态）：顺手清暂存孤儿。
+            try? fileManager.removeItem(at: BackgroundDownloadService.stagingURL(entryID: entryID))
+            try? fileManager.removeItem(at: BackgroundDownloadService.stagingSidecarURL(entryID: entryID))
+            return
+        }
+        let staging = BackgroundDownloadService.stagingURL(entryID: entryID)
+        defer {
+            pendingDownloads[entryID] = nil
+            savePending()
+            try? fileManager.removeItem(at: staging)
+            try? fileManager.removeItem(at: BackgroundDownloadService.stagingSidecarURL(entryID: entryID))
+        }
+        guard pending.generation == generation else { return }
+        guard entries[entryID] == nil else { return }
+        let sidecarData = try? Data(contentsOf: BackgroundDownloadService.stagingSidecarURL(entryID: entryID))
+        let sidecar = sidecarData.flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+        let statusCode = Int(sidecar["statusCode"] ?? "") ?? 0
+        guard (200..<300).contains(statusCode) else { return }
+        guard let streamURL = URL(string: pending.streamURLString) else { return }
+        let response = HTTPURLResponse(url: streamURL, statusCode: statusCode,
+                                       httpVersion: nil,
+                                       headerFields: ["Content-Type": sidecar["mimeType"] ?? ""])
+        guard let response, let ext = Self.cacheableExtension(url: streamURL, response: response) else {
+            return
+        }
+        let size = (try? staging.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        let limit = effectiveLimitBytes()
+        guard size > 0, limit > 0, Int64(size) <= limit else { return }
+
+        let asset = AVURLAsset(url: staging)
+        let playable = (try? await asset.load(.isPlayable)) ?? false
+        let duration = (try? await asset.load(.duration).seconds) ?? 0
+        guard playable, duration > 0, duration.isFinite else { return }
+        if pending.trackDuration > 45, duration < max(45, pending.trackDuration * 0.65) {
+            return
+        }
+        // 上限复查（复核 P1-1）：校验 await 期间上限
+        // 可能调小，新文件须仍装得下才入册。
+        let currentLimit = effectiveLimitBytes()
+        guard pending.generation == generation, currentLimit > 0,
+              Int64(size) <= currentLimit else { return }
+
+        try? fileManager.createDirectory(at: Self.cacheDirectory,
+                                         withIntermediateDirectories: true)
+        let fileName = "\(UUID().uuidString).\(ext)"
+        let destination = Self.cacheDirectory.appendingPathComponent(fileName)
+        do {
+            try fileManager.moveItem(at: staging, to: destination)
+        } catch {
+            return
+        }
+        let now = Date()
+        entries[entryID] = Entry(
+            id: entryID,
+            playbackKey: pending.playbackKey,
+            title: pending.title,
+            artist: pending.artist,
+            quality: pending.quality,
+            servedQuality: pending.servedQuality,
+            providerLabel: pending.providerLabel,
+            sourceLabel: pending.sourceLabel,
+            platform: pending.platform,
             fileName: fileName,
             byteCount: Int64(size),
             durationSeconds: duration,
@@ -411,7 +487,28 @@ actor MusicCacheManager {
             lastPlayedAt: now
         )
         save()
-        trim(protectedPlaybackKey: track.playbackKey)
+        trim(protectedPlaybackKey: pending.playbackKey)
+    }
+
+    /// 后台下载失败/取消：清待入册记录与暂存。
+    func discardBackgroundDownload(entryID: String) {
+        ensureLoaded()
+        pendingDownloads[entryID] = nil
+        savePending()
+        try? fileManager.removeItem(at: BackgroundDownloadService.stagingURL(entryID: entryID))
+        try? fileManager.removeItem(at: BackgroundDownloadService.stagingSidecarURL(entryID: entryID))
+    }
+
+    private static var pendingManifestURL: URL {
+        cacheDirectory.appendingPathComponent("music-cache-pending.json")
+    }
+
+    private func savePending() {
+        try? fileManager.createDirectory(at: Self.cacheDirectory,
+                                         withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(Array(pendingDownloads.values)) {
+            try? data.write(to: Self.pendingManifestURL, options: .atomic)
+        }
     }
 
     /// Container gate: HLS playlists and unidentified payloads
@@ -474,6 +571,16 @@ actor MusicCacheManager {
     func clearAll(protectedPlaybackKey: String? = nil) -> ClearResult {
         ensureLoaded()
         generation += 1
+        // 后台在途下载一并取消（Coda 借鉴 #5）：
+        // generation 已 bump，迟到完成也会被入册
+        // 守卫丢弃；此处主动取消省流量并清记录。
+        for entryID in Array(pendingDownloads.keys) {
+            BackgroundDownloadService.shared.cancelMusicCacheDownload(entryID: entryID)
+            try? fileManager.removeItem(at: BackgroundDownloadService.stagingURL(entryID: entryID))
+            try? fileManager.removeItem(at: BackgroundDownloadService.stagingSidecarURL(entryID: entryID))
+        }
+        pendingDownloads = [:]
+        savePending()
         var kept: [String: Entry] = [:]
         var removedFiles = 0
         var removedBytes: Int64 = 0
@@ -495,39 +602,13 @@ actor MusicCacheManager {
             at: Self.cacheDirectory, includingPropertiesForKeys: nil) {
             for file in contents
             where file.lastPathComponent != "music-cache.json"
+                && file.lastPathComponent != "music-cache-pending.json"
                 && !keptNames.contains(file.lastPathComponent) {
                 try? fileManager.removeItem(at: file)
             }
         }
         save()
         return ClearResult(fileCount: removedFiles, byteCount: removedBytes)
-    }
-
-    private static func downloadLowPriority(from url: URL) async throws -> (URL, URLResponse) {
-        try await withCheckedThrowingContinuation { continuation in
-            let task = URLSession.shared.downloadTask(with: url) { location, response, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                    return
-                }
-                guard let location, let response else {
-                    continuation.resume(throwing: URLError(.badServerResponse))
-                    return
-                }
-                // The completion handler's file is deleted when
-                // it returns; move it somewhere stable first.
-                let stable = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("music-cache-\(UUID().uuidString)")
-                do {
-                    try FileManager.default.moveItem(at: location, to: stable)
-                    continuation.resume(returning: (stable, response))
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
-            task.priority = URLSessionTask.lowPriority
-            task.resume()
-        }
     }
 
     // MARK: - Persistence
@@ -555,13 +636,31 @@ actor MusicCacheManager {
             referenced.insert(entry.fileName)
         }
         entries = kept
+        // 后台下载对账（Coda 借鉴 #5）：载入待入册
+        // 记录；暂存文件已到位的立即入册，超过 24
+        // 小时仍无暂存文件的记录丢弃（直链多已
+        // 过期，下次播放重新触发）。
+        if let data = try? Data(contentsOf: Self.pendingManifestURL),
+           let stored = try? JSONDecoder().decode([PendingCacheDownload].self, from: data) {
+            pendingDownloads = Dictionary(stored.map { ($0.id, $0) },
+                                          uniquingKeysWith: { _, latest in latest })
+        }
+        // generation 跨重启归一化（复核 P1-2）：存活
+        // 的 pending 证明入队后未被 clearAll 清掉，
+        // 其 generation 归一为当前值，不误杀合法下载。
+        for id in Array(pendingDownloads.keys) {
+            if pendingDownloads[id]?.generation != generation {
+                pendingDownloads[id]?.generation = generation
+            }
+        }
+        Task { await self.reconcilePendingDownloads() }
         // Orphan sweep: files no entry references (interrupted
         // writes from a previous process) do not count as cache.
         if let contents = try? fileManager.contentsOfDirectory(
             at: Self.cacheDirectory, includingPropertiesForKeys: nil) {
             for file in contents {
                 let name = file.lastPathComponent
-                if name == "music-cache.json" || referenced.contains(name) { continue }
+                if name == "music-cache.json" || name == "music-cache-pending.json" || referenced.contains(name) { continue }
                 try? fileManager.removeItem(at: file)
             }
         }
