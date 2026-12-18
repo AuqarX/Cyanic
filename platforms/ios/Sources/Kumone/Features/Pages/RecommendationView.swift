@@ -49,7 +49,7 @@ struct RecommendationView: View {
                 Button {
                     showSourceManager = true
                 } label: {
-                    Label("管理音源", systemImage: "waveform.badge.plus")
+                    Label("自定义源管理", systemImage: "waveform.badge.plus")
                 }
             }
         }
@@ -155,10 +155,10 @@ struct RecommendationView: View {
 
     private var sourceStatusText: String {
         if customSources.sources.isEmpty {
-            return "还没有导入音源脚本，点右上角「管理音源」导入后即可解析播放。"
+            return "还没有导入音源脚本，点右上角「自定义源管理」导入后即可解析播放。"
         }
         if customSources.enabledSources.isEmpty {
-            return "已导入 \(customSources.sources.count) 个音源，但还没有启用，点右上角「管理音源」打开开关。"
+            return "已导入 \(customSources.sources.count) 个音源，但还没有启用，点右上角「自定义源管理」打开开关。"
         }
         return "已启用 \(customSources.enabledSources.count) 个音源，按音源列表顺序尝试解析。"
     }

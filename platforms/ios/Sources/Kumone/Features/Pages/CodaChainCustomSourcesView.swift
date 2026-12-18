@@ -191,7 +191,7 @@ struct CodaChainCustomSourcesSection: View {
     var body: some View {
         Section {
             if store.sources.isEmpty {
-                Text("还没有音源，从下方导入脚本或订阅 GitHub 仓库。")
+                Text("还没有音源，从下方导入脚本。")
                     .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
             }
@@ -236,9 +236,7 @@ struct CodaChainCustomSourcesSection: View {
             }
             if presentation.isImporting { ProgressView("正在导入音源…") }
         } header: {
-            Text("音源列表")
-        } footer: {
-            Text("Cyanic 不提供、也不推荐任何音源，导入的脚本及其访问的服务由你自行选择并承担责任，请遵守所在地法律法规。下载功能只能使用这里启用的音源；下载内容仅供个人学习和欣赏，请勿传播。")
+            Text("自定义源管理")
         }
         .disabled(presentation.isImporting)
         .task { await store.loadEnabled() }
@@ -516,10 +514,14 @@ struct CodaChainCustomSourcesPresenter: ViewModifier {
     }
 }
 
-/// 设置 → 音乐插件源 → 自定义源管理. The source list is
-/// Coda's section; the GitHub subscription section below it is
-/// Cyanic's own (Coda has no repository subscriptions).
+/// 设置 → 自定义源管理 (Coda's page, reached directly from
+/// Settings). The source list is Coda's section; the GitHub
+/// subscription section below it is Cyanic's own (Coda has no
+/// repository subscriptions).
 struct CodaChainCustomSourcesView: View {
+    /// Sheet presentations keep the 完成 button; the pushed
+    /// Settings page relies on the navigation back button.
+    var showsDoneButton = true
     @Environment(\.dismiss) private var dismiss
     @StateObject private var presentation = CodaChainCustomSourcesPresentation()
     @StateObject private var fileImporter = CodaChainFilePicker()
@@ -538,8 +540,10 @@ struct CodaChainCustomSourcesView: View {
         .navigationTitle("自定义源管理")
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button("完成") { dismiss() }
+            if showsDoneButton {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                }
             }
         }
         .modifier(CodaChainCustomSourcesPresenter(presentation: presentation))

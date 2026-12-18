@@ -53,7 +53,6 @@ struct SettingsView: View {
     private var account = AccountStore.shared
 #if os(iOS)
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject private var customSources = CodaChainCustomSourceStore.shared
     @Environment(QQMusicSessionStore.self) private var qqMusic
     @Bindable private var backgroundStore = BackgroundImageStore.shared
 #endif
@@ -61,7 +60,6 @@ struct SettingsView: View {
     @State private var showEqualizer = false
     private var equalizer = MoumusicEqualizer.shared
 #if os(iOS)
-    @State private var showSourceManager = false
     @State private var isImportingBackgroundFile = false
     @State private var backgroundFileTarget: WallpaperScheme = .light
     private enum WallpaperScheme { case light, dark }
@@ -407,6 +405,10 @@ struct SettingsView: View {
                 FloatingLyricsSettingsView()
             case .autoMix:
                 AutoMixSettingsView()
+            case .plugins:
+                // Coda 形态：设置里直达「自定义源管理」页，
+                // 不再经旧「音乐插件源」中间页与 sheet。
+                CodaChainCustomSourcesView(showsDoneButton: false)
             default:
                 ScrollView {
                     VStack(alignment: .leading, spacing: Theme.Spacing.huge) {
@@ -501,7 +503,13 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
         case .plugins:
-            pluginsGroup
+            // iOS 上由 settingsDetailPage 直接呈现
+            // CodaChainCustomSourcesView；此处仅 macOS 内联占位。
+            settingsGroupCard("自定义源管理") {
+                Text("自定义源管理在 iOS 上提供。")
+                    .font(AppFont.font(.caption))
+                    .foregroundStyle(.secondary)
+            }
         case .storage:
             storageGroup
             backupGroup
@@ -1077,17 +1085,6 @@ struct SettingsView: View {
 
     // MARK: - 3. 内容与存储
 
-    private var pluginsGroup: some View {
-        settingsGroupCard("音乐插件源") {
-#if os(iOS)
-            sourceManagerRow
-            Text("自定义源管理是独立页面：可导入脚本、订阅 GitHub 音源仓库并更新。")
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-#endif
-        }
-    }
-
     private var storageGroup: some View {
         settingsGroupCard("存储管理") {
 #if os(iOS)
@@ -1495,7 +1492,7 @@ struct SettingsView: View {
         "歌词": "样式 逐字 翻译 注音 偏移 提前 同步 来源 amll qq 自定义 悬浮窗 实时活动 通知 外观 内容 交互 动画 字号 字重 刷新率 跟随 对唱 长按 辉光 间奏 melisma",
         "系统歌词显示": "锁屏 灵动岛 控制中心 实时活动 歌词通知 系统歌词 格式 收藏 沉浸封面 动态封面 动态效果 低分辨率",
         "悬浮窗歌词": "悬浮窗 画中画 pip 翻译 下一句 字号",
-        "音乐插件源": "lx 音源 脚本 导入",
+        "自定义源管理": "lx 音源 脚本 导入 自定义源",
         "存储管理": "缓存 清理 下载 空间",
         "数据备份与恢复": "备份 导入 导出 恢复 icloud",
         "页面与标签栏": "底栏 液态 玻璃 漂浮 特效 触摸 震动 120hz 刷新率 帧率 性能 我的页 沉浸 背景 封面",
@@ -1544,7 +1541,7 @@ struct SettingsView: View {
             case .lyrics: return "歌词"
             case .systemLyrics: return "系统歌词显示"
             case .floatingLyrics: return "悬浮窗歌词"
-            case .plugins: return "音乐插件源"
+            case .plugins: return "自定义源管理"
             case .storage: return "存储管理"
             case .pageAndTabBar: return "页面与标签栏"
             case .general: return "通用"
@@ -1561,7 +1558,7 @@ struct SettingsView: View {
             case .lyrics: return "quote.bubble"
             case .systemLyrics: return "lock.display"
             case .floatingLyrics: return "pip"
-            case .plugins: return "puzzlepiece.extension.fill"
+            case .plugins: return "waveform.badge.plus"
             case .storage: return "internaldrive.fill"
             case .pageAndTabBar: return "rectangle.bottomthird.inset.filled"
             case .general: return "paintpalette.fill"
@@ -1578,7 +1575,7 @@ struct SettingsView: View {
             case .lyrics: return "外观、内容、交互与动画"
             case .systemLyrics: return "锁屏与控制中心歌词、实时活动与通知"
             case .floatingLyrics: return "画中画悬浮歌词的显示与字号"
-            case .plugins: return "LX 音源设置"
+            case .plugins: return "导入脚本、管理自定义音源"
             case .storage: return "缓存、下载与数据备份"
             case .pageAndTabBar: return "底栏、液态模式与刷新率"
             case .general: return "主题、强调色、语言、字体与壁纸"
@@ -1595,7 +1592,7 @@ struct SettingsView: View {
             case .lyrics: return ["歌词"]
             case .systemLyrics: return ["系统歌词显示"]
             case .floatingLyrics: return ["悬浮窗歌词"]
-            case .plugins: return ["音乐插件源"]
+            case .plugins: return ["自定义源管理"]
             case .storage: return ["存储管理", "数据备份与恢复"]
             case .pageAndTabBar: return ["页面与标签栏"]
             case .general: return ["通用", "壁纸"]
@@ -1722,14 +1719,6 @@ struct SettingsView: View {
         .sheet(isPresented: $showEqualizer) {
             EqualizerView()
         }
-#if os(iOS)
-        .sheet(isPresented: $showSourceManager) {
-            NavigationStack {
-                CodaChainCustomSourcesView()
-                    .background(FullScreenPopGestureInstaller())
-            }
-        }
-#endif
     }
 
     private var settingsPresentation: some View {
@@ -1809,24 +1798,6 @@ struct SettingsView: View {
                 }
             }
         }
-    }
-
-    private var sourceManagerRow: some View {
-        Button {
-            showSourceManager = true
-        } label: {
-            HStack {
-                Label("自定义源管理", systemImage: "waveform.badge.plus")
-                Spacer()
-                Text(customSources.sources.isEmpty
-                     ? "未导入"
-                     : "\(customSources.enabledSources.count) / \(customSources.sources.count) 已启用")
-                    .font(AppFont.font(.subheadline))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-        }
-        .frame(minHeight: 44)
     }
 
     private var backgroundBlurControl: some View {
