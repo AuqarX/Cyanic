@@ -213,15 +213,12 @@ enum DynamicCoverResolver {
         Task {
             await prefetchCoordinator.start(key: key) {
                 let started = Date()
-                // Background prefetches stay cache-only like the
-                // current-track path: provider queries, downloads
-                // and video exports wait for the foreground
-                // (resumePendingDynamicArtwork), so the track-end
-                // window no longer stacks a full cover generation
-                // on top of the handoff preparation. The synthetic
-                // fill still renders locally, keyed by image
-                // content, so the lock screen keeps its breathing
-                // cover at the switch.
+                // Background prefetches arrive here only inside
+                // the current track's last-30-seconds window
+                // (NowPlayingManager schedules the delay), so
+                // the real-cover resolve may run at utility
+                // priority without stacking a full cover
+                // generation on the track-change burst (F1).
                 _ = await artworks(for: track, fallbackImage: box.image,
                                    lowResolution: lowResolution,
                                    cacheOnly: cacheOnly)
@@ -317,86 +314,224 @@ enum DynamicCoverResolver {
         let fallbackLabel: String?
     }
 
-    private static func prepare(for track: Track, fallbackPreview: UIImage,
-                                lowResolution: Bool,
-                                cacheOnly: Bool = false) async -> (variants: [PreparedVariant], timingText: String) {
+    /// One platform identity a real cover can be resolved under:
+    /// the track's own platform first, then aggregate alternates
+    /// (the same recording on NetEase / QQ, carried in
+    /// `aggregate.wyId` / `aggregate.txMid` by the aggregate
+    /// merge). A Kugou/Kuwo representative with a QQ alternate
+    /// resolves its real cover through the alternate instead of
+    /// falling straight to synthetic (F5).
+    private struct CoverIdentity {
+        let sourceKey: String
+        let wySongID: Int?
+        let txSongMid: String?
+        let txAlbumMid: String?
+        let isAlternate: Bool
+    }
+
+    private static func coverIdentities(for track: Track) -> [CoverIdentity] {
         // Mirror Track.playbackKey's source resolution: a missing source
         // marker means the native NetEase catalogue.
         let sourceKey = track.source?.lowercased()
             ?? track.sourceMetadata["source"]?.lowercased() ?? "wy"
+        var identities: [CoverIdentity] = []
+        switch sourceKey {
+        case "wy":
+            let songID = Int(track.sourceMetadata["songmid"] ?? "") ?? track.id
+            if songID > 0 {
+                identities.append(CoverIdentity(sourceKey: "wy", wySongID: songID,
+                                                txSongMid: nil, txAlbumMid: nil,
+                                                isAlternate: false))
+            }
+        case "tx":
+            let songMid = track.sourceMetadata["songmid"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !songMid.isEmpty {
+                let albumMid = track.sourceMetadata["albumMid"]?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                identities.append(CoverIdentity(sourceKey: "tx", wySongID: nil,
+                                                txSongMid: songMid,
+                                                txAlbumMid: (albumMid?.isEmpty == false) ? albumMid : nil,
+                                                isAlternate: false))
+            }
+        default:
+            break
+        }
+        if let wyID = Int(track.sourceMetadata["aggregate.wyId"] ?? ""), wyID > 0,
+           !identities.contains(where: { $0.wySongID == wyID }) {
+            identities.append(CoverIdentity(sourceKey: "wy", wySongID: wyID,
+                                            txSongMid: nil, txAlbumMid: nil,
+                                            isAlternate: true))
+        }
+        if let txMid = track.sourceMetadata["aggregate.txMid"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !txMid.isEmpty,
+           !identities.contains(where: { $0.txSongMid == txMid }) {
+            let albumMid = track.sourceMetadata["aggregate.txAlbumMid"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            identities.append(CoverIdentity(sourceKey: "tx", wySongID: nil,
+                                            txSongMid: txMid,
+                                            txAlbumMid: (albumMid?.isEmpty == false) ? albumMid : nil,
+                                            isAlternate: true))
+        }
+        return identities
+    }
+
+    /// Whether any real-cover identity exists for this track
+    /// (own platform or aggregate alternate).
+    static func hasRealCoverIdentity(for track: Track) -> Bool {
+        !coverIdentities(for: track).isEmpty
+    }
+
+    /// Whether every identity is negative-cache confirmed to
+    /// have no real cover, so background/foreground retries can
+    /// skip work that cannot succeed (F6 visibility).
+    static func realCoverConfirmedAbsent(for track: Track) -> Bool {
+        let identities = coverIdentities(for: track)
+        guard !identities.isEmpty else { return false }
+        return identities.allSatisfy { identity in
+            switch identity.sourceKey {
+            case "wy":
+                guard let songID = identity.wySongID else { return false }
+                return isNegativeCached("dynamicCover.negative.netease.v2.\(songID)")
+            case "tx":
+                guard let songMid = identity.txSongMid else { return false }
+                return isNegativeCached("dynamicCover.negative.qq.song.v3.\(songMid)")
+                    || isTimestampCached(qqSlotMissKey(songMid), ttl: qqSlotMissTTL)
+            default:
+                return false
+            }
+        }
+    }
+
+    private static func qqSlotMissKey(_ songMid: String) -> String {
+        "dynamicCover.negative.qq.songSlot.v1.\(songMid)"
+    }
+
+    private static func qqAlbumSlotMissKey(_ albumMid: String) -> String {
+        "dynamicCover.negative.qq.albumSlot.v1.\(albumMid)"
+    }
+
+    /// QQ "vs non-empty but cover slots 25/10 empty" verdicts
+    /// expire in a day instead of a week: QQ may publish the
+    /// cover at another index later, and a 7-day verdict hid
+    /// it for a week (F6).
+    private static let qqSlotMissTTL: TimeInterval = 24 * 60 * 60
+
+    private static func prepare(for track: Track, fallbackPreview: UIImage,
+                                lowResolution: Bool,
+                                cacheOnly: Bool = false) async -> (variants: [PreparedVariant], timingText: String) {
         let specs = variantSpecs(lowResolution: lowResolution)
         let started = Date()
-        // Zero-network fast path: a previously resolved source
-        // descriptor (NetEase path hash / QQ VIDs) names the exact
-        // cache files, so a replay delivers from disk without
-        // re-querying the provider. Only a full hit short-circuits;
-        // anything missing falls through to live resolution, which
-        // still reuses whichever variant files are valid.
-        var cachedFloor: [PreparedVariant] = []
-        if sourceKey == "wy" || sourceKey == "tx",
-           let cached = cachedVariantItems(for: track, sourceKey: sourceKey,
-                                           specs: specs, lowResolution: lowResolution) {
+        let identities = coverIdentities(for: track)
+        guard !identities.isEmpty else {
+            let sourceKey = track.source?.lowercased()
+                ?? track.sourceMetadata["source"]?.lowercased() ?? "wy"
+            logDiag("动态封面判定", detail: "歌曲：\(track.name)，平台 \(sourceKey) 无官方真动态封面接口且无聚合备选 ID，锁屏用合成动态封面")
+            return ([], "平台 \(sourceKey) 无真封面接口")
+        }
+        // Zero-network fast path per identity: a previously
+        // resolved source descriptor names the exact cache
+        // files. Variants accumulate into a floor (first
+        // identity wins per shape); a full floor short-circuits.
+        // Partial hits stay as the floor so live resolution
+        // failures still deliver validated cached shapes
+        // instead of synthetic loops on both shapes.
+        var floorByName: [String: PreparedVariant] = [:]
+        var floorNotes: [String] = []
+        for identity in identities {
+            guard !Task.isCancelled else { break }
+            guard let cached = cachedVariantItems(for: identity,
+                                                  specs: specs, lowResolution: lowResolution) else { continue }
             let prepared = await prepareFromCache(items: cached, trackName: track.name,
                                                   fallbackPreview: fallbackPreview,
                                                   cacheOnly: cacheOnly)
-            if prepared.count == cached.count {
-                let ms = Int(Date().timeIntervalSince(started) * 1000)
-                return (prepared, "解析缓存命中（跳过网络查询），缓存交付 \(ms)ms")
+            for variant in prepared where floorByName[variant.specName] == nil {
+                floorByName[variant.specName] = variant
             }
-            // Partial cache hit: in the background the cached
-            // shape is delivered now and the synthetic fallback
-            // fills the missing one (live resolution stays
-            // deferred); in the foreground fall through so the
-            // missing shape is resolved for real instead of being
-            // masked by the partial hit — but keep the cached
-            // variants as a floor: if live resolution then fails
-            // outright (provider error, cooldown, empty sources),
-            // the validated cached shape is delivered rather than
-            // being replaced by synthetic loops on both shapes.
-            if cacheOnly, !prepared.isEmpty {
-                let ms = Int(Date().timeIntervalSince(started) * 1000)
-                return (prepared, "解析缓存部分命中（\(prepared.count)/\(cached.count)），缺失变体由合成兜底，缓存交付 \(ms)ms")
+            if identity.isAlternate, !prepared.isEmpty {
+                floorNotes.append("聚合备选 \(identity.sourceKey) 缓存命中 \(prepared.count) 个变体（F5 跨查）")
             }
-            cachedFloor = prepared
+            if floorByName.count == specs.count { break }
+        }
+        let cachedFloor = specs.compactMap { floorByName[$0.name] }
+        if cachedFloor.count == specs.count {
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            let note = floorNotes.isEmpty ? "" : "，\(floorNotes.joined(separator: "；"))"
+            return (cachedFloor, "解析缓存命中（跳过网络查询）\(note)，缓存交付 \(ms)ms")
         }
         // Background cache-only mode stops here: live resolution
-        // (provider queries + downloads + exports) is deferred to
-        // the foreground instead of heating the phone behind the
-        // lock screen. The synthetic fallback in `artworks` still
-        // runs, so a miss here no longer means a static lock
-        // screen.
+        // (provider queries + downloads + exports) is deferred
+        // to the bounded background upgrade / foreground return
+        // instead of heating the phone behind the lock screen.
+        // The synthetic fallback in `artworks` still runs, so a
+        // miss here no longer means a static lock screen.
         if cacheOnly {
-            return ([], "后台仅缓存模式未命中真封面，合成兜底接管")
+            if !cachedFloor.isEmpty {
+                let ms = Int(Date().timeIntervalSince(started) * 1000)
+                return (cachedFloor, "解析缓存部分命中（\(cachedFloor.count)/\(specs.count)），缺失变体由合成兜底待补跑，缓存交付 \(ms)ms")
+            }
+            return ([], "后台仅缓存模式未命中真封面，合成兜底接管待补跑")
         }
-        let sources: [VariantSource]
-        switch sourceKey {
-        case "wy":
-            sources = await neteaseSources(for: track, specs: specs, lowResolution: lowResolution)
-        case "tx":
-            sources = await qqSources(for: track, specs: specs, lowResolution: lowResolution)
-        default:
-            logDiag("动态封面判定", detail: "歌曲：\(track.name)，平台 \(sourceKey) 无官方真动态封面接口，锁屏用合成动态封面")
-            return ([], "平台 \(sourceKey) 无真封面接口")
+        // Live resolution per identity, primary first. Real
+        // variants accumulate across identities: an identity
+        // that produces one shape does not stop the next from
+        // supplying the missing shape (F2/F5), and one that
+        // produces none falls through entirely. Cached floor
+        // variants seed the merge and keep any shape no live
+        // identity produced.
+        var notes: [String] = floorNotes
+        var mergedByName: [String: PreparedVariant] = floorByName
+        var liveProduced = false
+        var lastOutcomeText = ""
+        for identity in identities {
+            guard !Task.isCancelled else { break }
+            if mergedByName.count == specs.count { break }
+            let sources: [VariantSource]
+            switch identity.sourceKey {
+            case "wy":
+                sources = await neteaseSources(for: track, specs: specs,
+                                               lowResolution: lowResolution,
+                                               songIDOverride: identity.wySongID)
+            case "tx":
+                sources = await qqSources(for: track, specs: specs,
+                                          lowResolution: lowResolution,
+                                          songMidOverride: identity.txSongMid,
+                                          albumMidOverride: identity.txAlbumMid)
+            default:
+                sources = []
+            }
+            guard !sources.isEmpty, !Task.isCancelled else { continue }
+            let outcome = await prepareVariants(sources: sources, trackName: track.name,
+                                                fallbackPreview: fallbackPreview,
+                                                lowResolution: lowResolution)
+            lastOutcomeText = outcome.timingText
+            var addedNames: [String] = []
+            for variant in outcome.variants where mergedByName[variant.specName] == nil {
+                mergedByName[variant.specName] = variant
+                addedNames.append(variant.specName)
+            }
+            if !outcome.variants.isEmpty {
+                liveProduced = true
+                if identity.isAlternate {
+                    notes.append("聚合备选 \(identity.sourceKey) 跨查命中真封面（F5）")
+                    logDiag("动态封面聚合跨查命中", detail: "歌曲：\(track.name)\n备选 \(identity.sourceKey) 供给真变体 \(outcome.variants.map(\.specName).sorted().joined(separator: "、"))")
+                } else if !addedNames.isEmpty, mergedByName.count < specs.count, identities.count > 1 {
+                    notes.append("\(identity.sourceKey) 仅出 \(addedNames.sorted().joined(separator: "、"))，继续备选补形")
+                }
+            } else {
+                notes.append("\(identity.sourceKey) 解析无真变体")
+            }
         }
         let resolveMs = Int(Date().timeIntervalSince(started) * 1000)
-        guard !sources.isEmpty, !Task.isCancelled else {
-            if !cachedFloor.isEmpty {
-                return (cachedFloor, "解析 \(resolveMs)ms（无可用真封面源，交付缓存真变体 \(cachedFloor.count) 个）")
-            }
-            return ([], "解析 \(resolveMs)ms（无可用真封面源）")
+        let merged = specs.compactMap { mergedByName[$0.name] }
+        if liveProduced {
+            let note = notes.isEmpty ? "" : "，\(notes.joined(separator: "；"))"
+            return (merged, "解析 \(resolveMs)ms\(note)，\(lastOutcomeText)")
         }
-        let outcome = await prepareVariants(sources: sources, trackName: track.name,
-                                            fallbackPreview: fallbackPreview,
-                                            lowResolution: lowResolution)
-        // Live results win per shape; any shape live resolution
-        // could not produce keeps its validated cached variant
-        // instead of dropping to synthetic.
-        var merged = outcome.variants
-        let liveNames = Set(merged.map(\.specName))
-        for variant in cachedFloor where !liveNames.contains(variant.specName) {
-            merged.append(variant)
+        if !merged.isEmpty {
+            return (merged, "解析 \(resolveMs)ms（无可用真封面源，交付缓存真变体 \(merged.count) 个）")
         }
-        return (merged, "解析 \(resolveMs)ms，\(outcome.timingText)")
+        return ([], "解析 \(resolveMs)ms（无可用真封面源）")
     }
 
     // MARK: - Source descriptor cache
@@ -405,23 +540,20 @@ enum DynamicCoverResolver {
     /// descriptor, or nil when no fresh descriptor exists. The
     /// items carry everything the cache fast path needs: which
     /// file should hold each variant and under what label.
-    private static func cachedVariantItems(for track: Track, sourceKey: String,
+    private static func cachedVariantItems(for identity: CoverIdentity,
                                            specs: [VariantSpec],
                                            lowResolution: Bool) -> [(spec: VariantSpec, cacheKey: String, label: String)]? {
         let suffix = lowResolution ? "lo" : "hi"
-        switch sourceKey {
+        switch identity.sourceKey {
         case "wy":
-            let songID = Int(track.sourceMetadata["songmid"] ?? "") ?? track.id
-            guard songID > 0,
+            guard let songID = identity.wySongID, songID > 0,
                   let descriptor = sourceDescriptor("dynamicCover.source.netease.v1.\(songID)"),
                   let pathHash = descriptor["pathHash"] as? String else { return nil }
             return specs.map { spec in
                 (spec, "netease-dynamic-v3-\(songID)-\(pathHash)-\(spec.name)-\(suffix)", "网易云官方动态封面")
             }
         case "tx":
-            let songMid = track.sourceMetadata["songmid"]?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !songMid.isEmpty,
+            guard let songMid = identity.txSongMid, !songMid.isEmpty,
                   let descriptor = sourceDescriptor("dynamicCover.source.qq.v1.\(songMid)") else { return nil }
             let portraitVID = descriptor["portrait"] as? String
             let squareVID = descriptor["square"] as? String
@@ -582,8 +714,9 @@ enum DynamicCoverResolver {
 
     private static func neteaseSources(for track: Track,
                                        specs: [VariantSpec],
-                                       lowResolution: Bool) async -> [VariantSource] {
-        let songID = Int(track.sourceMetadata["songmid"] ?? "") ?? track.id
+                                       lowResolution: Bool,
+                                       songIDOverride: Int? = nil) async -> [VariantSource] {
+        let songID = songIDOverride ?? Int(track.sourceMetadata["songmid"] ?? "") ?? track.id
         guard songID > 0 else {
             logDiag("网易云真动态封面无法查询", detail: "歌曲：\(track.name)\n无法确定网易云歌曲 id（songmid=\(track.sourceMetadata["songmid"] ?? "无")，track.id=\(track.id)），锁屏用合成动态封面", warning: true)
             return []
@@ -642,14 +775,16 @@ enum DynamicCoverResolver {
 
     private static func qqSources(for track: Track,
                                   specs: [VariantSpec],
-                                  lowResolution: Bool) async -> [VariantSource] {
-        let songMid = track.sourceMetadata["songmid"]?
+                                  lowResolution: Bool,
+                                  songMidOverride: String? = nil,
+                                  albumMidOverride: String? = nil) async -> [VariantSource] {
+        let songMid = (songMidOverride ?? track.sourceMetadata["songmid"])?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !songMid.isEmpty else {
             logDiag("QQ 真动态封面无法查询", detail: "歌曲：\(track.name)\n曲目缺少 QQ songmid，锁屏用合成动态封面", warning: true)
             return []
         }
-        let albumMid = track.sourceMetadata["albumMid"]?
+        let albumMid = (albumMidOverride ?? track.sourceMetadata["albumMid"])?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let knownAlbumMid = (albumMid?.isEmpty == false) ? albumMid : nil
 
@@ -666,6 +801,12 @@ enum DynamicCoverResolver {
             logDiag("QQ 真动态封面负缓存命中", detail: "歌曲：\(track.name)\n此前已确认无真动态封面（7 天内不重复查询），锁屏用合成动态封面")
             return []
         }
+        // Slot-miss verdicts (vs non-empty, cover slots 25/10
+        // empty) expire in 24 hours, not 7 days (F6).
+        if isTimestampCached(qqSlotMissKey(songMid), ttl: qqSlotMissTTL) {
+            logDiag("QQ 真动态封面负缓存命中", detail: "歌曲：\(track.name)\n此前 vs 非空但 25/10 槽位为空（24 小时内不重复查询，F6），锁屏用合成动态封面")
+            return []
+        }
         // An earlier lookup that could not check the album level
         // (its negative cache skipped the request) cools down
         // briefly instead of negative-caching: the album may still
@@ -679,6 +820,7 @@ enum DynamicCoverResolver {
         // can still carry its own cover even when its album has none.
         let includeAlbum = knownAlbumMid.map {
             !isNegativeCached("dynamicCover.negative.qq.album.v3.\($0)")
+                && !isTimestampCached(qqAlbumSlotMissKey($0), ttl: qqSlotMissTTL)
         } ?? true
 
         let vids: LXCatalogService.QQDynamicCoverVIDs
@@ -704,29 +846,48 @@ enum DynamicCoverResolver {
             // proves nothing about album-level covers, so it takes
             // the short inconclusive cooldown and — critically —
             // does not refresh the album entry that caused the skip.
-            if vids.albumChecked {
-                setNegativeCache(songNegativeKey)
+            if vids.albumChecked && vids.songChecked {
+                // vs carries VIDs but neither cover slot (25/10)
+                // is among them: a weaker verdict than a truly
+                // empty vs, so it expires in 24 hours (F6).
+                let slotMiss = !vids.vsNonEmptyIndices.isEmpty
+                if slotMiss {
+                    setTimestampCache(qqSlotMissKey(songMid))
+                } else {
+                    setNegativeCache(songNegativeKey)
+                }
                 if let effectiveAlbumMid {
-                    setNegativeCache("dynamicCover.negative.qq.album.v3.\(effectiveAlbumMid)")
+                    // Slot-miss verdicts expire the album entry
+                    // in 24 h too: a 7-day album skip would
+                    // keep hiding an album cover published
+                    // later while the song level re-checks
+                    // daily (P2).
+                    if slotMiss {
+                        setTimestampCache(qqAlbumSlotMissKey(effectiveAlbumMid))
+                    } else {
+                        setNegativeCache("dynamicCover.negative.qq.album.v3.\(effectiveAlbumMid)")
+                    }
                 }
                 clearSourceDescriptor("dynamicCover.source.qq.v1.\(songMid)")
-                logDiag("QQ 无真动态封面", detail: "歌曲：\(track.name)\n歌曲级 vs 共 \(vids.songVSCount) 条（非空下标 \(vids.vsNonEmptyIndices)），专辑级已查（专辑定位：\(vids.albumMidSource)），均无动态封面视频\n已记 7 天负缓存，锁屏改用合成动态封面")
+                logDiag("QQ 无真动态封面", detail: "歌曲：\(track.name)\n歌曲级 vs 共 \(vids.songVSCount) 条（非空下标 \(vids.vsNonEmptyIndices)），专辑级已查（专辑定位：\(vids.albumMidSource)），均无动态封面视频\n已记 \(slotMiss ? "24 小时负缓存（vs 非空但 25/10 槽位为空，F6）" : "7 天负缓存")，锁屏改用合成动态封面")
             } else {
                 setTimestampCache(inconclusiveKey)
-                logDiag("QQ 真动态封面未确证", detail: "歌曲：\(track.name)\n歌曲级 vs 共 \(vids.songVSCount) 条（非空下标 \(vids.vsNonEmptyIndices)），专辑级未查（负缓存跳过），不能确证无封面\n只记 10 分钟冷却、不写负缓存，锁屏暂用合成动态封面，稍后播放重试", warning: true)
+                logDiag("QQ 真动态封面未确证", detail: "歌曲：\(track.name)\n歌曲级 vs 共 \(vids.songVSCount) 条（非空下标 \(vids.vsNonEmptyIndices)），歌曲级\(vids.songChecked ? "已查" : "未查（详情失败，F4）")、专辑级\(vids.albumChecked ? "已查" : "未查")，不能确证无封面\n只记 10 分钟冷却、不写负缓存，锁屏暂用合成动态封面，稍后播放重试", warning: true)
             }
             return []
         }
         clearNegativeCache(songNegativeKey)
+        clearNegativeCache(qqSlotMissKey(songMid))
         if let effectiveAlbumMid {
             clearNegativeCache("dynamicCover.negative.qq.album.v3.\(effectiveAlbumMid)")
+            clearNegativeCache(qqAlbumSlotMissKey(effectiveAlbumMid))
         }
         var descriptor: [String: Any] = [:]
         if let portrait = vids.portraitVID { descriptor["portrait"] = portrait }
         if let square = vids.squareVID { descriptor["square"] = square }
         if let effectiveAlbumMid { descriptor["albumMid"] = effectiveAlbumMid }
         storeSourceDescriptor("dynamicCover.source.qq.v1.\(songMid)", fields: descriptor)
-        logDiag("QQ 真动态封面已定位", detail: "歌曲：\(track.name)\n竖版视频：\(vids.portraitSource ?? "无")，方版视频：\(vids.squareSource ?? "无")\n歌曲级 vs \(vids.songVSCount) 条（非空下标 \(vids.vsNonEmptyIndices)），专辑级\(vids.albumChecked ? "已查" : "未查")，专辑定位：\(vids.albumMidSource)")
+        logDiag("QQ 真动态封面已定位", detail: "歌曲：\(track.name)\n竖版视频：\(vids.portraitSource ?? "无")，方版视频：\(vids.squareSource ?? "无")\nsongmid 来源：\(vids.songMidSource)，歌曲级 vs \(vids.songVSCount) 条（非空下标 \(vids.vsNonEmptyIndices)），专辑级\(vids.albumChecked ? "已查" : "未查")，专辑定位：\(vids.albumMidSource)")
         let owner = sanitized(effectiveAlbumMid ?? songMid)
         // v4 keys: QQ's portrait video is commonly the square cover
         // padded with baked solid bars (verified live 2026-12-13:
@@ -972,17 +1133,23 @@ enum DynamicCoverResolver {
                     continue
                 }
                 // Downloaded but unusable. A cancelled attempt is
-                // not a source defect and records nothing; a
-                // validation failure is deterministic for this
-                // source+spec and cools down for an hour; probe,
-                // export and copy failures are transient and cool
-                // down only briefly.
+                // not a source defect and records nothing; only a
+                // deterministically invalid source cools down for
+                // an hour — probe, export, copy and post-export
+                // validation failures are transient and cool
+                // down only briefly (F6).
                 switch outcome.failure {
                 case .cancelled:
                     works[index].lastFailure = "处理被切歌取消"
-                case .validationFailed:
+                case .sourceInvalid:
                     setFailureCooldown(attempt.cacheKey, long: true)
-                    works[index].lastFailure = "视频已下载但校验未通过，已冷却 1 小时"
+                    works[index].lastFailure = "源视频本身不合格，已冷却 1 小时"
+                case .validationFailed:
+                    // Post-export validation failure is an
+                    // export-side defect, not a bad source:
+                    // transient cooldown only (F6).
+                    setFailureCooldown(attempt.cacheKey, long: false)
+                    works[index].lastFailure = "视频已下载但导出校验未通过，已冷却 10 分钟"
                 case .probeFailed, .exportFailed, .copyFailed:
                     setFailureCooldown(attempt.cacheKey, long: false)
                     works[index].lastFailure = "视频已下载但转码未通过，已冷却 10 分钟"
@@ -1266,6 +1433,13 @@ enum DynamicCoverResolver {
         case probeFailed
         case copyFailed
         case exportFailed
+        /// The source itself is deterministically unusable
+        /// (probe succeeded but the content rect is empty):
+        /// the only failure that earns the 1-hour cooldown.
+        case sourceInvalid
+        /// Post-export validation failed: an export-side
+        /// defect, not proof the source is bad — transient
+        /// 10-minute cooldown only (F6).
         case validationFailed
     }
 
@@ -1290,7 +1464,7 @@ enum DynamicCoverResolver {
         let contentSize = CGSize(width: probe.displaySize.width * contentRect.width,
                                  height: probe.displaySize.height * contentRect.height)
         guard contentSize.width > 0, contentSize.height > 0 else {
-            return Dictionary(uniqueKeysWithValues: jobs.map { ($0.spec.name, MaterializeOutcome(report: nil, failure: .probeFailed)) })
+            return Dictionary(uniqueKeysWithValues: jobs.map { ($0.spec.name, MaterializeOutcome(report: nil, failure: .sourceInvalid)) })
         }
         let contentAspect = contentSize.width / contentSize.height
 

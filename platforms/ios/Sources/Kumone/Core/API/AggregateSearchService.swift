@@ -211,6 +211,30 @@ track.source ?? track.sourceMetadata["source"]
 if sources.count > 1 {
 best.sourceMetadata["aggregate.sources"] = sources.joined(separator: ",")
 }
+// Keep the alternates' platform IDs on the representative
+// (F5): the lock-screen dynamic-cover resolver cross-checks
+// them, so a Kugou representative of a song QQ published a
+// dynamic cover for still resolves the real cover instead
+// of synthesizing. IDs only — playback identity stays the
+// representative's.
+if let wyAlternate = ranked.first(where: {
+($0.source ?? $0.sourceMetadata["source"]) == "wy"
+}) {
+let wyID = Int(wyAlternate.sourceMetadata["songmid"] ?? "") ?? wyAlternate.id
+if wyID > 0 {
+best.sourceMetadata["aggregate.wyId"] = String(wyID)
+}
+}
+if let txAlternate = ranked.first(where: {
+($0.source ?? $0.sourceMetadata["source"]) == "tx"
+}), let txMid = txAlternate.sourceMetadata["songmid"],
+!txMid.isEmpty {
+best.sourceMetadata["aggregate.txMid"] = txMid
+if let txAlbumMid = txAlternate.sourceMetadata["albumMid"],
+!txAlbumMid.isEmpty {
+best.sourceMetadata["aggregate.txAlbumMid"] = txAlbumMid
+}
+}
 let consensus = min(max(sources.count - 1, 0) * 8, 40)
 return (best, songScore(best, keyword: keyword) + consensus)
 }

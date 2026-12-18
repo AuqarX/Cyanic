@@ -26,11 +26,21 @@ final class NowPlayingManager {
     /// Dynamic-cover generation deferred by a background cache
     /// miss; completed on the foreground return.
     private var pendingDynamicArtwork: (track: Track, image: UIImage, generation: UUID)?
+    /// Bounded background real-cover upgrade (F1/F2): after a
+    /// background delivery that fell back to synthetic fill,
+    /// one utility-priority re-resolve ~25 s later swaps the
+    /// real cover in atomically. Cancelled by any track or
+    /// generation change.
+    private var backgroundUpgradeTask: Task<Void, Never>?
 
     /// Foreground return: generate the dynamic cover a background
     /// handoff had to defer. No-op when nothing is pending, the
     /// track moved on, or a newer artwork generation superseded it.
     func resumePendingDynamicArtwork() {
+        // The foreground re-apply supersedes any scheduled
+        // background upgrade for the same generation.
+        backgroundUpgradeTask?.cancel()
+        backgroundUpgradeTask = nil
         guard let pending = pendingDynamicArtwork else { return }
         pendingDynamicArtwork = nil
         guard pending.generation == artworkGeneration,
@@ -232,6 +242,8 @@ final class NowPlayingManager {
             return
         }
         artworkTask?.cancel()
+        backgroundUpgradeTask?.cancel()
+        backgroundUpgradeTask = nil
         artworkGeneration = UUID()
         let generation = artworkGeneration
         deliveredArtworkSignature = nil
@@ -264,6 +276,8 @@ final class NowPlayingManager {
     func refreshArtworkMode() {
         guard let track = currentTrack else { return }
         artworkTask?.cancel()
+        backgroundUpgradeTask?.cancel()
+        backgroundUpgradeTask = nil
         artworkGeneration = UUID()
         let generation = artworkGeneration
         // Always fetch the large cover: the "off" look is just a downscaled copy, so flipping the
@@ -340,12 +354,13 @@ final class NowPlayingManager {
         // variants first, synthetic loops filling any variant the
         // real cover could not produce. Revalidate generation /
         // track / switches before publishing. In the background
-        // the resolver's real-cover path runs cache-only (queries,
-        // downloads and exports defer to the foreground instead
-        // of heating the phone behind the lock screen), but the
+        // the resolver's real-cover path runs cache-only for
+        // the immediate delivery (queries, downloads and
+        // exports would stack on the track-change burst), the
         // synthetic fallback still leases or renders locally —
-        // the lock screen is its only consumer, so deferring it
-        // left background track changes without a dynamic cover.
+        // the lock screen is its only consumer — and a bounded
+        // background upgrade re-resolves the real cover ~25 s
+        // later (scheduleBackgroundRealCoverUpgrade, F1).
         let appInForeground: Bool = {
             #if os(iOS)
             UIApplication.shared.applicationState == .active
@@ -386,6 +401,40 @@ final class NowPlayingManager {
                     fallbackImage: image,
                     lowResolution: settings.lockScreenAnimatedArtworkLowResolution
                 )
+            }
+        }
+        // F3: synthetic fill makes the structural retry above
+        // pass while the real cover is still missing — a
+        // transient provider/download/export failure then
+        // waited for the next play. When a real identity
+        // exists, no real variant landed, and the absence is
+        // not negative-cache confirmed, re-resolve once after
+        // 5 s and adopt only a strictly better result.
+        let realMissingRetry = appInForeground
+            && resolved.realVariantNames.isEmpty
+            && !resolved.artworks.isEmpty
+            && DynamicCoverResolver.hasRealCoverIdentity(for: track)
+            && !DynamicCoverResolver.realCoverConfirmedAbsent(for: track)
+        if realMissingRetry, !Task.isCancelled, artworkGeneration == generation,
+           currentTrack?.playbackKey == track.playbackKey {
+            try? await Task.sleep(for: .seconds(5))
+            if !Task.isCancelled, artworkGeneration == generation,
+               currentTrack?.playbackKey == track.playbackKey,
+               settings.lockScreenAnimatedArtworkAutoPlay {
+                let retried = await DynamicCoverResolver.artworks(
+                    for: track,
+                    fallbackImage: image,
+                    lowResolution: settings.lockScreenAnimatedArtworkLowResolution
+                )
+                let adopted = retried.realVariantNames.count > resolved.realVariantNames.count
+                DiagnosticLogStore.shared.append(
+                    level: adopted ? .info : .warning,
+                    category: "动态封面",
+                    message: adopted ? "前台真封面重试成功（F3）" : "前台真封面重试仍无真变体（F3）",
+                    detail: "歌曲：\(track.name)\n重试后真变体：\(retried.realVariantNames.isEmpty ? "无" : retried.realVariantNames.sorted().joined(separator: "、"))，\(adopted ? "已替换合成交付" : "保留合成交付")")
+                if adopted {
+                    resolved = retried
+                }
             }
         }
         guard !Task.isCancelled, artworkGeneration == generation,
@@ -437,6 +486,12 @@ final class NowPlayingManager {
                     level: .info, category: "后台治理",
                     message: "动态封面后台未生成，已延后到前台生成",
                     detail: "歌曲：\(track.name)，锁屏先用静态呈现")
+                // F1: also try once in the background instead
+                // of waiting for a foreground return that may
+                // never come during lock-screen listening.
+                scheduleBackgroundRealCoverUpgrade(track: track, image: image,
+                                                   generation: generation,
+                                                   deliveredRealNames: [])
             } else if !appInForeground {
                 artworkTask = Task { [weak self] in
                     await self?.applyAnimatedArtwork(image: image, track: track, generation: generation)
@@ -483,12 +538,123 @@ final class NowPlayingManager {
         let realIncomplete = resolved.realVariantNames.count < keys.count
         if !foregroundNow, writtenKeys.count < keys.count || realIncomplete {
             pendingDynamicArtwork = (track: track, image: image, generation: generation)
+            // F1/F2: synthetic fill delivered — schedule one
+            // bounded background re-resolve so the real cover
+            // replaces it on the lock screen without waiting
+            // for the foreground return.
+            scheduleBackgroundRealCoverUpgrade(track: track, image: image,
+                                               generation: generation,
+                                               deliveredRealNames: resolved.realVariantNames)
         } else if foregroundNow, !appInForeground, realIncomplete {
             artworkTask = Task { [weak self] in
                 await self?.applyAnimatedArtwork(image: image, track: track, generation: generation)
             }
         }
         scheduleNextTrackPrefetch()
+    }
+
+    /// Bounded background real-cover upgrade (F1/F2). The
+    /// background delivery above is cache-only for the real
+    /// path, so a lock-screen listener heard whole tracks on
+    /// synthetic fill even when a real cover exists. After
+    /// ~25 s of stable playback this runs one full
+    /// utility-priority re-resolve (provider query + download
+    /// + export, partial-cache 3x4 included via the same
+    /// resolver path) and swaps the lock-screen keys
+    /// atomically only when the result carries strictly more
+    /// real variants. Skipped when the absence is
+    /// negative-cache confirmed (F6) or playback is paused;
+    /// cancelled by any track/generation change.
+    private func scheduleBackgroundRealCoverUpgrade(track: Track, image: UIImage,
+                                                    generation: UUID,
+                                                    deliveredRealNames: Set<String>) {
+        guard #available(iOS 26.0, *) else { return }
+        guard DynamicCoverResolver.hasRealCoverIdentity(for: track) else { return }
+        backgroundUpgradeTask?.cancel()
+        let failureTag = deliveredRealNames.isEmpty ? "F1 后台未命中" : "F2 部分命中"
+        if DynamicCoverResolver.realCoverConfirmedAbsent(for: track) {
+            // Confirmed absent: the foreground resume would
+            // only re-run into the same negative cache.
+            if pendingDynamicArtwork?.generation == generation {
+                pendingDynamicArtwork = nil
+            }
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "动态封面",
+                message: "后台真封面补跑跳过（F6 负缓存确证）",
+                detail: "歌曲：\(track.name)\n负缓存确证无真动态封面，不补跑")
+            return
+        }
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "动态封面",
+            message: "后台真封面补跑已排程（\(failureTag)）",
+            detail: "歌曲：\(track.name)\n已交付真变体：\(deliveredRealNames.isEmpty ? "无" : deliveredRealNames.sorted().joined(separator: "、"))，25 秒后播放稳定时补跑真解析")
+        backgroundUpgradeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(25))
+            guard let self, !Task.isCancelled,
+                  self.artworkGeneration == generation,
+                  self.currentTrack?.playbackKey == track.playbackKey,
+                  SettingsManager.shared.lockScreenAnimatedArtworkAutoPlay else { return }
+            guard self.player?.isPlaying == true else {
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "动态封面",
+                    message: "后台真封面补跑跳过（播放未稳定）",
+                    detail: "歌曲：\(track.name)\n补跑时点未在播放，留待前台恢复生成")
+                return
+            }
+            guard !DynamicCoverResolver.realCoverConfirmedAbsent(for: track) else {
+                if self.pendingDynamicArtwork?.generation == generation {
+                    self.pendingDynamicArtwork = nil
+                }
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "动态封面",
+                    message: "后台真封面补跑跳过（F6 负缓存确证）",
+                    detail: "歌曲：\(track.name)\n补跑时点负缓存已确证无真动态封面")
+                return
+            }
+            let upgraded = await DynamicCoverResolver.artworks(
+                for: track,
+                fallbackImage: image,
+                lowResolution: SettingsManager.shared.lockScreenAnimatedArtworkLowResolution,
+                cacheOnly: false
+            )
+            guard !Task.isCancelled,
+                  self.artworkGeneration == generation,
+                  self.currentTrack?.playbackKey == track.playbackKey,
+                  SettingsManager.shared.lockScreenAnimatedArtworkAutoPlay else { return }
+            let keys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
+            // Any newly-real shape counts as improvement, not
+            // just a higher count: a shape swap ({3x4} →
+            // {1x1}) still puts a real variant on a key that
+            // was synthetic (publish merges per key).
+            let improved = !upgraded.realVariantNames.subtracting(deliveredRealNames).isEmpty
+            if improved, !upgraded.artworks.isEmpty {
+                // Atomic swap: write every produced key in the
+                // same publish; keys the upgrade could not
+                // produce keep their delivered (synthetic)
+                // artwork instead of going blank.
+                for key in keys {
+                    if let artwork = upgraded.artworks[key] {
+                        self.info[key] = artwork
+                    }
+                }
+                self.deliveredArtworkSignature = self.artworkSignature(for: track)
+                self.publishNowPlayingInfo()
+                if self.pendingDynamicArtwork?.generation == generation {
+                    self.pendingDynamicArtwork = nil
+                }
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "动态封面",
+                    message: "后台真封面补跑成功，已替换锁屏封面（\(failureTag) 已修复）",
+                    detail: "歌曲：\(track.name)\n真变体：\(upgraded.realVariantNames.sorted().joined(separator: "、"))\n阶段耗时：\(upgraded.timingText)")
+            } else {
+                let confirmed = DynamicCoverResolver.realCoverConfirmedAbsent(for: track)
+                DiagnosticLogStore.shared.append(
+                    level: .warning, category: "动态封面",
+                    message: confirmed ? "后台真封面补跑确证无真封面（F6）" : "后台真封面补跑仍无真变体",
+                    detail: "歌曲：\(track.name)\n补跑后真变体：\(upgraded.realVariantNames.isEmpty ? "无" : upgraded.realVariantNames.sorted().joined(separator: "、"))，\(confirmed ? "负缓存已确证，保留合成交付" : "瞬时失败，保留合成交付，下次播放重试")\n阶段耗时：\(upgraded.timingText)")
+            }
+            self.scheduleNextTrackPrefetch()
+        }
     }
 
     /// Static immersive delivery used as the dynamic path's
@@ -547,15 +713,16 @@ final class NowPlayingManager {
             }
             guard !Task.isCancelled,
                   self.artworkGeneration == generation else { return }
-            #if os(iOS)
-            let inBackground = UIApplication.shared.applicationState == .background
-            #else
-            let inBackground = false
-            #endif
+            // F1: the background prefetch already waited for
+            // the current track's last-30-seconds window, so
+            // the real-cover resolve is allowed to run here
+            // (utility priority, generation-cancelled) instead
+            // of deferring every uncached next track to
+            // synthetic fill at the switch.
             DynamicCoverResolver.prefetch(for: next,
                                           fallbackImage: fetched ?? Self.placeholderArtwork(for: next),
                                           lowResolution: lowResolution,
-                                          cacheOnly: inBackground)
+                                          cacheOnly: false)
         }
     }
 

@@ -552,7 +552,11 @@ enum LXCatalogService {
             let albumMid = firstText(album?["mid"], album?["album_mid"], item["albummid"]) ?? ""
             let mediaMid = firstText(file?["media_mid"], item["media_mid"], item["strMediaMid"]) ?? ""
             let image = albumMid.isEmpty ? nil : "https://y.gtimg.cn/music/photo_new/T002R500x500M000\(albumMid).jpg"
-            var metadata = ["songmid": firstText(item["mid"], item["songmid"], mediaMid) ?? String(id),
+            // songmid 只取真 mid，绝不回退 media_mid（F4）：
+            // mediaMid 是文件标识，拿它查歌曲详情恒失败，
+            // 锁屏真动态封面永远查不到。mid 缺失时留数字
+            // id，封面链路按数字 ID 反查真 songmid。
+            var metadata = ["songmid": mid ?? String(id),
                             "id": String(id),
                             "strMediaMid": mediaMid,
                             "media_mid": mediaMid,
@@ -1573,6 +1577,14 @@ enum LXCatalogService {
         /// How the album MID was located ("曲目元数据" / "歌曲详情" /
         /// "数字ID反查" / "未定位").
         let albumMidSource: String
+        /// Whether the song-level detail was actually read. A
+        /// detail failure that fell through to the album level
+        /// leaves this false, so the caller never records a
+        /// definitive song-level "no cover" verdict (F4).
+        let songChecked: Bool
+        /// Where the effective songmid came from ("曲目元数据" /
+        /// "数字ID反查"), for the per-track decision log.
+        let songMidSource: String
     }
 
     /// A QQ dynamic-cover lookup failure pinned to the stage that
@@ -1611,56 +1623,106 @@ enum LXCatalogService {
         var songVSCount = 0
         var vsNonEmptyIndices: [Int] = []
         var albumChecked = false
+        var songChecked = false
+        var songMidSource = "曲目元数据"
+
+        // F4: a purely numeric songMid is a polluted key (the
+        // catalogue row carried no mid, so the numeric id was
+        // stored in its place). Reverse-lookup the true songmid
+        // by numeric id before querying the detail endpoint —
+        // querying with the numeric id fails track_info every
+        // play and the cover never resolves.
+        var effectiveSongMid = songMid
+        // A numeric songMid is by construction the track's own
+        // QQ numeric id (qqTracks / track(from:) store it only
+        // when no mid exists), so it outranks the caller's
+        // songID — for an aggregate alternate the caller's id
+        // is the representative's (possibly another platform's)
+        // id, and reverse-looking that up could resolve a
+        // different song's cover (P1).
+        let songMidIsNumeric = !songMid.isEmpty && songMid.allSatisfy(\.isNumber)
+        let numericSongID = songMidIsNumeric ? (Int(songMid) ?? songID) : songID
+        if songMidIsNumeric, numericSongID > 0,
+           let info = try? await qqTrackInfoByID(songID: numericSongID) {
+            if let trueMid = info.songMid {
+                effectiveSongMid = trueMid
+                songMidSource = "数字ID反查"
+            }
+            if resolvedAlbumMid == nil, let foundAlbum = info.albumMid {
+                resolvedAlbumMid = foundAlbum
+                albumMidSource = "数字ID反查"
+            }
+        }
 
         // Song level first: it is the cover published for this exact
         // song. The detail payload carries the track under
         // `track_info` (verified against the live endpoint 2026-12-13:
         // `data.track_info.vs[25]` is the portrait VID, `vs[10]` the
         // square one, and `track_info.album.mid` the album MID); the
-        // older `songList` shape is kept as a fallback. A success
-        // response without either shape is schema drift, not "no
-        // cover", so it throws instead of returning empty VIDs.
-        let songData = try await qqMusicuData(
-            module: "music.pf_song_detail_svr", method: "get_song_detail_yqq",
-            param: ["song_mid": songMid, "songMid": songMid], stage: "歌曲详情")
-        let trackInfo = (songData?["track_info"] as? [String: Any])
-            ?? (songData?["songList"] as? [[String: Any]])?.first
-        guard let trackInfo else {
-            throw QQDynamicCoverLookupError(stage: "歌曲详情", code: nil)
+        // older `songList` shape is kept as a fallback. A detail
+        // failure (transport, missing track_info, drifted vs) no
+        // longer aborts the whole lookup when the album is known:
+        // the album level still gets its chance, and the result
+        // stays inconclusive at song level (F4).
+        var detailError: Error?
+        var trackInfo: [String: Any]?
+        do {
+            let songData = try await qqMusicuData(
+                module: "music.pf_song_detail_svr", method: "get_song_detail_yqq",
+                param: ["song_mid": effectiveSongMid, "songMid": effectiveSongMid], stage: "歌曲详情")
+            trackInfo = (songData?["track_info"] as? [String: Any])
+                ?? (songData?["songList"] as? [[String: Any]])?.first
+            if trackInfo == nil {
+                throw QQDynamicCoverLookupError(stage: "歌曲详情", code: nil)
+            }
+            // A missing or non-array `vs` is the same class of schema
+            // drift as a missing track_info: inconclusive, never proof
+            // of "no dynamic cover".
+            guard trackInfo?["vs"] is [Any] else {
+                throw QQDynamicCoverLookupError(stage: "歌曲详情", code: nil,
+                                                detail: "vs 字段缺失或形态不识别")
+            }
+        } catch {
+            detailError = error
+            trackInfo = nil
         }
-        // A missing or non-array `vs` is the same class of schema
-        // drift as a missing track_info: inconclusive, never proof
-        // of "no dynamic cover".
-        guard trackInfo["vs"] is [Any] else {
-            throw QQDynamicCoverLookupError(stage: "歌曲详情", code: nil,
-                                            detail: "vs 字段缺失或形态不识别")
-        }
-        let vs = qqVideoIDList(trackInfo["vs"])
-        songVSCount = vs.count
-        vsNonEmptyIndices = vs.enumerated().compactMap { index, vid in
-            (vid?.isEmpty == false) ? index : nil
-        }
-        if vs.indices.contains(25), let vid = vs[25], !vid.isEmpty {
-            portrait = vid
-            portraitSource = "歌曲级 vs[25]"
-        }
-        if vs.indices.contains(10), let vid = vs[10], !vid.isEmpty {
-            square = vid
-            squareSource = "歌曲级 vs[10]"
-        }
-        if resolvedAlbumMid == nil {
-            let album = trackInfo["album"] as? [String: Any]
-            resolvedAlbumMid = firstText(album?["mid"], album?["album_mid"], trackInfo["albummid"])
-            if resolvedAlbumMid != nil { albumMidSource = "歌曲详情" }
+        if let trackInfo {
+            songChecked = true
+            let vs = qqVideoIDList(trackInfo["vs"])
+            songVSCount = vs.count
+            vsNonEmptyIndices = vs.enumerated().compactMap { index, vid in
+                (vid?.isEmpty == false) ? index : nil
+            }
+            if vs.indices.contains(25), let vid = vs[25], !vid.isEmpty {
+                portrait = vid
+                portraitSource = "歌曲级 vs[25]"
+            }
+            if vs.indices.contains(10), let vid = vs[10], !vid.isEmpty {
+                square = vid
+                squareSource = "歌曲级 vs[10]"
+            }
+            if resolvedAlbumMid == nil {
+                let album = trackInfo["album"] as? [String: Any]
+                resolvedAlbumMid = firstText(album?["mid"], album?["album_mid"], trackInfo["albummid"])
+                if resolvedAlbumMid != nil { albumMidSource = "歌曲详情" }
+            }
+        } else if resolvedAlbumMid == nil, numericSongID > 0 {
+            // Detail failed and the album is still unknown: one
+            // reverse lookup by numeric id may still locate it.
+            if let info = try? await qqTrackInfoByID(songID: numericSongID),
+               let foundAlbum = info.albumMid {
+                resolvedAlbumMid = foundAlbum
+                albumMidSource = "数字ID反查"
+            }
         }
 
         if includeAlbum, portrait == nil || square == nil {
-            if resolvedAlbumMid == nil, songID > 0 {
+            if resolvedAlbumMid == nil, numericSongID > 0 {
                 // The reverse lookup answers req code 103901 under the
                 // anonymous profile (verified live 2026-12-13); treat
                 // its failure as "album unknown", never as a lookup
                 // failure that discards song-level results.
-                resolvedAlbumMid = try? await qqAlbumMid(songID: songID)
+                resolvedAlbumMid = (try? await qqTrackInfoByID(songID: numericSongID))?.albumMid
                 if resolvedAlbumMid != nil { albumMidSource = "数字ID反查" }
             }
             if let albumMid = resolvedAlbumMid {
@@ -1696,8 +1758,16 @@ enum LXCatalogService {
                     if portrait == nil && square == nil { throw error }
                 }
             } else if portrait == nil && square == nil {
+                // Album unknown and nothing found: surface the
+                // song-detail failure when there was one (the
+                // lookup is inconclusive either way).
+                if let detailError { throw detailError }
                 throw QQDynamicCoverLookupError(stage: "专辑定位", code: nil)
             }
+        } else if !songChecked, portrait == nil, square == nil, let detailError {
+            // Album level skipped by the caller's negative cache
+            // and the song detail failed: inconclusive.
+            throw detailError
         }
 
         // `vs` carries VIDs but neither cover slot (25/10) is among
@@ -1724,7 +1794,9 @@ enum LXCatalogService {
                                   vsNonEmptyIndices: vsNonEmptyIndices,
                                   portraitSource: portraitSource,
                                   squareSource: squareSource,
-                                  albumMidSource: albumMidSource)
+                                  albumMidSource: albumMidSource,
+                                  songChecked: songChecked,
+                                  songMidSource: songMidSource)
     }
 
     /// Resolves a dynamic-cover VID to downloadable MP4 URL
@@ -1862,16 +1934,19 @@ enum LXCatalogService {
         return req["data"] as? [String: Any]
     }
 
-    /// Reverse-looks-up a QQ album MID from the numeric song id, for
-    /// tracks whose catalogue row carried no `albumMid`.
-    private static func qqAlbumMid(songID: Int) async throws -> String? {
+    /// Reverse-looks-up a QQ track's true songmid and album MID
+    /// from the numeric song id (F4): catalogue rows without a
+    /// mid stored the numeric id as songmid, which the detail
+    /// endpoint rejects. One CgiGetTrackInfo call answers both.
+    private static func qqTrackInfoByID(songID: Int) async throws -> (songMid: String?, albumMid: String?)? {
         let data = try await qqMusicuData(
             module: "music.trackInfo.UniformRuleCtrl", method: "CgiGetTrackInfo",
             param: ["ids": [songID]], stage: "专辑定位")
         let tracks = (data?["tracks"] as? [[String: Any]]) ?? []
         guard let track = tracks.first else { return nil }
         let album = track["album"] as? [String: Any]
-        return firstText(album?["mid"], album?["album_mid"], track["albummid"])
+        return (songMid: firstText(track["mid"], track["songmid"], track["song_mid"]),
+                albumMid: firstText(album?["mid"], album?["album_mid"], track["albummid"]))
     }
 
     /// The song detail `vs` list mixes VID strings with empty slots (and
