@@ -36,7 +36,15 @@ final class CodaChainQualityPickerDataSource: QualityPickerDataSource {
         }
         let served = player.currentServedQuality
         let isTrial = player.servedQuality == "preview"
-        var qualityText = served.map { SourceQualityOption.unifiedTitle(quality: $0) } ?? "未知音质"
+        // The header names the served tier with its measured
+        // bitrate only — a nominal rate is never presented as
+        // the playing file's fact.
+        var qualityText = served.map { tier in
+            if let bitrate = player.currentServedBitrate, bitrate > 0 {
+                return "\(tier.unifiedName) · \(bitrate / 1000) kbps"
+            }
+            return tier.unifiedName
+        } ?? "未知音质"
         if isTrial { qualityText = "试听" }
         let sourceName = player.servingSourceID?.displayName
             ?? player.servedSourceLabel
@@ -47,6 +55,13 @@ final class CodaChainQualityPickerDataSource: QualityPickerDataSource {
             bitrate: player.currentServedBitrate,
             isTrial: isTrial,
             isSwitching: player.isSwitchingSource)
+        // 试听受限： a preview fragment warns up front that
+        // official tiers stay previews on this account, so the
+        // user reaches for another platform or a custom source
+        // instead of a futile official switch.
+        if isTrial {
+            state.warning = "当前账号只能试听这首歌，切换官方音质仍为试听片段；可尝试其他平台或自定义音源"
+        }
         // 实际音质核对： the measured tier, when the file probe
         // landed one below the served label, is the header's
         // warning (the same fact the retired menu's notice used).
@@ -95,12 +110,22 @@ final class CodaChainQualityPickerDataSource: QualityPickerDataSource {
             return .failed(option.unavailableReason ?? "该音质不可用")
         }
         if option.isCurrent { return .switched }
+        // Offline: the pick becomes the saved preference and
+        // the stream is left alone; local rows still switch,
+        // their files need no network.
+        if settings.isOffline, !option.isLocal {
+            if option.sourceID == ownSourceID(track: track) {
+                settings.applyQualityChoice(option.quality)
+            }
+            return .savedPreferenceOnly("当前离线，已保存音质偏好，联网后按此播放")
+        }
         if option.sourceID == ownSourceID(track: track) {
             // Official tier: becomes the current network's desired
-            // tier and moves the playing song to it.
+            // tier and moves the playing song to it; the panel
+            // hears the real landing, not the request.
             settings.applyQualityChoice(option.quality)
-            player.selectQuality(option.quality)
-            return .switched
+            let landed = await player.selectQualityAndWait(option.quality)
+            return landed ? .switched : .failed("音质切换失败，继续按原音质播放")
         }
         // Cross-source and local rows: resolve the picked
         // source and land it on the chain at the live
@@ -112,6 +137,9 @@ final class CodaChainQualityPickerDataSource: QualityPickerDataSource {
     func applyDesiredQuality(_ tier: DesiredQualityTier) async {
         settings.setDesiredQualityTier(tier, metered: settings.isCellularConnection)
         guard player.currentTrack != nil else { return }
+        // Offline the slider only saves; the next online start
+        // resolves at the new desired tier.
+        guard !settings.isOffline else { return }
         // The active slider moves the playing song to the new
         // desired tier (`.highest` resolves through master).
         player.selectQuality(tier.requestedQuality)
@@ -136,6 +164,13 @@ final class CodaChainQualityPickerDataSource: QualityPickerDataSource {
         // the served tier names the playing row.
         guard let servingID = player.servingSourceID,
               source.sourceID == servingID else { return option }
+        // Local copies share the .local id: the serving file
+        // itself decides between the download and cache rows.
+        if source.sourceID.isLocal {
+            let servingDownload = DownloadManager.shared.record(for: track)?.fileURL
+                == player.currentAudioSourceURL
+            guard (source.token == "local-download") == servingDownload else { return option }
+        }
         option.isCurrent = true
         if let measuredRaw = player.servedQualityMeasuredTier,
            let measured = AudioQuality(lxType: measuredRaw),

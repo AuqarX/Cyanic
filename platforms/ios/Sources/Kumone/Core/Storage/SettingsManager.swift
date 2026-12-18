@@ -61,6 +61,36 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// The unified tier name the quality panel lists every
+    /// source's rows under (Coda's eight-tier table), so a tier
+    /// reads the same whichever platform serves it.
+    var unifiedName: String {
+        switch self {
+        case .master: return "母带"
+        case .atmos: return "全景声"
+        case .dolby: return "杜比全景声"
+        case .surround: return "沉浸环绕声"
+        case .hires: return "Hi-Res"
+        case .lossless: return "无损"
+        case .exhigh: return "极高"
+        case .higher: return "较高"
+        case .standard: return "标准"
+        }
+    }
+
+    /// The tier's nominal bitrate for panel titles when the
+    /// source reported none; spatial and hi-res tiers have no
+    /// single nominal rate and show the name alone.
+    var nominalBitrate: Int? {
+        switch self {
+        case .standard: return 128_000
+        case .higher: return 192_000
+        case .exhigh: return 320_000
+        case .lossless: return 1_411_000
+        case .master, .atmos, .dolby, .surround, .hires: return nil
+        }
+    }
+
     /// Technical label shown in the picker. It never claims a tier that the
     /// active source did not advertise.
     var sourceDisplayName: String {
@@ -538,6 +568,10 @@ final class SettingsManager {
     /// wireless tier, per the settings copy.
     private(set) var isCellularConnection = false
 
+    /// No usable network path right now (the quality panel
+    /// saves preferences offline instead of switching streams).
+    private(set) var isOffline = false
+
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
 
     /// The tier playback should request right now: the current
@@ -831,8 +865,10 @@ final class SettingsManager {
     private func startPathMonitor() {
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let cellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+            let offline = path.status != .satisfied
             Task { @MainActor [weak self] in
                 self?.isCellularConnection = cellular
+                self?.isOffline = offline
             }
         }
         pathMonitor.start(queue: DispatchQueue(label: "moumusic.network-path"))

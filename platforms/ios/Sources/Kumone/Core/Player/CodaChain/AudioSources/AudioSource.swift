@@ -258,14 +258,27 @@ struct SourceQualityOption: Sendable, Identifiable, Equatable {
     /// Why the tier cannot play, when `available` is false.
     var unavailableKind: CodaChainResolveError.Kind? = nil
     var unavailableReason: String? = nil
+    /// Bits per second, when the source reported or the file
+    /// measured one.
+    var bitrate: Int? = nil
+    /// Container / codec label (`flac`, `mp3`, `m4a`, …).
+    var format: String? = nil
+    /// File size for local copies.
+    var fileSizeBytes: Int64? = nil
+    /// How long the source took to answer this row's probe.
+    var responseTimeMS: Int? = nil
+    /// Source facts for the row's second line （已下载 / 源名 …).
+    var detail: String = ""
 
     var id: String { "\(sourceID.rawValue)|\(token)" }
 
-    /// Unified title like the platform menus: tier name plus the
-    /// reported bitrate when the source gave one.
+    /// The panel row title: the unified tier name plus the
+    /// bitrate (`无损 · 1411 kbps`), measured when the source
+    /// reported one, the tier's nominal rate otherwise.
     static func unifiedTitle(quality: AudioQuality, bitrate: Int? = nil) -> String {
-        guard let bitrate, bitrate > 0 else { return quality.sourceDisplayName }
-        return "\(quality.sourceDisplayName) · \(bitrate / 1000) kbps"
+        let rate = (bitrate.flatMap { $0 > 0 ? $0 : nil }) ?? quality.nominalBitrate
+        guard let rate else { return quality.unifiedName }
+        return "\(quality.unifiedName) · \(rate / 1000) kbps"
     }
 
     /// A tier named by the server is checked against its bitrate as
@@ -280,7 +293,10 @@ struct SourceQualityOption: Sendable, Identifiable, Equatable {
             title: Self.unifiedTitle(quality: measured, bitrate: bitrate),
             sourceID: sourceID, available: available,
             unavailableKind: unavailableKind,
-            unavailableReason: unavailableReason)
+            unavailableReason: unavailableReason,
+            bitrate: bitrate, format: format,
+            fileSizeBytes: fileSizeBytes,
+            responseTimeMS: responseTimeMS, detail: detail)
     }
 }
 

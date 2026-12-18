@@ -1817,6 +1817,8 @@ final class PlayerService {
         guard currentTrack?.playbackKey == track.playbackKey else {
             return .failed("歌曲已切换，请重新打开音源面板")
         }
+        isSwitchingSource = true
+        defer { isSwitchingSource = false }
         let resolved: ResolvedSource
         do {
             resolved = try await CodaChainSourceResolver.shared.resolve(
@@ -1835,41 +1837,53 @@ final class PlayerService {
     /// write for later tracks rides the picker's
     /// `applyQualityChoice`).
     func selectQuality(_ quality: AudioQuality) {
-        guard let track = currentTrack else { return }
+        Task { @MainActor [weak self] in
+            _ = await self?.selectQualityAndWait(quality)
+        }
+    }
+
+    /// The quality switch the picker awaits: resolves the tier
+    /// and lands it on the chain at the live position, rolling
+    /// back to the previous stream on failure. Returns whether
+    /// the new tier is actually playing.
+    @discardableResult
+    func selectQualityAndWait(_ quality: AudioQuality) async -> Bool {
+        guard let track = currentTrack else { return false }
+        isSwitchingSource = true
+        defer { isSwitchingSource = false }
         trackQualityOverride = quality.menuTier
         qualitySelectionTier = quality.menuTier
         requestedQualityTier = quality.menuTier
         let generation = resolveGeneration
-        Task { @MainActor [weak self] in
-            guard let self, generation == self.resolveGeneration,
-                  self.currentTrack?.playbackKey == track.playbackKey else { return }
+        guard generation == resolveGeneration,
+              currentTrack?.playbackKey == track.playbackKey else { return false }
 #if os(iOS)
-            let resolved: ResolvedSource
-            do {
-                resolved = try await CodaChainSourceResolver.shared.resolve(
-                    track: track, quality: quality.menuTier, purpose: .playback)
-            } catch {
-                FeedbackCenter.shared.show(
-                    "音质切换失败：\(error.localizedDescription)，继续按原音质播放",
-                    kind: .failure)
-                return
-            }
-            guard generation == self.resolveGeneration,
-                  self.currentTrack?.playbackKey == track.playbackKey else { return }
-            _ = await self.switchStream(
-                to: LoadedSource(resolved: resolved), resolved: resolved, track: track)
-#else
-            do {
-                let loaded = try await self.resolveMacOSSource(
-                    track: track, quality: quality.menuTier)
-                _ = await self.switchStream(to: loaded, track: track)
-            } catch {
-                FeedbackCenter.shared.show(
-                    "音质切换失败：\(error.localizedDescription)，继续按原音质播放",
-                    kind: .failure)
-            }
-#endif
+        let resolved: ResolvedSource
+        do {
+            resolved = try await CodaChainSourceResolver.shared.resolve(
+                track: track, quality: quality.menuTier, purpose: .playback)
+        } catch {
+            FeedbackCenter.shared.show(
+                "音质切换失败：\(error.localizedDescription)，继续按原音质播放",
+                kind: .failure)
+            return false
         }
+        guard generation == resolveGeneration,
+              currentTrack?.playbackKey == track.playbackKey else { return false }
+        return await switchStream(
+            to: LoadedSource(resolved: resolved), resolved: resolved, track: track)
+#else
+        do {
+            let loaded = try await resolveMacOSSource(
+                track: track, quality: quality.menuTier)
+            return await switchStream(to: loaded, track: track)
+        } catch {
+            FeedbackCenter.shared.show(
+                "音质切换失败：\(error.localizedDescription)，继续按原音质播放",
+                kind: .failure)
+            return false
+        }
+#endif
     }
 
     /// Tiers the current track can play at, for the legacy

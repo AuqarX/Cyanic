@@ -19,6 +19,11 @@ struct PlaybackSourcePicker: View {
     @State private var loadState = LoadState.loading
     @State private var seededBestOffer: BestOffer?
     @State private var isSwitching = false
+    /// The row whose switch is landing (it spins; the rest
+    /// are disabled).
+    @State private var switchingOptionID: String?
+    /// Rows whose switch failed, with the reason shown.
+    @State private var failedRows: [String: String] = [:]
     @State private var isQueryingCustom = false
     @State private var current = QualityPickerCurrentState()
 
@@ -46,6 +51,11 @@ struct PlaybackSourcePicker: View {
                                 .foregroundStyle(.red)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
+                        if best?.isCurrent == true {
+                            Label("当前已是最佳音质", systemImage: "checkmark.seal.fill")
+                                .font(AppFont.font(.caption))
+                                .foregroundStyle(.green)
+                        }
                     }
                     .padding(.vertical, 2)
                 }
@@ -61,13 +71,23 @@ struct PlaybackSourcePicker: View {
                 Section {
                     Button { if let best { choose(best) } } label: {
                         SourceOptionLabel(title: "切换到最佳音源", detail: bestDescription,
-                                          isLoading: isComparing && best == nil,
+                                          isLoading: (isComparing && best == nil)
+                                              || (switchingOptionID != nil && switchingOptionID == best?.id),
                                           isAvailable: best != nil && !(best?.isCurrent ?? false))
                     }
                     .buttonStyle(.plain)
-                    .disabled(best == nil || (best?.isCurrent ?? false))
+                    .disabled(best == nil || (best?.isCurrent ?? false) || isSwitching)
                 } footer: {
                     Text(bestFooter)
+                }
+                if loadState == .loaded, options.isEmpty {
+                    Section {
+                        Label("暂无可用音质", systemImage: "music.note.slash")
+                            .font(AppFont.font(.callout))
+                            .foregroundStyle(.secondary)
+                    } footer: {
+                        Text("所有音源都没有返回这首歌可播放的音质，可稍后重试或检查账号与网络。")
+                    }
                 }
                 localSection
                 officialSection
@@ -87,17 +107,9 @@ struct PlaybackSourcePicker: View {
                 if dataSource.hasCustomSources {
                     ToolbarItem(placement: .primaryAction) {
                         Button { queryCustom() } label: { Label("查询其余", systemImage: "magnifyingglass") }
-                            .disabled(isQueryingCustom || loadState == .loading)
+                            .disabled(isQueryingCustom || loadState == .loading || isSwitching)
                             .help("查询自定义音源，每个平台查到可用音质即停")
                     }
-                }
-            }
-            .disabled(isSwitching)
-            .overlay {
-                if isSwitching {
-                    ProgressView("正在切换音源…")
-                        .padding(16)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
             }
         }
@@ -138,6 +150,9 @@ struct PlaybackSourcePicker: View {
                     .foregroundStyle(.secondary)
             case .loaded:
                 let officials = options.filter { $0.sourceID == ownSourceID }
+                if current.isTrial {
+                    restrictionNotice("当前为试听片段，官方音质切换后仍为试听；其他平台与自定义音源可能提供完整版")
+                }
                 if officials.isEmpty {
                     Text("官方音源暂无可播放音质")
                         .font(AppFont.font(.callout))
@@ -203,20 +218,23 @@ struct PlaybackSourcePicker: View {
             SourceOptionLabel(title: option.title,
                               detail: rowDetail(option),
                               warning: option.warning,
+                              isLoading: switchingOptionID == option.id,
                               isAvailable: option.isAvailable || option.isCurrent,
                               isBest: option.isBest,
-                              isCurrent: option.isCurrent)
+                              isCurrent: option.isCurrent,
+                              isFailed: failedRows[option.id] != nil)
         }
         .buttonStyle(.plain)
-        .disabled(!option.isAvailable)
+        .disabled(!option.isAvailable || isSwitching)
     }
 
     private func rowDetail(_ option: QualityPickerOption) -> String {
         var parts: [String] = []
         if option.isCurrent { parts.append("正在播放") }
         if option.sourceID == ownSourceID, isDesired(option.quality) { parts.append("期望音质") }
-        if let bitrateText = option.bitrateText { parts.append(bitrateText) }
         if !option.detail.isEmpty { parts.append(option.detail) }
+        if let facts = option.factsText { parts.append(facts) }
+        if let failure = failedRows[option.id] { parts.append(failure) }
         if let reason = option.unavailableReason, !option.isCurrent { parts.append(reason) }
         return parts.joined(separator: " · ")
     }
@@ -230,32 +248,54 @@ struct PlaybackSourcePicker: View {
 
     // MARK: - Best
 
-    /// The highest effective tier on offer; a local file wins a
-    /// tie, then the song's own platform, the other platforms in
-    /// order, then the custom sources. Unavailable tiers are
-    /// left out.
+    /// The highest effective tier on offer. Ties break by the
+    /// faster measured response, then by source order (a local
+    /// file first, then the song's own platform, the other
+    /// platforms, then the custom sources). Unavailable tiers
+    /// are left out.
     private var best: QualityPickerOption? {
         var result: QualityPickerOption?
         for option in options where option.isAvailable {
             guard let current = result else { result = option; continue }
-            if preference(option) > preference(current) { result = option }
+            if isPreferred(option, over: current) { result = option }
         }
         return result
     }
 
-    private func preference(_ option: QualityPickerOption) -> Int {
-        let sourceRank: Int
-        if option.isLocal { sourceRank = 3 }
-        else if option.sourceID == ownSourceID { sourceRank = 2 }
-        else if option.sourceID == .custom { sourceRank = 0 }
-        else { sourceRank = 1 }
+    private func isPreferred(_ candidate: QualityPickerOption, over current: QualityPickerOption) -> Bool {
+        let candidateTier = tierRank(candidate)
+        let currentTier = tierRank(current)
+        if candidateTier != currentTier { return candidateTier > currentTier }
+        // Same effective tier: the faster answer wins; an
+        // unmeasured row loses to a measured one.
+        switch (candidate.responseTimeMS, current.responseTimeMS) {
+        case let (candidateMS?, currentMS?) where candidateMS != currentMS:
+            return candidateMS < currentMS
+        case (_?, nil):
+            return true
+        case (nil, _?):
+            return false
+        default:
+            break
+        }
+        return sourceRank(candidate) > sourceRank(current)
+    }
+
+    private func tierRank(_ option: QualityPickerOption) -> Int {
         // Spatial mixes share the top band; 优先全景声 puts the
         // spatial mix ahead of the master stereo file.
-        var tierRank = AudioSourceTiers.rank(option.effectiveQuality)
+        var rank = AudioSourceTiers.rank(option.effectiveQuality)
         if settings.preferSpatialAudio, QualityRaceSpatialTiers.contains(option.effectiveQuality) {
-            tierRank += 1000
+            rank += 1000
         }
-        return tierRank * 10 + sourceRank
+        return rank
+    }
+
+    private func sourceRank(_ option: QualityPickerOption) -> Int {
+        if option.isLocal { return 3 }
+        if option.sourceID == ownSourceID { return 2 }
+        if option.sourceID == .custom { return 0 }
+        return 1
     }
 
     private var bestDescription: String {
@@ -269,9 +309,15 @@ struct PlaybackSourcePicker: View {
     }
 
     private var bestFooter: String {
-        dataSource.hasCustomSources
-            ? "比对本地文件、各已启用平台与已查到的自定义音源结果，切换到音质最高的一个，只影响当前歌曲；音质相同时优先本地文件。自定义音源不会自动发出请求，可点右上角「查询其余」补全。"
-            : "比对本地文件与各已启用平台的结果，切换到音质最高的一个，只影响当前歌曲。音质相同时优先本地文件。"
+        if loadState == .loaded, best == nil {
+            return "没有可切换的音源：所有音源都没有返回可播放的音质（账号权限、版权或网络原因见各分区说明）。"
+        }
+        if best?.isCurrent == true {
+            return "当前播放的已经是比对出的最佳音质，无需切换。"
+        }
+        return dataSource.hasCustomSources
+            ? "比对本地文件、各已启用平台与已查到的自定义音源结果，切换到实际音质最高的一个，只影响当前歌曲；音质相同时响应更快的优先，其次本地文件。自定义音源不会自动发出请求，可点右上角「查询其余」补全。"
+            : "比对本地文件与各已启用平台的结果，切换到实际音质最高的一个，只影响当前歌曲。音质相同时响应更快的优先，其次本地文件。"
     }
 
     private var isComparing: Bool {
@@ -304,7 +350,7 @@ struct PlaybackSourcePicker: View {
         var bestIndex: Int?
         for (index, option) in marked.enumerated() where option.isAvailable {
             if let current = bestIndex {
-                if preference(option) > preference(marked[current]) { bestIndex = index }
+                if isPreferred(option, over: marked[current]) { bestIndex = index }
             } else {
                 bestIndex = index
             }
@@ -337,19 +383,24 @@ struct PlaybackSourcePicker: View {
 
     private func choose(_ option: QualityPickerOption) {
         isSwitching = true
+        switchingOptionID = option.id
+        failedRows[option.id] = nil
         Task {
             let result = await dataSource.switchSource(option: option)
             isSwitching = false
+            switchingOptionID = nil
             switch result {
             case .switched:
                 FeedbackCenter.shared.show("已切换到\(option.sourceID.displayName) · \(option.title)", kind: .success)
                 current = dataSource.currentState(track: track)
                 options = markingBest(await dataSource.availableQualities(track: track))
                 current = dataSource.currentState(track: track)
-            case .pendingIntegration(let note):
+            case .savedPreferenceOnly(let note):
                 FeedbackCenter.shared.show(note, kind: .info)
             case .failed(let reason):
+                failedRows[option.id] = reason
                 FeedbackCenter.shared.show(reason, kind: .failure)
+                current = dataSource.currentState(track: track)
             }
         }
     }

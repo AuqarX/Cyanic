@@ -428,8 +428,9 @@ final class LXHostCoordinator {
             guard let tier = found.stream.quality else { continue }
             add(SourceQualityOption(
                 quality: tier, token: pin.token,
-                title: "\(pin.sourceName) · \(CustomSourcePin.tokenTitle(pin.token))",
-                sourceID: .custom))
+                title: SourceQualityOption.unifiedTitle(quality: tier, bitrate: found.stream.bitrate),
+                sourceID: .custom, bitrate: found.stream.bitrate,
+                format: found.stream.format, detail: pin.sourceName))
         }
         let ready = await readyHosts(budget: 3)
         guard let host = ready.first,
@@ -452,30 +453,37 @@ final class LXHostCoordinator {
                let tier = found.stream.quality {
                 add(SourceQualityOption(
                     quality: tier, token: token,
-                    title: "\(host.sourceName) · \(CustomSourcePin.tokenTitle(token))",
-                    sourceID: .custom))
+                    title: SourceQualityOption.unifiedTitle(quality: tier, bitrate: found.stream.bitrate),
+                    sourceID: .custom, bitrate: found.stream.bitrate,
+                    format: found.stream.format, detail: host.sourceName))
                 continue
             }
             let single = Entry(
                 sourceID: entry.sourceID, sourceName: entry.sourceName,
                 platform: entry.platform, tokens: [token], track: entry.track)
-            switch await ask(entry: single, query: query, goal: QualityRace.Goal(wanted: .standard)) {
+            let askedAt = Date()
+            let answer = await ask(entry: single, query: query, goal: QualityRace.Goal(wanted: .standard))
+            let responseMS = Int(Date().timeIntervalSince(askedAt) * 1000)
+            switch answer {
             case .found(let stream, _):
                 if let tier = stream.quality {
                     add(SourceQualityOption(
                         quality: tier, token: token,
-                        title: "\(host.sourceName) · \(CustomSourcePin.tokenTitle(token))",
-                        sourceID: .custom))
+                        title: SourceQualityOption.unifiedTitle(quality: tier, bitrate: stream.bitrate),
+                        sourceID: .custom, bitrate: stream.bitrate,
+                        format: stream.format, responseTimeMS: responseMS,
+                        detail: host.sourceName))
                 }
             case .failed(let reason, _):
                 let classified = CodaChainResolveError.classify(
                     AudioSourceMiss.noStream(reason), source: .custom)
                 add(SourceQualityOption(
                     quality: CustomSourcePin.quality(token: token), token: token,
-                    title: "\(host.sourceName) · \(CustomSourcePin.tokenTitle(token))",
+                    title: SourceQualityOption.unifiedTitle(quality: CustomSourcePin.quality(token: token)),
                     sourceID: .custom, available: false,
                     unavailableKind: classified.kind,
-                    unavailableReason: reason))
+                    unavailableReason: reason,
+                    responseTimeMS: responseMS, detail: host.sourceName))
             }
         }
         return options.sorted {

@@ -13,6 +13,9 @@ struct SourceOptionLabel: View {
     var isAvailable = true
     var isBest = false
     var isCurrent = false
+    /// This row's switch (or probe) failed: the red warning
+    /// triangle takes the trailing edge.
+    var isFailed = false
 
     var body: some View {
         HStack(alignment: .center, spacing: Theme.Spacing.lg) {
@@ -46,6 +49,11 @@ struct SourceOptionLabel: View {
             Spacer(minLength: Theme.Spacing.md)
             if isLoading {
                 ProgressView().controlSize(.small)
+            } else if isFailed || warning != nil {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(AppFont.font(.body, weight: .semibold))
+                    .foregroundStyle(.red)
+                    .accessibilityLabel("切换失败")
             } else if isCurrent {
                 Image(systemName: "checkmark")
                     .font(AppFont.font(.body, weight: .semibold))

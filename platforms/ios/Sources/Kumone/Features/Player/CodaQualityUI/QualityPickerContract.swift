@@ -31,6 +31,12 @@ struct QualityPickerOption: Identifiable, Equatable, Sendable {
     let title: String
     /// Bits per second, when the source reported one.
     let bitrate: Int?
+    /// Container / codec label (`flac`, `mp3`, …) when known.
+    var format: String? = nil
+    /// File size for local copies.
+    var fileSizeBytes: Int64? = nil
+    /// How long the source took to answer this row's probe.
+    var responseTimeMS: Int? = nil
     /// Second line under the title （来源说明 / 已缓存 / 期望音质…);
     /// the panel fills the contextual marks, the data source the
     /// source's own facts.
@@ -68,10 +74,26 @@ struct QualityPickerOption: Identifiable, Equatable, Sendable {
         quality = source.quality
         token = source.token
         title = source.title
-        bitrate = nil
+        bitrate = source.bitrate
+        format = source.format
+        fileSizeBytes = source.fileSizeBytes
+        responseTimeMS = source.responseTimeMS
+        detail = source.detail
         unavailableReason = source.available
             ? nil
             : (source.unavailableReason ?? source.unavailableKind?.panelLabel ?? "不可用")
+    }
+
+    /// `FLAC · 28.4 MB · 响应 320 ms`-style facts for the
+    /// detail line, each present only when measured.
+    var factsText: String? {
+        var parts: [String] = []
+        if let format, !format.isEmpty { parts.append(format.uppercased()) }
+        if let fileSizeBytes, fileSizeBytes > 0 {
+            parts.append(ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file))
+        }
+        if let responseTimeMS { parts.append("响应 \(responseTimeMS) ms") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 
@@ -99,9 +121,9 @@ struct QualityPickerCurrentState: Equatable, Sendable {
 enum QualityPickerSwitchResult: Equatable, Sendable {
     /// Playback moved to the picked row.
     case switched
-    /// The pick was recorded but the playback chain cannot land
-    /// it yet (integration pending); carries the user-facing note.
-    case pendingIntegration(String)
+    /// Offline: the pick was saved as the preference and the
+    /// stream was left alone; carries the user-facing note.
+    case savedPreferenceOnly(String)
     /// The switch failed; carries the reason to show.
     case failed(String)
 }

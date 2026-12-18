@@ -25,6 +25,12 @@ struct NowPlayingQualityCapsule: View {
         return player.currentTrack != nil ? "音质" : ""
     }
 
+    /// A source switch is landing: the capsule spins and
+    /// refuses another tap until the new stream settles.
+    private var isSwitching: Bool {
+        player.isSwitchingSource
+    }
+
     private var showsWaveMark: Bool {
         guard let servedQuality else { return false }
         // `qualityTierRank` is smaller-is-better and cross-platform
@@ -39,7 +45,11 @@ struct NowPlayingQualityCapsule: View {
                 onTap()
             } label: {
                 HStack(spacing: 4) {
-                    if showsWaveMark {
+                    if isSwitching {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white.opacity(0.70))
+                    } else if showsWaveMark {
                         QualityWaveMark()
                             .stroke(style: StrokeStyle(lineWidth: 0.85, lineCap: .round, lineJoin: .round))
                             .frame(width: 15, height: 11)
@@ -64,7 +74,7 @@ struct NowPlayingQualityCapsule: View {
                 .frame(minHeight: 44)
             }
             .buttonStyle(.plain)
-            .disabled(player.currentTrack == nil)
+            .disabled(player.currentTrack == nil || isSwitching)
             .accessibilityLabel("当前音质")
             .accessibilityValue(title)
             .accessibilityHint("打开音源优选，选择音质或音源")

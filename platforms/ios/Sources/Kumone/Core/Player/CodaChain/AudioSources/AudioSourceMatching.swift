@@ -64,6 +64,7 @@ enum AudioSourceTiers {
         var refusal: String?
         for tier in tiers {
             let stream: AudioSourceStream?
+            let askedAt = Date()
             do {
                 stream = try await source.resolve(query, quality: tier)
             } catch let miss as AudioSourceMiss {
@@ -78,9 +79,12 @@ enum AudioSourceTiers {
             // A tier named by the server is checked against its bitrate as well.
             options.append(SourceQualityOption(
                 quality: served, token: stream.qualityToken ?? served.lxType,
-                title: stream.title ?? SourceQualityOption.unifiedTitle(
+                title: SourceQualityOption.unifiedTitle(
                     quality: served, bitrate: stream.bitrate),
-                sourceID: source.id).checked(bitrate: stream.bitrate))
+                sourceID: source.id, bitrate: stream.bitrate,
+                format: stream.format,
+                responseTimeMS: Int(Date().timeIntervalSince(askedAt) * 1000)
+            ).checked(bitrate: stream.bitrate))
         }
         // Nothing plays and the platform said why: no permission, not "not found".
         if options.isEmpty, let refusal {

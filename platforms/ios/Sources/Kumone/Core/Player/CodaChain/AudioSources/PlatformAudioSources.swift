@@ -272,12 +272,40 @@ struct LocalAudioSource: AudioSource {
         var options: [SourceQualityOption] = []
         if let local = await CodaChainCacheBridge.shared.downloadedSource(for: query.track),
            let tier = local.quality {
-            options.append(SourceQualityOption(
-                quality: tier, token: local.qualityToken ?? tier.lxType,
-                title: "本地下载 · \(SourceQualityOption.unifiedTitle(quality: tier))",
-                sourceID: .local))
+            options.append(Self.localOption(
+                stream: local, tier: tier, token: "local-download",
+                label: "已下载", track: query.track))
+        }
+        // The cached copy, at whatever tier it was stored: the
+        // panel's local section lists it beside the download so
+        // either can be picked for offline continuation.
+        for tier in AudioQuality.tiersLowToHigh.reversed() {
+            if let cached = await CodaChainCacheBridge.shared.cachedSource(
+                for: query.track, requestedQuality: tier),
+               let cachedTier = cached.quality {
+                options.append(Self.localOption(
+                    stream: cached, tier: cachedTier, token: "local-cache",
+                    label: "已缓存", track: query.track))
+                break
+            }
         }
         return options
+    }
+
+    private static func localOption(
+        stream: AudioSourceStream, tier: AudioQuality, token: String, label: String, track: Track
+    ) -> SourceQualityOption {
+        let size = (try? FileManager.default.attributesOfItem(atPath: stream.url.path))?[.size] as? Int64
+        let bitrate: Int? = {
+            guard let size, track.duration > 0 else { return nil }
+            return Int(Double(size) * 8 / track.duration)
+        }()
+        return SourceQualityOption(
+            quality: tier, token: token,
+            title: SourceQualityOption.unifiedTitle(quality: tier, bitrate: bitrate),
+            sourceID: .local, bitrate: bitrate,
+            format: stream.format ?? (stream.url.pathExtension.isEmpty ? nil : stream.url.pathExtension),
+            fileSizeBytes: size, detail: label)
     }
 }
 
