@@ -1,10 +1,10 @@
 #if os(iOS)
 import SwiftUI
 
-/// 存储空间页（build131）：照网易云「存储空间」参考图——
-/// 顶部总占用与三段存储条，下方白色卡内按数据缓存 /
-/// 音乐缓存 / 下载的资源 / 自定义资源 / 必要文件分行，
-/// 数字全部来自 StorageSpaceManager 的真实枚举。
+/// 存储空间页：Cyanic 设置页风格（分组卡片、系统排版、
+/// 液态玻璃按钮），数字全部来自 StorageSpaceManager 的
+/// 真实枚举。音乐缓存上限在本页以系统菜单直接选择，
+/// 不再有二级页。
 struct StorageSpaceView: View {
     @State private var snapshot: StorageSpaceManager.Snapshot?
     @State private var limitOption: MusicCacheManager.LimitOption = .automatic
@@ -42,15 +42,11 @@ struct StorageSpaceView: View {
         let message: String
     }
 
-    private var accentRed: Color {
-        Color(red: 0.93, green: 0.11, blue: 0.14)
-    }
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Spacing.section) {
-                header
-                card
+                headerCard
+                categoryCard
             }
             .padding(.horizontal, Theme.Spacing.page)
             .padding(.top, Theme.Spacing.page)
@@ -104,18 +100,21 @@ struct StorageSpaceView: View {
 
     // MARK: - 顶部总占用
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+    private var headerCard: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             Text("Cyanic 占用")
-                .font(AppFont.font(.subheadline))
-                .foregroundStyle(.primary)
+                .font(AppFont.font(.headline))
+                .foregroundStyle(.secondary)
             Text(snapshot.map { StorageSpaceManager.formatBytes($0.totalBytes) } ?? "计算中…")
                 .font(AppFont.font(.largeTitle, weight: .bold))
                 .foregroundStyle(.primary)
             storageBar
-                .padding(.top, Theme.Spacing.lg)
             legend
         }
+        .padding(Theme.Spacing.page)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
     }
 
     private var storageBar: some View {
@@ -127,20 +126,20 @@ struct StorageSpaceView: View {
             let cyanicWidth = snapshot == nil ? 0 : max(4, width * cyanic)
             let usedWidth = max(0, width * used - cyanicWidth)
             HStack(spacing: Theme.Spacing.none) {
-                Rectangle().fill(accentRed)
+                Rectangle().fill(Theme.accent)
                     .frame(width: cyanicWidth)
                 Rectangle().fill(Color.secondary.opacity(0.45))
                     .frame(width: usedWidth)
                 Rectangle().fill(Color.secondary.opacity(0.18))
             }
-            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous))
+            .clipShape(Capsule())
         }
         .frame(height: 10)
     }
 
     private var legend: some View {
         HStack(spacing: Theme.Spacing.page) {
-            legendItem(color: accentRed, text: percentText)
+            legendItem(color: Theme.accent, text: percentText)
             Spacer(minLength: Theme.Spacing.md)
             legendItem(color: Color.secondary.opacity(0.45), text: "手机已用")
             Spacer(minLength: Theme.Spacing.md)
@@ -168,7 +167,7 @@ struct StorageSpaceView: View {
 
     // MARK: - 分类卡
 
-    private var card: some View {
+    private var categoryCard: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.none) {
             dataCacheRow
             Divider().padding(.vertical, Theme.Spacing.page)
@@ -182,10 +181,10 @@ struct StorageSpaceView: View {
             Divider().padding(.vertical, Theme.Spacing.page)
             necessaryRow
         }
-        .padding(Theme.Spacing.section)
+        .padding(Theme.Spacing.page)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(uiColor: .secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
     }
 
     private var dataCacheRow: some View {
@@ -217,27 +216,69 @@ struct StorageSpaceView: View {
                     confirmAction = .clearMusicCache
                 }
             }
-            NavigationLink {
-                MusicCacheLimitView()
-            } label: {
-                HStack(spacing: Theme.Spacing.md) {
-                    Text("缓存上限：\(limitDescription)")
-                        .font(AppFont.font(.subheadline))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer(minLength: Theme.Spacing.md)
-                    Text("修改上限")
-                        .font(AppFont.font(.subheadline))
-                        .foregroundStyle(.blue)
-                }
-                .padding(.horizontal, Theme.Spacing.xl)
-                .frame(minHeight: 44)
-                .background(Color(uiColor: .tertiarySystemGroupedBackground),
-                            in: RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            limitMenuRow
         }
+    }
+
+    /// 缓存上限：系统液态玻璃菜单直接选择，选中项带对号，
+    /// 选择即时生效并持久化（LRU 语义由 MusicCacheManager
+    /// 的 setLimit 保证）。
+    private var limitMenuRow: some View {
+        Menu {
+            Picker("音乐缓存上限", selection: limitSelection) {
+                ForEach(MusicCacheManager.LimitOption.allCases) { option in
+                    Text(limitOptionLabel(option)).tag(option)
+                }
+            }
+        } label: {
+            HStack(spacing: Theme.Spacing.md) {
+                Text("缓存上限：\(limitDescription)")
+                    .font(AppFont.font(.subheadline))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: Theme.Spacing.md)
+                Text("修改上限")
+                    .font(AppFont.font(.subheadline, weight: .medium))
+                    .foregroundStyle(Theme.accent)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, Theme.Spacing.xl)
+            .frame(minHeight: 44)
+            .compatGlass(flattenOnWallpaper: false,
+                         in: RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .disabled(isWorking)
+    }
+
+    private var limitSelection: Binding<MusicCacheManager.LimitOption> {
+        Binding(
+            get: { limitOption },
+            set: { option in
+                guard option != limitOption else { return }
+                limitOption = option
+                Task { await applyLimit(option) }
+            })
+    }
+
+    private func limitOptionLabel(_ option: MusicCacheManager.LimitOption) -> String {
+        switch option {
+        case .automatic:
+            return "自动设置（预估 \(StorageSpaceManager.formatCap(automaticLimitBytes))）"
+        case .none:
+            return "不缓存"
+        default:
+            return option.displayName
+        }
+    }
+
+    private var automaticLimitBytes: Int64 {
+        guard let snapshot else { return limitBytes }
+        return MusicCacheManager.automaticLimitBytes(
+            volumeTotal: snapshot.volumeTotalBytes,
+            volumeAvailable: snapshot.volumeAvailableBytes)
     }
 
     private var musicSizeText: String {
@@ -299,15 +340,7 @@ struct StorageSpaceView: View {
             NavigationLink {
                 CustomResourcesView()
             } label: {
-                Text("管理")
-                    .font(AppFont.font(.subheadline, weight: .medium))
-                    .foregroundStyle(accentRed)
-                    .padding(.horizontal, Theme.Spacing.section)
-                    .frame(minHeight: 34)
-                    .overlay {
-                        Capsule().stroke(accentRed.opacity(0.55), lineWidth: 1)
-                    }
-                    .contentShape(Capsule())
+                glassButtonLabel("管理")
             }
             .buttonStyle(.plain)
         }
@@ -362,15 +395,20 @@ struct StorageSpaceView: View {
         }
     }
 
+    private func glassButtonLabel(_ title: String) -> some View {
+        Text(title)
+            .font(AppFont.font(.subheadline, weight: .medium))
+            .foregroundStyle(Theme.accent)
+            .padding(.horizontal, Theme.Spacing.section)
+            .frame(minHeight: 34)
+            .compatGlass(flattenOnWallpaper: false, in: Capsule())
+            .contentShape(Capsule())
+    }
+
     private func clearButton(enabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text("清理")
-                .font(AppFont.font(.subheadline, weight: .medium))
-                .foregroundStyle(.white)
-                .padding(.horizontal, Theme.Spacing.section)
-                .frame(minHeight: 34)
-                .background(enabled ? accentRed : accentRed.opacity(0.32), in: Capsule())
-                .contentShape(Capsule())
+            glassButtonLabel("清理")
+                .opacity(enabled ? 1 : 0.4)
         }
         .buttonStyle(.plain)
         .disabled(!enabled || isWorking)
@@ -378,15 +416,7 @@ struct StorageSpaceView: View {
 
     private func manageButton(action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text("管理")
-                .font(AppFont.font(.subheadline, weight: .medium))
-                .foregroundStyle(accentRed)
-                .padding(.horizontal, Theme.Spacing.section)
-                .frame(minHeight: 34)
-                .overlay {
-                    Capsule().stroke(accentRed.opacity(0.55), lineWidth: 1)
-                }
-                .contentShape(Capsule())
+            glassButtonLabel("管理")
         }
         .buttonStyle(.plain)
         .disabled(isWorking)
@@ -404,6 +434,31 @@ struct StorageSpaceView: View {
         snapshot = loaded
         limitOption = await MusicCacheManager.shared.limitOption
         limitBytes = await MusicCacheManager.shared.effectiveLimitBytes()
+    }
+
+    private func applyLimit(_ option: MusicCacheManager.LimitOption) async {
+        guard !isWorking else { return }
+        isWorking = true
+        let bytes = await MusicCacheManager.shared.setLimit(
+            option,
+            protectedPlaybackKey: PlayerService.shared.currentTrack?.playbackKey)
+        await StorageSpaceManager.shared.invalidate()
+        await reload(force: true)
+        isWorking = false
+        switch option {
+        case .automatic:
+            FeedbackCenter.shared.show(
+                "音乐缓存上限已设置为自动（预估 \(StorageSpaceManager.formatCap(bytes))）",
+                kind: .success)
+        case .none:
+            FeedbackCenter.shared.show(
+                "已设置为不缓存，新播放的歌曲不会写入音乐缓存",
+                kind: .success)
+        default:
+            FeedbackCenter.shared.show(
+                "音乐缓存上限已设置为 \(option.displayName)",
+                kind: .success)
+        }
     }
 
     private func clearDataCache() async {
@@ -452,155 +507,6 @@ struct StorageSpaceView: View {
     }
 }
 
-// MARK: - 设置音乐缓存上限
-
-/// 照参考图二：自动设置（带评估值）+ 固定档位单选，
-/// 选中项右侧红色对号，选择即时生效。
-struct MusicCacheLimitView: View {
-    @State private var selected: MusicCacheManager.LimitOption = MusicCacheManager.storedLimitOption
-    @State private var automaticBytes: Int64 = 0
-    @State private var isApplying = false
-    @State private var showsAutomaticInfo = false
-
-    private var accentRed: Color {
-        Color(red: 0.93, green: 0.11, blue: 0.14)
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Spacing.none) {
-                automaticRow
-                ForEach(fixedOptions) { option in
-                    Divider().padding(.leading, Theme.Spacing.page)
-                    optionRow(option)
-                }
-            }
-            .background(Color(uiColor: .secondarySystemGroupedBackground))
-            .padding(.top, Theme.Spacing.xxl)
-            .padding(.bottom, 40)
-        }
-        .scrollIndicators(.hidden)
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
-        .navigationTitle("设置音乐缓存上限")
-        .navigationBarTitleDisplayMode(.inline)
-        .task {
-            selected = await MusicCacheManager.shared.limitOption
-            automaticBytes = MusicCacheManager.automaticLimitBytes(
-                volumeTotal: volumeValues.total,
-                volumeAvailable: volumeValues.available)
-        }
-        .alert("自动设置", isPresented: $showsAutomaticInfo) {
-            Button("知道了", role: .cancel) {}
-        } message: {
-            Text("按手机容量自动评估：取总容量的十分之一与可用空间的一半中的较小值，最高 30G。空间不足时暂停写入新缓存，已有缓存不会被清空。")
-        }
-    }
-
-    private var fixedOptions: [MusicCacheManager.LimitOption] {
-        MusicCacheManager.LimitOption.allCases.filter { $0 != .automatic }
-    }
-
-    private var volumeValues: (total: Int64, available: Int64) {
-        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-        let values = try? home.resourceValues(forKeys: [
-            .volumeTotalCapacityKey,
-            .volumeAvailableCapacityForImportantUsageKey
-        ])
-        return (Int64(values?.volumeTotalCapacity ?? 0),
-                Int64(values?.volumeAvailableCapacityForImportantUsage ?? 0))
-    }
-
-    private var automaticRow: some View {
-        HStack(spacing: Theme.Spacing.xl) {
-                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                    HStack(spacing: Theme.Spacing.sm) {
-                        Text("自动设置")
-                            .font(AppFont.font(.body))
-                            .foregroundStyle(.primary)
-                        Button {
-                            showsAutomaticInfo = true
-                        } label: {
-                            Image(systemName: "questionmark.circle")
-                                .font(.system(size: 14))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(Text("自动设置说明"))
-                    }
-                    Text("根据手机可用空间，自动设置音乐缓存上限\n目前评估为 \(StorageSpaceManager.formatCap(automaticBytes))")
-                        .font(AppFont.font(.subheadline))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: Theme.Spacing.xl)
-                if selected == .automatic {
-                    checkmark
-                }
-            }
-            .padding(.horizontal, Theme.Spacing.page)
-            .padding(.vertical, Theme.Spacing.xxl)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if !isApplying { apply(.automatic) }
-            }
-    }
-
-    private func optionRow(_ option: MusicCacheManager.LimitOption) -> some View {
-        Button {
-            apply(option)
-        } label: {
-            HStack(spacing: Theme.Spacing.xl) {
-                Text(option.displayName)
-                    .font(AppFont.font(.body))
-                    .foregroundStyle(.primary)
-                Spacer(minLength: Theme.Spacing.xl)
-                if selected == option {
-                    checkmark
-                }
-            }
-            .padding(.horizontal, Theme.Spacing.page)
-            .frame(minHeight: 56)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(isApplying)
-    }
-
-    private var checkmark: some View {
-        Image(systemName: "checkmark")
-            .font(.system(size: 16, weight: .semibold))
-            .foregroundStyle(accentRed)
-    }
-
-    private func apply(_ option: MusicCacheManager.LimitOption) {
-        guard option != selected, !isApplying else { return }
-        isApplying = true
-        selected = option
-        Task {
-            let bytes = await MusicCacheManager.shared.setLimit(
-                option,
-                protectedPlaybackKey: PlayerService.shared.currentTrack?.playbackKey)
-            await StorageSpaceManager.shared.invalidate()
-            isApplying = false
-            switch option {
-            case .automatic:
-                FeedbackCenter.shared.show(
-                    "音乐缓存上限已设置为自动（预估 \(StorageSpaceManager.formatCap(bytes))）",
-                    kind: .success)
-            case .none:
-                FeedbackCenter.shared.show(
-                    "已设置为不缓存，新播放的歌曲不会写入音乐缓存",
-                    kind: .success)
-            default:
-                FeedbackCenter.shared.show(
-                    "音乐缓存上限已设置为 \(option.displayName)",
-                    kind: .success)
-            }
-        }
-    }
-}
-
 // MARK: - 自定义资源管理
 
 /// 自定义资源逐项管理：每项显示占用，删除走二次确认，
@@ -632,7 +538,7 @@ struct CustomResourcesView: View {
                 }
             }
             .background(Color(uiColor: .secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                        in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
             .padding(.horizontal, Theme.Spacing.page)
             .padding(.top, Theme.Spacing.page)
             .padding(.bottom, 40)
