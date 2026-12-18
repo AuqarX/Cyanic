@@ -156,7 +156,7 @@ final class StreamAttempts {
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "音源解析",
                     message: "流失败，同档再问一次",
-                    detail: "\(pin.sourceName)/\(pin.platform)/\(pin.token) HTTP \(Self.refusalStatus(error) ?? 0)（\(customRetries)/\(Self.customRetryLimit)）")
+                    detail: "\(pin.sourceName)/\(pin.platform)/\(pin.token) HTTP \(Self.refusalStatus(error) ?? 0)（\(customRetries)/\(Self.customRetryLimit)）", runCategory: .source)
                 excluded.remove(.custom)
                 return
             }
@@ -164,7 +164,7 @@ final class StreamAttempts {
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "音源解析",
                 message: "流失败，排除该候选",
-                detail: "\(pin.sourceName)/\(pin.platform)/\(wholePlatform ? "*" : pin.token)（\(customRetries)/\(Self.customRetryLimit)）")
+                detail: "\(pin.sourceName)/\(pin.platform)/\(wholePlatform ? "*" : pin.token)（\(customRetries)/\(Self.customRetryLimit)）", runCategory: .source)
             excluded.remove(.custom)
             await CodaChainCustomSourceResults.shared.markUnplayable(
                 query, pin, wholePlatform: wholePlatform)
@@ -173,7 +173,7 @@ final class StreamAttempts {
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "音源解析",
                 message: "流失败，排除该音源",
-                detail: "《\(track.name)》不再问 \(source.rawValue)")
+                detail: "《\(track.name)》不再问 \(source.rawValue)", runCategory: .source)
         }
     }
 }

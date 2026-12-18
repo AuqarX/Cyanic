@@ -173,8 +173,7 @@ enum GitHubFetchService {
                     DiagnosticLogStore.shared.append(
                         level: .info, category: "音源下载",
                         message: "下载成功（\(channel.name)）",
-                        detail: "地址：\(url.absoluteString)\n通道：\(channel.name)\n耗时：\(elapsedMs) ms\n大小：\(data.count) 字节"
-                    )
+                        detail: "地址：\(url.absoluteString)\n通道：\(channel.name)\n耗时：\(elapsedMs) ms\n大小：\(data.count) 字节", runCategory: .source)
                 }
                 return data
             } catch {

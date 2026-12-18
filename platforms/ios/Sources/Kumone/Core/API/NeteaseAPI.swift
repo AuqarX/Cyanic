@@ -554,8 +554,7 @@ enum NeteaseAPI {
                 level: code == 200 ? .info : .warning,
                 category: "网易云时长",
                 message: code == 200 ? "播放上报已接收" : "播放上报被网易云拒绝",
-                detail: "channel=\(channel) code=\(code)\n\(logsJSON)"
-            )
+                detail: "channel=\(channel) code=\(code)\n\(logsJSON)", runCategory: .network)
         }
     }
 
@@ -566,8 +565,7 @@ enum NeteaseAPI {
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "网易云时长",
                 message: "听歌时长上报失败",
-                detail: "channel=\(channel)\n\(error.localizedDescription)\n\(logsJSON)"
-            )
+                detail: "channel=\(channel)\n\(error.localizedDescription)\n\(logsJSON)", runCategory: .network)
         }
     }
 
@@ -1008,7 +1006,7 @@ enum NeteaseAPI {
         }()
         let tierLine = "请求=\(level) 命中=\(data != nil) 返回level=\(data?.level ?? "-") hasURL=\(data?.url != nil) trial=\(data?.freeTrialInfo != nil) time=\(data?.time ?? 0) fee=\(data?.fee ?? 0) br=\(data?.br ?? 0) 结果=\(outcome)"
         Task { @MainActor in
-            DiagnosticLogStore.shared.append(level: .info, category: "网易云音源", message: "取流 \(level)", detail: tierLine)
+            DiagnosticLogStore.shared.append(level: .info, category: "网易云音源", message: "取流 \(level)", detail: tierLine, runCategory: .source)
         }
         guard let data, data.freeTrialInfo == nil,
               let raw = data.url, let url = securePlaybackURL(from: raw) else {
@@ -1065,7 +1063,7 @@ enum NeteaseAPI {
                 }
                 let line = "请求=\(level) 返回level=\(data.level ?? "-") 返回档=\(actual?.lxType ?? "未知") br=\(data.br) 结果=\(decision)"
                 Task { @MainActor in
-                    DiagnosticLogStore.shared.append(level: decision == "命中" ? .info : .warning, category: "网易云音源", message: "取流判定 \(level)", detail: line)
+                    DiagnosticLogStore.shared.append(level: decision == "命中" ? .info : .warning, category: "网易云音源", message: "取流判定 \(level)", detail: line, runCategory: .source)
                 }
                 if let actualRank, let levelRank, actualRank <= levelRank {
                     return data
@@ -1148,7 +1146,7 @@ enum NeteaseAPI {
                 let ext = URL(string: first.url ?? "")?.pathExtension ?? "-"
                 let line = "请求=\(probe.neteaseLevel) 返回level=\(first.level ?? "-") type=\(first.type ?? "-") ext=\(ext) br=\(first.br) size=\(first.size) fee=\(first.fee) trial=\(first.freeTrialInfo != nil) hasURL=\(first.url != nil)"
                 Task { @MainActor in
-                    DiagnosticLogStore.shared.append(level: .info, category: "网易云音质", message: "探测 \(probe.neteaseLevel)", detail: line)
+                    DiagnosticLogStore.shared.append(level: .info, category: "网易云音质", message: "探测 \(probe.neteaseLevel)", detail: line, runCategory: .source)
                 }
             }
             guard let response = probed,
@@ -1498,7 +1496,7 @@ enum NeteaseAPI {
                 if response.code == 200 { return }
                 let message = "code=\(response.code)"
                 Task { @MainActor in
-                    DiagnosticLogStore.shared.append(level: .warning, category: "网易云评论", message: "发表失败 \(path)", detail: message)
+                    DiagnosticLogStore.shared.append(level: .warning, category: "网易云评论", message: "发表失败 \(path)", detail: message, runCategory: .network)
                 }
                 lastError = NeteaseAPIError.business(code: response.code, message: "发表评论失败（\(message)），请稍后重试")
             } catch {
@@ -1516,7 +1514,7 @@ enum NeteaseAPI {
                 }
                 let detail = "\(error.localizedDescription)"
                 Task { @MainActor in
-                    DiagnosticLogStore.shared.append(level: .warning, category: "网易云评论", message: "发表失败 \(path)", detail: detail)
+                    DiagnosticLogStore.shared.append(level: .warning, category: "网易云评论", message: "发表失败 \(path)", detail: detail, runCategory: .network)
                 }
                 lastError = error
             }
@@ -2114,7 +2112,7 @@ enum SearchRequestLog {
                 level: outcome == "200" ? .info : .warning,
                 category: "搜索",
                 message: "搜索请求",
-                detail: detail)
+                detail: detail, runCategory: .network)
         }
     }
 

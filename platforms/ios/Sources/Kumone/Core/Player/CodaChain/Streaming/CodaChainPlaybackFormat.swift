@@ -82,7 +82,8 @@ enum CodaChainPlaybackFormat {
                     CodaChainLog.warning(
                         category: CodaChainLog.networkCategory,
                         message: "格式探测失败，新建连接重试一次",
-                        detail: url.host ?? "remote")
+                        detail: url.host ?? "remote",
+                        runCategory: .network)
                     continue
                 }
                 return nil

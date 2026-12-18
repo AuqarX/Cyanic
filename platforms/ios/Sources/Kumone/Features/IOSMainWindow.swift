@@ -587,7 +587,7 @@ public struct IOSMainWindow: View {
         Task { @MainActor in
             DiagnosticLogStore.shared.append(
                 level: .info, category: "迷你栏",
-                message: message, detail: fullDetail)
+                message: message, detail: fullDetail, runCategory: .interface)
         }
     }
 

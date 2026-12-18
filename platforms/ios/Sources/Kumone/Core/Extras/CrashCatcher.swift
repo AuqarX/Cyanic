@@ -83,8 +83,7 @@ public enum CrashCatcher {
                 message: text.contains("未捕获异常 ")
                     ? "上次运行记录了未捕获异常：\(lastLine)"
                     : "上次运行末尾记录（无法据此确认崩溃）：\(lastLine)",
-                detail: text
-            )
+                detail: text, runCategory: .system)
         }
     }
 }

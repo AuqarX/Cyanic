@@ -207,7 +207,7 @@ final class HomeViewModel {
         DiagnosticLogStore.shared.append(
             level: .info, category: "推荐加载",
             message: "分区耗时·\(section)",
-            detail: "ms=\(ms) count=\(count)")
+            detail: "ms=\(ms) count=\(count)", runCategory: .interface)
     }
 
     /// 两页封面预取（#120 性能治理，审计 #5）：尺寸与两页
@@ -373,7 +373,7 @@ final class HomeViewModel {
                     DiagnosticLogStore.shared.append(
                         level: .info, category: "推荐加载",
                         message: "缓存命中·跳过拉取",
-                        detail: "ageSec=\(Int(Date().timeIntervalSince(lastLoadedAt)))")
+                        detail: "ageSec=\(Int(Date().timeIntervalSince(lastLoadedAt)))", runCategory: .interface)
                     return
                 }
             case .loading, .error:
@@ -519,7 +519,7 @@ final class HomeViewModel {
                         DiagnosticLogStore.shared.append(
                             level: .info, category: "推荐加载",
                             message: "分区耗时·官方排行榜",
-                            detail: "ms=\(Int(Date().timeIntervalSince(start) * 1000)) count=\(charts.count)")
+                            detail: "ms=\(Int(Date().timeIntervalSince(start) * 1000)) count=\(charts.count)", runCategory: .interface)
                     }
                     return .toplists(charts)
                 }
@@ -531,7 +531,7 @@ final class HomeViewModel {
                         DiagnosticLogStore.shared.append(
                             level: .info, category: "推荐加载",
                             message: "分区耗时·推荐目录",
-                            detail: "ms=\(Int(Date().timeIntervalSince(start) * 1000)) count=\(content.playlists.count + content.tracks.count)")
+                            detail: "ms=\(Int(Date().timeIntervalSince(start) * 1000)) count=\(content.playlists.count + content.tracks.count)", runCategory: .interface)
                     }
                     return .content(playlists: content.playlists, tracks: content.tracks)
                 }
@@ -543,7 +543,7 @@ final class HomeViewModel {
                             DiagnosticLogStore.shared.append(
                                 level: .info, category: "推荐加载",
                                 message: "分区耗时·热歌榜实时流",
-                                detail: "ms=\(Int(Date().timeIntervalSince(start) * 1000)) count=\(tracks.count)")
+                                detail: "ms=\(Int(Date().timeIntervalSince(start) * 1000)) count=\(tracks.count)", runCategory: .interface)
                         }
                         return .liveTracks(tracks)
                     }

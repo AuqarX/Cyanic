@@ -64,7 +64,8 @@ final class CodaChainStreamingAudioCacheWriter {
                         CodaChainLog.info(
                             category: CodaChainLog.networkCategory,
                             message: "流式缓存镜像完成：《\(track.name.prefix(24))》",
-                            detail: "\(completed.byteCount) 字节 · \(completed.contentType ?? "未知类型")")
+                            detail: "\(completed.byteCount) 字节 · \(completed.contentType ?? "未知类型")",
+                            runCategory: .playback)
                     case .failure:
                         await MusicCacheManager.shared.abandonMirror(entryID: entryID)
                     }

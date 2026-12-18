@@ -17,9 +17,11 @@ enum CodaChainPlaybackDiagnostics {
         let lowered = message.lowercased()
         let failed = lowered.contains("failed") || lowered.hasPrefix("unplayable") || lowered.hasPrefix("stall")
         if failed {
-            CodaChainLog.warning(category: CodaChainLog.engineCategory, message: message)
+            CodaChainLog.warning(category: CodaChainLog.engineCategory, message: message,
+                                 runCategory: .source)
         } else {
-            CodaChainLog.info(category: CodaChainLog.engineCategory, message: message)
+            CodaChainLog.info(category: CodaChainLog.engineCategory, message: message,
+                              runCategory: .source)
         }
     }
 

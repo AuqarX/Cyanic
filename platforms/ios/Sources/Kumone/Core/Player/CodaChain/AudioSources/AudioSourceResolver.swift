@@ -117,7 +117,7 @@ enum AudioSourceResolver {
                     DiagnosticLogStore.shared.append(
                         level: .warning, category: "音源解析",
                         message: "解密失败，换下一个候选",
-                        detail: "\(pin.sourceName)/\(pin.platform)/\(pin.token)：\(classified.errorDescription ?? "")")
+                        detail: "\(pin.sourceName)/\(pin.platform)/\(pin.token)：\(classified.errorDescription ?? "")", runCategory: .source)
                 }
                 await CodaChainCustomSourceResults.shared.markUnplayable(query, pin)
             }

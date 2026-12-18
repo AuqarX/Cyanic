@@ -40,7 +40,7 @@ enum PlaybackJournal {
         Task { @MainActor in
             DiagnosticLogStore.shared.append(
                 level: .info, category: "自动过渡",
-                message: "Coda AutoMix", detail: message)
+                message: "Coda AutoMix", detail: message, runCategory: .playback)
         }
     }
 }

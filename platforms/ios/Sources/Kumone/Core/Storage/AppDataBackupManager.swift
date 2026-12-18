@@ -258,7 +258,7 @@ final class AppDataBackupManager {
         if encodeMilliseconds >= 100 {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "备份",
-                message: "自动备份编码耗时 \(encodeMilliseconds)ms（收藏 \(tracks.count) · 歌单 \(playlists.count)）")
+                message: "自动备份编码耗时 \(encodeMilliseconds)ms（收藏 \(tracks.count) · 歌单 \(playlists.count)）", runCategory: .system)
         }
         guard let data = encoded else {
             statusMessage = "iCloud 自动备份失败：编码失败"

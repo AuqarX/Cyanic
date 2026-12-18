@@ -19,13 +19,16 @@ enum PlaylistLoadTiming {
     }
 
     static func log(category: String, message: String, detail: String) {
+        // 歌单加载阶段耗时/缓存命中：界面类高频细节，归调试。
         DiagnosticLogStore.shared.append(
-            level: .info, category: category, message: message, detail: detail)
+            level: .info, category: category, message: message, detail: detail,
+            runCategory: .interface, importance: .debug)
     }
 
     static func warn(category: String, message: String, detail: String) {
         DiagnosticLogStore.shared.append(
-            level: .warning, category: category, message: message, detail: detail)
+            level: .warning, category: category, message: message, detail: detail,
+            runCategory: .interface)
     }
 }
 

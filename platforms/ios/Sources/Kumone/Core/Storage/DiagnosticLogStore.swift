@@ -8,6 +8,133 @@ import Darwin
 import UIKit
 #endif
 
+/// 运行类型分类（8 类）：诊断日志的结构化分类维度，
+/// 与既有自由文本 `category` 并存（文本不动，分类
+/// 供筛选/导出分组）。rawValue 为中文分类名，直接
+/// 进 JSON 与文本日志的 `[分类]` 列。
+enum DiagnosticLogCategory: String, Codable, CaseIterable, Identifiable, Sendable {
+    case playback = "播放"
+    case source = "音源"
+    case lyrics = "歌词"
+    case network = "网络"
+    case interface = "界面"
+    case background = "后台"
+    case energy = "能耗"
+    case system = "系统"
+
+    var id: String { rawValue }
+
+    var displayName: String { rawValue }
+
+    var iconName: String {
+        switch self {
+        case .playback: return "play.circle.fill"
+        case .source: return "waveform"
+        case .lyrics: return "text.quote"
+        case .network: return "network"
+        case .interface: return "square.grid.2x2.fill"
+        case .background: return "moon.fill"
+        case .energy: return "bolt.fill"
+        case .system: return "gearshape.fill"
+        }
+    }
+
+    /// 旧日志兼容归类：旧条目没有结构化分类时，按旧
+    /// `category` 文本先行匹配（强信号），再按
+    /// category+message 关键词匹配，归不了归系统。
+    /// 新条目由调用点显式传分类，不走这里。
+    static func inferred(fromLegacyCategory category: String, message: String) -> DiagnosticLogCategory {
+        func containsAny(_ text: String, _ keywords: [String]) -> Bool {
+            keywords.contains { text.contains($0) }
+        }
+        // 一阶段：旧 category 文本
+        if containsAny(category, ["能耗", "采样"]) { return .energy }
+        if category.contains("歌词") { return .lyrics }
+        if containsAny(category, ["音源", "LX", "换源", "音质"]) { return .source }
+        if containsAny(category, ["封面", "后台治理"]) { return .background }
+        if containsAny(category, ["网易云", "QQ", "酷狗", "酷我", "评论", "收藏", "账号", "登录", "网络"])
+            || (category.contains("推荐") && !category.contains("推荐加载")) {
+            return .network
+        }
+        if containsAny(category, ["过渡", "播放链", "卡住", "队列", "续播", "音频", "引擎"]) { return .playback }
+        if containsAny(category, ["推荐加载", "迷你栏", "歌单详情", "我的页"]) { return .interface }
+        if containsAny(category, ["启动", "设置", "备份", "MetricKit", "运行现场"]) { return .system }
+        // 二阶段：category + message
+        let text = category + " " + message
+        if containsAny(text, ["能耗", "采样", "发热"]) { return .energy }
+        if text.contains("歌词") { return .lyrics }
+        if containsAny(text, ["预解析", "预备下一首", "下一首预备", "取流", "解析失败", "竞速", "解密", "试听"]) { return .source }
+        if containsAny(text, ["锁屏", "灵动岛", "后台延长期", "进后台", "回前台"]) { return .background }
+        if containsAny(text, ["播放", "过渡", "衔接", "曲末", "中断", "路由", "deck", "stall"]) { return .playback }
+        if containsAny(text, ["搜索请求", "真搜索", "接口", "请求", "上报", "云端"]) { return .network }
+        if containsAny(text, ["搜索", "页面", "联动", "手势"]) { return .interface }
+        return .system
+    }
+}
+
+/// 重要性三级：重要（错误/失败/降级/关键状态变化/
+/// 能耗计数）、普通（常规事件）、调试（高频细节）。
+/// 查看页默认只出重要，可切换含普通/全部。
+enum DiagnosticLogImportance: String, Codable, CaseIterable, Identifiable, Sendable {
+    case important = "重要"
+    case normal = "普通"
+    case debug = "调试"
+
+    var id: String { rawValue }
+
+    var displayName: String { rawValue }
+
+    /// 严重度（越大越重要），筛选按「下限」比较：
+    /// 下限=重要只出重要，下限=普通出重要+普通，
+    /// 下限=调试出全部。
+    var severity: Int {
+        switch self {
+        case .important: return 2
+        case .normal: return 1
+        case .debug: return 0
+        }
+    }
+
+    /// 三级判定（写入侧）：error/warning 一律重要；
+    /// 能耗分类重要；info 命中失败/降级/关键状态
+    /// 关键词升重要；耗时/判定/探测等高频细节降
+    /// 调试；其余普通。旧条目（legacy）不降调试，
+    /// 只分重要/普通（失败/错误/超时类归重要）。
+    static func derived(level: DiagnosticLogStore.Level,
+                        runCategory: DiagnosticLogCategory,
+                        category: String,
+                        message: String,
+                        legacy: Bool) -> DiagnosticLogImportance {
+        if level == .error || level == .warning { return .important }
+        if runCategory == .energy { return .important }
+        let text = (category + " " + message).lowercased()
+        if importantKeywords.contains(where: { text.contains($0) }) { return .important }
+        if legacy { return .normal }
+        if debugCategories.contains(category) { return .debug }
+        if debugKeywords.contains(where: { text.contains($0) }) { return .debug }
+        return .normal
+    }
+
+    private static let importantKeywords: [String] = [
+        "失败", "错误", "超时", "降级", "回退", "兜底", "停止", "已停",
+        "重置", "中断", "崩溃", "异常", "卡住", "换源", "过期", "拒绝",
+        "未确认", "待补报", "未生成", "缺失", "延后", "仍无", "未就绪",
+        "无可问", "落空", "耗尽", "重试", "导入音源", "启用音源",
+        "停用音源", "删除音源", "已迁移", "宿主就绪", "播放链",
+        "failed", "failure", "timeout", "error", "stall", "unplayable", "retry",
+    ]
+
+    private static let debugCategories: Set<String> = [
+        "推荐加载", "启动耗时", "我的页分区", "歌单详情", "迷你栏",
+    ]
+
+    private static let debugKeywords: [String] = [
+        "耗时", "判定", "探测", "取流", "缓存命中", "状态变化",
+        "获取完成", "首屏就绪", "补齐完成", "会员状态", "歌单列表",
+        "搜索请求", "rows=", "count=",
+    ]
+}
+
 /// Small, local-only diagnostic journal for the support flow.  It deliberately
 /// stores messages supplied by the app rather than request headers, cookies,
 /// tokens, or raw provider responses.
@@ -34,17 +161,72 @@ final class DiagnosticLogStore {
 
     struct Entry: Codable, Identifiable, Hashable, Sendable {
         let id: UUID
+        /// 首条时间（合并后仍为首条，末条见 lastDate）。
         let date: Date
         let level: Level
+        /// 既有自由文本分类（如「音源解析」），文案不动。
         let category: String
         let message: String
         let detail: String?
+        /// 运行类型分类（8 类结构化字段）。
+        let runCategory: DiagnosticLogCategory
+        /// 重要性三级（重要/普通/调试）。
+        var importance: DiagnosticLogImportance
+        /// 合并计数：同模板日志在窗口内合并的次数（含首条）。
+        var repeatCount: Int
+        /// 末条时间（未合并时与 date 相同）。
+        var lastDate: Date
+        /// 文本日志的合并汇总行是否已写出（写出后不再吸收新合并）。
+        var mergeSummarized: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case id, date, level, category, message, detail
+            case runCategory, importance, repeatCount, lastDate, mergeSummarized
+        }
+
+        /// 合并键：分类+级别+旧文本分类+归一化文案模板。
+        var mergeKey: String {
+            Self.mergeKey(level: level, category: category, runCategory: runCategory, message: message)
+        }
+
+        static func mergeKey(level: Level, category: String,
+                             runCategory: DiagnosticLogCategory, message: String) -> String {
+            "\(runCategory.rawValue)|\(level.rawValue)|\(category)|\(normalizedTemplate(message))"
+        }
+
+        /// 文案归一化：书名号内容、长十六进制片段与数字
+        /// 视为参数替换为 #，同模板仅参数不同的日志
+        /// 据此合并计数。
+        static func normalizedTemplate(_ message: String) -> String {
+            var result = message
+            result = result.replacingOccurrences(
+                of: "《[^》]*》", with: "《#》", options: .regularExpression)
+            result = result.replacingOccurrences(
+                of: "「[^」]*」", with: "「#」", options: .regularExpression)
+            result = result.replacingOccurrences(
+                of: "[0-9a-fA-F]{8,}", with: "#", options: .regularExpression)
+            result = result.replacingOccurrences(
+                of: "[0-9]+(?:[.,][0-9]+)*%?", with: "#", options: .regularExpression)
+            return result
+        }
     }
 
     private(set) var entries: [Entry] = []
 
+    /// 含合并计数的总发生次数（设置页条数展示用）。
+    var totalOccurrenceCount: Int {
+        entries.reduce(0) { $0 + $1.repeatCount }
+    }
+
     @ObservationIgnored private let fileManager = FileManager.default
     @ObservationIgnored private let maxEntries = 500
+    /// 重复合并窗口（秒）：同合并键的日志距末条在此
+    /// 窗口内再次出现即合并计数（滑动窗口，末条
+    /// 时间随合并推进），窗口外再现则另起一条。
+    @ObservationIgnored private let mergeWindow: TimeInterval = 180
+    /// 合并扫描范围：只在最近若干条里找同键条目，
+    /// 交错出现的高频行也能合并，不全表扫描。
+    @ObservationIgnored private let mergeScanLimit = 40
     /// 文本日志的串行后台写队列（性能治理，审计 #8）：
     /// append 只攒行进缓冲，格式化与 FileHandle 写都在
     /// 后台批量执行，滚动路径不再同步写文件。分享取
@@ -127,7 +309,8 @@ final class DiagnosticLogStore {
             }
             await MainActor.run {
                 self?.append(level: .info, category: "长时采样",
-                             message: "\(reason)：\(message)", detail: detail)
+                             message: "\(reason)：\(message)", detail: detail,
+                             runCategory: .energy)
             }
         }
     }
@@ -179,15 +362,50 @@ final class DiagnosticLogStore {
         return "持久存储（前 \(lines.count)/共 \(files.count) 个文件）：" + lines.joined(separator: " · ")
     }
 
-    func append(level: Level, category: String, message: String, detail: String? = nil) {
+    /// 写入一条日志。`runCategory` 为运行类型分类
+    /// （默认系统，未分类调用点兼容）；`importance`
+    /// 为 nil 时按三级判定表自动归级。同合并键
+    /// （分类+级别+文本分类+归一化模板）的日志在
+    /// 合并窗口内只计数不新增条目：保留首条时间/
+    /// 明细与末条时间，计数见 repeatCount，文本
+    /// 日志在窗口关闭时补一行合并汇总（×N 与首末
+    /// 时间），不丢计数。
+    func append(level: Level, category: String, message: String, detail: String? = nil,
+                runCategory: DiagnosticLogCategory = .system,
+                importance: DiagnosticLogImportance? = nil) {
+        let now = Date()
+        let resolvedImportance = importance ?? DiagnosticLogImportance.derived(
+            level: level, runCategory: runCategory, category: category, message: message, legacy: false)
+        collectMergeSummaries(onlyExpired: true, now: now)
+        let key = Entry.mergeKey(level: level, category: category, runCategory: runCategory, message: message)
+        if let index = entries.prefix(mergeScanLimit).firstIndex(where: {
+            !$0.mergeSummarized && $0.mergeKey == key
+                && now.timeIntervalSince($0.lastDate) <= mergeWindow
+        }) {
+            var merged = entries[index]
+            merged.repeatCount += 1
+            merged.lastDate = now
+            if resolvedImportance.severity > merged.importance.severity {
+                merged.importance = resolvedImportance
+            }
+            entries.remove(at: index)
+            entries.insert(merged, at: 0)
+            schedulePersist()
+            return
+        }
         let safeDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
         let entry = Entry(
             id: UUID(),
-            date: Date(),
+            date: now,
             level: level,
             category: category,
             message: message,
-            detail: safeDetail?.isEmpty == false ? safeDetail : nil
+            detail: safeDetail?.isEmpty == false ? safeDetail : nil,
+            runCategory: runCategory,
+            importance: resolvedImportance,
+            repeatCount: 1,
+            lastDate: now,
+            mergeSummarized: false
         )
         entries.insert(entry, at: 0)
         if entries.count > maxEntries {
@@ -195,6 +413,47 @@ final class DiagnosticLogStore {
         }
         schedulePersist()
         appendTextLog(entry)
+    }
+
+    /// 关闭已到期的合并（或全部合并）：为 repeatCount>1
+    /// 且未汇总的条目生成一行文本合并汇总（×N 与首末
+    /// 时间）排进文本写缓冲，并标记已汇总（此后同键
+    /// 再现另起一条）。同步刷盘（分享/进后台）前以
+    /// onlyExpired=false 调用，保证导出文件带计数。
+    private func collectMergeSummaries(onlyExpired: Bool, now: Date = Date()) {
+        var changed = false
+        for index in entries.indices
+        where entries[index].repeatCount > 1 && !entries[index].mergeSummarized {
+            if onlyExpired && now.timeIntervalSince(entries[index].lastDate) <= mergeWindow {
+                continue
+            }
+            entries[index].mergeSummarized = true
+            changed = true
+            pendingTextEntries.append(Self.mergeSummaryEntry(for: entries[index]))
+        }
+        if changed {
+            schedulePersist()
+        }
+    }
+
+    private static func mergeSummaryEntry(for entry: Entry) -> Entry {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "HH:mm:ss"
+        let range = "\(formatter.string(from: entry.date))–\(formatter.string(from: entry.lastDate))"
+        return Entry(
+            id: UUID(),
+            date: entry.lastDate,
+            level: entry.level,
+            category: entry.category,
+            message: "\(entry.message) ×\(entry.repeatCount)（\(range)）",
+            detail: "合并汇总：同文案共 \(entry.repeatCount) 次（\(range)），首条明细见首行",
+            runCategory: entry.runCategory,
+            importance: entry.importance,
+            repeatCount: 1,
+            lastDate: entry.lastDate,
+            mergeSummarized: true)
     }
 
     /// JSON 落盘合并：前台 3 秒、后台 10 秒一次
@@ -366,6 +625,10 @@ final class DiagnosticLogStore {
     }
 
     private func flushTextLogSync() {
+        // 同步刷盘（分享/进后台/取文件）前先关闭全部
+        // 合并：汇总行（×N 与首末时间）随本次刷盘
+        // 落文件，导出不丢计数。
+        collectMergeSummaries(onlyExpired: false)
         guard !pendingTextEntries.isEmpty else { return }
         let batch = pendingTextEntries
         pendingTextEntries.removeAll()
@@ -399,7 +662,9 @@ final class DiagnosticLogStore {
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
         var text = ""
         for entry in batch {
-            text += "[\(formatter.string(from: entry.date))] [\(entry.level.rawValue.uppercased())] [\(entry.category)] \(entry.message)\n"
+            // 行格式：[时间] [级别] [重要性] [运行分类] [文本分类] 文案；
+            // 合并汇总行文案自带 ×N（首–末）。
+            text += "[\(formatter.string(from: entry.date))] [\(entry.level.rawValue.uppercased())] [\(entry.importance.rawValue)] [\(entry.runCategory.rawValue)] [\(entry.category)] \(entry.message)\n"
             if let detail = entry.detail {
                 for part in detail.split(separator: "\n") {
                     text += "    \(part)\n"
@@ -491,5 +756,37 @@ final class DiagnosticLogStore {
                 withIntermediateDirectories: true)
             try? data.write(to: url, options: .atomic)
         }
+    }
+}
+
+// MARK: - 旧日志兼容解码
+
+extension DiagnosticLogStore.Entry {
+    /// 兼容旧版 JSON（无 runCategory/importance/合并
+    /// 字段）：新字段全部 decodeIfPresent，缺失时
+    /// 按旧 category 文本/关键词归类、按三级判定表
+    /// 的 legacy 口径归级（失败/错误/超时类归重要，
+    /// 其余普通）；枚举按字符串解码再映射，未知值
+    /// 回退默认值，解码不因新旧字段差异失败。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        date = try container.decode(Date.self, forKey: .date)
+        level = (try container.decodeIfPresent(String.self, forKey: .level))
+            .flatMap(DiagnosticLogStore.Level.init(rawValue:)) ?? .info
+        category = try container.decode(String.self, forKey: .category)
+        message = try container.decode(String.self, forKey: .message)
+        detail = try container.decodeIfPresent(String.self, forKey: .detail)
+        runCategory = (try container.decodeIfPresent(String.self, forKey: .runCategory))
+            .flatMap(DiagnosticLogCategory.init(rawValue:))
+            ?? DiagnosticLogCategory.inferred(fromLegacyCategory: category, message: message)
+        importance = (try container.decodeIfPresent(String.self, forKey: .importance))
+            .flatMap(DiagnosticLogImportance.init(rawValue:))
+            ?? DiagnosticLogImportance.derived(
+                level: level, runCategory: runCategory,
+                category: category, message: message, legacy: true)
+        repeatCount = max(1, try container.decodeIfPresent(Int.self, forKey: .repeatCount) ?? 1)
+        lastDate = try container.decodeIfPresent(Date.self, forKey: .lastDate) ?? date
+        mergeSummarized = try container.decodeIfPresent(Bool.self, forKey: .mergeSummarized) ?? false
     }
 }

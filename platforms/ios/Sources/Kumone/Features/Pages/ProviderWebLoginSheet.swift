@@ -127,7 +127,7 @@ struct ProviderWebLoginSheet: View {
             let header = await settledCookieHeader(from: store, settleSeconds: 3)
             guard provider.looksLoggedIn(header) else {
                 let names = header.split(separator: ";").compactMap { $0.split(separator: "=").first.map { String($0).trimmingCharacters(in: .whitespaces) } }.joined(separator: ",")
-                DiagnosticLogStore.shared.append(level: .warning, category: "\(provider.title)登录", message: "网页登录未检测到登录状态", detail: "cookies=\(names)")
+                DiagnosticLogStore.shared.append(level: .warning, category: "\(provider.title)登录", message: "网页登录未检测到登录状态", detail: "cookies=\(names)", runCategory: .network)
                 isReadingCookies = false
                 errorMessage = "还没有检测到\(provider.title)登录状态，请先完成手机号/网页登录后再点“登录完成”"
                 return
@@ -182,11 +182,11 @@ struct ProviderWebLoginSheet: View {
             // Nothing to settle for until a music credential exists.
             if !provider.looksLoggedIn(header) { return header }
             if !(merged["p_skey"] ?? "").isEmpty || !(merged["skey"] ?? "").isEmpty {
-                DiagnosticLogStore.shared.append(level: .info, category: "\(provider.title)登录", message: "网页登录凭证已完整", detail: QQMusicAPI.credentialCompleteness(cookie: header).logDetail)
+                DiagnosticLogStore.shared.append(level: .info, category: "\(provider.title)登录", message: "网页登录凭证已完整", detail: QQMusicAPI.credentialCompleteness(cookie: header).logDetail, runCategory: .network)
                 return header
             }
             if Date() >= deadline || Task.isCancelled {
-                DiagnosticLogStore.shared.append(level: .warning, category: "\(provider.title)登录", message: "网页登录凭证未等到 p_skey/skey", detail: QQMusicAPI.credentialCompleteness(cookie: header).logDetail)
+                DiagnosticLogStore.shared.append(level: .warning, category: "\(provider.title)登录", message: "网页登录凭证未等到 p_skey/skey", detail: QQMusicAPI.credentialCompleteness(cookie: header).logDetail, runCategory: .network)
                 return header
             }
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -250,7 +250,7 @@ struct ProviderWebLoginSheet: View {
             dismiss()
         } catch {
             isReadingCookies = false
-            DiagnosticLogStore.shared.append(level: .error, category: "\(provider.title)登录", message: "网页登录会话保存失败", detail: "\(error)")
+            DiagnosticLogStore.shared.append(level: .error, category: "\(provider.title)登录", message: "网页登录会话保存失败", detail: "\(error)", runCategory: .network)
             errorMessage = error.localizedDescription
         }
     }

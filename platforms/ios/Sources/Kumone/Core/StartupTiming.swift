@@ -91,7 +91,7 @@ enum StartupTiming {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "启动耗时",
                 message: "\(label) +\(elapsedMS)ms",
-                detail: "segment=\(label) elapsed_ms=\(elapsedMS)")
+                detail: "segment=\(label) elapsed_ms=\(elapsedMS)", runCategory: .system)
         }
     }
 }

@@ -203,7 +203,7 @@ final class PendingFavoriteSyncStore {
         if dropped > 0 {
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "收藏同步",
-                message: "待同步队列修剪 \(dropped) 条（上限 \(Self.maxEntries) / 90 天）")
+                message: "待同步队列修剪 \(dropped) 条（上限 \(Self.maxEntries) / 90 天）", runCategory: .system)
         }
     }
 
@@ -279,7 +279,7 @@ final class PendingFavoriteSyncStore {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "收藏同步",
                 message: "官方同步成功",
-                detail: "kind=\(entry.kind) platform=\(entry.source) liked=\(entry.liked) name=\(entry.name)")
+                detail: "kind=\(entry.kind) platform=\(entry.source) liked=\(entry.liked) name=\(entry.name)", runCategory: .network)
             return (true, nil)
         } catch {
             if error is CancellationError { return (false, nil) }
@@ -287,7 +287,7 @@ final class PendingFavoriteSyncStore {
             DiagnosticLogStore.shared.append(
                 level: .error, category: "收藏同步",
                 message: "官方同步失败，保留队列",
-                detail: "kind=\(entry.kind) platform=\(entry.source) liked=\(entry.liked) name=\(entry.name) \(error.localizedDescription)")
+                detail: "kind=\(entry.kind) platform=\(entry.source) liked=\(entry.liked) name=\(entry.name) \(error.localizedDescription)", runCategory: .network)
             return (false, error.localizedDescription)
         }
     }
@@ -449,7 +449,7 @@ final class PendingFavoriteSyncStore {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "收藏同步",
                 message: "待同步重试节流（\(platform.rawValue)）",
-                detail: "本轮尝试 \(batchWork.count) 条，退避中跳过 \(backoffSkipped) 条，超批量上限顺延 \(batchSkipped) 条")
+                detail: "本轮尝试 \(batchWork.count) 条，退避中跳过 \(backoffSkipped) 条，超批量上限顺延 \(batchSkipped) 条", runCategory: .network)
         }
 
         // 批量清除（build130）：整轮重试只在结束时

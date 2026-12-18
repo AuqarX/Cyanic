@@ -4,11 +4,38 @@ import UIKit
 
 /// 运行日志与性能诊断：日志文件列表（点开看全文详情）
 /// 与运行记录条目列表（点开看单条详情），可导出当天
-/// 日志文件（分享），也可清空全部记录。
+/// 日志文件（分享），也可清空全部记录。运行记录支持
+/// 运行分类 × 重要性双筛选（默认只出重要），高频
+/// 同文案日志已在写入侧合并计数（×N）。
 struct DiagnosticLogView: View {
     private var logStore = DiagnosticLogStore.shared
     @State private var showsClearConfirmation = false
     @State private var files: [DiagnosticLogStore.LogFile] = []
+    /// 运行分类筛选（nil = 全部）。
+    @State private var selectedCategory: DiagnosticLogCategory? = nil
+    /// 重要性下限（重要=仅重要，普通=重要+普通，调试=全部）。
+    @State private var importanceFloor: DiagnosticLogImportance = .important
+
+    private var filteredEntries: [DiagnosticLogStore.Entry] {
+        logStore.entries.filter { entry in
+            (selectedCategory == nil || entry.runCategory == selectedCategory)
+                && entry.importance.severity >= importanceFloor.severity
+        }
+    }
+
+    private func categoryCount(_ category: DiagnosticLogCategory?) -> Int {
+        logStore.entries.filter { entry in
+            (category == nil || entry.runCategory == category)
+                && entry.importance.severity >= importanceFloor.severity
+        }.count
+    }
+
+    private func importanceCount(_ floor: DiagnosticLogImportance) -> Int {
+        logStore.entries.filter { entry in
+            (selectedCategory == nil || entry.runCategory == selectedCategory)
+                && entry.importance.severity >= floor.severity
+        }.count
+    }
 
     var body: some View {
         List {
@@ -28,15 +55,33 @@ struct DiagnosticLogView: View {
                 }
             }
 
-            Section("运行记录") {
+            Section {
+                filterBar
+                    .listRowInsets(EdgeInsets(
+                        top: Theme.Spacing.sm, leading: 0,
+                        bottom: Theme.Spacing.sm, trailing: 0))
+                    .listRowSeparator(.hidden)
                 if logStore.entries.isEmpty {
                     ContentUnavailableView(
                         "暂无日志",
                         systemImage: "doc.text.magnifyingglass",
                         description: Text("音源下载、同步与播放诊断会记录在这里。")
                     )
+                } else if filteredEntries.isEmpty {
+                    VStack(spacing: Theme.Spacing.md) {
+                        Text("当前筛选下暂无记录")
+                            .font(AppFont.font(.subheadline))
+                            .foregroundStyle(.secondary)
+                        Button("清除筛选") {
+                            selectedCategory = nil
+                            importanceFloor = .debug
+                        }
+                        .font(AppFont.font(.subheadline, weight: .medium))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, Theme.Spacing.wide)
                 } else {
-                    ForEach(logStore.entries) { entry in
+                    ForEach(filteredEntries) { entry in
                         NavigationLink {
                             LogEntryDetailView(entry: entry)
                         } label: {
@@ -44,6 +89,10 @@ struct DiagnosticLogView: View {
                         }
                     }
                 }
+            } header: {
+                Text("运行记录（\(filteredEntries.count)/共 \(logStore.entries.count) 条）")
+            } footer: {
+                Text("级别：重要＝仅重要，重要+普通＝含普通，全部＝含调试；与分类叠加筛选。高频同文案日志已合并计数（×N，点开看首末时间）。")
             }
         }
         .navigationTitle("运行日志与性能诊断")
@@ -78,6 +127,100 @@ struct DiagnosticLogView: View {
         }
     }
 
+    // MARK: - 筛选横条（分类 × 级别）
+
+    private var filterBar: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                Text("级别")
+                    .font(AppFont.font(.caption2))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, Theme.Spacing.page)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: Theme.Spacing.sm) {
+                        filterChip(title: "重要", icon: "exclamationmark.circle.fill",
+                                   count: importanceCount(.important),
+                                   selected: importanceFloor == .important) {
+                            importanceFloor = .important
+                        }
+                        filterChip(title: "重要+普通", icon: "list.bullet",
+                                   count: importanceCount(.normal),
+                                   selected: importanceFloor == .normal) {
+                            importanceFloor = .normal
+                        }
+                        filterChip(title: "全部", icon: "tray.full.fill",
+                                   count: importanceCount(.debug),
+                                   selected: importanceFloor == .debug) {
+                            importanceFloor = .debug
+                        }
+                    }
+                    .padding(.horizontal, Theme.Spacing.page)
+                }
+            }
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                Text("分类")
+                    .font(AppFont.font(.caption2))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, Theme.Spacing.page)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: Theme.Spacing.sm) {
+                        filterChip(title: "全部", icon: "square.grid.2x2",
+                                   count: categoryCount(nil),
+                                   selected: selectedCategory == nil) {
+                            selectedCategory = nil
+                        }
+                        ForEach(DiagnosticLogCategory.allCases) { category in
+                            filterChip(title: category.displayName, icon: category.iconName,
+                                       count: categoryCount(category),
+                                       selected: selectedCategory == category) {
+                                selectedCategory = category
+                            }
+                        }
+                    }
+                    .padding(.horizontal, Theme.Spacing.page)
+                }
+            }
+        }
+    }
+
+    private func filterChip(title: String, icon: String, count: Int,
+                            selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: Theme.Spacing.xs) {
+                Image(systemName: icon)
+                    .font(.caption2)
+                Text(title)
+                Text("\(count)")
+                    .monospacedDigit()
+                    .opacity(0.75)
+            }
+            .font(AppFont.font(.caption, weight: selected ? .semibold : .regular))
+            .foregroundStyle(selected ? Color.white : Color.primary)
+            .padding(.horizontal, Theme.Spacing.lg)
+            .padding(.vertical, Theme.Spacing.sm)
+            .background {
+                if selected {
+                    Capsule().fill(Color.accentColor)
+                }
+            }
+            .modifier(FilterChipGlassModifier(selected: selected))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: "\(title)，\(count) 条"))
+    }
+
+    private func categoryCapsule(_ category: DiagnosticLogCategory) -> some View {
+        LogCategoryCapsule(category: category)
+    }
+
+    private func importanceColor(_ importance: DiagnosticLogImportance) -> Color {
+        switch importance {
+        case .important: return .red
+        case .normal: return .secondary
+        case .debug: return .secondary.opacity(0.6)
+        }
+    }
+
     private func fileRow(_ file: DiagnosticLogStore.LogFile) -> some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             Text(file.name)
@@ -102,14 +245,31 @@ struct DiagnosticLogView: View {
                 Text(entry.message)
                     .font(AppFont.font(.subheadline, weight: .medium))
                     .lineLimit(2)
+                if entry.repeatCount > 1 {
+                    Text("×\(entry.repeatCount)")
+                        .font(AppFont.font(.caption, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.orange)
+                }
                 Spacer(minLength: Theme.Spacing.md)
                 Text(entry.date, format: .dateTime.month().day().hour().minute().second())
                     .font(AppFont.font(.caption2).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            Text(entry.category)
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
+            HStack(spacing: Theme.Spacing.sm) {
+                categoryCapsule(entry.runCategory)
+                Text(entry.category)
+                    .font(AppFont.font(.caption))
+                    .foregroundStyle(.secondary)
+                if entry.repeatCount > 1 {
+                    Text("\(entry.date, format: .dateTime.hour().minute().second())–\(entry.lastDate, format: .dateTime.hour().minute().second())")
+                        .font(AppFont.font(.caption2).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: Theme.Spacing.md)
+                Text(entry.importance.displayName)
+                    .font(AppFont.font(.caption2, weight: entry.importance == .important ? .semibold : .regular))
+                    .foregroundStyle(importanceColor(entry.importance))
+            }
             if let detail = entry.detail {
                 Text(detail)
                     .font(AppFont.font(.caption2))
@@ -133,6 +293,52 @@ struct DiagnosticLogView: View {
         case .info: return .blue
         case .warning: return .orange
         case .error: return .red
+        }
+    }
+}
+
+/// 运行分类小胶囊（列表行与详情页共用）。
+private struct LogCategoryCapsule: View {
+    let category: DiagnosticLogCategory
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.micro) {
+            Image(systemName: category.iconName)
+                .font(.caption2)
+            Text(category.displayName)
+                .font(AppFont.font(.caption2, weight: .medium))
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, Theme.Spacing.sm)
+        .padding(.vertical, Theme.Spacing.micro)
+        .background(Capsule().fill(tint.opacity(0.14)))
+    }
+
+    private var tint: Color {
+        switch category {
+        case .playback: return .blue
+        case .source: return .purple
+        case .lyrics: return .pink
+        case .network: return .teal
+        case .interface: return .green
+        case .background: return .indigo
+        case .energy: return .orange
+        case .system: return .gray
+        }
+    }
+}
+
+/// 筛选胶囊玻璃面：未选中走液态玻璃，选中态已由
+/// accent 填充表达，不再叠玻璃。
+private struct FilterChipGlassModifier: ViewModifier {
+    let selected: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if selected {
+            content
+        } else {
+            content.compatGlass(interactive: true, in: Capsule())
         }
     }
 }
@@ -348,8 +554,9 @@ struct LogFileDetailView: View {
 
 // MARK: - 单条记录详情
 
-/// 单条运行记录详情：完整文本（时间/级别/分类/
-/// 消息/明细）等宽可选择复制，可分享文本。
+/// 单条运行记录详情：完整文本（时间/级别/重要性/
+/// 运行分类/文本分类/消息/明细，合并条目带 ×N 与
+/// 首末时间）等宽可选择复制，可分享文本。
 struct LogEntryDetailView: View {
     let entry: DiagnosticLogStore.Entry
 
@@ -362,8 +569,23 @@ struct LogEntryDetailView: View {
         return formatter
     }()
 
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    private var mergedRangeText: String {
+        "\(Self.timeFormatter.string(from: entry.date))–\(Self.timeFormatter.string(from: entry.lastDate))"
+    }
+
     private var fullText: String {
-        var text = "[\(Self.timestampFormatter.string(from: entry.date))] [\(entry.level.rawValue.uppercased())] [\(entry.category)] \(entry.message)"
+        var text = "[\(Self.timestampFormatter.string(from: entry.date))] [\(entry.level.rawValue.uppercased())] [\(entry.importance.rawValue)] [\(entry.runCategory.rawValue)] [\(entry.category)] \(entry.message)"
+        if entry.repeatCount > 1 {
+            text += " ×\(entry.repeatCount)（\(mergedRangeText)）"
+        }
         if let detail = entry.detail {
             text += "\n" + detail
         }
@@ -376,13 +598,28 @@ struct LogEntryDetailView: View {
                 Text(entry.message)
                     .font(AppFont.font(.headline))
                     .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: Theme.Spacing.lg) {
+                HStack(spacing: Theme.Spacing.md) {
+                    LogCategoryCapsule(category: entry.runCategory)
+                    Text(entry.importance.displayName)
+                        .font(AppFont.font(.caption, weight: .semibold))
                     Text(entry.level.displayName)
                     Text(entry.category)
-                    Text(entry.date, format: .dateTime.year().month().day().hour().minute().second())
                 }
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
+                if entry.repeatCount > 1 {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                        Text("同文案共 \(entry.repeatCount) 次 · \(mergedRangeText)")
+                            .font(AppFont.font(.subheadline, weight: .semibold))
+                        Text("首条 \(Self.timestampFormatter.string(from: entry.date)) · 末条 \(Self.timestampFormatter.string(from: entry.lastDate))；下方明细为首条明细。")
+                            .font(AppFont.font(.caption))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text(entry.date, format: .dateTime.year().month().day().hour().minute().second())
+                        .font(AppFont.font(.caption))
+                        .foregroundStyle(.secondary)
+                }
                 Divider()
                 Text(fullText)
                     .font(AppFont.font(size: 12, design: .monospaced))

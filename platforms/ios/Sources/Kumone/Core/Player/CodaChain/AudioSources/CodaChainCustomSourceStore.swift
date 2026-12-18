@@ -106,7 +106,7 @@ final class CodaChainCustomSourceStore: ObservableObject {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "LX 音源",
                 message: "旧音源已迁移到自定义源管理",
-                detail: "共 \(migrated.count) 个，其中启用 \(migrated.filter(\.isEnabled).count) 个；旧文件保留未删")
+                detail: "共 \(migrated.count) 个，其中启用 \(migrated.filter(\.isEnabled).count) 个；旧文件保留未删", runCategory: .source)
         }
     }
 
@@ -226,7 +226,7 @@ final class CodaChainCustomSourceStore: ObservableObject {
                 DiagnosticLogStore.shared.append(
                     level: .info, category: "LX 音源",
                     message: "导入音源",
-                    detail: "\(source.name) \(source.version)（\(sourceURL == nil ? "本地文件" : "在线链接")）")
+                    detail: "\(source.name) \(source.version)（\(sourceURL == nil ? "本地文件" : "在线链接")）", runCategory: .source)
                 imported.append(source)
             }
             for source in imported { _ = try? await capabilities(of: source.id) }
@@ -239,7 +239,7 @@ final class CodaChainCustomSourceStore: ObservableObject {
         DiagnosticLogStore.shared.append(
             level: .info, category: "LX 音源",
             message: "导入音源",
-            detail: "\(source.name) \(source.version)（\(sourceURL == nil ? "本地文件" : "在线链接")）")
+            detail: "\(source.name) \(source.version)（\(sourceURL == nil ? "本地文件" : "在线链接")）", runCategory: .source)
         _ = try? await capabilities(of: source.id)
         return [source]
     }
@@ -373,7 +373,7 @@ final class CodaChainCustomSourceStore: ObservableObject {
         guard let index = sources.firstIndex(where: { $0.id == id }) else { return }
         DiagnosticLogStore.shared.append(
             level: .info, category: "LX 音源",
-            message: enabled ? "启用音源" : "停用音源", detail: sources[index].name)
+            message: enabled ? "启用音源" : "停用音源", detail: sources[index].name, runCategory: .source)
         sources[index].isEnabled = enabled
         sources = Self.enabledFirst(sources)
         if !enabled { unload(id) }
@@ -383,7 +383,7 @@ final class CodaChainCustomSourceStore: ObservableObject {
     func remove(_ id: String) {
         if let source = sources.first(where: { $0.id == id }) {
             DiagnosticLogStore.shared.append(
-                level: .info, category: "LX 音源", message: "删除音源", detail: source.name)
+                level: .info, category: "LX 音源", message: "删除音源", detail: source.name, runCategory: .source)
         }
         unload(id)
         sources.removeAll { $0.id == id }
@@ -395,7 +395,7 @@ final class CodaChainCustomSourceStore: ObservableObject {
     func reload(_ id: String) async {
         if let source = sources.first(where: { $0.id == id }) {
             DiagnosticLogStore.shared.append(
-                level: .info, category: "LX 音源", message: "重新载入音源", detail: source.name)
+                level: .info, category: "LX 音源", message: "重新载入音源", detail: source.name, runCategory: .source)
         }
         unload(id)
         _ = try? await capabilities(of: id)
@@ -500,19 +500,19 @@ final class CodaChainCustomSourceStore: ObservableObject {
             if capabilities.isEmpty {
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "LX 音源",
-                    message: "音源已加载，但没有声明可用的平台", detail: source.name)
+                    message: "音源已加载，但没有声明可用的平台", detail: source.name, runCategory: .source)
             } else {
                 DiagnosticLogStore.shared.append(
                     level: .info, category: "LX 音源",
                     message: "自定义源宿主就绪",
-                    detail: "「\(source.name)」平台=\(capabilities.keys.sorted().joined(separator: "、"))")
+                    detail: "「\(source.name)」平台=\(capabilities.keys.sorted().joined(separator: "、"))", runCategory: .source)
                 // Tiers in words CodaChain does not know are never asked: say which, to add them.
                 let unknown = Set(capabilities.values.flatMap(LXQualityToken.unknown)).sorted()
                 if !unknown.isEmpty {
                     DiagnosticLogStore.shared.append(
                         level: .info, category: "LX 音源",
                         message: "音源声明了未识别的音质",
-                        detail: "\(source.name)：\(unknown.joined(separator: "、"))")
+                        detail: "\(source.name)：\(unknown.joined(separator: "、"))", runCategory: .source)
                 }
             }
             if let index = sources.firstIndex(where: { $0.id == id }), sources[index].capabilities != capabilities {
@@ -530,7 +530,7 @@ final class CodaChainCustomSourceStore: ObservableObject {
             DiagnosticLogStore.shared.append(
                 level: .error, category: "LX 音源",
                 message: "自定义源宿主加载失败",
-                detail: "「\(source.name)」类别=\(Self.failureCategory(of: error))：\(error.localizedDescription)")
+                detail: "「\(source.name)」类别=\(Self.failureCategory(of: error))：\(error.localizedDescription)", runCategory: .source)
             throw error
         }
     }

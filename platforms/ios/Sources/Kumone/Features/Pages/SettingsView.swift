@@ -1360,7 +1360,9 @@ struct SettingsView: View {
                     Label("运行日志与性能诊断（查看 / 导出）", systemImage: "doc.text.magnifyingglass")
                         .foregroundStyle(Theme.accent)
                     Spacer()
-                    Text("\(logStore.entries.count) 条")
+                    Text(logStore.totalOccurrenceCount > logStore.entries.count
+                        ? "\(logStore.entries.count) 条 · 共 \(logStore.totalOccurrenceCount) 次"
+                        : "\(logStore.entries.count) 条")
                         .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                 }
@@ -1698,8 +1700,7 @@ struct SettingsView: View {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "设置",
                 message: "设置页已打开",
-                detail: "沉浸封面：\(settings.lockScreenImmersiveArtwork ? "开" : "关")，锁屏动态封面：\(settings.lockScreenAnimatedArtworkAutoPlay ? "开" : "关")"
-            )
+                detail: "沉浸封面：\(settings.lockScreenImmersiveArtwork ? "开" : "关")，锁屏动态封面：\(settings.lockScreenAnimatedArtworkAutoPlay ? "开" : "关")", runCategory: .system)
         }
         .alert("恢复默认设置？", isPresented: $showRestoreConfirm) {
             Button("取消", role: .cancel) {}

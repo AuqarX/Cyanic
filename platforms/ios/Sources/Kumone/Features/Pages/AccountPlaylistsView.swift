@@ -172,7 +172,7 @@ struct AccountPlaylistsView: View {
             if qqLists.isEmpty {
                 qqError = "QQ 音乐歌单读取失败：\(error.localizedDescription)"
             }
-            DiagnosticLogStore.shared.append(level: .error, category: "QQ 音乐", message: "账号歌单读取失败", detail: "\(error)")
+            DiagnosticLogStore.shared.append(level: .error, category: "QQ 音乐", message: "账号歌单读取失败", detail: "\(error)", runCategory: .network)
         }
     }
 

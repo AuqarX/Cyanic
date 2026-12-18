@@ -141,7 +141,7 @@ actor QQMusicAPI {
         let result = req["data"] ?? req
         let preview = String(data: (try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])) ?? Data(), encoding: .utf8) ?? ""
         Task { @MainActor in
-            DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐", message: "会员状态", detail: String(preview.prefix(360)))
+            DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐", message: "会员状态", detail: String(preview.prefix(360)), runCategory: .network)
         }
         guard (Self.integer(in: req, keys: ["code"]) ?? 0) == 0 else { return nil }
         let isVIP = Self.containsVIPFlag(result)
@@ -211,7 +211,7 @@ actor QQMusicAPI {
               let payloadData = req["data"] as? [String: Any] else { return nil }
         let rows = (payloadData["v_playlist"] as? [[String: Any]]) ?? []
         Task { @MainActor in
-            DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐", message: "账号歌单列表(musicu)", detail: "rows=\(rows.count)")
+            DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐", message: "账号歌单列表(musicu)", detail: "rows=\(rows.count)", runCategory: .network)
         }
         return rows.compactMap { item in
             let id = (item["tid"] as? Int).map(String.init) ?? (item["tid"] as? String) ?? ""
@@ -264,7 +264,7 @@ actor QQMusicAPI {
         let list = ((root["data"] as? [String: Any])?["disslist"] as? [[String: Any]]) ?? []
         let code = String(describing: root["code"] ?? "?")
         Task { @MainActor in
-            DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐", message: "账号歌单列表", detail: "code=\(code) rows=\(list.count)")
+            DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐", message: "账号歌单列表", detail: "code=\(code) rows=\(list.count)", runCategory: .network)
         }
         return list.compactMap { item in
             let id = (item["tid"] as? Int).map(String.init) ?? (item["tid"] as? String) ?? ""
@@ -319,7 +319,7 @@ actor QQMusicAPI {
 
     private static func collectionLog(_ message: String, detail: String, failed: Bool = false) {
         Task { @MainActor in
-            DiagnosticLogStore.shared.append(level: failed ? .warning : .info, category: "QQ 音乐", message: message, detail: detail)
+            DiagnosticLogStore.shared.append(level: failed ? .warning : .info, category: "QQ 音乐", message: message, detail: detail, runCategory: .network)
         }
     }
 
@@ -2782,7 +2782,7 @@ actor QQMusicAPI {
         if status != "66" {
             let preview = String(body.prefix(160))
             Task { @MainActor in
-                DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐登录", message: "扫码状态 \(status)", detail: preview)
+                DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐登录", message: "扫码状态 \(status)", detail: preview, runCategory: .network)
             }
         }
         switch status {
@@ -3432,7 +3432,7 @@ actor QQMusicAPI {
 
     private static func oauthLog(_ message: String, _ detail: String) {
         Task { @MainActor in
-            DiagnosticLogStore.shared.append(level: .warning, category: "QQ 音乐登录", message: message, detail: detail)
+            DiagnosticLogStore.shared.append(level: .warning, category: "QQ 音乐登录", message: message, detail: detail, runCategory: .network)
         }
     }
 

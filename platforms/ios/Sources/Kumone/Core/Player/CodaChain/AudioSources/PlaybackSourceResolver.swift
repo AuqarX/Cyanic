@@ -609,7 +609,7 @@ enum PlaybackSourceResolver {
             message: "《\(track.name)》→ \(chosen)",
             detail: "耗时 \(String(format: "%.1f", Date().timeIntervalSince(start)))s"
                 + " 尝试=\(resolution.attemptedSources.map(\.rawValue).sorted())"
-                + (resolution.failure.lines.isEmpty ? "" : " 失败=\(resolution.failure.lines)"))
+                + (resolution.failure.lines.isEmpty ? "" : " 失败=\(resolution.failure.lines)"), runCategory: .source)
     }
 }
 #endif

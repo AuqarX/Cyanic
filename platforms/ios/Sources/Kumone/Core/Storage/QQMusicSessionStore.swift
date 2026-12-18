@@ -143,7 +143,7 @@ final class QQMusicSessionStore {
         applyCounts(profile)
         isLoggedIn = true
         sessionRevision &+= 1
-        DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐登录", message: "登录凭证完整性", detail: QQMusicAPI.credentialCompleteness(cookie: storedCookie ?? cookie).logDetail)
+        DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐登录", message: "登录凭证完整性", detail: QQMusicAPI.credentialCompleteness(cookie: storedCookie ?? cookie).logDetail, runCategory: .network)
         // A fresh web/QR session may carry only a musickey; renew it
         // once in the background so collection reads start from a
         // complete, long-lived credential.
@@ -188,7 +188,7 @@ final class QQMusicSessionStore {
             self.refreshRetryAt = nil
             self.lastRenewalAt = Date()
             self.sessionRevision &+= 1
-            DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐登录", message: "凭证已自动续期", detail: QQMusicAPI.credentialCompleteness(cookie: renewed).logDetail)
+            DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐登录", message: "凭证已自动续期", detail: QQMusicAPI.credentialCompleteness(cookie: renewed).logDetail, runCategory: .network)
             return renewed
         }
         let refreshID = UUID()

@@ -551,7 +551,7 @@ enum OfficialCollectionsService {
     }
 
     private static func logCollections(_ message: String, detail: String, failed: Bool = false) {
-        DiagnosticLogStore.shared.append(level: failed ? .warning : .info, category: "我的收藏", message: message, detail: detail)
+        DiagnosticLogStore.shared.append(level: failed ? .warning : .info, category: "我的收藏", message: message, detail: detail, runCategory: .network)
     }
 
     /// Release year from a NetEase millisecond publish timestamp;

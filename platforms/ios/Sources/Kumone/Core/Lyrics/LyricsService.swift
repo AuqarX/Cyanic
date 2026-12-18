@@ -808,8 +808,7 @@ final class LyricsService {
             level: .info,
             category: "歌词",
             message: "歌词判定",
-            detail: "\(song.title) · \(song.artist) · 网易云 \(neteaseDetail) · AMLL \(describe(amllOutcome)) · QQ \(qqDetail) · 酷狗 \(kugouDetail) · 酷我 \(describe(kuwoOutcome)) · LRCLIB \(describe(lrclibOutcome)) · 判定：\(verdict)"
-        )
+            detail: "\(song.title) · \(song.artist) · 网易云 \(neteaseDetail) · AMLL \(describe(amllOutcome)) · QQ \(qqDetail) · 酷狗 \(kugouDetail) · 酷我 \(describe(kuwoOutcome)) · LRCLIB \(describe(lrclibOutcome)) · 判定：\(verdict)", runCategory: .lyrics)
     }
 
     /// Parsing (TTML/YRC/LRC/QRC) is the heavy part of a lyric load and

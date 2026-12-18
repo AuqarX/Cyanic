@@ -880,7 +880,7 @@ enum LXCatalogService {
             DiagnosticLogStore.shared.append(
                 level: count > 0 ? .info : .warning, category: category,
                 message: "\(page)·\(section)",
-                detail: "interface=\(endpoint) count=\(count)")
+                detail: "interface=\(endpoint) count=\(count)", runCategory: .network, importance: .debug)
         }
     }
 
@@ -907,7 +907,7 @@ enum LXCatalogService {
             DiagnosticLogStore.shared.append(
                 level: .warning, category: category,
                 message: "搜索·真搜索解析落空",
-                detail: detail)
+                detail: detail, runCategory: .network)
         }
     }
 

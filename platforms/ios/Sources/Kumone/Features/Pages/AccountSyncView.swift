@@ -958,7 +958,7 @@ private struct AccountCloudPlatformSection: View {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "账号与平台",
                 message: "\(kind.title)云端歌单已加载",
-                detail: "歌单数：\(items.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: networkStarted))ms · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
+                detail: "歌单数：\(items.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: networkStarted))ms · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms", runCategory: .network)
             await refreshMirroredIfNeeded()
             if pendingRetryFeedback {
                 pendingRetryFeedback = false
@@ -978,7 +978,7 @@ private struct AccountCloudPlatformSection: View {
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "账号与平台",
                 message: "\(kind.title)云端歌单读取失败",
-                detail: error.localizedDescription)
+                detail: error.localizedDescription, runCategory: .network)
         }
     }
 

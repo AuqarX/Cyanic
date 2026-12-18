@@ -33,12 +33,12 @@ final class MetricKitDiagnostics: NSObject, MXMetricManagerSubscriber {
                     level: crashes > 0 ? .error : .warning,
                     category: "MetricKit",
                     message: summary,
-                    detail: detail)
+                    detail: detail, runCategory: .system)
                 for (index, crashDetail) in crashDetails.enumerated() {
                     DiagnosticLogStore.shared.append(
                         level: .error, category: "MetricKit",
                         message: "系统确认崩溃 \(index + 1)/\(crashes)（延迟交付，不代表当前页面崩溃）",
-                        detail: crashDetail)
+                        detail: crashDetail, runCategory: .system)
                 }
             }
         }

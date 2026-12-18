@@ -882,8 +882,7 @@ final class PlayerService {
                 "实测档：\(measuredTier ?? "未测出")",
                 "显示档：\(displayLine)\(display.map { "（\($0)）" } ?? "")",
                 "判定依据：\(basis)",
-            ].joined(separator: "\n")
-        )
+            ].joined(separator: "\n"), runCategory: .source)
     }
 
     // MARK: - CodaChain playback chain (Coda 0.1.7)
@@ -1141,11 +1140,11 @@ final class PlayerService {
             message: "AutoMix017 自检 \(check.passed)/\(check.total) 通过",
             detail: check.failures.isEmpty
                 ? "Coda 0.1.7 规划器/过渡控制器/协调器 15 项等价物自检"
-                : "未通过：\(check.failures.joined(separator: "；"))")
+                : "未通过：\(check.failures.joined(separator: "；"))", runCategory: .playback)
         DiagnosticLogStore.shared.append(
             level: .info, category: "播放链",
             message: "CodaChain 播放链已加载",
-            detail: "Coda 0.1.7 Streaming 流式管线 + LXHostPreload + AutoMix017（AGPL-3.0），双 deck 引擎驱动")
+            detail: "Coda 0.1.7 Streaming 流式管线 + LXHostPreload + AutoMix017（AGPL-3.0），双 deck 引擎驱动", runCategory: .playback)
 #if os(iOS)
         CodaChainSourceResolver.shared.warmUpLXHosts()
 #endif
@@ -1299,7 +1298,7 @@ final class PlayerService {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "自动过渡",
                 message: "过渡已结束（取消或降级），音质胶囊恢复",
-                detail: "胶囊档位：\(self.currentServedQuality?.displayName ?? "未定")，来源：\(self.servedSourceLabel ?? "未知")")
+                detail: "胶囊档位：\(self.currentServedQuality?.displayName ?? "未定")，来源：\(self.servedSourceLabel ?? "未知")", runCategory: .playback)
         }
         coordinator.onSingleDeckFallback = { [weak self] context in
             guard let self else { return }
@@ -1310,7 +1309,7 @@ final class PlayerService {
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "自动过渡",
                 message: "双 deck 准备失败，已武装单 deck 淡出衔接",
-                detail: "入场点 \(String(format: "%.1f", context.plan.incomingStartTime)) 秒，seam 点执行淡出+推进")
+                detail: "入场点 \(String(format: "%.1f", context.plan.incomingStartTime)) 秒，seam 点执行淡出+推进", runCategory: .playback)
         }
         return coordinator
     }
@@ -1590,14 +1589,14 @@ final class PlayerService {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "后台衔接",
                 message: "预备结果已过期，重新解析",
-                detail: "《\(track.name)》的预备与当前请求不一致（音质/音源模式变化或地址过期）。")
+                detail: "《\(track.name)》的预备与当前请求不一致（音质/音源模式变化或地址过期）。", runCategory: .source)
             return nil
         }
         preparedNextResolved = nil
         DiagnosticLogStore.shared.append(
             level: .info, category: "后台衔接",
             message: "衔接命中预解析：《\(track.name)》",
-            detail: "直接使用曲末前备好的地址起播，不再联网等待。")
+            detail: "直接使用曲末前备好的地址起播，不再联网等待。", runCategory: .source)
         return prepared.resolved
     }
 
@@ -1657,7 +1656,7 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .error, category: "播放换源",
             message: "《\(track.name)》音源解析失败",
-            detail: AutoMix017Failure.describe(error))
+            detail: AutoMix017Failure.describe(error), runCategory: .source)
         if currentStartWasAutoAdvance {
             skipAfterHandoffFailure(
                 track: track, reason: "音源解析失败：\(error.localizedDescription)")
@@ -1767,7 +1766,7 @@ final class PlayerService {
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "播放音质",
                     message: "《\(track.name)》音源为试听片段，正在换源",
-                    detail: String(format: "实测时长 %.0f 秒，曲库时长 %.0f 秒", assetSeconds, track.duration))
+                    detail: String(format: "实测时长 %.0f 秒，曲库时长 %.0f 秒", assetSeconds, track.duration), runCategory: .source)
                 self.startPlaying(track, indexUnchanged: true,
                                   resumeAt: self.progress > 3 ? self.progress : nil,
                                                                     autoAdvance: self.currentStartWasAutoAdvance)
@@ -2038,7 +2037,7 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .info, category: "音频处理",
             message: "处理参数已同步到播放链",
-            detail: "EQ/声道/人声分离经链内效果节点实时生效，不换链不重载")
+            detail: "EQ/声道/人声分离经链内效果节点实时生效，不换链不重载", runCategory: .playback)
     }
 
     // MARK: Chain failure handling
@@ -2062,7 +2061,7 @@ final class PlayerService {
                 DiagnosticLogStore.shared.append(
                     level: .error, category: "播放换源",
                     message: "《\(track.name)》换源仍失败，已停止播放",
-                    detail: AutoMix017Failure.describe(error))
+                    detail: AutoMix017Failure.describe(error), runCategory: .source)
                 FeedbackCenter.shared.show("《\(track.name)》音源不可用，已停止播放", kind: .failure)
                 stopAfterPlaybackFailure()
             }
@@ -2080,7 +2079,7 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .warning, category: "播放换源",
             message: "《\(track.name)》当前音源不可用，正在换源",
-            detail: "\(AutoMix017Failure.describe(error))\n地址主机：\(currentResolvedURL?.host ?? "-")")
+            detail: "\(AutoMix017Failure.describe(error))\n地址主机：\(currentResolvedURL?.host ?? "-")", runCategory: .source)
         let shortReason = error.localizedDescription.count > 40
             ? String(error.localizedDescription.prefix(40)) + "…"
             : error.localizedDescription
@@ -2423,7 +2422,7 @@ final class PlayerService {
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "歌词同步",
                     message: "seek 后漂移复核触发重锚",
-                    detail: "复核点 \(checkpoint)s，漂移 \(String(format: "%+.3f", drift))s，引擎 \(String(format: "%.3f", enginePosition))s，投影 \(String(format: "%.3f", projected))s")
+                    detail: "复核点 \(checkpoint)s，漂移 \(String(format: "%+.3f", drift))s，引擎 \(String(format: "%.3f", enginePosition))s，投影 \(String(format: "%.3f", projected))s", runCategory: .lyrics)
                 verification.anchorPosition = enginePosition
                 verification.accumulatedPlaying = 0
             }
@@ -2784,7 +2783,7 @@ final class PlayerService {
             level: queueCheck.passed == queueCheck.total ? .info : .warning,
             category: "队列规则自检",
             message: "队列规则自检 \(queueCheck.passed)/\(queueCheck.total) 通过",
-            detail: "Play Next 插入/移动、拖动、跳播、修剪、删除重映射、追加、周期、推进决策九组规则")
+            detail: "Play Next 插入/移动、拖动、跳播、修剪、删除重映射、追加、周期、推进决策九组规则", runCategory: .playback)
         // AutoMix017 自检在 setupChain 内执行并记诊断日志。
         do {
             let mixOptions: AVAudioSession.CategoryOptions = UserDefaults.standard.bool(forKey: "moumusic.mixWithOthers") ? [.mixWithOthers] : []
@@ -2808,11 +2807,11 @@ final class PlayerService {
                 DiagnosticLogStore.shared.append(
                     level: .info, category: "后台治理",
                     message: "回前台：已恢复前台工作集",
-                    detail: "位置观察 0.1s、IO buffer 0.02s、频谱分析随条可见性、动态封面补生成、歌词同步恢复")
+                    detail: "位置观察 0.1s、IO buffer 0.02s、频谱分析随条可见性、动态封面补生成、歌词同步恢复", runCategory: .background)
                 DiagnosticLogStore.shared.append(
                     level: .info, category: "能耗计数",
                     message: "后台区间能耗计数（回前台结算）",
-                    detail: EnergyDiagnostics.shared.snapshotAndReset())
+                    detail: EnergyDiagnostics.shared.snapshotAndReset(), runCategory: .energy)
                 guard self.currentTrack != nil else { return }
                 // Reanchor from the engine after background suspension; a
                 // projected clock may span missed engine events.
@@ -2846,11 +2845,11 @@ final class PlayerService {
                     DiagnosticLogStore.shared.append(
                         level: .info, category: "后台治理",
                         message: "进后台：已停非必要工作",
-                        detail: "频谱 FFT 停+引擎 tap 卸、位置观察 2s、IO buffer 0.15s、全状态周期落盘停、动态封面仅缓存、歌词视图同步停、跑马灯/封面轮换停；保留音频渲染/曲末预备/10 秒位置落盘/锁屏歌词推送")
+                        detail: "频谱 FFT 停+引擎 tap 卸、位置观察 2s、IO buffer 0.15s、全状态周期落盘停、动态封面仅缓存、歌词视图同步停、跑马灯/封面轮换停；保留音频渲染/曲末预备/10 秒位置落盘/锁屏歌词推送", runCategory: .background)
                     DiagnosticLogStore.shared.append(
                         level: .info, category: "能耗计数",
                         message: "前台区间能耗计数（进后台结算）",
-                        detail: EnergyDiagnostics.shared.snapshotAndReset())
+                        detail: EnergyDiagnostics.shared.snapshotAndReset(), runCategory: .energy)
                     self.settlePausedListeningSession()
                     // The periodic persist only runs every 5 s while
                     // playing; save once more on the way out so a
@@ -2920,7 +2919,7 @@ final class PlayerService {
                         reason.map { "\($0)" } ?? "未知",
                         self.isAirPlayRoute ? "是" : "否",
                         self.isBluetoothRoute ? "是" : "否",
-                        self.outputLatencySeconds * 1000))
+                        self.outputLatencySeconds * 1000), runCategory: .playback)
             }
         }
         // Processing toggles (EQ on/off, balance/vocal leaving or
@@ -3173,7 +3172,7 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .warning, category: "后台衔接",
             message: "媒体服务已重置，恢复音频链",
-            detail: "CodaChain，\(isPlaying ? "播放中" : "暂停中")")
+            detail: "CodaChain，\(isPlaying ? "播放中" : "暂停中")", runCategory: .playback)
         activateAudioSession()
         guard currentTrack != nil else { return }
         Task { @MainActor [weak self] in
@@ -3228,7 +3227,7 @@ final class PlayerService {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "后台衔接",
                 message: "中断结束，已恢复播放",
-                detail: "CodaChain，位置 \(String(format: "%.1f", progress)) 秒")
+                detail: "CodaChain，位置 \(String(format: "%.1f", progress)) 秒", runCategory: .playback)
         @unknown default:
             break
         }
@@ -4109,7 +4108,7 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .info, category: "后台衔接",
             message: "队列播完，正常结束",
-            detail: "最后一首结束且未开启列表循环，锁屏状态已同步为暂停。")
+            detail: "最后一首结束且未开启列表循环，锁屏状态已同步为暂停。", runCategory: .playback)
         endHandoffBackgroundTask(reason: "队列结束")
     }
 
@@ -4224,7 +4223,7 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .info, category: "自动续播",
             message: "已追加 \(batch.count) 首相似歌曲",
-            detail: "队列共 \(queue.count) 首，继续播放。")
+            detail: "队列共 \(queue.count) 首，继续播放。", runCategory: .playback)
     }
 
     /// The next shuffle cycle: a fresh permutation whose first
@@ -4272,7 +4271,7 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .info, category: "后台衔接",
             message: "曲末事件，开始衔接",
-            detail: endDetailLines.joined(separator: "\n"))
+            detail: endDetailLines.joined(separator: "\n"), runCategory: .playback)
         scrobbleIfNeeded(completed: true)
         if sleepStopAtTrackEnd || sleepTimer.consumeEndOfCurrentTrack() {
             sleepStopAtTrackEnd = false
@@ -4614,7 +4613,7 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .info, category: "自动过渡",
             message: "过渡中点已采纳入场曲：《\(incoming.name)》",
-            detail: String(format: "入场点 %.1f 秒，过渡时长 %.1f 秒", context.plan.incomingStartTime, context.plan.duration))
+            detail: String(format: "入场点 %.1f 秒，过渡时长 %.1f 秒", context.plan.incomingStartTime, context.plan.duration), runCategory: .playback)
     }
 
     /// Hand-over completion: release the outgoing deck's
@@ -4842,7 +4841,7 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .info, category: "自动过渡",
             message: "智能顺序已调整下一首：《\(queue[winnerIndex].name)》",
-            detail: "按与当前曲的过渡兼容度排序（play-next 块不受影响）")
+            detail: "按与当前曲的过渡兼容度排序（play-next 块不受影响）", runCategory: .playback)
     }
 
     // MARK: Album-order detection
@@ -5044,7 +5043,7 @@ final class PlayerService {
                 "播放链：CodaChain",
                 "地址主机：\(currentResolvedURL?.host ?? "-")",
                 "处理：拒绝当前地址、重新解析并从卡住位置续播（上限四轮）",
-            ].joined(separator: "\n"))
+            ].joined(separator: "\n"), runCategory: .playback)
         handleChainFailure(URLError(.timedOut))
     }
 
@@ -5087,7 +5086,7 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .info, category: "后台衔接",
             message: "开始预备下一首：《\(next.name)》",
-            detail: String(format: "当前曲剩余 %.1f 秒，后台完成取链预备", remaining))
+            detail: String(format: "当前曲剩余 %.1f 秒，后台完成取链预备", remaining), runCategory: .source)
         let startedAt = Date()
         preResolveTask = Task { [weak self] in
             guard let self else { return }
@@ -5145,7 +5144,7 @@ final class PlayerService {
                 String(format: "预备耗时 %.2f 秒", Date().timeIntervalSince(startedAt)),
                 "来源：\(resolved.displayName)",
                 "地址主机：\(resolved.url.host ?? "-")",
-            ].joined(separator: "\n"))
+            ].joined(separator: "\n"), runCategory: .source)
         // The direct link just landed: warm the following
         // track and let the AutoMix drive react now instead
         // of on the next position tick.
@@ -5176,7 +5175,7 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .warning, category: "后台衔接",
             message: "下一首预备失败：《\(next.name)》",
-            detail: "\(reason)\n曲末将按正常流程重新解析。")
+            detail: "\(reason)\n曲末将按正常流程重新解析。", runCategory: .source)
     }
 
     /// Backstop for a missed end-of-track event. The chain's
@@ -5205,7 +5204,7 @@ final class PlayerService {
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "后台衔接",
                 message: "结束看门狗触发衔接",
-                detail: String(format: "曲末事件未到，位置 %.1f / %.1f 秒，按正常结束推进。", position, self.duration))
+                detail: String(format: "曲末事件未到，位置 %.1f / %.1f 秒，按正常结束推进。", position, self.duration), runCategory: .playback)
             self.handleItemEnded()
         }
     }
@@ -5230,7 +5229,7 @@ final class PlayerService {
             DiagnosticLogStore.shared.append(
                 level: .error, category: "后台衔接",
                 message: "连续衔接失败，已停下队列",
-                detail: "《\(track.name)》：\(reason)\n连续失败 \(consecutiveFailures) 首，不再自动跳过。")
+                detail: "《\(track.name)》：\(reason)\n连续失败 \(consecutiveFailures) 首，不再自动跳过。", runCategory: .playback)
             FeedbackCenter.shared.show("连续多首播放失败，已停止播放", kind: .failure)
             stopAfterPlaybackFailure()
             return
@@ -5238,7 +5237,7 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .warning, category: "后台衔接",
             message: "衔接失败，跳下一首继续播",
-            detail: "《\(track.name)》：\(reason)\n连续失败 \(consecutiveFailures) 首。")
+            detail: "《\(track.name)》：\(reason)\n连续失败 \(consecutiveFailures) 首。", runCategory: .playback)
         advanceToNext(userInitiated: false)
     }
 
@@ -5251,7 +5250,7 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .info, category: "后台衔接",
             message: "衔接完成：《\(currentTrack?.name ?? "-")》已出声",
-            detail: gap.map { String(format: "曲末到出声间隔 %.2f 秒", $0) } ?? "无曲末间隔记录")
+            detail: gap.map { String(format: "曲末到出声间隔 %.2f 秒", $0) } ?? "无曲末间隔记录", runCategory: .playback)
         endHandoffBackgroundTask(reason: "下一首已出声")
     }
 
@@ -5288,7 +5287,7 @@ final class PlayerService {
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "后台衔接",
                 message: "音频会话激活失败",
-                detail: error.localizedDescription)
+                detail: error.localizedDescription, runCategory: .playback)
         }
 #endif
     }
@@ -5306,7 +5305,7 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .info, category: "后台衔接",
             message: "已申请后台延长期",
-            detail: "原因：\(reason)")
+            detail: "原因：\(reason)", runCategory: .background)
 #endif
     }
 
@@ -5318,7 +5317,7 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .info, category: "后台衔接",
             message: "已释放后台延长期",
-            detail: "原因：\(reason)")
+            detail: "原因：\(reason)", runCategory: .background)
 #endif
     }
 
@@ -5410,7 +5409,7 @@ final class PlayerService {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "能耗计数",
                 message: "后台切歌能耗计数（上一曲区间）",
-                detail: EnergyDiagnostics.shared.snapshotAndReset())
+                detail: EnergyDiagnostics.shared.snapshotAndReset(), runCategory: .energy)
         }
         #endif
         // 换歌时清掉上一首的定位状态，并把歌词状态归零（续播会重新锚到恢复位置）。
@@ -5618,7 +5617,7 @@ final class PlayerService {
         updateSystemLyric()
         writeLyricsSidecarIfCached(track: track, lines: lines)
         DiagnosticLogStore.shared.append(level: .info, category: "歌词", message: "\(track.name)：歌词改用 \(servedPlatform) 平台的版本",
-                                         detail: "音频取自 \(servedPlatform)，与歌曲自身平台的版本时长不同，歌词按实际播放的版本对齐。")
+                                         detail: "音频取自 \(servedPlatform)，与歌曲自身平台的版本时长不同，歌词按实际播放的版本对齐。", runCategory: .lyrics)
 #endif
     }
 
@@ -5677,7 +5676,7 @@ final class PlayerService {
         #endif
         DiagnosticLogStore.shared.append(
             level: .info, category: "歌词", message: "平台歌词兜底",
-            detail: "\(track.name) · 来源 \(track.source ?? "wy") · \(fallback.count) 行")
+            detail: "\(track.name) · 来源 \(track.source ?? "wy") · \(fallback.count) 行", runCategory: .lyrics)
     }
 
 #if os(iOS)
@@ -5865,7 +5864,7 @@ final class PlayerService {
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "网易云时长",
                     message: "听歌时长上报重试后仍未确认，已排队待补报",
-                    detail: "trackID=\(trackID) sourceId=\(sourceID) seconds=\(seconds) interrupted=\(interrupted)")
+                    detail: "trackID=\(trackID) sourceId=\(sourceID) seconds=\(seconds) interrupted=\(interrupted)", runCategory: .network)
             }
         }
     }
@@ -5928,8 +5927,7 @@ final class PlayerService {
                 String(format: "实际音频：%.1f 秒", mediaSeconds),
                 "是否播完：\(completed ? "是" : "否")",
                 "歌曲平台：\(track.source ?? "wy")",
-            ].joined(separator: "\n")
-        )
+            ].joined(separator: "\n"), runCategory: .network)
         listeningReportedSeconds += segment
         if final {
             scrobbled = true

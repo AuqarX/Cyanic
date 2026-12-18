@@ -230,7 +230,8 @@ final class CodaChainEngine: CodaChainEngineFacade {
                 _ = deck.rebuildOutputGraph()
             }
             CodaChainLog.info(category: CodaChainLog.engineCategory,
-                              message: "音频路由变化，输出图已重建")
+                              message: "音频路由变化，输出图已重建",
+                              runCategory: .playback)
         }
         rebuildTask = task
         await task.value

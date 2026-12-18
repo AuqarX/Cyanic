@@ -200,7 +200,7 @@ final class LXHostCoordinator {
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "音源解析",
                 message: "LX 宿主未就绪",
-                detail: "《\(query.track.name)》启用源 \(store.enabledSources.count) 个：\(states.isEmpty ? "无" : states.joined(separator: "；"))")
+                detail: "《\(query.track.name)》启用源 \(store.enabledSources.count) 个：\(states.isEmpty ? "无" : states.joined(separator: "；"))", runCategory: .source)
             throw LXHostCoordinatorError.notReady
         }
 
@@ -209,7 +209,7 @@ final class LXHostCoordinator {
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "音源解析",
                 message: "LX 宿主无可问条目",
-                detail: "《\(query.track.name)》就绪宿主 \(ready.count) 个，但没有平台声明可问的档位")
+                detail: "《\(query.track.name)》就绪宿主 \(ready.count) 个，但没有平台声明可问的档位", runCategory: .source)
             throw LXHostCoordinatorError.noHosts
         }
 
@@ -289,7 +289,7 @@ final class LXHostCoordinator {
         DiagnosticLogStore.shared.append(
             level: .warning, category: "音源解析",
             message: "自定义源解析失败",
-            detail: "《\(query.track.name)》条目 \(states.count) 个，耗时 \(String(format: "%.1f", Date().timeIntervalSince(started)))s：\(reasons.prefix(3).joined(separator: "；"))")
+            detail: "《\(query.track.name)》条目 \(states.count) 个，耗时 \(String(format: "%.1f", Date().timeIntervalSince(started)))s：\(reasons.prefix(3).joined(separator: "；"))", runCategory: .source)
         throw CodaChainResolveError.allSourcesFailed([
             .init(source: .custom, kind: .noStream,
                   reason: reasons.prefix(3).joined(separator: "；").isEmpty

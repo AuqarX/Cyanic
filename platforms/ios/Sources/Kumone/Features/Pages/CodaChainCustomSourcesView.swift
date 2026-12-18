@@ -20,7 +20,7 @@ final class CodaChainCustomSourcesPresentation: ObservableObject {
             if let importError {
                 DiagnosticLogStore.shared.append(
                     level: .error, category: "LX 音源",
-                    message: "音源导入失败", detail: importError)
+                    message: "音源导入失败", detail: importError, runCategory: .source)
             }
         }
     }

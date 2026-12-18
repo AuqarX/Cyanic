@@ -305,7 +305,7 @@ final class NowPlayingManager {
             }
             guard !Task.isCancelled, let self, self.artworkGeneration == generation,
                   self.currentTrack?.playbackKey == track.playbackKey else { return }
-            DiagnosticLogStore.shared.append(level: .info, category: "动态封面", message: "封面图片获取完成", detail: "歌曲：\(track.name)\n来源：\(fetched == nil ? "生成占位图" : "图片缓存/下载")\n图片获取耗时：\(String(format: "%.2f", Date().timeIntervalSince(imageStarted)))s")
+            DiagnosticLogStore.shared.append(level: .info, category: "动态封面", message: "封面图片获取完成", detail: "歌曲：\(track.name)\n来源：\(fetched == nil ? "生成占位图" : "图片缓存/下载")\n图片获取耗时：\(String(format: "%.2f", Date().timeIntervalSince(imageStarted)))s", runCategory: .background)
             let loaded = fetched ?? Self.placeholderArtwork(for: track)
             // Video covers (16:9) are center-cropped so the system player shows a square cover.
             let image: UIImage = {
@@ -443,7 +443,7 @@ final class NowPlayingManager {
                     level: adopted ? .info : .warning,
                     category: "动态封面",
                     message: adopted ? "前台真封面重试成功（F3）" : "前台真封面重试仍无真变体（F3）",
-                    detail: "歌曲：\(track.name)\n重试后真变体：\(retried.realVariantNames.isEmpty ? "无" : retried.realVariantNames.sorted().joined(separator: "、"))，\(adopted ? "已替换合成交付" : "保留合成交付")")
+                    detail: "歌曲：\(track.name)\n重试后真变体：\(retried.realVariantNames.isEmpty ? "无" : retried.realVariantNames.sorted().joined(separator: "、"))，\(adopted ? "已替换合成交付" : "保留合成交付")", runCategory: .background)
                 if adopted {
                     resolved = retried
                 }
@@ -475,8 +475,7 @@ final class NowPlayingManager {
                 "生成/缓存总耗时：\(String(format: "%.2f", Date().timeIntervalSince(started)))s",
                 "系统支持：\(keys.isEmpty ? "无（当前系统不支持动态封面）" : keys.joined(separator: ", "))",
                 "低分辨率：\(settings.lockScreenAnimatedArtworkLowResolution ? "是" : "否")"
-            ].joined(separator: "\n")
-        )
+            ].joined(separator: "\n"), runCategory: .background)
         if artworks.isEmpty {
             // A background miss is not a failure: remember the
             // track so the foreground return generates its
@@ -497,7 +496,7 @@ final class NowPlayingManager {
                 DiagnosticLogStore.shared.append(
                     level: .info, category: "后台治理",
                     message: "动态封面后台未生成，已延后到前台生成",
-                    detail: "歌曲：\(track.name)，锁屏先用静态呈现")
+                    detail: "歌曲：\(track.name)，锁屏先用静态呈现", runCategory: .background)
                 // F1: also try once in the background instead
                 // of waiting for a foreground return that may
                 // never come during lock-screen listening.
@@ -627,7 +626,7 @@ final class NowPlayingManager {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "动态封面",
                 message: "后台真封面补跑跳过（F6 负缓存确证）",
-                detail: "歌曲：\(track.name)\n负缓存确证无真动态封面，不补跑")
+                detail: "歌曲：\(track.name)\n负缓存确证无真动态封面，不补跑", runCategory: .background)
             return
         }
         let delays: [Double] = [25, 70, 150]
@@ -635,7 +634,7 @@ final class NowPlayingManager {
         DiagnosticLogStore.shared.append(
             level: .info, category: "动态封面",
             message: "后台真封面补跑已排程（\(failureTag)，第 \(attempt)/3 次）",
-            detail: "歌曲：\(track.name)\n已交付真变体：\(deliveredRealNames.isEmpty ? "无" : deliveredRealNames.sorted().joined(separator: "、"))（其中 QQ：\(deliveredQQRealNames.isEmpty ? "无" : deliveredQQRealNames.sorted().joined(separator: "、"))），\(Int(delay)) 秒后播放稳定时补跑真解析（含 QQ 跨平台匹配）")
+            detail: "歌曲：\(track.name)\n已交付真变体：\(deliveredRealNames.isEmpty ? "无" : deliveredRealNames.sorted().joined(separator: "、"))（其中 QQ：\(deliveredQQRealNames.isEmpty ? "无" : deliveredQQRealNames.sorted().joined(separator: "、"))），\(Int(delay)) 秒后播放稳定时补跑真解析（含 QQ 跨平台匹配）", runCategory: .background)
         backgroundUpgradeTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard let self, !Task.isCancelled,
@@ -646,7 +645,7 @@ final class NowPlayingManager {
                 DiagnosticLogStore.shared.append(
                     level: .info, category: "动态封面",
                     message: "后台真封面补跑跳过（播放未稳定）",
-                    detail: "歌曲：\(track.name)\n补跑时点未在播放，留待前台恢复生成")
+                    detail: "歌曲：\(track.name)\n补跑时点未在播放，留待前台恢复生成", runCategory: .background)
                 // A pause at the fire moment must not kill
                 // the chain: hand over to the next attempt
                 // so a resume later in the same play still
@@ -667,7 +666,7 @@ final class NowPlayingManager {
                 DiagnosticLogStore.shared.append(
                     level: .info, category: "动态封面",
                     message: "后台真封面补跑跳过（F6 负缓存确证）",
-                    detail: "歌曲：\(track.name)\n补跑时点负缓存已确证无真动态封面")
+                    detail: "歌曲：\(track.name)\n补跑时点负缓存已确证无真动态封面", runCategory: .background)
                 return
             }
             let upgraded = await DynamicCoverResolver.artworks(
@@ -709,13 +708,13 @@ final class NowPlayingManager {
                 DiagnosticLogStore.shared.append(
                     level: .info, category: "动态封面",
                     message: "后台真封面补跑成功，已替换锁屏封面（\(failureTag) 已修复）",
-                    detail: "歌曲：\(track.name)\n真变体：\(upgraded.realVariantNames.sorted().joined(separator: "、"))（其中 QQ：\(upgraded.qqRealVariantNames.isEmpty ? "无" : upgraded.qqRealVariantNames.sorted().joined(separator: "、"))）\n阶段耗时：\(upgraded.timingText)")
+                    detail: "歌曲：\(track.name)\n真变体：\(upgraded.realVariantNames.sorted().joined(separator: "、"))（其中 QQ：\(upgraded.qqRealVariantNames.isEmpty ? "无" : upgraded.qqRealVariantNames.sorted().joined(separator: "、"))）\n阶段耗时：\(upgraded.timingText)", runCategory: .background)
             } else {
                 let confirmed = DynamicCoverResolver.realCoverConfirmedAbsent(for: track)
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "动态封面",
                     message: confirmed ? "后台真封面补跑确证无真封面（F6）" : "后台真封面补跑仍无真变体",
-                    detail: "歌曲：\(track.name)\n补跑后真变体：\(upgraded.realVariantNames.isEmpty ? "无" : upgraded.realVariantNames.sorted().joined(separator: "、"))，\(confirmed ? "负缓存已确证，保留合成交付" : "瞬时失败，保留合成交付，补跑链后续 attempt 或下次播放重试")\n阶段耗时：\(upgraded.timingText)")
+                    detail: "歌曲：\(track.name)\n补跑后真变体：\(upgraded.realVariantNames.isEmpty ? "无" : upgraded.realVariantNames.sorted().joined(separator: "、"))，\(confirmed ? "负缓存已确证，保留合成交付" : "瞬时失败，保留合成交付，补跑链后续 attempt 或下次播放重试")\n阶段耗时：\(upgraded.timingText)", runCategory: .background)
             }
             self.scheduleNextTrackPrefetch()
             // Bounded chain: while a QQ shape is still owed
@@ -766,7 +765,7 @@ final class NowPlayingManager {
                 level: .warning,
                 category: "动态封面",
                 message: "动态封面生成失败，临时用静态沉浸封面兜底",
-                detail: "歌曲：\(track.name)\n下次播放会重新尝试动态封面")
+                detail: "歌曲：\(track.name)\n下次播放会重新尝试动态封面", runCategory: .background)
         }
         publishNowPlayingInfo()
     }
@@ -863,8 +862,7 @@ final class NowPlayingManager {
                     "变体：\(variantText)",
                     "生成/缓存耗时：\(String(format: "%.2f", Date().timeIntervalSince(started)))s",
                     "系统支持：\(keys.isEmpty ? "无（当前系统不支持动态封面）" : keys.joined(separator: ", "))"
-                ].joined(separator: "\n")
-            )
+                ].joined(separator: "\n"), runCategory: .background)
         } else {
             DiagnosticLogStore.shared.append(
                 level: .warning,
@@ -875,8 +873,7 @@ final class NowPlayingManager {
                     "来源：静态图导出失败",
                     "生成/缓存耗时：\(String(format: "%.2f", Date().timeIntervalSince(started)))s",
                     "系统支持：\(keys.isEmpty ? "无（当前系统不支持动态封面）" : keys.joined(separator: ", "))"
-                ].joined(separator: "\n")
-            )
+                ].joined(separator: "\n"), runCategory: .background)
         }
         publishNowPlayingInfo()
     }
@@ -991,7 +988,7 @@ final class NowPlayingManager {
         DiagnosticLogStore.shared.append(
             level: .warning, category: "动态封面",
             message: "回前台检测到锁屏封面键缺失，重新交付",
-            detail: "歌曲：\(track.name)\n动态开关：\(settings.lockScreenAnimatedArtworkAutoPlay ? "开" : "关")，沉浸开关：\(settings.lockScreenImmersiveArtwork ? "开" : "关")")
+            detail: "歌曲：\(track.name)\n动态开关：\(settings.lockScreenAnimatedArtworkAutoPlay ? "开" : "关")，沉浸开关：\(settings.lockScreenImmersiveArtwork ? "开" : "关")", runCategory: .background)
         applyImmersiveSettingNow()
     }
 
@@ -1075,7 +1072,7 @@ final class NowPlayingManager {
         DiagnosticLogStore.shared.append(
             level: .info, category: "动态封面",
             message: "锁屏封面键状态变化",
-            detail: "歌曲：\(currentTrack?.name ?? "无")\n3x4 动态封面：\(hasPortrait ? "有" : "无")，1x1 动态封面：\(hasSquare ? "有" : "无")，静态封面：\(hasStatic ? "有" : "无")")
+            detail: "歌曲：\(currentTrack?.name ?? "无")\n3x4 动态封面：\(hasPortrait ? "有" : "无")，1x1 动态封面：\(hasSquare ? "有" : "无")，静态封面：\(hasStatic ? "有" : "无")", runCategory: .background)
     }
 
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {

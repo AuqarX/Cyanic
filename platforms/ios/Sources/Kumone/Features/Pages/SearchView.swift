@@ -12,7 +12,7 @@ enum SearchTimingLog {
         Task { @MainActor in
             DiagnosticLogStore.shared.append(
                 level: .info, category: "搜索", message: "搜索耗时",
-                detail: "platform=\(platform.rawValue) keyword=\(keyword) phase=\(phase) elapsed=\(ms)ms")
+                detail: "platform=\(platform.rawValue) keyword=\(keyword) phase=\(phase) elapsed=\(ms)ms", runCategory: .interface)
         }
     }
 }
@@ -651,7 +651,7 @@ final class SearchViewModel {
             }
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "搜索", message: "搜索超时",
-                detail: "platform=\(self.platform.rawValue) keyword=\(trimmed) type=\(tab.rawValue)")
+                detail: "platform=\(self.platform.rawValue) keyword=\(trimmed) type=\(tab.rawValue)", runCategory: .interface)
             // UI side effects belong to this deadline's tab
             // only (build132 review P1-2): the error view
             // renders on an empty current tab, so a tab
@@ -1038,7 +1038,7 @@ final class SearchViewModel {
                   self.errorMessage == nil else { return }
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "搜索", message: "搜索跟进重跑",
-                detail: "platform=\(self.platform.rawValue) keyword=\(trimmed) type=\(tab.rawValue)")
+                detail: "platform=\(self.platform.rawValue) keyword=\(trimmed) type=\(tab.rawValue)", runCategory: .interface)
             await self.load(tab: tab)
         }
     }
@@ -1367,7 +1367,7 @@ final class SearchViewModel {
         DiagnosticLogStore.shared.append(
             level: .warning, category: "搜索",
             message: "加载更多按耗尽停止",
-            detail: "kind=\(kind) platform=\(platform.rawValue) query=\(query) error=\(error.localizedDescription)")
+            detail: "kind=\(kind) platform=\(platform.rawValue) query=\(query) error=\(error.localizedDescription)", runCategory: .interface)
     }
 
     /// 歌单分类页分页：同单曲口径。

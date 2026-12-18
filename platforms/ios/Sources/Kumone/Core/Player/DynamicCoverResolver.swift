@@ -3767,7 +3767,7 @@ enum DynamicCoverResolver {
         Task { @MainActor in
             DiagnosticLogStore.shared.append(
                 level: warning ? .warning : .info,
-                category: "动态封面", message: message, detail: detail)
+                category: "动态封面", message: message, detail: detail, runCategory: .background)
         }
     }
 }
