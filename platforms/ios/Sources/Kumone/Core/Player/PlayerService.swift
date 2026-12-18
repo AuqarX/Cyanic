@@ -1273,8 +1273,16 @@ final class PlayerService {
     /// track to retryAfterBadSource — reject the URL, re-resolve,
     /// resume at the frozen position (≤4 rounds, then skip/stop
     /// with the real reason; never a silent freeze).
-    @ObservationIgnored fileprivate var stallLastPosition: TimeInterval = -1
-    @ObservationIgnored fileprivate var stallFrozenSince: Date?
+    /// 墙钟判据（Coda 借鉴 #2）：锚点记录（墙钟时刻，
+    /// 播放位置）；播放中墙钟推进 ≥8 秒而位置推进
+    /// 不足期望（墙钟×倍速）的 50% 即判定卡住——
+    /// 涓流式慢速推进（位置每 tick 微动、旧判据下
+    /// 反复重置冻结计时）与引擎账目陈旧（位置源
+    /// 本身冻结）都被墙钟比对捕获。恢复管线与
+    /// 拒绝语义（拒绝 URL、≤4 轮、触发后抑制
+    /// 20 秒）不变。
+    @ObservationIgnored fileprivate var stallAnchorWall: Date?
+    @ObservationIgnored fileprivate var stallAnchorPosition: TimeInterval = -1
     @ObservationIgnored fileprivate var stallRecoverySuppressedUntil: Date = .distantPast
     /// Standby player holding the handoff pre-buffer probe so
     /// the next asset and its connection are warm at the swap
@@ -4104,27 +4112,36 @@ final class PlayerService {
     /// skip/stop with reason). Suppressed for 20 s after each
     /// trigger so the re-resolve gets room to land.
     fileprivate func updateStallRecovery(position: TimeInterval) {
+        let now = Date()
         guard isPlaying, backendHasItem, let track = currentTrack,
               lyricSeekTarget == nil, !isRestoringSeek, !isScrubbing,
               duration > 0, position < duration - 2 else {
-            stallLastPosition = position
-            stallFrozenSince = nil
+            stallAnchorWall = nil
+            stallAnchorPosition = position
             return
         }
-        if abs(position - stallLastPosition) > 0.3 {
-            stallLastPosition = position
-            stallFrozenSince = nil
+        // 墙钟锚点（Coda 借鉴 #2）：无锚点、位置倒退
+        // （外部 seek 已被上方守卫排除，此为兜底）或
+        // 位置推进达到期望的 50% 时重锚；否则墙钟
+        // 累计满 8 秒即判定卡住。倍速参与期望换算，
+        // 0.5× 慢放不误判。
+        guard let anchorWall = stallAnchorWall else {
+            stallAnchorWall = now
+            stallAnchorPosition = position
             return
         }
-        guard Date() >= stallRecoverySuppressedUntil else { return }
-        if stallFrozenSince == nil {
-            stallFrozenSince = Date()
+        let wallDelta = now.timeIntervalSince(anchorWall)
+        let advanced = position - stallAnchorPosition
+        let expected = wallDelta * Double(max(playbackRate, 0.5))
+        if advanced < 0 || advanced >= expected * 0.5 {
+            stallAnchorWall = now
+            stallAnchorPosition = position
             return
         }
-        guard let since = stallFrozenSince,
-              Date().timeIntervalSince(since) >= 8 else { return }
-        stallFrozenSince = nil
-        stallRecoverySuppressedUntil = Date().addingTimeInterval(20)
+        guard wallDelta >= 8 else { return }
+        guard now >= stallRecoverySuppressedUntil else { return }
+        stallAnchorWall = nil
+        stallRecoverySuppressedUntil = now.addingTimeInterval(20)
 #if os(iOS)
         let stalledURL = currentResolvedURL
 #else
@@ -4133,6 +4150,8 @@ final class PlayerService {
 #endif
         var stallDetail: [String] = [
             String(format: "卡住位置 %.1f / %.1f 秒", position, duration),
+            String(format: "墙钟判据：8 秒内位置推进 %.2f 秒（倍速 %.2f×，阈值 50%%）",
+                   advanced, Double(playbackRate)),
         ]
 #if os(iOS)
         stallDetail.append("播放链：\(activeBackend == .engine ? "engine" : "player")")
@@ -4146,7 +4165,7 @@ final class PlayerService {
         if let url = stalledURL {
             retryAfterBadSource(track: track, url: url,
                                 generation: resolveGeneration,
-                                reason: "播放卡住（8 秒无进度）")
+                                reason: "播放卡住（墙钟 8 秒位置推进不足）")
         } else {
             // No resolved URL on record (local file path): restart
             // the same track at the frozen position.
