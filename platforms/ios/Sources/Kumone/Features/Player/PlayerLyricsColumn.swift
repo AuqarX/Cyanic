@@ -75,9 +75,12 @@ extension NowPlayingView {
         let showsExpandedArtwork = !showLyricsOnMobile && !showQueueOnMobile
 
         return VStack(spacing: Theme.Spacing.none) {
+            // 纯占位顶距：不挡命中，背景层点按恢复
+            // 控件可穿透到这一带。
             Color.clear.frame(
                 height: NowPlayingPresentationMetrics.immersiveHeaderTopInset
             )
+            .allowsHitTesting(false)
 
             Group {
                 if showsExpandedArtwork {
@@ -103,7 +106,10 @@ extension NowPlayingView {
                         shownTopSpace: shownTopSpace
                     )
                     VStack(spacing: Theme.Spacing.none) {
+                        // 纯占位：不挡命中，背景层点按
+                        // 恢复控件可穿透到这一带。
                         Color.clear.frame(height: topSpace)
+                            .allowsHitTesting(false)
                         VStack(spacing: Theme.Spacing.none) {
                             Color.clear
                                 .frame(width: artworkDimension, height: artworkDimension)
@@ -172,6 +178,9 @@ extension NowPlayingView {
                         if showQueueOnMobile {
                             CompactQueueContent()
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .simultaneousGesture(
+                                    TapGesture().onEnded { noteControlsInteraction() }
+                                )
                                 .transition(.asymmetric(
                                     insertion: .opacity
                                         .combined(with: .offset(y: 14))
@@ -226,15 +235,32 @@ extension NowPlayingView {
     /// 功能行（歌词、评论、AirPlay、队列）。
     private var appleMusicControls: some View {
         VStack(spacing: Theme.Spacing.xxl) {
-            NowPlayingScrubber(onShowQuality: {})
-            CompactTransportControls()
+            NowPlayingScrubber(
+                onShowQuality: {},
+                onInteraction: { noteControlsInteraction() },
+                onMenuOpenChange: { open in
+                    moreMenuOpen = open
+                    if !open { lastControlsInteraction = Date() }
+                }
+            )
+            CompactTransportControls(onInteraction: { noteControlsInteraction() })
             CompactVolumeControl(onInteraction: { noteControlsInteraction() })
             CompactSecondaryControls(
                 showsLyrics: showLyricsOnMobile,
                 showsQueue: showQueueOnMobile,
-                onToggleLyrics: toggleAppleMusicLyrics,
-                onToggleQueue: toggleAppleMusicQueue,
-                onComments: { activeSheet = .comments }
+                onToggleLyrics: {
+                    noteControlsInteraction()
+                    toggleAppleMusicLyrics()
+                },
+                onToggleQueue: {
+                    noteControlsInteraction()
+                    toggleAppleMusicQueue()
+                },
+                onComments: {
+                    noteControlsInteraction()
+                    activeSheet = .comments
+                },
+                onInteraction: { noteControlsInteraction() }
             )
         }
         // 顶距保持 10：歌手→轨道 = 10 + 轨道顶距 7 =
@@ -375,7 +401,9 @@ extension NowPlayingView {
                 FeedbackCenter.shared.show(AppSettings.shared.lyricsStyle.title, kind: .info)
             }
             .overlay(alignment: .bottomLeading) {
-                LyricsTranslationToggleButton()
+                LyricsTranslationToggleButton(
+                    onControlsInteraction: { noteControlsInteraction() }
+                )
                     .padding(.leading, Theme.Spacing.xs)
                     .padding(.bottom, Theme.Spacing.xl)
             }
@@ -444,7 +472,9 @@ struct IOSImmersiveLyricsColumn: View {
             }
             .accessibilityIdentifier("syncedLyricsScroll")
             .overlay(alignment: .bottomLeading) {
-                LyricsTranslationToggleButton()
+                LyricsTranslationToggleButton(
+                    onControlsInteraction: onInterfaceInteraction
+                )
                     .padding(.leading, Theme.Spacing.xs)
                     .padding(.bottom, Theme.Spacing.xl)
             }
@@ -703,7 +733,11 @@ struct CompactTrackHeader: View {
         .modifier(HeaderMorphModifier(namespace: morphNamespace))
         .accessibilityElement(children: .contain)
         .contentShape(Rectangle())
+        // 头部空白点按恢复控件（星星/菜单/歌手名各自
+        // 按钮优先命中，互不抢占）。
+        .onTapGesture { onControlsInteraction?() }
         .onLongPressGesture(minimumDuration: 0.45) {
+            onControlsInteraction?()
             withAnimation(Theme.Animation.springStandard) {
                 AppSettings.shared.lyricsStyle = AppSettings.shared.lyricsStyle.next
             }

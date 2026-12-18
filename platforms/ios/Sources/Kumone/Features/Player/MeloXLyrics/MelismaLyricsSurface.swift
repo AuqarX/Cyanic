@@ -522,16 +522,23 @@ struct MelismaSurfaceUpdater {
             } : nil
         }
         #endif
-        let wantsSeek = settings.lyricsTapToSeek
-        if wantsSeek != state.hasLineTapHandler {
-            state.hasLineTapHandler = wantsSeek
-            view.onLineTap = wantsSeek ? { [weak view, weak state] event in
+        // 行点按处理器恒装：tapToSeek 关时点按只
+        // 恢复控件/重置计时，不 seek（开关在点按
+        // 时刻读现行设置，不靠装载时捕获）。
+        if !state.hasLineTapHandler {
+            state.hasLineTapHandler = true
+            view.onLineTap = { [weak view, weak state] event in
                 guard let state, let player = state.player else { return }
                 // 控件收起状态下点按只恢复控件，不 seek。
                 if state.isInterfaceHidden {
                     state.onInterfaceVisibilityChange?(true)
                     return
                 }
+                guard AppSettings.shared.lyricsTapToSeek else {
+                    state.onInterfaceInteraction?()
+                    return
+                }
+                state.onInterfaceInteraction?()
                 // Capture playing intent before `player.seek(to:)` transitions the
                 // engine into `.loading` (which transiently flips `isPlaying` false).
                 let wasPlaying = player.isPlaying || player.isLoading
@@ -552,7 +559,7 @@ struct MelismaSurfaceUpdater {
                         view.render(at: CACurrentMediaTime())
                     }
                 }
-            } : nil
+            }
         }
         let time = max(0, player.estimatedProgress() + advance)
         // Keep the lyric surface in playing presentation during the brief

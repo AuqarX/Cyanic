@@ -8,6 +8,9 @@ struct LyricPressInteraction<Content: View>: View {
     let allowsLongPress: Bool
     let onTap: () -> Void
     let onLongPress: () -> Void
+    /// tapToSeek 关闭时点按的交互回调（恢复控件/
+    /// 重置计时，不 seek）。
+    let onInteraction: () -> Void
     private let content: (Double) -> Content
 
     @State private var suppressesTap = false
@@ -18,6 +21,7 @@ struct LyricPressInteraction<Content: View>: View {
         allowsLongPress: Bool = true,
         onTap: @escaping () -> Void,
         onLongPress: @escaping () -> Void,
+        onInteraction: @escaping () -> Void = {},
         @ViewBuilder content: @escaping (Double) -> Content
     ) {
         self.isSelected = isSelected
@@ -25,6 +29,7 @@ struct LyricPressInteraction<Content: View>: View {
         self.allowsLongPress = allowsLongPress
         self.onTap = onTap
         self.onLongPress = onLongPress
+        self.onInteraction = onInteraction
         self.content = content
     }
 
@@ -55,11 +60,17 @@ struct LyricPressInteraction<Content: View>: View {
                 suppressesTap = false
             }
         }
-        .allowsHitTesting(allowsTap || allowsLongPress)
+        // 恒接命中：tapToSeek 与长按分享都关时，
+        // 点按仍须到达 performTap 的交互回调
+        // （恢复控件），seek/长按各自有门控。
+        .allowsHitTesting(true)
     }
 
     private func performTap() {
-        guard allowsTap else { return }
+        guard allowsTap else {
+            onInteraction()
+            return
+        }
         guard !suppressesTap else {
             suppressesTap = false
             return

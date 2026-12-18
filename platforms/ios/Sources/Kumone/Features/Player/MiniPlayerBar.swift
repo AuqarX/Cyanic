@@ -2,6 +2,7 @@ import SwiftUI
 import MelismaControls
 
 #if os(iOS)
+import UIKit
 
 // MiniPlayerBar — Cyanic's mini player, written from scratch
 // (#115) on the iOS system-native pattern: the bar lives in
@@ -301,7 +302,20 @@ private struct MiniPlayerBarContent: View, Equatable {
         } action: { width in
             measuredWidth = width
         }
-        .simultaneousGesture(trackSwipeGesture)
+        // 横滑/上滑走 UIKit pan 识别器（cancelsTouchesInView
+        // =false）：SwiftUI DragGesture 识别时会 cancel 掉
+        // Melisma 按钮 UIView 的 touches，点按略带漂移
+        // （≥12pt）即被取消、动作不提交。UIKit pan 只
+        // 观察不取消，按钮 touchesEnded 照常送达，滑动
+        // 与点按的互斥继续由 suppressTapUntil 保证。
+        .background(
+            MiniSwipePanInstaller(
+                isEnabled: !isPresenting,
+                onChanged: { handleSwipeChanged($0) },
+                onEnded: { handleSwipeEnded($0) },
+                onCancelled: { handleSwipeCancelled() }
+            )
+        )
         .onChange(of: isPresenting) { _, presenting in
             if presenting {
                 landingFrozen = false
@@ -534,77 +548,101 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// up-swipe's expand therefore fires exactly once,
     /// from onEnded, even when the finger releases
     /// inside the button.
-    private var trackSwipeGesture: some Gesture {
-        DragGesture(minimumDistance: 12)
-            .onChanged { value in
-                let width = value.translation.width
-                let height = value.translation.height
-                let horizontalDominant = abs(width) > abs(height)
-                if horizontalDominant || abs(height) > 24 {
-                    // Far deadline while the drag is live:
-                    // onChanged stops firing when the finger
-                    // holds still, and the release ending a
-                    // held swipe must stay suppressed even
-                    // if the button's action resolves before
-                    // onEnded. onEnded narrows this to the
-                    // short post-release window; the bound
-                    // self-heals if onEnded is ever missed.
-                    // A vertical drag past 24 pt is no
-                    // longer a tap in either direction, so
-                    // it suppresses the same way; onEnded
-                    // decides expand (up) vs nothing (down).
-                    suppressTapUntil = Date().addingTimeInterval(10)
-                } else {
-                    // Sub-threshold vertical drift is still
-                    // tap-like: clear any far deadline an
-                    // earlier phase of this same drag set,
-                    // so the touch-up can still fire the
-                    // button as a tap.
-                    suppressTapUntil = .distantPast
-                }
-                guard !reduceMotion else { return }
-                guard horizontalDominant else {
-                    dragOffset = 0
-                    return
-                }
-                dragOffset = rubberBanded(width)
-            }
-            .onEnded { value in
-                let width = value.translation.width
-                let height = value.translation.height
-                if abs(width) > abs(height) {
-                    suppressTapUntil = Date().addingTimeInterval(0.45)
-                    guard abs(width) > 56 else {
-                        springBackToRest()
-                        return
-                    }
-                    if width < 0 {
-                        onNext()
-                    } else {
-                        onPrevious()
-                    }
-                    springInFromSwipeSide(width < 0 ? 1 : -1)
-                    return
-                }
-                // Vertical-dominant: up past the threshold
-                // expands through the tap's own action;
-                // down past it does nothing. Both suppress
-                // the button tap so the release fires at
-                // most one action.
-                if height < -24 {
-                    suppressTapUntil = Date().addingTimeInterval(0.45)
-                    springBackToRest()
-                    onExpand()
-                    return
-                }
-                if height > 24 {
-                    suppressTapUntil = Date().addingTimeInterval(0.45)
-                    springBackToRest()
-                    return
-                }
-                suppressTapUntil = .distantPast
+    /// UIKit pan 的 changed 回调（识别器见
+    /// MiniSwipePanInstaller；pan 在约 10pt 位移后
+    /// began，与旧 DragGesture 的 12pt 口径等价）。
+    private func handleSwipeChanged(_ translation: CGSize) {
+        let width = translation.width
+        let height = translation.height
+        // 12pt 内仍是点按漂移（与旧 DragGesture 的
+        // minimumDistance 同口径）：不抑制、不偏移，
+        // 松手由按钮 touchesEnded 正常提交。
+        guard max(abs(width), abs(height)) > 12 else {
+            suppressTapUntil = .distantPast
+            dragOffset = 0
+            return
+        }
+        let horizontalDominant = abs(width) > abs(height)
+        if horizontalDominant || abs(height) > 24 {
+            // Far deadline while the drag is live:
+            // onChanged stops firing when the finger
+            // holds still, and the release ending a
+            // held swipe must stay suppressed even
+            // if the button's action resolves before
+            // onEnded. onEnded narrows this to the
+            // short post-release window; the bound
+            // self-heals if onEnded is ever missed.
+            // A vertical drag past 24 pt is no
+            // longer a tap in either direction, so
+            // it suppresses the same way; onEnded
+            // decides expand (up) vs nothing (down).
+            suppressTapUntil = Date().addingTimeInterval(10)
+        } else {
+            // Sub-threshold vertical drift is still
+            // tap-like: clear any far deadline an
+            // earlier phase of this same drag set,
+            // so the touch-up can still fire the
+            // button as a tap.
+            suppressTapUntil = .distantPast
+        }
+        guard !reduceMotion else { return }
+        guard horizontalDominant else {
+            dragOffset = 0
+            return
+        }
+        dragOffset = rubberBanded(width)
+    }
+
+    /// pan 被系统取消：不切歌不展开，只回位
+    /// （旧 DragGesture 取消不触发 onEnded）。
+    private func handleSwipeCancelled() {
+        suppressTapUntil = .distantPast
+        springBackToRest()
+    }
+
+    /// UIKit pan 的 ended 回调：与旧 DragGesture
+    /// onEnded 同口径判定。
+    private func handleSwipeEnded(_ translation: CGSize) {
+        let width = translation.width
+        let height = translation.height
+        // 12pt 内松手是点按：不抑制，按钮照常提交。
+        guard max(abs(width), abs(height)) > 12 else {
+            suppressTapUntil = .distantPast
+            springBackToRest()
+            return
+        }
+        if abs(width) > abs(height) {
+            suppressTapUntil = Date().addingTimeInterval(0.45)
+            guard abs(width) > 56 else {
                 springBackToRest()
+                return
             }
+            if width < 0 {
+                onNext()
+            } else {
+                onPrevious()
+            }
+            springInFromSwipeSide(width < 0 ? 1 : -1)
+            return
+        }
+        // Vertical-dominant: up past the threshold
+        // expands through the tap's own action;
+        // down past it does nothing. Both suppress
+        // the button tap so the release fires at
+        // most one action.
+        if height < -24 {
+            suppressTapUntil = Date().addingTimeInterval(0.45)
+            springBackToRest()
+            onExpand()
+            return
+        }
+        if height > 24 {
+            suppressTapUntil = Date().addingTimeInterval(0.45)
+            springBackToRest()
+            return
+        }
+        suppressTapUntil = .distantPast
+        springBackToRest()
     }
 
     /// Damps the drag so the content trails the finger
@@ -682,6 +720,169 @@ private struct MiniPlayerTextBlock: View {
                 frozen: frozen,
                 resetToken: resetToken
             )
+        }
+    }
+}
+
+/// 迷你栏横滑/上滑的 UIKit pan 安装器：识别器挂
+/// window（与左边缘收回安装器同口径，#108），
+/// cancelsTouchesInView=false、双 delays=false，
+/// 只观察不取消——Melisma 按钮 UIView 的
+/// touchesEnded 照常送达（SwiftUI DragGesture 识别
+/// 时会 cancel touches，点按略带漂移即失灵）。
+/// shouldReceive 按本栏在 window 中的帧过滤，只接
+/// 起手落在本栏内的触摸；与系统及其他识别器同时
+/// 识别，滑动/点按互斥由 suppressTapUntil 保证。
+private struct MiniSwipePanInstaller: UIViewRepresentable {
+    var isEnabled: Bool
+    var onChanged: (CGSize) -> Void
+    var onEnded: (CGSize) -> Void
+    var onCancelled: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> InstallerView {
+        let view = InstallerView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        let coordinator = context.coordinator
+        coordinator.installerView = view
+        view.onWindowAttach = { [weak coordinator] in
+            coordinator?.installIfNeeded()
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: InstallerView, context: Context) {
+        context.coordinator.isEnabled = isEnabled
+        context.coordinator.onChanged = onChanged
+        context.coordinator.onEnded = onEnded
+        context.coordinator.onCancelled = onCancelled
+        context.coordinator.installIfNeeded()
+    }
+
+    static func dismantleUIView(_ uiView: InstallerView, coordinator: Coordinator) {
+        coordinator.uninstall()
+    }
+
+    final class InstallerView: UIView {
+        var onWindowAttach: (() -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                onWindowAttach?()
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var isEnabled = true
+        var onChanged: ((CGSize) -> Void)?
+        var onEnded: ((CGSize) -> Void)?
+        var onCancelled: (() -> Void)?
+        weak var installerView: InstallerView?
+        private weak var recognizer: UIPanGestureRecognizer?
+        private weak var hostView: UIView?
+
+        func installIfNeeded() {
+            guard let installerView, let window = installerView.window else { return }
+            // 识别器挂 window（与左边缘收回安装器同
+            // 口径，#108）：background 分支容器不是内
+            // 容祖先，挂它收不到栏内触摸。window 挂载
+            // 后以 shouldReceive 的栏帧过滤限定作用域。
+            if hostView === window, recognizer != nil { return }
+            uninstall()
+            let pan = UIPanGestureRecognizer(
+                target: self,
+                action: #selector(handlePan(_:))
+            )
+            pan.maximumNumberOfTouches = 1
+            pan.cancelsTouchesInView = false
+            pan.delaysTouchesBegan = false
+            pan.delaysTouchesEnded = false
+            pan.delegate = self
+            window.addGestureRecognizer(pan)
+            recognizer = pan
+            hostView = window
+        }
+
+        func uninstall() {
+            if let recognizer, let hostView {
+                hostView.removeGestureRecognizer(recognizer)
+            }
+            recognizer = nil
+            hostView = nil
+        }
+
+        @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
+            guard let installerView else { return }
+            let translation = pan.translation(in: installerView)
+            let size = CGSize(width: translation.x, height: translation.y)
+            switch pan.state {
+            case .began, .changed:
+                onChanged?(size)
+            case .ended:
+                onEnded?(size)
+            case .cancelled, .failed:
+                onCancelled?()
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizerShouldBegin(
+            _ gestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            // 播放页/sheet 呈现期间不开始：呈现层盖住
+            // 迷你栏后，底部带横滑（如拖音量）不得
+            // 误触发切歌（与左边缘收回安装器同仲裁）。
+            guard isEnabled, let window = installerView?.window else {
+                return false
+            }
+            var presenter = window.rootViewController
+            while let presented = presenter?.presentedViewController {
+                presenter = presented
+            }
+            return presenter === window.rootViewController
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldReceive touch: UITouch
+        ) -> Bool {
+            guard isEnabled, let installerView, let window = installerView.window,
+                  touch.window === window else {
+                return false
+            }
+            let point = touch.location(in: window)
+            let frame = installerView.convert(installerView.bounds, to: window)
+            guard frame.contains(point) else { return false }
+            // 播放页/sheet 盖住迷你栏时，栏帧区域的触摸
+            // 命中呈现层：顶层祖先不同即拒绝，避免在
+            // 播放页底部误触发迷你栏横滑切歌。
+            guard let hit = window.hitTest(point, with: nil) else {
+                return false
+            }
+            return topAncestor(of: hit, in: window)
+                === topAncestor(of: installerView, in: window)
+        }
+
+        private func topAncestor(of view: UIView, in window: UIWindow) -> UIView {
+            var current = view
+            while let superview = current.superview, superview !== window {
+                current = superview
+            }
+            return current
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool {
+            true
         }
     }
 }

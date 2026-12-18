@@ -218,7 +218,14 @@ extension NowPlayingView {
 
             autoHideControls {
                 VStack(spacing: 18) {
-                    NowPlayingScrubber(onShowQuality: {})
+                    NowPlayingScrubber(
+                        onShowQuality: {},
+                        onInteraction: { noteControlsInteraction() },
+                        onMenuOpenChange: { open in
+                            moreMenuOpen = open
+                            if !open { lastControlsInteraction = Date() }
+                        }
+                    )
                         .frame(maxWidth: 440)
                     controls
                 }
@@ -342,12 +349,17 @@ extension NowPlayingView {
 /// 翻译行时出现，绑定 MeloX 既有翻译状态（与歌词设置页
 /// 双向同步、跨歌保留）。沉浸态常驻，不随控件渐隐消失。
 struct LyricsTranslationToggleButton: View {
+    /// 点按交互回调（播放页重置收起计时；沉浸态
+    /// 常驻键，收起状态下点按同时恢复控件）。
+    var onControlsInteraction: (() -> Void)? = nil
+
     var body: some View {
         // 歌词层叶子直读 @Observable 歌词库：翻译
         // 可用性变化只失效本按钮，不牵连播放页。
         if PlayerService.shared.lyricsStore.lyrics.contains(where: \.hasTranslation) {
             let enabled = AppSettings.shared.lyricsTranslationEnabled
             Button {
+                onControlsInteraction?()
                 AppSettings.shared.lyricsTranslationEnabled.toggle()
             } label: {
                 // 与 ••• 同组件（裸字形，44pt 命中区）。字形为
@@ -440,7 +452,8 @@ enum TrackFavoriteAction {
 }
 
 /// 收藏星星按钮（Apple Music 式）：••• 左侧的独立裸字形
-/// 按钮，命中区与 ••• 对齐。控件收起时点按只恢复控件不误触发。
+/// 按钮，命中区与 ••• 对齐。点按即收藏并恢复控件、
+/// 重置收起计时（收起/在场同口径）。
 struct TrackFavoriteStarButton: View {
     private var player = PlayerService.shared
     private var favorites = FavoritesStore.shared
@@ -504,12 +517,21 @@ struct TrackFavoriteStarButton: View {
 struct CompactTransportControls: View {
     private var player = PlayerService.shared
     @Environment(AppSettings.self) private var settings
+    /// 任意键点按的交互回调（播放页重置控件收起计时；
+    /// 整页 simultaneous TapGesture 已移除，见
+    /// MelismaTransportControls 注释）。
+    var onInteraction: (() -> Void)? = nil
+
+    init(onInteraction: (() -> Void)? = nil) {
+        self.onInteraction = onInteraction
+    }
+
     var body: some View {
         // Melisma 弹簧控件（2026-12-18 全量接入）：开启时
         // 三键换形变/接力控件，几何与下方经典版逐项一致；
         // 关闭回退经典字形。
         if settings.melismaControlsEnabled {
-            MelismaTransportControls()
+            MelismaTransportControls(onInteraction: onInteraction)
         } else {
             classicTransportControls
         }
@@ -519,14 +541,24 @@ struct CompactTransportControls: View {
         // 官方同款：三键居中成簇（间距 48），上一首/下
         // 一首字形 34、播放字形 54。
         HStack(spacing: 48) {
-            Button(action: player.isFMMode ? PlayerService.shared.fmTrash : PlayerService.shared.previous) {
+            Button {
+                onInteraction?()
+                if player.isFMMode {
+                    PlayerService.shared.fmTrash()
+                } else {
+                    PlayerService.shared.previous()
+                }
+            } label: {
                 Image(systemName: player.isFMMode ? "trash" : "backward.fill")
                     .font(.system(size: 34, weight: .semibold))
                     .frame(width: 56, height: 64)
             }
             .accessibilityLabel(player.isFMMode ? "不喜欢" : "上一首")
 
-            Button(action: PlayerService.shared.togglePlayPause) {
+            Button {
+                onInteraction?()
+                PlayerService.shared.togglePlayPause()
+            } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 54, weight: .bold))
                     .contentTransition(.opacity)
@@ -534,7 +566,10 @@ struct CompactTransportControls: View {
             }
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
-            Button(action: PlayerService.shared.next) {
+            Button {
+                onInteraction?()
+                PlayerService.shared.next()
+            } label: {
                 Image(systemName: "forward.fill")
                     .font(.system(size: 34, weight: .semibold))
                     .frame(width: 56, height: 64)
@@ -565,7 +600,9 @@ struct CompactVolumeControl: View {
             Image(systemName: "speaker.wave.3.fill")
                 .font(.system(size: 15))
             // 官方同款：AirPlay 在音量行右端。
-            RoutePickerButton(diameter: 44, glyphSize: 20)
+            RoutePickerButton(
+                diameter: 44, glyphSize: 20, onInteraction: onInteraction
+            )
         }
         // 行高钉死 44（与 AirPlay 圆钮直径一致，即改前
         // HStack 的实际高度，静止位置不变）：音量行高度
@@ -786,19 +823,24 @@ struct CompactSecondaryControls: View {
     let onToggleLyrics: () -> Void
     let onToggleQueue: () -> Void
     var onComments: (() -> Void)? = nil
+    /// 任意键点按的交互回调（播放页重置收起计时；
+    /// 悬浮歌词键在内部直调 toggle，靠此回调覆盖）。
+    var onInteraction: (() -> Void)? = nil
 
     init(
         showsLyrics: Bool,
         showsQueue: Bool,
         onToggleLyrics: @escaping () -> Void,
         onToggleQueue: @escaping () -> Void,
-        onComments: (() -> Void)? = nil
+        onComments: (() -> Void)? = nil,
+        onInteraction: (() -> Void)? = nil
     ) {
         self.showsLyrics = showsLyrics
         self.showsQueue = showsQueue
         self.onToggleLyrics = onToggleLyrics
         self.onToggleQueue = onToggleQueue
         self.onComments = onComments
+        self.onInteraction = onInteraction
     }
 
     var body: some View {
@@ -824,7 +866,10 @@ struct CompactSecondaryControls: View {
             ) { PlayerService.shared.floatingLyricsController.toggle() }
             #endif
 
-            Button(action: onToggleQueue) {
+            Button {
+                onInteraction?()
+                onToggleQueue()
+            } label: {
                 Image(systemName: "list.bullet")
                     .font(.system(size: 20, weight: .medium))
                     .foregroundStyle(showsQueue ? Color.black.opacity(0.85) : .white.opacity(0.65))
@@ -857,7 +902,10 @@ struct CompactSecondaryControls: View {
         isActive: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
+        Button {
+            onInteraction?()
+            action()
+        } label: {
             Image(systemName: icon)
                 .font(.system(size: 20, weight: .medium))
                 .foregroundStyle(isActive ? Theme.accent : .white.opacity(0.65))
@@ -986,12 +1034,24 @@ struct AutoTransitionGlyph: View {
 struct NowPlayingScrubber: View {
     private var player = PlayerService.shared
     let onShowQuality: (() -> Void)?
+    /// 拖动/点按定位的交互回调（播放页重置控件收起
+    /// 计时；拖动期另有 isScrubbing 阻断收起）。
+    let onInteraction: (() -> Void)?
+    /// 音质菜单开合回调：打开期间播放页阻断收起，
+    /// 否则菜单锚点随控件簇移除、菜单被系统收掉。
+    let onMenuOpenChange: ((Bool) -> Void)?
 
     @State private var isDragging = false
     @State private var dragProgress: Double = 0
 
-    init(onShowQuality: (() -> Void)? = nil) {
+    init(
+        onShowQuality: (() -> Void)? = nil,
+        onInteraction: (() -> Void)? = nil,
+        onMenuOpenChange: ((Bool) -> Void)? = nil
+    ) {
         self.onShowQuality = onShowQuality
+        self.onInteraction = onInteraction
+        self.onMenuOpenChange = onMenuOpenChange
     }
 
     var body: some View {
@@ -999,7 +1059,8 @@ struct NowPlayingScrubber: View {
             ScrubberTrackView(
                 duration: player.duration,
                 isDragging: $isDragging,
-                dragProgress: $dragProgress
+                dragProgress: $dragProgress,
+                onInteraction: onInteraction
             )
 
             // 时间与音质胶囊解耦（#91）：胶囊行保持原布局
@@ -1014,7 +1075,10 @@ struct NowPlayingScrubber: View {
                 if onShowQuality != nil {
                     // 音质选择走系统原生菜单（液态玻璃胀开），
                     // 不再弹 sheet；选中后当前歌曲按新档位重新取流。
-                    QualityPreferenceMenu(appliesToCurrentTrack: true) {
+                    QualityPreferenceMenu(
+                        appliesToCurrentTrack: true,
+                        onOpenChange: onMenuOpenChange
+                    ) {
                         Group {
                             if #available(iOS 26.0, macOS 26.0, *) {
                                 Label(qualityDisplayName, systemImage: "waveform")
@@ -1066,6 +1130,7 @@ private struct ScrubberTrackView: View {
     let duration: TimeInterval
     @Binding var isDragging: Bool
     @Binding var dragProgress: Double
+    var onInteraction: (() -> Void)? = nil
 
     @State private var isHovering = false
     /// 本轮拖动是否已判定为横向 scrub（F4-20）：竖向
@@ -1146,6 +1211,7 @@ private struct ScrubberTrackView: View {
                             }
                             guard dx >= 6 else { return }
                             scrubEngaged = true
+                            onInteraction?()
                         }
                         isDragging = true
                         PlayerService.shared.isScrubbing = true
@@ -1164,8 +1230,13 @@ private struct ScrubberTrackView: View {
                         } else if abs(value.translation.width) < 6,
                                   abs(value.translation.height) < 6 {
                             // 点按轨道：直接定位到点按处。
+                            onInteraction?()
                             let target = min(max(value.location.x / width, 0), 1) * duration
                             PlayerService.shared.seek(to: target)
+                        } else {
+                            // 微斜拖（既不 engage 也不算
+                            // 点按）同样是交互，重置计时。
+                            onInteraction?()
                         }
                     }
             )
@@ -1246,6 +1317,8 @@ private struct ScrubberTimesView: View {
 /// 人声分离推子（竖版）：居中为原声，向上推偏人声，向下推偏伴奏。
 struct VocalSeparationControl: View {
     private var equalizer = MoumusicEqualizer.shared
+    /// 推子拖动的交互回调（播放页重置收起计时）。
+    var onInteraction: (() -> Void)? = nil
     @State private var isDragging = false
 
     private var steps: Int { equalizer.vocalSteps }
@@ -1313,11 +1386,21 @@ struct VocalSeparationControl: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
+                            // 节流喂交互：仅起拖与档位
+                            // 变化时喂，避免每 tick 写
+                            // @State 失效整页。
+                            let wasDragging = isDragging
                             isDragging = true
                             let offset = value.location.y - height / 2
-                            apply(Int((-offset / (span / 2) * CGFloat(maximum)).rounded()))
+                            let changed = apply(Int((-offset / (span / 2) * CGFloat(maximum)).rounded()))
+                            if !wasDragging || changed {
+                                onInteraction?()
+                            }
                         }
-                        .onEnded { _ in isDragging = false }
+                        .onEnded { _ in
+                            isDragging = false
+                            onInteraction?()
+                        }
                 )
                 .animation(Theme.Animation.springSnappy, value: steps)
             }
@@ -1357,9 +1440,10 @@ struct VocalSeparationControl: View {
         }
     }
 
-    private func apply(_ value: Int) {
+    @discardableResult
+    private func apply(_ value: Int) -> Bool {
         let clamped = min(maximum, max(-maximum, value))
-        guard clamped != equalizer.vocalSteps else { return }
+        guard clamped != equalizer.vocalSteps else { return false }
         let wasNeutral = equalizer.vocalSteps == 0
         Haptics.tick()
         equalizer.setVocalSteps(clamped)
@@ -1367,6 +1451,7 @@ struct VocalSeparationControl: View {
         if wasNeutral, clamped != 0, !AudioSpectrum.shared.isLive {
             PlayerService.shared.restartCurrentForAudioProcessing()
         }
+        return true
     }
 }
 

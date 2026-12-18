@@ -183,8 +183,12 @@ struct NowPlayingView: View {
                 seedColors: colors
             )
             .equatable()
+            // 空白区点按恢复控件：识别器挂背景层本身，
+            // 不是控件祖先，不 cancel 控件 touches。
+            .onTapGesture { noteControlsInteraction() }
         } else {
             backdrop
+                .onTapGesture { noteControlsInteraction() }
         }
         #else
         if embedded {
@@ -300,18 +304,18 @@ struct NowPlayingView: View {
                 stageLyricsFrameValue = value
             }
         }
-        #if os(iOS)
-        // 控件自动收起的交互感知：点按恢复控件并重置计时，
-        // simultaneous 与按钮共存不抢手势；拖动类交互由各
-        // 控件自身感知（进度拖动走 isScrubbing 阻断收起、
-        // 歌词滚动走 onInterfaceInteraction）。整页不再挂
-        // DragGesture，避免与系统 zoom 下滑收回的拖拽竞争、
-        // 拖慢收回起手。收起状态下歌词行点按 seek 由歌词
-        // 层按 isInterfaceHidden 自行拦截（只恢复不 seek）。
-        .simultaneousGesture(
-            TapGesture().onEnded { noteControlsInteraction() }
-        )
-        #endif
+        // 控件自动收起的交互感知不走整页手势：整页
+        // simultaneous TapGesture 的识别器在识别时会
+        // cancel 掉命中 UIView 的 touches，Melisma 弹簧
+        // 按钮（UIViewRepresentable + touchesBegan/Ended）
+        // 只收到 touchesCancelled、动作永不提交（#142
+        // 真机「切不了歌、不能暂停」根因）。交互感知改
+        // 由各控件自身回调（传输/进度/音量/功能行）、
+        // 背景层点按（空白区恢复）、封面/歌词/队列/
+        // 头部点按分担，均不挂在控件祖先上。整页同样
+        // 不挂 DragGesture，避免与系统 zoom 下滑收回
+        // 竞争。收起状态下歌词行点按 seek 由歌词层按
+        // isInterfaceHidden 自行拦截（只恢复不 seek）。
         // 下滑收回走系统 zoom 呈现的 .resizes 交互
         // （#111 MeloX 机制），本页不自绘收回手势；左
         // 边缘收回走呈现层的边缘手势（见
@@ -323,7 +327,7 @@ struct NowPlayingView: View {
         // 人声分离推子：只在这个设置打开时出现，贴在播放器右侧。
         .overlay(alignment: .trailing) {
             if settings.vocalSeparationEnabled, !embedded {
-                VocalSeparationControl()
+                VocalSeparationControl(onInteraction: { noteControlsInteraction() })
                     .padding(.trailing, Theme.Spacing.md)
             }
         }
@@ -639,6 +643,7 @@ struct NowPlayingView: View {
             HStack(alignment: .center, spacing: 18) {
                 artworkView(size: artworkSize)
                     .frame(maxWidth: .infinity, alignment: .center)
+                    .onTapGesture { noteControlsInteraction() }
 
                 #if os(iOS)
                 if showQueueOnMobile {
@@ -647,6 +652,9 @@ struct NowPlayingView: View {
                     // 封面留在左列。
                     CompactQueueContent()
                         .frame(maxWidth: .infinity, maxHeight: contentHeight)
+                        .simultaneousGesture(
+                            TapGesture().onEnded { noteControlsInteraction() }
+                        )
                 } else if showsLyricsColumn {
                     lyricsColumn
                         .frame(maxWidth: .infinity, maxHeight: contentHeight)
@@ -666,7 +674,14 @@ struct NowPlayingView: View {
 
             autoHideControls {
                 VStack(spacing: Theme.Spacing.sm) {
-                    NowPlayingScrubber(onShowQuality: {})
+                    NowPlayingScrubber(
+                        onShowQuality: {},
+                        onInteraction: { noteControlsInteraction() },
+                        onMenuOpenChange: { open in
+                            moreMenuOpen = open
+                            if !open { lastControlsInteraction = Date() }
+                        }
+                    )
                         .padding(.horizontal, Theme.Spacing.page)
                     #if os(iOS)
                     // 传输 + 音量（含 AirPlay）+ 功能行
@@ -674,16 +689,26 @@ struct NowPlayingView: View {
                     // 布（F4-02）：行高由传输键 72 决定，
                     // 音量与功能行 44 居中对齐。
                     HStack(spacing: Theme.Spacing.section) {
-                        CompactTransportControls()
+                        CompactTransportControls(onInteraction: { noteControlsInteraction() })
                             .frame(maxWidth: 320)
                         CompactVolumeControl(onInteraction: { noteControlsInteraction() })
                             .frame(maxWidth: .infinity)
                         CompactSecondaryControls(
                             showsLyrics: landscapeShowsLyrics,
                             showsQueue: showQueueOnMobile,
-                            onToggleLyrics: toggleLandscapeLyrics,
-                            onToggleQueue: toggleAppleMusicQueue,
-                            onComments: { activeSheet = .comments }
+                            onToggleLyrics: {
+                                noteControlsInteraction()
+                                toggleLandscapeLyrics()
+                            },
+                            onToggleQueue: {
+                                noteControlsInteraction()
+                                toggleAppleMusicQueue()
+                            },
+                            onComments: {
+                                noteControlsInteraction()
+                                activeSheet = .comments
+                            },
+                            onInteraction: { noteControlsInteraction() }
                         )
                         .frame(width: 200)
                     }
@@ -773,8 +798,15 @@ struct NowPlayingView: View {
 
             autoHideControls {
                 VStack(spacing: full ? 18 : 12) {
-                    NowPlayingScrubber(onShowQuality: {})
-                    CompactTransportControls()
+                    NowPlayingScrubber(
+                        onShowQuality: {},
+                        onInteraction: { noteControlsInteraction() },
+                        onMenuOpenChange: { open in
+                            moreMenuOpen = open
+                            if !open { lastControlsInteraction = Date() }
+                        }
+                    )
+                    CompactTransportControls(onInteraction: { noteControlsInteraction() })
                     CompactVolumeControl(onInteraction: { noteControlsInteraction() })
                         .frame(maxWidth: controlsWidth)
                 }
@@ -910,6 +942,7 @@ struct NowPlayingView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         // contentShape 让标题/歌手旁边的空白也算头部区域。
         .contentShape(Rectangle())
+        .onTapGesture { noteControlsInteraction() }
     }
 
     /// The landscape header intentionally contains only the stable song
@@ -931,6 +964,7 @@ struct NowPlayingView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
+        .onTapGesture { noteControlsInteraction() }
     }
 }
 

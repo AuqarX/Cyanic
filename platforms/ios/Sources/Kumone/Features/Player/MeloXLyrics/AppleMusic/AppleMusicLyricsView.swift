@@ -667,6 +667,9 @@ struct AppleMusicLyricsView: View {
             onLongPress: {
                 presentShare(for: line)
             },
+            onInteraction: {
+                onInterfaceInteraction?()
+            },
             onAnnotationHeightChange: { height in
                 recordAnnotationHeight(height, for: line.id)
             },

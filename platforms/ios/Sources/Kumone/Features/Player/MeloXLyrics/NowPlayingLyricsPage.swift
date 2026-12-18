@@ -59,6 +59,7 @@ struct NowPlayingLyricsPage: View {
     let onInitialFocusPrepared: (() -> Void)?
 
     @State private var melismaSharePresentation: LyricSharePresentation?
+    @State private var lastPlainTextInteractionFeed = Date.distantPast
 
     init(
         song: Song,
@@ -107,6 +108,24 @@ struct NowPlayingLyricsPage: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding()
                 }
+                // 纯文本分支与同步歌词同口径：点按/滚动
+                // 喂交互回调（收起时恢复控件、重置计时；
+                // 滚动节流 0.5 秒一喂，避免每 tick 失效）。
+                .onTapGesture { onInterfaceInteraction?() }
+                .simultaneousGesture(
+                    DragGesture()
+                        .onChanged { _ in
+                            let now = Date()
+                            guard now.timeIntervalSince(
+                                lastPlainTextInteractionFeed
+                            ) > 0.5 else { return }
+                            lastPlainTextInteractionFeed = now
+                            onInterfaceInteraction?()
+                        }
+                        .onEnded { _ in
+                            onInterfaceInteraction?()
+                        }
+                )
                 .onAppear { onInitialFocusPrepared?() }
             } else {
                 lyricsStyleContent

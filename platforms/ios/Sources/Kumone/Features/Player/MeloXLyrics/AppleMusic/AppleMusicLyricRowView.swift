@@ -57,6 +57,7 @@ struct AppleMusicLyricRowView: View, Equatable {
     let accessibilityIncludesRomanization: Bool
     let onTap: () -> Void
     let onLongPress: () -> Void
+    let onInteraction: () -> Void
     let onAnnotationHeightChange: (CGFloat) -> Void
     let onGeometryChange: (AppleMusicLyricGeometryMeasurement) -> Void
     let onRowDisappear: () -> Void
@@ -291,7 +292,8 @@ struct AppleMusicLyricRowView: View, Equatable {
             allowsTap: allowsTap,
             allowsLongPress: allowsLongPress,
             onTap: onTap,
-            onLongPress: onLongPress
+            onLongPress: onLongPress,
+            onInteraction: onInteraction
         ) { interactionBackgroundProgress in
             SynchronizedLyricText(
                 line: line,

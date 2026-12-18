@@ -3502,10 +3502,14 @@ struct QualityPreferenceMenu<LabelContent: View>: View {
 
     /// 播放页传 true：选档后当前歌曲立即按新档位重新取流。
     var appliesToCurrentTrack = false
+    /// 菜单开合回调：播放页据此阻断控件自动收起
+    /// （菜单锚点在控件簇内，收起会把菜单带走）。
+    var onOpenChange: ((Bool) -> Void)? = nil
     @ViewBuilder var label: () -> LabelContent
 
     var body: some View {
         Menu {
+            Group {
             // Persistent explanation when the playing tier differs
             // from the selection (source downgrade, processing
             // protection cap, or a selection changed after this
@@ -3539,6 +3543,9 @@ struct QualityPreferenceMenu<LabelContent: View>: View {
                     Text("总是最高")
                 }
             }
+            }
+            .onAppear { onOpenChange?(true) }
+            .onDisappear { onOpenChange?(false) }
         } label: {
             label()
         }

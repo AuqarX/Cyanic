@@ -105,11 +105,23 @@ enum MelismaTransport {
 struct MelismaTransportControls: View {
     private var player = PlayerService.shared
     @Environment(AppSettings.self) private var settings
+    /// 任意键点按的交互回调（播放页重置控件收起计时）。
+    /// 整页 simultaneous TapGesture 已移除：其识别器会
+    /// cancel 掉 Melisma 按钮 UIView 的 touches，
+    /// touchesEnded 永不送达、动作不提交。
+    var onInteraction: (() -> Void)? = nil
+
+    init(onInteraction: (() -> Void)? = nil) {
+        self.onInteraction = onInteraction
+    }
 
     var body: some View {
         HStack(spacing: 48) {
             if player.isFMMode {
-                Button(action: PlayerService.shared.fmTrash) {
+                Button {
+                    onInteraction?()
+                    PlayerService.shared.fmTrash()
+                } label: {
                     Image(systemName: "trash")
                         .font(.system(size: 34, weight: .semibold))
                         .frame(width: 56, height: 64)
@@ -121,6 +133,7 @@ struct MelismaTransportControls: View {
                     direction: .previous,
                     configuration: skipConfiguration
                 ) {
+                    onInteraction?()
                     PlayerService.shared.previous()
                 }
                 .frame(width: 56, height: 64)
@@ -130,6 +143,7 @@ struct MelismaTransportControls: View {
                 isPlaying: player.isPlaying,
                 configuration: playConfiguration
             ) {
+                onInteraction?()
                 PlayerService.shared.togglePlayPause()
             }
             .frame(width: 72, height: 72)
@@ -138,6 +152,7 @@ struct MelismaTransportControls: View {
                 direction: .next,
                 configuration: skipConfiguration
             ) {
+                onInteraction?()
                 PlayerService.shared.next()
             }
             .frame(width: 56, height: 64)
