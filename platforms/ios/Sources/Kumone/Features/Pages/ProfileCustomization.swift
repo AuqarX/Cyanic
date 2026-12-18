@@ -140,10 +140,17 @@ struct ProfileCardBackgroundView: View {
             let height = image.size.height * scale
             let horizontal = ProfileAppearanceStore.bounded(x, in: -1...1)
             let vertical = ProfileAppearanceStore.bounded(y, in: -1...1)
+            // 降采样后模糊（Coda 借鉴 #4）：1/3 分辨率
+            // 渲染 + 半径/3 模糊栅格化再放大，编辑
+            // 滑杆拖动时不再全卡实时滤波。
+            let blurRadius = ProfileAppearanceStore.bounded(blur, in: 0...30)
+            let downscale: CGFloat = blurRadius > 2 ? 3 : 1
             Image(uiImage: image)
                 .resizable()
-                .frame(width: width, height: height)
-                .blur(radius: ProfileAppearanceStore.bounded(blur, in: 0...30), opaque: true)
+                .frame(width: width / downscale, height: height / downscale)
+                .blur(radius: blurRadius / downscale, opaque: true)
+                .drawingGroup()
+                .scaleEffect(downscale)
                 .position(x: proxy.size.width / 2 + horizontal * max(0, width - proxy.size.width) / 2,
                           y: proxy.size.height / 2 + vertical * max(0, height - proxy.size.height) / 2)
         }

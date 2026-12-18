@@ -87,10 +87,16 @@ struct FloatingEffectOverlay: View {
             let time = timeline.date.timeIntervalSinceReferenceDate
             GeometryReader { proxy in
                 ForEach(orbs) { orb in
+                    // 径向渐变替代实时模糊（Coda 借鉴 #4）：
+                    // 30fps 时间线驱动的光晕不再逐帧滤波，
+                    // 渐变衰减与半径 18 模糊视觉等效。
                     Circle()
-                        .fill(Theme.accent.opacity(0.10))
-                        .frame(width: orb.size, height: orb.size)
-                        .blur(radius: 18)
+                        .fill(RadialGradient(
+                            colors: [Theme.accent.opacity(0.10), Theme.accent.opacity(0)],
+                            center: .center,
+                            startRadius: 0,
+                            endRadius: orb.size * 0.72))
+                        .frame(width: orb.size * 1.44, height: orb.size * 1.44)
                         .position(position(for: orb, in: proxy.size, time: time))
                 }
             }

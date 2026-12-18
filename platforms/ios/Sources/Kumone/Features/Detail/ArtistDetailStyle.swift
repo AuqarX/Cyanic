@@ -675,6 +675,18 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
                         Group {
                             if let usablePrebaked, let blurredContent {
                                 blurredContent(usablePrebaked)
+                            } else if width > 0, height > 0 {
+                                // 预烘焙未就绪的回退也降采样
+                                // （Coda 借鉴 #4）：1/3 分辨率
+                                // 渲染 + 半径/3 模糊栅格化再
+                                // 放大，滚动帧不全幅滤波。
+                                content
+                                    .frame(width: width / 3, height: height / 3)
+                                    .clipped()
+                                    .blur(radius: HeroBlurCache.blurRadius / 3)
+                                    .drawingGroup()
+                                    .scaleEffect(3)
+                                    .frame(width: width, height: height)
                             } else {
                                 content.blur(radius: HeroBlurCache.blurRadius)
                             }
@@ -1102,13 +1114,17 @@ struct ArtistFusedBackground: View {
                             Color.clear
                         }
                     }
-                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    // 降采样后模糊（Coda 借鉴 #4）：1/6
+                    // 分辨率渲染 + 半径 15 模糊 + drawingGroup
+                    // 栅格化再放大，等效半径 90 的全屏实时
+                    // 模糊，滚动帧不再全屏滤波。
+                    .frame(width: geometry.size.width / 6, height: geometry.size.height / 6)
                     .clipped()
-                    .blur(radius: 90)
+                    .blur(radius: 15)
+                    .drawingGroup()
+                    .scaleEffect(6 * 1.3)
                     .saturation(1.15)
                     .opacity(0.62)
-                    .drawingGroup()
-                    .scaleEffect(1.3)
                 }
 
                 // 只留一层极轻的融合罩，不再压黑：

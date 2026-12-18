@@ -170,12 +170,21 @@ struct SongCommentsSheet: View {
     private var commentsBackdrop: some View {
         Group {
             if let backdropImage {
-                Image(platformImage: backdropImage)
-                    .resizable()
-                    .scaledToFill()
-                    .blur(radius: 60)
-                    .scaleEffect(1.2)
-                    .overlay(Color.black.opacity(0.22))
+                // 降采样后模糊（Coda 借鉴 #4）：1/4 分辨率
+                // 渲染 + 半径 15 模糊栅格化再放大，等效
+                // 半径 60 全屏实时模糊。
+                GeometryReader { proxy in
+                    Image(platformImage: backdropImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: proxy.size.width / 4, height: proxy.size.height / 4)
+                        .clipped()
+                        .blur(radius: 15)
+                        .drawingGroup()
+                        .scaleEffect(4 * 1.2)
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                }
+                .overlay(Color.black.opacity(0.22))
             } else {
                 Color.clear.background(Theme.Glass.staticMaterial)
             }

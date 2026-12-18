@@ -272,11 +272,20 @@ struct MoumusicWallpaperView: View {
 
     var body: some View {
         GeometryReader { proxy in
+            // 降采样后模糊（Coda 借鉴 #4）：半径 >2 时
+            // 1/4 分辨率渲染 + 半径/4 模糊栅格化再
+            // 放大，全屏壁纸不再逐帧全屏滤波。
+            let downscale: CGFloat = blurRadius > 2 ? 4 : 1
             Image(uiImage: image)
                 .resizable()
                 .scaledToFill()
+                .frame(width: proxy.size.width / downscale,
+                       height: proxy.size.height / downscale)
+                .clipped()
+                .blur(radius: blurRadius / downscale)
+                .drawingGroup()
+                .scaleEffect(downscale * 1.05)
                 .frame(width: proxy.size.width, height: proxy.size.height)
-                .blur(radius: blurRadius)
                 .overlay(Color.black.opacity(dimAmount))
                 .clipped()
         }

@@ -33,11 +33,21 @@ struct FMView: View {
         ZStack {
             Platform.windowBackgroundColor
             if let cover = track?.album.picUrl?.resizedImageURL(384) {
-                CachedAsyncImage(url: cover, maxPixelSize: 384)
-                    .scaledToFill()
-                    .blur(radius: 80)
-                    .opacity(colorScheme == .dark ? 0.45 : 0.3)
-                    .saturation(1.4)
+                // 降采样后模糊（Coda 借鉴 #4）：1/5 分辨率
+                // 渲染 + 半径 16 模糊栅格化再放大，等效
+                // 半径 80 全屏实时模糊。
+                GeometryReader { proxy in
+                    CachedAsyncImage(url: cover, maxPixelSize: 384)
+                        .scaledToFill()
+                        .frame(width: proxy.size.width / 5, height: proxy.size.height / 5)
+                        .clipped()
+                        .blur(radius: 16)
+                        .drawingGroup()
+                        .scaleEffect(5 * 1.2)
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                }
+                .opacity(colorScheme == .dark ? 0.45 : 0.3)
+                .saturation(1.4)
             }
             LinearGradient(
                 colors: [.clear, Platform.windowBackgroundColor.opacity(0.6)],
