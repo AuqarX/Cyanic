@@ -561,9 +561,9 @@ extension UIImage.Orientation {
 /// 1.12/图高、封顶 1.35，静止时原大小）；上滑封
 /// 面以内容 80% 速度上移并随模糊进度轻微收缩
 /// （下限 0.82）；模糊由标题行程驱动，标题走完
-/// 静止位到顶栏行程约 39% 后起糊、约 60% 时全
-/// 糊（量测：滚动 175pt 时 Laplacian 比骤降、
-/// 266pt 时梯度比贴底）；封面底边升入顶栏区
+/// 静止位到顶栏行程约 42% 后起糊、约 55% 时全
+/// 糊（量测：滚动 171pt 时高频带比开始下降、
+/// 199pt 时贴底）；封面底边升入顶栏区
 /// （390→270pt）时溶入渐变，标题与封面都出视线
 /// 后纯渐变主导。
 private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
@@ -656,18 +656,18 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
     }
 
     /// 模糊进度（标题行程驱动）：标题自静止位向
-    /// 顶栏（58pt）行进，行程约 39% 时起糊、约
-    /// 60% 时全糊，smoothstep 缓入缓出。量测（官
-    /// 方录屏按 440pt 宽换算）：滚动 175pt 时
-    /// Laplacian 比由 1.03 骤降至 0.36、197pt 时
-    /// 梯度比降至 0.47、266pt 时梯度比贴底
-    /// 0.15；标题行程占比与此对齐（静止位
-    /// 442pt 时起糊滚动约 150pt、全糊约 230pt）。
+    /// 顶栏（58pt）行进，行程约 42% 时起糊、约
+    /// 55% 时全糊，smoothstep 缓入缓出。量测（官
+    /// 方录屏三轮滚动合并、按 440pt 宽换算）：滚
+    /// 动 171pt 时高频带比开始下降、180pt 时降
+    /// 至约 56%、199pt 时贴底；标题行程占比与此
+    /// 对齐（静止位 442pt 时起糊滚动约 161pt、
+    /// 全糊约 211pt）。
     private var blurProgress: CGFloat {
         guard !reduceMotion else { return 0 }
         let travel = titleRestAnchor - 58
         guard travel > 1 else { return scrollDistance > 0 ? 1 : 0 }
-        return smooth((scrollDistance - travel * 0.39) / (travel * 0.21))
+        return smooth((scrollDistance - travel * 0.42) / (travel * 0.13))
     }
 
     /// 封面底边屏幕位置：顶边屏幕位（全局基线 +
@@ -677,7 +677,9 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
     /// 标题形变完成时点对齐），标题与封面都出视
     /// 线后纯渐变。
     private var bottomScreenY: CGFloat {
-        baselineGlobalMinY + delta + offsetY + height * scale
+        let anchorY: CGFloat = delta > 0 ? 67 : 0
+        return baselineGlobalMinY + delta + offsetY
+            + anchorY + (height - anchorY) * scale
     }
 
     private var fadeProgress: CGFloat {
@@ -705,10 +707,10 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
 
     private var offsetY: CGFloat {
         if delta > 0 {
-            // 过冲顶边钉定：布局随滚动下移 delta，
-            // 位移 -delta 抵消，顶边恒在静止屏幕位，
-            // 放大只向下生长，任何过冲量不露背景底
-            // 色、封面始终在场。
+            // 过冲：位移 -delta 抵消布局下移，缩放
+            // 锚点恒在屏幕 67pt 处（量测锚点拟合
+            // y=110px），封面顶边随放大升出屏幕
+            // 上沿、任何过冲量不露背景底色。
             return -delta
         }
         if reduceMotion { return 0 }
@@ -719,6 +721,17 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
         return min(scrollDistance * 0.20, height * 0.30)
     }
 
+    /// 缩放锚点：上滑顶锚（底边加速上升溶入）；
+    /// 过冲锚在屏幕 67pt 处（量测锚点拟合
+    /// y=110px，封面内容随放大下移量与官方一
+    /// 致、顶边升出屏幕不露底）。delta = 0 时
+    /// scale = 1，两锚等价无跳变。
+    private var scaleAnchor: UnitPoint {
+        delta > 0
+            ? UnitPoint(x: 0.5, y: 67 / max(height, 1))
+            : .top
+    }
+
     /// 联动快照（perf fix 12）：一帧内全部联动量只
     /// 算一次，body 各变换共用同一快照。
     private struct Linkage {
@@ -726,6 +739,7 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
         var blurProgress: CGFloat
         var scale: CGFloat
         var offsetY: CGFloat
+        var anchor: UnitPoint
     }
 
     private var linkage: Linkage {
@@ -733,7 +747,8 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
             fadeProgress: fadeProgress,
             blurProgress: blurProgress,
             scale: scale,
-            offsetY: offsetY)
+            offsetY: offsetY,
+            anchor: scaleAnchor)
     }
 
     @ViewBuilder
@@ -867,7 +882,7 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
                     prebaked = image
                     prebakedKey = blurKey
                 }
-                .scaleEffect(link.scale, anchor: .top)
+                .scaleEffect(link.scale, anchor: link.anchor)
                 .offset(y: link.offsetY)
                 .allowsHitTesting(link.fadeProgress < 0.5)
         } else {
