@@ -339,7 +339,7 @@ struct LXCustomAudioSource: AudioSource {
                 query: query, goal: goal, within: deadline) {
                 return stream
             }
-        } catch let error as CodaChainResolveError where error.kind == .cancelled {
+        } catch let error as CodaChainResolveError where error.isCancelled {
             throw error
         } catch {
             // Hosts not ready / script failure: the existing LX layer

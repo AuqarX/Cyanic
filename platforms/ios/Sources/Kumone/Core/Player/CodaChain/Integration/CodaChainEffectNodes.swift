@@ -176,7 +176,7 @@ final class CyanicVocalBalanceAudioUnit: AUAudioUnit {
             }
             var pullFlags: AudioUnitRenderActionFlags = []
             let status = pullInputBlock(
-                &pullFlags, timestamp, 0, frameCount, outputData)
+                &pullFlags, timestamp, frameCount, 0, outputData)
             guard status == noErr else { return status }
 
             let parameters = MoumusicEqualizer.shared.processingParameters()

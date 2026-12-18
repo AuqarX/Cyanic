@@ -138,6 +138,8 @@ struct CodaChainFLACSeekTableCollector {
     private var buffer = Data()
     private(set) var result: CodaChainFLACSeekTable.ParseResult = .needMore
 
+    init() {}
+
     var table: CodaChainFLACSeekTable? {
         if case .table(let table) = result { return table }
         return nil

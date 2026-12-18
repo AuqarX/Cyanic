@@ -76,7 +76,7 @@ struct NowPlayingQualityCapsule: View {
             .buttonStyle(.plain)
             .disabled(player.currentTrack == nil || isSwitching)
             .accessibilityLabel("当前音质")
-            .accessibilityValue(title)
+            .accessibilityValue(Text(verbatim: title))
             .accessibilityHint("打开音源优选，选择音质或音源")
             .accessibilityIdentifier("nowPlayingAudioQuality")
         }

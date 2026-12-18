@@ -328,7 +328,8 @@ enum PlaybackSourceResolver {
         let deadline = QualityRace.Deadline(
             after: goal.spatial ? QualityRace.spatialWindow : QualityRace.window)
         let custom = LXCustomAudioSource()
-        let usesCustom = !excluded.contains(.custom) && await custom.isAvailable()
+        let customAvailable = await custom.isAvailable()
+        let usesCustom = !excluded.contains(.custom) && customAvailable
         if usesCustom {
             ids.append(.custom)
             entries.append {
@@ -356,7 +357,7 @@ enum PlaybackSourceResolver {
 
         let (winner, answers) = await QualityRace.run(
             entries, goal: goal, deadline: deadline,
-            catchUp: platformCount > 0 ? (platformCount, catchUp) : nil,
+            catchUp: platformCount > 0 ? (lead: platformCount, seconds: catchUp) : nil,
             isSlow: { $0.isSlow })
 
         var attempted = Set<AudioSourceID>()
@@ -489,12 +490,12 @@ enum PlaybackSourceResolver {
     /// Containers Cyanic cannot play without decryption (QQ mflac /
     /// mgg, encrypted MP4). The official QQ route returns a playable
     /// purl, so this only fires on custom-source answers.
-    static func isEncryptedContainer(_ stream: AudioSourceStream) -> Bool {
+    nonisolated static func isEncryptedContainer(_ stream: AudioSourceStream) -> Bool {
         let ext = (stream.format ?? stream.url.pathExtension).lowercased()
         return ["mflac", "mgg", "qmc0", "qmc2", "qmc3", "qmcflac", "qmcogg"].contains(ext)
     }
 
-    static func isEncryptedContainer(_ source: ResolvedSource) -> Bool {
+    nonisolated static func isEncryptedContainer(_ source: ResolvedSource) -> Bool {
         let ext = (source.format ?? source.url.pathExtension).lowercased()
         return ["mflac", "mgg", "qmc0", "qmc2", "qmc3", "qmcflac", "qmcogg"].contains(ext)
     }

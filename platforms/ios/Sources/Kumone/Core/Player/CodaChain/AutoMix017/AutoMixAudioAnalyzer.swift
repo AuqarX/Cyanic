@@ -752,10 +752,11 @@ actor AutoMix017AudioAnalyzer {
         let weightsURL = coreMLURL
             .appending(path: "weights", directoryHint: .isDirectory)
             .appending(path: "weight.bin", directoryHint: .notDirectory)
-        let weightsSize = (
-            try? FileManager.default.attributesOfItem(atPath: weightsURL.path)[.size]
-                as? NSNumber
-        )??.int64Value ?? 0
+        let weightsSize: Int64 = {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: weightsURL.path),
+                  let number = attributes[.size] as? NSNumber else { return 0 }
+            return number.int64Value
+        }()
         mix(Data(String(weightsSize).utf8))
         return String(hash, radix: 16)
     }

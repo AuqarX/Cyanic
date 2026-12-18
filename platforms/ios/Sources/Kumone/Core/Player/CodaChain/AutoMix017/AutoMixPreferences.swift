@@ -246,7 +246,7 @@ final class AutoMix017Preferences: ObservableObject {
     static let defaultMinimumAnalysisConfidence = 0.42
     static let minimumAnalysisConfidenceRange = 0.2...0.8
     static let defaultAnalyzesStreamingTracks = true
-    static let defaultFallbackBehavior: AutoMixFallbackBehavior = .crossfade
+    nonisolated static let defaultFallbackBehavior: AutoMixFallbackBehavior = .crossfade
 
     /// Cyanic keys (see the mapping table above). The two 017-only
     /// keys live under `automix017.` so they cannot collide with
@@ -466,7 +466,7 @@ final class AutoMix017Preferences: ObservableObject {
     /// `shortCrossfade` / `normal`. Reads accept both spellings;
     /// writes use Cyanic's so the old chain (until retired) and
     /// the settings page keep reading the same value.
-    static func fallbackBehavior(cyanicRawValue raw: String) -> AutoMixFallbackBehavior {
+    nonisolated static func fallbackBehavior(cyanicRawValue raw: String) -> AutoMixFallbackBehavior {
         switch raw {
         case "fixedCrossfade", AutoMixFallbackBehavior.crossfade.rawValue:
             return .crossfade
@@ -479,7 +479,7 @@ final class AutoMix017Preferences: ObservableObject {
         }
     }
 
-    static func cyanicFallbackRawValue(_ behavior: AutoMixFallbackBehavior) -> String {
+    nonisolated static func cyanicFallbackRawValue(_ behavior: AutoMixFallbackBehavior) -> String {
         switch behavior {
         case .crossfade: return "fixedCrossfade"
         case .normal: return "normalCut"

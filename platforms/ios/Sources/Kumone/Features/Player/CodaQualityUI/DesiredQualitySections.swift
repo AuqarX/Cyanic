@@ -152,7 +152,7 @@ private struct DesiredQualitySliderRow: View {
                 isEditing = editing
                 if !editing { commit() }
             }
-            .accessibilityLabel(title)
+            .accessibilityLabel(Text(verbatim: title))
             .accessibilityValue("\(shown.title)，\(shown.detail)")
             HStack(spacing: 0) {
                 ForEach(Array(Self.levels.enumerated()), id: \.offset) { index, level in

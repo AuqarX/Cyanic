@@ -136,6 +136,13 @@ enum CodaChainResolveError: Error, LocalizedError, Sendable {
         }
     }
 
+    /// True only for the `.cancelled` case (Kind folds it into
+    /// `.other`, so cancellation checks must not go through `kind`).
+    var isCancelled: Bool {
+        if case .cancelled = self { return true }
+        return false
+    }
+
     /// Whether asking the same source again could plausibly work:
     /// an expired signature or a transient network failure, yes;
     /// no permission or no match, no.

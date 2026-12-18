@@ -15,6 +15,8 @@ struct CodaChainByteRangePlanner {
     private var cachedRanges: [Range<Int64>] = []
     private var inFlightRanges: [UUID: Range<Int64>] = [:]
 
+    init() {}
+
     mutating func scheduleMissingRanges(in requestedRange: Range<Int64>) -> [ScheduledRange] {
         let coveredRanges = mergedRanges(cachedRanges + Array(inFlightRanges.values))
         let missingRanges = subtract(coveredRanges, from: requestedRange)

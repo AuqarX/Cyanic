@@ -280,11 +280,10 @@ public class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
             if let pendingURL = pendingDecryptorURL, decryptor == nil {
                 let queue = underlyingQueue
                 let provider = decryptorProvider
-                nonisolated(unsafe) weak let weakSelf = self
-                Task.detached(priority: .userInitiated) {
+                Task.detached(priority: .userInitiated) { [weak self] in
                     let resolution = await provider?.resolve(pendingURL)
-                    queue.async {
-                        guard let strongSelf = weakSelf, strongSelf.isCurrent(generation) else { return }
+                    queue.async { [weak self] in
+                        guard let strongSelf = self, strongSelf.isCurrent(generation) else { return }
                         guard let resolution else {
                             strongSelf.delegate?.errorOccurred(
                                 source: strongSelf,
