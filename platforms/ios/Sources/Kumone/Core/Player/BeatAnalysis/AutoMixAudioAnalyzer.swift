@@ -16,6 +16,83 @@ nonisolated struct AutoMixAnalysisRequest: Sendable {
     let isDownloaded: Bool
 }
 
+/// Summary statistics over one segment's BeatNet feature matrix, carried
+/// through the analysis so the debug snapshot can tell a silent/dead feature
+/// feed apart from a genuinely quiet track. Restored verbatim from MeloX's
+/// AutoMixAudioAnalyzer (GPL-3.0-only); the memberwise initializer stays
+/// available for AnalysisCacheStore's stored-form reconstruction, so the
+/// computing initializers live in an extension.
+nonisolated struct BeatNetFeatureStatistics:
+    Equatable,
+    Sendable
+{
+    let maximum: Float
+    let mean: Float
+    let nonzeroValueCount: Int
+    let finiteValueCount: Int
+    let valueCount: Int
+}
+
+extension BeatNetFeatureStatistics {
+    init(values: [Float]) {
+        var maximum: Float = 0
+        var sum: Double = 0
+        var nonzeroValueCount = 0
+        var finiteValueCount = 0
+
+        for value in values where value.isFinite {
+            maximum = max(maximum, value)
+            sum += Double(value)
+            finiteValueCount += 1
+            if abs(value) > 0.000_001 {
+                nonzeroValueCount += 1
+            }
+        }
+
+        self.maximum = maximum
+        mean =
+            finiteValueCount > 0
+            ? Float(sum / Double(finiteValueCount))
+            : 0
+        self.nonzeroValueCount = nonzeroValueCount
+        self.finiteValueCount = finiteValueCount
+        valueCount = values.count
+    }
+
+    init(merging statistics: [Self]) {
+        maximum =
+            statistics
+                .map(\.maximum)
+                .max()
+                ?? 0
+        nonzeroValueCount =
+            statistics.reduce(0) {
+                $0 + $1.nonzeroValueCount
+            }
+        finiteValueCount =
+            statistics.reduce(0) {
+                $0 + $1.finiteValueCount
+            }
+        valueCount =
+            statistics.reduce(0) {
+                $0 + $1.valueCount
+            }
+        let weightedSum =
+            statistics.reduce(0.0) {
+                $0
+                    + Double($1.mean)
+                        * Double($1.finiteValueCount)
+            }
+        mean =
+            finiteValueCount > 0
+            ? Float(
+                weightedSum
+                    / Double(finiteValueCount)
+            )
+            : 0
+    }
+}
+
 nonisolated struct AutoMixTrackAnalysis: Sendable {
     let bpm: Double
     let confidence: Double
@@ -33,6 +110,7 @@ nonisolated struct AutoMixTrackAnalysis: Sendable {
     let featureStatistics: BeatNetFeatureStatistics
     let finalAllZeroSegmentCount: Int
     let analyzedSegmentCount: Int
+
     func energy(at absoluteTime: TimeInterval) -> Float {
         value(
             in: normalizedEnergy,

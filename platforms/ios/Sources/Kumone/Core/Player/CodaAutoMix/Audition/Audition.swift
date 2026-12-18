@@ -625,7 +625,7 @@ public enum Audition {
         // law it will sit on top of, so a plan override that moved the seam or
         // stretched the window has to be visible to it.
         var exchange: ExchangeCompilation?
-        if planned.style.stemTechnique == .vocalExchange {
+        if planned.style.stemTechnique == StemTechnique.vocalExchange {
             let compiled = VocalExchange.compile(outgoingURL: outgoingURL,
                                                  incomingURL: incomingURL, outgoing: out,
                                                  planned: planned, config: config)
@@ -674,7 +674,7 @@ public enum Audition {
             if let envelope = scoreCompilation?.stemEnvelope,
                planned.style.stemTechnique == nil {
                 var style = planned.style
-                style.stemTechnique = .custom(envelope)
+                style.stemTechnique = StemTechnique.custom(envelope)
                 planned = PlannedTransition(plan: planned.plan, style: style,
                                             rideDB: planned.rideDB)
             }
