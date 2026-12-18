@@ -1,5 +1,6 @@
 #if os(iOS)
 import PhotosUI
+import Observation
 import SwiftUI
 import UIKit
 
@@ -35,7 +36,7 @@ struct MyProfileView: View {
     /// 与详情页同一机制。状态共享给 TabView 层迷你栏
     /// （#125：accessory 不在页面环境子树内，须同源信号
     /// 才能与页面前景同步翻转，避免亮底白字不可读）。
-    @ObservedObject private var backdrop = ProfileBackdropLightState.shared
+    @Bindable private var backdrop = ProfileBackdropLightState.shared
     private var immersiveIsLight: Bool { backdrop.isLight }
     /// 头部计数同批拉到的云端歌单摘要（歌单横滑复用，
     /// 不重复发请求）。
@@ -1419,9 +1420,10 @@ struct MyProfileView: View {
 /// 页面前景与 TabView 层迷你栏同读，保证两处翻转同源
 /// 同步（同一 ArtworkPalette 亮度判定、同一 0.60 阈值）。
 @MainActor
-final class ProfileBackdropLightState: ObservableObject {
+@Observable
+final class ProfileBackdropLightState {
     static let shared = ProfileBackdropLightState()
-    @Published var isLight = false
+    var isLight = false
 }
 
 /// 「我的」页全屏沉浸背景（#123）：以当前歌曲封面为整页

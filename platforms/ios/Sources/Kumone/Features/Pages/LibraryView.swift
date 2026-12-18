@@ -1,4 +1,5 @@
 import SwiftUI
+import Observation
 import UniformTypeIdentifiers
 
 extension Notification.Name {
@@ -72,7 +73,7 @@ struct LibraryView: View {
     /// 手动排序拖拽状态（A14）：源 id 与悬停目标
     /// 计数同住一个 MainActor 状态盒，DropDelegate
     /// 回调经盒写入，不跨隔离捕获 Binding。
-    @StateObject private var dragState = PlaylistDragState()
+    @State private var dragState = PlaylistDragState()
 
     // 派生数据缓存（性能治理，审计 #4）：筛选/排序/分组
     // 结果只在输入变化时重算，body 求值直接读缓存，不再
@@ -2242,9 +2243,10 @@ private struct PlaylistRowMenuModifier<Extras: View>: ViewModifier {
 /// 一律经 Task 跳回主线程写盒，不跨隔离捕获
 /// Binding。
 @MainActor
-private final class PlaylistDragState: ObservableObject {
-    @Published private(set) var draggingID: UUID?
-    private(set) var hoverCount = 0
+@Observable
+private final class PlaylistDragState {
+    private(set) var draggingID: UUID?
+    @ObservationIgnored private(set) var hoverCount = 0
 
     func beginDrag(_ id: UUID) {
         draggingID = id

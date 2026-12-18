@@ -1,4 +1,5 @@
 import SwiftUI
+import Observation
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
@@ -13,7 +14,8 @@ import AppKit
 /// 其余走 playlist/list 的 cat 分类；QQ 走 Echo 现有
 /// 接口层（推荐、官方榜、歌单搜索）。
 @MainActor
-final class DiscoverViewModel: ObservableObject {
+@Observable
+final class DiscoverViewModel {
     static let shared = DiscoverViewModel()
 
     static let categories = [
@@ -209,27 +211,27 @@ final class DiscoverViewModel: ObservableObject {
         case failed(String)
     }
 
-    @Published var platform: LXCatalogPlatform = .wy
-    @Published var category = "推荐歌单"
+    var platform: LXCatalogPlatform = .wy
+    var category = "推荐歌单"
     /// 广场排序偏好（build130）：全局记一份、重启
     /// 保留；默认最新（#123 定版口径不变）。
-    @Published var sort: PlazaSort = .newest
-    @Published var items: [Item] = []
+    var sort: PlazaSort = .newest
+    var items: [Item] = []
     /// 分页加载更多状态（build130）：底部转圈/重试行
     /// 据此呈现；hasMorePages 为假时不再触发。
-    @Published var isLoadingMore = false
-    @Published var loadMoreFailed = false
-    @Published var hasMorePages = false
+    var isLoadingMore = false
+    var loadMoreFailed = false
+    var hasMorePages = false
     /// 曲风分类的歌曲结果（歌单为空时出歌曲）。
-    @Published var tracks: [Track] = []
-    @Published var phase: Phase = .loading
+    var tracks: [Track] = []
+    var phase: Phase = .loading
     /// 每次新数据落地递增：视图据此做淡入过渡，保证刷新后
     /// 内容变化肉眼可见，而不是瞬间替换看不出动静。
-    @Published var contentGeneration = 0
+    var contentGeneration = 0
     /// 下拉刷新进行中（新数据未落地）：旧内容原样保留
     /// （#123 不再整页灰化），转圈持续到 refresh() 真正
     /// await 到数据才停。
-    @Published var isRefreshing = false
+    var isRefreshing = false
 
     /// 每板块的轮换状态（按 cacheKey 分开记，切换分类后刷新
     /// 仍有效）：刷新时用它算下一批参数，成功后才提交，失败
@@ -273,27 +275,27 @@ final class DiscoverViewModel: ObservableObject {
         var qqSearchFallback = false
     }
 
-    private var pagination = PaginationState()
-    private var paginationByKey: [String: PaginationState] = [:]
-    private var loadMoreTask: Task<Void, Never>?
+    @ObservationIgnored private var pagination = PaginationState()
+    @ObservationIgnored private var paginationByKey: [String: PaginationState] = [:]
+    @ObservationIgnored private var loadMoreTask: Task<Void, Never>?
 
-    private var rotationByKey: [String: RotationState] = [:]
-    private var cache: [String: [Item]] = [:]
-    private var trackCache: [String: [Track]] = [:]
-    private var loadTask: Task<Void, Never>?
-    private var requestGeneration = 0
+    @ObservationIgnored private var rotationByKey: [String: RotationState] = [:]
+    @ObservationIgnored private var cache: [String: [Item]] = [:]
+    @ObservationIgnored private var trackCache: [String: [Track]] = [:]
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var requestGeneration = 0
     /// 正在执行的 load 的 generation：.task 与 loadTask 两条入口
     /// 同代只放行一个，避免先完成者清掉加载态、后完成者覆盖，
     /// 造成「失败→成功」的闪烁。
-    private var inFlightGeneration: Int?
+    @ObservationIgnored private var inFlightGeneration: Int?
     /// 当前展示内容对应的 cacheKey（MeloX 的 loadedCategory）。
-    private var loadedKey: String?
+    @ObservationIgnored private var loadedKey: String?
     /// 当前展示内容的基础序（build131）：缓存与
     /// 分页游标都按基础序记，items 是基础序经
     /// displayItems 派生的展示序；客户端排序分区
     /// 切排序只重派生展示序、不动基础序与游标。
-    private var loadedBaseItems: [Item] = []
-    private var lastHomeKey: String?
+    @ObservationIgnored private var loadedBaseItems: [Item] = []
+    @ObservationIgnored private var lastHomeKey: String?
 
     private func cacheKey(_ category: String) -> String {
         // build131：官方排序分区的缓存按排序分开记
@@ -1125,7 +1127,7 @@ final class DiscoverViewModel: ObservableObject {
 /// 分类出现。内嵌与吸顶浮动两处共用本视图，状态
 /// 全在模型里、两处同步。
 struct PlazaCategoryBar: View {
-    @ObservedObject var model: DiscoverViewModel
+    var model: DiscoverViewModel
     @Namespace private var thumbNamespace
 
     private var selectedInMore: Bool {
@@ -1287,7 +1289,7 @@ private struct PlazaBarFrameKey: PreferenceKey {
 /// TabRootHeader 同款 statusTop/phantom 推导，
 /// 顶栏几何不动。
 struct PlazaStickyBarModifier: ViewModifier {
-    @ObservedObject var model: DiscoverViewModel
+    var model: DiscoverViewModel
     @State private var inlineBarFrame: CGRect = .zero
     @Environment(\.detailTopBarInset) private var statusBarInset
 
@@ -1324,8 +1326,8 @@ struct PlazaStickyBarModifier: ViewModifier {
 }
 
 struct DiscoverView: View {
-    @StateObject private var model = DiscoverViewModel.shared
-    @StateObject private var home = HomeViewModel.shared
+    @State private var model = DiscoverViewModel.shared
+    @State private var home = HomeViewModel.shared
     @Environment(SettingsManager.self) private var settings
     @Environment(AccountStore.self) private var account
     /// 播放状态只观察轻量快照（审计 #2）；动作走 shared。

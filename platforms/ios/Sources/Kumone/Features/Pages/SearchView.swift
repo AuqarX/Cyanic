@@ -1,4 +1,5 @@
 import SwiftUI
+import Observation
 
 /// 搜索耗时诊断（#97）：每平台记录「发出→单曲首屏→
 /// 综合全部完成」毫秒数，进 App 日志供真机日志核对
@@ -28,13 +29,14 @@ import UIKit
 // 返回快照+形变副本）已全部删除。
 
 @MainActor
-final class SearchHistoryStore: ObservableObject {
+@Observable
+final class SearchHistoryStore {
     static let shared = SearchHistoryStore()
 
-    @Published private(set) var entries: [String]
+    private(set) var entries: [String]
 
-    private let key = "moumusic.searchHistory.v1"
-    private let limit = 12
+    @ObservationIgnored private let key = "moumusic.searchHistory.v1"
+    @ObservationIgnored private let limit = 12
 
     private init() {
         entries = UserDefaults.standard.stringArray(forKey: key) ?? []
@@ -75,7 +77,8 @@ private struct SearchSectionError: LocalizedError, Sendable {
 }
 
 @MainActor
-final class SearchViewModel: ObservableObject {
+@Observable
+final class SearchViewModel {
     enum Tab: String, CaseIterable, Identifiable {
         case all = "综合"
         case songs = "单曲"
@@ -124,57 +127,57 @@ final class SearchViewModel: ObservableObject {
         }
     }
 
-    var query: String
+    @ObservationIgnored var query: String
     // Switching tabs must not invalidate results: each tab loads lazily
     // on first visit and is then served from `loadedTabs` (MeloX's
     // per-keyword, per-kind result cache), so tab round-trips send no
     // new requests.
-    @Published var tab: Tab = .all
-    @Published var songs: [Track] = []
-    @Published var artists: [ArtistResult] = []
-    @Published var albums: [AlbumResult] = []
-    @Published var playlists: [LXPlaylistSummary] = []
-    @Published var isLoading = false
-    @Published private(set) var hasAttemptedSearch = false
-    @Published private(set) var errorMessage: String?
+    var tab: Tab = .all
+    var songs: [Track] = []
+    var artists: [ArtistResult] = []
+    var albums: [AlbumResult] = []
+    var playlists: [LXPlaylistSummary] = []
+    var isLoading = false
+    private(set) var hasAttemptedSearch = false
+    private(set) var errorMessage: String?
     /// 综合页歌单分区的独立失败信息：歌单拉取失败只在该
     /// 分区显示小重试条，不拖垮整页。
-    @Published private(set) var playlistsError: String?
-    @Published var loadedTabs: Set<Tab> = []
+    private(set) var playlistsError: String?
+    var loadedTabs: Set<Tab> = []
     /// 搜索平台：搜索页右上角平台胶囊切换。build131 起
     /// 默认聚合（用户定版：聚合为默认搜索源，防止
     /// 找不到原唱）；记住用户上次选择，未选择过时
     /// 默认聚合。综合页单曲在聚合下按原唱优先
     /// 排序取前列，单平台下保持官方顺序。
-    @Published var platform: LXCatalogPlatform = .aggregate
+    var platform: LXCatalogPlatform = .aggregate
     /// 热搜词当前平台（根页「热搜词」前平台标识切换）。
-    @Published var hotPlatform: LXCatalogPlatform = .wy
-    @Published private(set) var hotKeywords: [String] = []
+    var hotPlatform: LXCatalogPlatform = .wy
+    private(set) var hotKeywords: [String] = []
     /// 热搜区状态（#137 B5）：加载中给占位、失败给
     /// 重试入口，不再整区静默消失。初值 loading=true
     /// 使首帧即占位，首轮拉取落地后落定。
-    @Published private(set) var hotKeywordsLoading = true
-    @Published private(set) var hotKeywordsFailed = false
-    private var requestGeneration = 0
+    private(set) var hotKeywordsLoading = true
+    private(set) var hotKeywordsFailed = false
+    @ObservationIgnored private var requestGeneration = 0
     /// Song-result depth already fetched for the current query+platform,
     /// so the artist/album tabs can reuse it instead of re-searching.
-    private var loadedSongLimit = 0
+    @ObservationIgnored private var loadedSongLimit = 0
     /// Playlist-result depth, same reuse contract as songs (#97:
     /// 综合页 30 条后切歌单页只补拉，不再全量重拉；深度单调
     /// 守卫防浅结果覆盖深结果）。
-    private var loadedPlaylistLimit = 0
+    @ObservationIgnored private var loadedPlaylistLimit = 0
     /// 分页状态（#97）：分类页触底加载更多，页大小 50，
     /// 平台返回不足一页即耗尽。
-    @Published private(set) var isLoadingMoreSongs = false
-    @Published private(set) var songsExhausted = false
-    @Published private(set) var isLoadingMorePlaylists = false
-    @Published private(set) var playlistsExhausted = false
+    private(set) var isLoadingMoreSongs = false
+    private(set) var songsExhausted = false
+    private(set) var isLoadingMorePlaylists = false
+    private(set) var playlistsExhausted = false
     /// 三分区官方搜索总量（build127）：平台接口给的
     /// total；nil 表示平台未给，计数行显示已加载数
     /// 不编总数。平台通用写法，取值在服务层。
-    @Published private(set) var songTotal: Int?
-    @Published private(set) var albumTotal: Int?
-    @Published private(set) var playlistTotal: Int?
+    private(set) var songTotal: Int?
+    private(set) var albumTotal: Int?
+    private(set) var playlistTotal: Int?
 
     /// 计数文案（平台通用）：耗尽显示实际数；有官方
     /// total 且未加载完显示「已加载 X / 共 N」；无
@@ -202,20 +205,20 @@ final class SearchViewModel: ObservableObject {
             || (albumTotal.map { albums.count >= $0 } ?? false)
         return countText(loaded: albums.count, total: albumTotal, exhausted: exhausted, unit: "张")
     }
-    private var songPage = 1
-    private var playlistPage = 1
+    @ObservationIgnored private var songPage = 1
+    @ObservationIgnored private var playlistPage = 1
     /// 真专辑搜索分页（build131 review P1-9）：专辑
     /// 分类页触底随单曲续拉同步拉下一页真专辑，
     /// 聚合专辑不再恒停在第一页。
-    private var albumPage = 1
-    private var albumsExhausted = false
+    @ObservationIgnored private var albumPage = 1
+    @ObservationIgnored private var albumsExhausted = false
     /// 上次已防抖的关键词：切分类/切平台而词未变时跳过
     /// 防抖立即加载（#97 提速，405 治理只约束新关键词）。
-    private var lastDebouncedQuery: String?
+    @ObservationIgnored private var lastDebouncedQuery: String?
     /// 平台歌手/专辑真搜索结果（#97）：rebuildMetadata
     /// 重建派生数据时排前保留，分页不冲掉。
-    private var searchedArtists: [ArtistResult] = []
-    private var searchedAlbums: [AlbumResult] = []
+    @ObservationIgnored private var searchedArtists: [ArtistResult] = []
+    @ObservationIgnored private var searchedAlbums: [AlbumResult] = []
 
     func shouldDebounce(query: String) -> Bool {
         lastDebouncedQuery != query
@@ -228,25 +231,25 @@ final class SearchViewModel: ObservableObject {
     /// debounced task and an explicit submit cannot double-send.
     /// The token lets a timed-out load's late exit avoid removing
     /// the marker of the retry that replaced it (build126).
-    private var inFlightKeys: [String: UUID] = [:]
-    private var hotKeywordsCache: [LXCatalogPlatform: [String]] = [:]
-    private var hotKeywordsLoadingPlatforms: Set<LXCatalogPlatform> = []
+    @ObservationIgnored private var inFlightKeys: [String: UUID] = [:]
+    @ObservationIgnored private var hotKeywordsCache: [LXCatalogPlatform: [String]] = [:]
+    @ObservationIgnored private var hotKeywordsLoadingPlatforms: Set<LXCatalogPlatform> = []
     /// When a platform's hot-keyword chain last produced nothing;
     /// the chain is not re-issued for 60 seconds after a failure.
-    private var hotKeywordsFailedAt: [LXCatalogPlatform: Date] = [:]
+    @ObservationIgnored private var hotKeywordsFailedAt: [LXCatalogPlatform: Date] = [:]
     /// 405 auto-retries already spent in the current context (max 2,
     /// after 6s then 14s). Reset on context switch, on success, and
     /// on a manual forced reload.
-    private var rateLimitRetryCount = 0
-    private var rateLimitRetryTab: Tab?
-    private var rateLimitRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var rateLimitRetryCount = 0
+    @ObservationIgnored private var rateLimitRetryTab: Tab?
+    @ObservationIgnored private var rateLimitRetryTask: Task<Void, Never>?
     /// True while a 405 backoff sleep is pending: the loading state
     /// stays up across the wait instead of flashing an empty page.
-    private var rateLimitBackoffPending = false
+    @ObservationIgnored private var rateLimitBackoffPending = false
     /// 405 重试进行中的骨架提示文案（build132）：骨架期
     /// 显示「搜索繁忙，正在重试…」，用户能分辨在重试
     /// 还是卡死。nil 表示不在重试等待中。
-    @Published private(set) var retryNotice: String?
+    private(set) var retryNotice: String?
 
     /// Retry caption for the visible tab only: the
     /// notice belongs to the tab whose chain is in 405
@@ -260,8 +263,8 @@ final class SearchViewModel: ObservableObject {
     /// 预算，不再每轮重置——骨架最坏约 30 秒必收尾
     /// （成功落地或如实报错可重试）。手动强制刷新
     /// 重置预算。
-    private var budgetContextKey: String?
-    private var budgetDeadline: Date = .distantPast
+    @ObservationIgnored private var budgetContextKey: String?
+    @ObservationIgnored private var budgetDeadline: Date = .distantPast
 
     /// One platform+query's full result state. `loadedTabs` inside
     /// gives per-tab granularity: switching back restores every tab
@@ -288,7 +291,7 @@ final class SearchViewModel: ObservableObject {
         var storedAt: Date
     }
 
-    private var resultCache: [String: CachedSearchState] = [:]
+    @ObservationIgnored private var resultCache: [String: CachedSearchState] = [:]
     private static let resultCacheTTL: TimeInterval = 300
 
     init(query: String) {
@@ -1554,8 +1557,8 @@ extension EnvironmentValues {
 }
 
 struct SearchView: View {
-    @StateObject private var model: SearchViewModel
-    @StateObject private var history = SearchHistoryStore.shared
+    @State private var model: SearchViewModel
+    @State private var history = SearchHistoryStore.shared
     private var favorites = FavoritesStore.shared
     private var player: PlayerService { PlayerService.shared }
     @Environment(\.dismiss) private var dismiss
@@ -1591,7 +1594,7 @@ struct SearchView: View {
     init(query: String, onClose: (() -> Void)? = nil,
          usesSystemSearchField: Bool = true,
          showsCloseButton: Bool = false) {
-        _model = StateObject(wrappedValue: SearchViewModel(query: query))
+        _model = State(initialValue: SearchViewModel(query: query))
         _searchText = State(initialValue: query)
         self.onClose = onClose
         self.usesSystemSearchField = usesSystemSearchField

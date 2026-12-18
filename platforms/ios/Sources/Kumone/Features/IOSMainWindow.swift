@@ -1379,11 +1379,11 @@ private struct MiniPlayerAccessoryView: View {
     /// TabView accessory 之外发布，迷你栏读栈顶
     /// 信号同步墨色。信号定义与发布见
     /// ArtistDetailStyle 的 DetailBackdropLightState。
-    @ObservedObject private var detailBackdrop = DetailBackdropLightState.shared
+    private var detailBackdrop = DetailBackdropLightState.shared
     /// 「我的」页沉浸背景明暗（与页面前景同源信号）：
     /// 迷你栏在 TabView 层不在页面环境子树内，靠它
     /// 在我的 tab + 沉浸开时同步翻转墨色（#125）。
-    @ObservedObject private var profileBackdrop = ProfileBackdropLightState.shared
+    private var profileBackdrop = ProfileBackdropLightState.shared
     private var appearanceMirror = RootAppearanceMirror.shared
 
     /// 我的 tab + 沉浸背景开启时，迷你栏实际背景

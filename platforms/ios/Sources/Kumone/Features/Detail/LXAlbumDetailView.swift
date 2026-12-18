@@ -1,15 +1,17 @@
 import SwiftUI
+import Observation
 
 @MainActor
-private final class LXAlbumDetailViewModel: ObservableObject {
-    @Published private(set) var tracks: [Track] = []
+@Observable
+private final class LXAlbumDetailViewModel {
+    private(set) var tracks: [Track] = []
     /// 官方真实曲目总数（build128）：与曲目表并行
     /// 解析（同源缓存），页内计数优先用它；取不到
     /// 时回退已加载曲目数。
-    @Published private(set) var officialTotal: Int?
-    @Published private(set) var isLoading = false
-    @Published private(set) var hasLoaded = false
-    @Published private(set) var errorMessage: String?
+    private(set) var officialTotal: Int?
+    private(set) var isLoading = false
+    private(set) var hasLoaded = false
+    private(set) var errorMessage: String?
 
     func load(source: LXCatalogPlatform, albumID: String?, albumName: String,
               artistName: String, force: Bool = false) async {
@@ -54,7 +56,7 @@ struct LXAlbumDetailView: View {
     let artistName: String
     let coverURL: String?
 
-    @StateObject private var model = LXAlbumDetailViewModel()
+    @State private var model = LXAlbumDetailViewModel()
     @State private var favorites = FavoritesStore.shared
     private var player: PlayerService { PlayerService.shared }
     @Environment(\.dismiss) private var dismiss

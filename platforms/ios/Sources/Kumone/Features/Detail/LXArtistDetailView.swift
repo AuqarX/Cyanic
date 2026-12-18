@@ -1,28 +1,30 @@
 import SwiftUI
+import Observation
 
 @MainActor
-private final class LXArtistDetailViewModel: ObservableObject {
-    @Published private(set) var tracks: [Track] = []
+@Observable
+private final class LXArtistDetailViewModel {
+    private(set) var tracks: [Track] = []
     /// 官方总量（build126）：头部计数取平台分页 total；
     /// nil 表示本次响应未带总量，头部如实标注已加载数。
-    @Published private(set) var totalSongs: Int?
-    @Published private(set) var totalAlbums: Int?
+    private(set) var totalSongs: Int?
+    private(set) var totalAlbums: Int?
     /// 专辑是否为歌曲派生兜底（计数只是已加载下限）。
-    @Published private(set) var albumsDerived = false
+    private(set) var albumsDerived = false
     /// 全部歌曲分页上下文（build126）：官方 ID 路线才有
     /// 分页；名字搜索兜底路线无官方分页，totalSongs 为 nil。
-    private(set) var pagingSource: LXCatalogPlatform?
+    @ObservationIgnored private(set) var pagingSource: LXCatalogPlatform?
     private(set) var pagingArtistID: String?
     /// 官方专辑列表（#97）：专辑/EP 与单曲两分区按曲目数
     /// 分（>1 专辑、≤1 EP 与单曲，曲目数未知归专辑）。
-    @Published private(set) var albums: [LXCatalogService.LXArtistAlbum] = []
-    @Published private(set) var albumsLoaded = false
+    private(set) var albums: [LXCatalogService.LXArtistAlbum] = []
+    private(set) var albumsLoaded = false
     /// 专辑分页已请求的原始行数（build128）：完整专辑
     /// 页以此为续拉偏移；派生兜底时为 0（无官方分页）。
-    @Published private(set) var albumsRawLoaded = 0
-    @Published private(set) var isLoading = false
-    @Published private(set) var hasLoaded = false
-    @Published private(set) var errorMessage: String?
+    private(set) var albumsRawLoaded = 0
+    private(set) var isLoading = false
+    private(set) var hasLoaded = false
+    private(set) var errorMessage: String?
 
     /// 页内搜索全量语料（build131）：tracks 只是
     /// 官方首屏一页（50 首）或名字搜索结果子集，
@@ -32,24 +34,24 @@ private final class LXArtistDetailViewModel: ObservableObject {
     /// 「没有找到」结论。语料与 tracks 分开：
     /// 名字搜索路线补齐时不改动预览列表与全部
     /// 歌曲页种子口径。
-    @Published private(set) var searchCorpus: [Track] = []
-    @Published private(set) var isLoadingSearchCorpus = false
-    @Published private(set) var searchCorpusExhausted = false
-    @Published private(set) var searchCorpusLoadFailed = false
+    private(set) var searchCorpus: [Track] = []
+    private(set) var isLoadingSearchCorpus = false
+    private(set) var searchCorpusExhausted = false
+    private(set) var searchCorpusLoadFailed = false
     /// 语料搜索索引（小写 name/album，与语料等
     /// 长、随分页追加增量补齐）。
-    private(set) var searchCorpusIndex: [(name: String, album: String)] = []
-    private var corpusSource: LXCatalogPlatform?
-    private var corpusArtistID: String?
-    private var corpusNextOffset = 0
-    private var corpusTotal: Int?
+    @ObservationIgnored private(set) var searchCorpusIndex: [(name: String, album: String)] = []
+    @ObservationIgnored private var corpusSource: LXCatalogPlatform?
+    @ObservationIgnored private var corpusArtistID: String?
+    @ObservationIgnored private var corpusNextOffset = 0
+    @ObservationIgnored private var corpusTotal: Int?
     /// 语料补齐代次：load() 重置时递增，旧补齐
     /// 循环在代次变化后退出不写状态。
-    private var corpusGeneration = 0
+    @ObservationIgnored private var corpusGeneration = 0
     /// 语料是否已按官方分页序播种（false 表示语料
     /// 暂为名字搜索结果，补齐时先清零再按官方
     /// 分页序重拉）。
-    private var corpusIsOfficial = false
+    @ObservationIgnored private var corpusIsOfficial = false
 
     /// 头部计数行（build126）：官方总量优先；取不到时
     /// 显示已加载数并注明口径，不冒充官方全量。
@@ -436,7 +438,7 @@ struct LXArtistDetailView: View {
     /// 收藏歌手带平台 ID；为空时退回按名字搜索。
     var artistID: String? = nil
 
-    @StateObject private var model = LXArtistDetailViewModel()
+    @State private var model = LXArtistDetailViewModel()
     @ObservedObject private var playback = PlaybackSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
     private var favorites = FavoritesStore.shared

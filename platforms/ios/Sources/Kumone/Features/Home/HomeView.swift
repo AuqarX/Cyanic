@@ -454,7 +454,8 @@ final class PlaybackRecentSnapshot: ObservableObject {
 
 
 @MainActor
-final class HomeViewModel: ObservableObject {
+@Observable
+final class HomeViewModel {
     /// Shared so the loaded page survives sidebar switches (no skeleton flash).
     static let shared = HomeViewModel()
 
@@ -489,48 +490,48 @@ final class HomeViewModel: ObservableObject {
         let coverURL: String?
     }
 
-    @Published var state: State = .idle
-    @Published var recommendPlaylists: [PlaylistSummary] = []
-    @Published var radarPlaylists: [RadarPlaylist] = []
-    @Published var toplists: [ToplistItem] = []
-    @Published var newAlbums: [AlbumSummary] = []
-    @Published var topArtists: [ArtistSummary] = []
-    @Published var dailyFirstCover: String?
+    var state: State = .idle
+    var recommendPlaylists: [PlaylistSummary] = []
+    var radarPlaylists: [RadarPlaylist] = []
+    var toplists: [ToplistItem] = []
+    var newAlbums: [AlbumSummary] = []
+    var topArtists: [ArtistSummary] = []
+    var dailyFirstCover: String?
     /// Today's daily-recommend tracks (NetEase), kept so the hero
     /// card can play the full set without a second request.
-    @Published var dailyTracks: [Track] = []
+    var dailyTracks: [Track] = []
     /// "Because you liked X" attribution for liked-similar tracks,
     /// keyed by `Track.playbackKey`. Empty when no seed can be
     /// attributed truthfully.
-    @Published var likedSimilarSeedNames: [String: String] = [:]
-    @Published private(set) var activeMode: HomeRecommendationMode = .netease
-    @Published private(set) var activePlatform: LXCatalogPlatform = .wy
-    @Published var recommendTracks: [Track] = []
-    @Published var lxRecommendPlaylists: [LXPlaylistSummary] = []
+    var likedSimilarSeedNames: [String: String] = [:]
+    private(set) var activeMode: HomeRecommendationMode = .netease
+    private(set) var activePlatform: LXCatalogPlatform = .wy
+    var recommendTracks: [Track] = []
+    var lxRecommendPlaylists: [LXPlaylistSummary] = []
     /// The platform's own official charts (shown instead of the recommended-playlist shelf).
-    @Published var lxToplists: [LXPlaylistSummary] = []
+    var lxToplists: [LXPlaylistSummary] = []
     /// 官方排行榜分页区：每个官方榜的前 3 首真实歌曲（封面/可播放）。
-    @Published var chartPreviews: [Int: [Track]] = [:]
+    var chartPreviews: [Int: [Track]] = [:]
     /// 「根据你喜爱的歌曲为你推荐」：红心歌曲的相似歌曲汇总。
-    @Published var likedSimilarTracks: [Track] = []
+    var likedSimilarTracks: [Track] = []
     /// LX 官方排行榜分页区：每个官方榜的前 3 首（键为榜单 LX id）。
-    @Published var lxChartPreviews: [String: [Track]] = [:]
+    var lxChartPreviews: [String: [Track]] = [:]
     /// LX 雷达等价分区：最新/更多歌单。
-    @Published var lxHotPlaylists: [LXPlaylistSummary] = []
+    var lxHotPlaylists: [LXPlaylistSummary] = []
     /// LX 新碟上架（QQ 官方新碟接口；其余平台为空，走新歌速递）。
-    @Published var lxNewAlbums: [LXCatalogService.LXAlbumSummary] = []
+    var lxNewAlbums: [LXCatalogService.LXAlbumSummary] = []
     /// LX 新歌速递：新歌榜前 8 首。
-    @Published var lxNewSongs: [Track] = []
-    @Published var lxNewSongsFromChart = false
+    var lxNewSongs: [Track] = []
+    var lxNewSongsFromChart = false
     /// LX 推荐歌手。
-    @Published var lxHotArtists: [LXCatalogService.LXArtistSummary] = []
+    var lxHotArtists: [LXCatalogService.LXArtistSummary] = []
     /// LX「根据你喜爱的歌曲为你推荐」：本地红心歌手的同歌手歌曲汇总。
-    @Published var lxLikedSimilarTracks: [Track] = []
+    var lxLikedSimilarTracks: [Track] = []
     /// 部分分区加载失败时的页面提示（整页仍有内容时展示）。
-    @Published var lxSectionError: String?
+    var lxSectionError: String?
     /// 下拉刷新代次：每次手动刷新递增，各分区据此推进官方
     /// 分页/窗口轮换。
-    @Published private(set) var refreshGeneration = 0
+    private(set) var refreshGeneration = 0
 
     /// LX 官方排行榜分页区实际展示的榜：已拉到预览的官方榜（最多 6 个）。
     /// 「减少建议」标记过的榜不展示（与榜单菜单标记同键）。
@@ -559,22 +560,22 @@ final class HomeViewModel: ObservableObject {
         let platform: LXCatalogPlatform
     }
 
-    private var activeRequest: LoadRequest?
+    @ObservationIgnored private var activeRequest: LoadRequest?
     /// 下拉刷新前的旧内容快照：刷新期间旧内容保持上屏，
     /// 整轮失败时回滚到它，不让页面被骨架或错误页顶掉。
-    private var refreshFallback: HomeRecommendationCache.Snapshot?
+    @ObservationIgnored private var refreshFallback: HomeRecommendationCache.Snapshot?
     /// 本轮加载起点（首屏可交互耗时打点用）。
-    private var loadStartedAt: Date?
-    private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var loadStartedAt: Date?
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
     /// 首屏核心分区上屏后，后台并行补齐下方分区的任务。
     /// 新一轮加载开始时取消，代次守卫兜底防旧数据落地。
-    private var deferredExtrasTask: Task<Void, Never>?
-    private var loadGeneration = 0
+    @ObservationIgnored private var deferredExtrasTask: Task<Void, Never>?
+    @ObservationIgnored private var loadGeneration = 0
     /// Set by a manual refresh so the next load asks the feed for different songs.
-    private var wantsVariety = false
-    private var lastLoadedAt: Date?
+    @ObservationIgnored private var wantsVariety = false
+    @ObservationIgnored private var lastLoadedAt: Date?
     private static let didPerformInstallRefreshKey = "moumusic.home.didPerformInstallRefresh.v2"
-    private let recommendationCache = HomeRecommendationCache.shared
+    @ObservationIgnored private let recommendationCache = HomeRecommendationCache.shared
 
     init() {
         // 冷启动预热：上次会话的磁盘快照在首帧前直接上屏，
@@ -615,11 +616,11 @@ final class HomeViewModel: ObservableObject {
     /// 核心区/补充区是否仍在落地（#123）：视图据此给未
     /// 落地板块留等高占位，数据到了原地替换、不顶开
     /// 下方内容。
-    @Published private(set) var corePending = false
-    @Published private(set) var deferredPending = false
+    private(set) var corePending = false
+    private(set) var deferredPending = false
 
     /// 本轮刷新是否有分区取到空结果而保留了旧内容。
-    private var refreshPartialFailure = false
+    @ObservationIgnored private var refreshPartialFailure = false
 
     /// 刷新部分失败保旧（#123）：新结果为空而旧内容已
     /// 上屏时保留旧值并记一次部分失败，整轮结束统一
@@ -1763,7 +1764,7 @@ final class HomeViewModel: ObservableObject {
 struct HomeView: View {
     @Environment(AccountStore.self) private var account
     @Environment(SettingsManager.self) private var settings
-    @StateObject private var model = HomeViewModel.shared
+    @State private var model = HomeViewModel.shared
     /// 播放状态只观察轻量快照（审计 #2）：progress/歌词
     /// 发布不触发本页重算；播放动作直接调 PlayerService.shared。
     @ObservedObject private var playback = PlaybackSnapshot.shared
@@ -3029,7 +3030,7 @@ struct LikedSimilarPagerSection: View {
 
 /// 「根据你喜爱的歌曲推荐」全部列表（圆箭头入口）。
 struct LikedSimilarAllView: View {
-    @StateObject private var model = HomeViewModel.shared
+    @State private var model = HomeViewModel.shared
     @ObservedObject private var playback = PlaybackSnapshot.shared
     private var notInterested = NotInterestedStore.shared
     @Environment(AccountStore.self) private var account
@@ -3226,7 +3227,7 @@ struct LXPlaylistCard: View, Equatable {
 
 /// 「推荐歌单」查看全部：雷达打头 + 推荐歌单全量网格。
 struct HomePlaylistsAllView: View {
-    @StateObject private var model = HomeViewModel.shared
+    @State private var model = HomeViewModel.shared
     private var notInterested = NotInterestedStore.shared
     @Environment(AccountStore.self) private var account
     @Environment(SettingsManager.self) private var settings

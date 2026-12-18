@@ -1,4 +1,5 @@
 import CoreImage
+import Observation
 import SwiftUI
 
 // MARK: - Artist page glass surface
@@ -960,11 +961,12 @@ extension EnvironmentValues {
 /// 恒为当前可见详情页；栈空表示当前无详情页可见，
 /// 迷你栏回落「我的」tab 背景与 App 外观逻辑。
 @MainActor
-final class DetailBackdropLightState: ObservableObject {
+@Observable
+final class DetailBackdropLightState {
     static let shared = DetailBackdropLightState()
     /// 栈顶（当前可见）详情页背景是否浅色；nil 为无详情页。
-    @Published private(set) var topIsLight: Bool?
-    private var stack: [(id: UUID, isLight: Bool)] = []
+    private(set) var topIsLight: Bool?
+    @ObservationIgnored private var stack: [(id: UUID, isLight: Bool)] = []
 
     /// 页面出现：登顶发布（重复出现先撤旧位再登顶）。
     func publish(id: UUID, isLight: Bool) {

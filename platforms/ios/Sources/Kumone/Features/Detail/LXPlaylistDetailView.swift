@@ -1,23 +1,25 @@
 import SwiftUI
+import Observation
 
 @MainActor
-final class LXPlaylistDetailViewModel: ObservableObject {
-    @Published private(set) var detail: LXPlaylistDetail?
-    @Published private(set) var isLoading = false
-    @Published private(set) var errorMessage: String?
+@Observable
+final class LXPlaylistDetailViewModel {
+    private(set) var detail: LXPlaylistDetail?
+    private(set) var isLoading = false
+    private(set) var errorMessage: String?
     /// 网易云路线曲目补齐状态（build131）：LX 歌单
     /// 接口只回首屏曲目，补齐完成前页内搜索的空
     /// 结果只呈现加载态；补齐失败给重试。QQ 路线
     /// 接口一次回全量 songlist，无补齐阶段
     /// （didFinishTrackCompletion 恒真）。
-    @Published private(set) var isCompletingTracks = false
-    @Published private(set) var didFinishTrackCompletion = false
-    @Published private(set) var trackCompletionFailed = false
+    private(set) var isCompletingTracks = false
+    private(set) var didFinishTrackCompletion = false
+    private(set) var trackCompletionFailed = false
 
     /// Monotonic load generation: a superseded load must never
     /// publish over a newer one (re-entry, manual refresh, account
     /// switch while a fetch is in flight).
-    private var loadGeneration = 0
+    @ObservationIgnored private var loadGeneration = 0
 
     /// Stale-while-revalidate with an account-scoped cache.
     func load(source: LXCatalogPlatform, playlistID: String,
@@ -216,7 +218,7 @@ struct LXPlaylistDetailView: View {
     let source: LXCatalogPlatform
     let playlistID: String
 
-    @StateObject private var model = LXPlaylistDetailViewModel()
+    @State private var model = LXPlaylistDetailViewModel()
     @State private var favorites = FavoritesStore.shared
     private var player: PlayerService { PlayerService.shared }
     @Environment(QQMusicSessionStore.self) private var qqMusic

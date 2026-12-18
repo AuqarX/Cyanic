@@ -1,37 +1,39 @@
 import SwiftUI
+import Observation
 
 @MainActor
-final class PlaylistDetailViewModel: ObservableObject {
-    let playlistID: Int
-    @Published var detail: PlaylistDetail?
-    @Published var tracks: [Track] = [] {
+@Observable
+final class PlaylistDetailViewModel {
+    @ObservationIgnored let playlistID: Int
+    var detail: PlaylistDetail?
+    var tracks: [Track] = [] {
         didSet { rebuildSearchIndex() }
     }
-    @Published var privileges: [Int: TrackPrivilege] = [:]
-    @Published var isLoading = true
-    @Published var isLoadingMore = false
+    var privileges: [Int: TrackPrivilege] = [:]
+    var isLoading = true
+    var isLoadingMore = false
     /// 剩余曲目补齐是否已跑完一轮（build131）：
     /// 补齐完成前页内搜索的空结果只呈现加载态，
     /// 不呈现「没有找到」；补齐跑完后 tracks 即
     /// 全部可解析曲目，空结果结论才成立。
-    @Published private(set) var didFinishRemainingLoad = false
+    private(set) var didFinishRemainingLoad = false
     /// 补齐分片是否失败过（复核 P2-1）：任一分片
     /// 接口失败时补齐不算完成，搜索空态给重试，
     /// 不把失败分片的歌曲误报「没有找到」。
-    @Published private(set) var remainingLoadFailed = false
-    @Published var errorMessage: String?
+    private(set) var remainingLoadFailed = false
+    var errorMessage: String?
     /// 最近一次加载/刷新的失败原因（有缓存兜底时 errorMessage 不置位，
     /// 刷新反馈靠这个判定成败）。
-    @Published private(set) var lastLoadError: String?
-    @Published var filter = ""
+    private(set) var lastLoadError: String?
+    var filter = ""
 
     /// Lowercased (name, artists, album) per track, rebuilt only when the
     /// track list changes. `filteredTracks` is read several times per view
     /// render; lowercasing three fields per track per read made filtering
     /// large playlists hitch. Matching semantics are unchanged.
-    private var searchIndex: [(name: String, artists: String, album: String)] = []
-    private var cachedFilterQuery: String?
-    private var cachedFilteredTracks: [Track] = []
+    @ObservationIgnored private var searchIndex: [(name: String, artists: String, album: String)] = []
+    @ObservationIgnored private var cachedFilterQuery: String?
+    @ObservationIgnored private var cachedFilteredTracks: [Track] = []
 
     init(playlistID: Int) {
         self.playlistID = playlistID
@@ -42,10 +44,10 @@ final class PlaylistDetailViewModel: ObservableObject {
     /// 不再每片全量重建（千首歌单加载期多次 O(n)
     /// lowercased 重建）；前缀对不上（换歌单/刷新
     /// 替换）时才全量重建。
-    private var indexedCount = 0
-    private var firstIndexedKey: String?
-    private var midIndexedKey: String?
-    private var lastIndexedKey: String?
+    @ObservationIgnored private var indexedCount = 0
+    @ObservationIgnored private var firstIndexedKey: String?
+    @ObservationIgnored private var midIndexedKey: String?
+    @ObservationIgnored private var lastIndexedKey: String?
 
     private func rebuildSearchIndex() {
         let canAppend = tracks.count >= indexedCount
@@ -86,7 +88,7 @@ final class PlaylistDetailViewModel: ObservableObject {
 
     /// Monotonic load generation: a superseded load (re-entry, manual
     /// refresh, account switch) must never publish over a newer one.
-    private var loadGeneration = 0
+    @ObservationIgnored private var loadGeneration = 0
 
     /// Stale-while-revalidate: a cached detail paints instantly, then
     /// the official response replaces it behind the scenes. The cache
@@ -284,7 +286,7 @@ struct PlaylistDetailView: View {
     var isLikedList = false
     var isToplist = false
 
-    @StateObject private var model: PlaylistDetailViewModel
+    @State private var model: PlaylistDetailViewModel
     @State private var favorites = FavoritesStore.shared
     private var player: PlayerService { PlayerService.shared }
     @Environment(AccountStore.self) private var account
@@ -302,7 +304,7 @@ struct PlaylistDetailView: View {
         self.playlistID = playlistID
         self.isLikedList = isLikedList
         self.isToplist = isToplist
-        _model = StateObject(wrappedValue: PlaylistDetailViewModel(playlistID: playlistID))
+        _model = State(initialValue: PlaylistDetailViewModel(playlistID: playlistID))
     }
 
     private var isOwnPlaylist: Bool {
