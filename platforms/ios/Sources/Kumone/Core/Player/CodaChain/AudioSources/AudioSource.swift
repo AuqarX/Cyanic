@@ -283,11 +283,19 @@ struct SourceQualityOption: Sendable, Identifiable, Equatable {
 
     /// A tier named by the server is checked against its bitrate as
     /// well: a 128k file labelled lossless is listed as what it is.
+    /// Bitrate alone cannot disprove a master or spatial claim —
+    /// a master file served at high resolution is master (the
+    /// header probe at resolve time is the judge there) — so
+    /// only a lossy-rate file downgrades a lossless-class row.
     func checked(bitrate: Int?) -> SourceQualityOption {
         guard let bitrate, bitrate > 0,
               let measured = AudioSourceTiers.tier(forBitrate: bitrate),
               AudioSourceTiers.rank(measured) < AudioSourceTiers.rank(quality)
         else { return self }
+        if AudioSourceTiers.rank(quality) > AudioSourceTiers.rank(.hires),
+           AudioSourceTiers.rank(measured) >= AudioSourceTiers.rank(.lossless) {
+            return self
+        }
         return SourceQualityOption(
             quality: measured, token: measured.lxType,
             title: Self.unifiedTitle(quality: measured, bitrate: bitrate),

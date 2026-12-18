@@ -120,12 +120,14 @@ final class CodaChainQualityPickerDataSource: QualityPickerDataSource {
             return .savedPreferenceOnly("当前离线，已保存音质偏好，联网后按此播放")
         }
         if option.sourceID == ownSourceID(track: track) {
-            // Official tier: becomes the current network's desired
-            // tier and moves the playing song to it; the panel
-            // hears the real landing, not the request.
+            // Official tier: becomes the current network's
+            // desired tier and moves the playing song to it. A
+            // manual pick bypasses the source mode (Coda
+            // semantics), so the named official source resolves
+            // directly instead of re-racing under the mode —
+            // in third-party mode the race would never ask it.
             settings.applyQualityChoice(option.quality)
-            let landed = await player.selectQualityAndWait(option.quality)
-            return landed ? .switched : .failed("音质切换失败，继续按原音质播放")
+            return await player.switchSource(to: option, track: track)
         }
         // Cross-source and local rows: resolve the picked
         // source and land it on the chain at the live

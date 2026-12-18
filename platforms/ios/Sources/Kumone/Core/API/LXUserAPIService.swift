@@ -3014,9 +3014,11 @@ final class LXUserAPIService {
         // supported catalogue platforms instead.
         if Self.supportedScriptPlatforms.contains(primary) {
             values.append(primary)
-            if SettingsManager.shared.enableSourcePlatformFallback {
-                values.append(contentsOf: ["wy", "tx"])
-            }
+            // Scripts are asked across the searchable platforms
+            // (the same recording matched per platform), as in
+            // the CodaChain race; there is no single-platform
+            // switch.
+            values.append(contentsOf: ["wy", "tx"])
         } else {
             values.append(contentsOf: ["wy", "tx"])
         }
@@ -3514,17 +3516,20 @@ final class LXUserAPIService {
         return true
     }
 
-    /// The protocol token for a picker tier.
+    /// The protocol token for a picker tier. Accepts both the
+    /// `AudioQuality.rawValue` vocabulary (`master`) and the LX
+    /// token vocabulary (`jymaster`) so no caller can silently
+    /// cap a master ask at 320k by speaking the other one.
     private static func requestedToken(for quality: String) -> String {
-        switch quality {
-        case "master": return "jymaster"
+        switch quality.lowercased() {
+        case "master", "jymaster", "master_quality", "master-quality": return "jymaster"
         case "atmos": return "atmos"
         case "dolby": return "dolby"
-        case "surround": return "surround"
-        case "standard": return "128k"
-        case "higher", "exhigh": return "320k"
-        case "lossless": return "flac"
-        case "hires": return "flac24bit"
+        case "surround", "sky": return "surround"
+        case "standard", "128k", "128": return "128k"
+        case "higher", "exhigh", "320k", "320", "192k": return "320k"
+        case "lossless", "flac": return "flac"
+        case "hires", "flac24bit", "flac24": return "flac24bit"
         default: return "320k"
         }
     }

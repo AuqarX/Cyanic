@@ -10,9 +10,6 @@ struct PlaybackSourceModeSection: View {
     @Environment(SettingsManager.self) private var settings
     let hasCustomSources: Bool
 
-    @AppStorage("moumusic.vipThirdPartyFallback") private var vipThirdPartyFallback = false
-    @AppStorage("moumusic.vipReminder") private var vipReminder = true
-
     var body: some View {
         @Bindable var settings = settings
         Section {
@@ -26,12 +23,6 @@ struct PlaybackSourceModeSection: View {
             .settingFeedback(of: settings.playbackSourceMode, message: { (mode: PlaybackSourceMode) in
                 "播放来源已切换为\(mode.displayName)"
             })
-            Toggle("播放失败时切换平台", isOn: $settings.enableSourcePlatformFallback)
-                .settingFeedback(of: settings.enableSourcePlatformFallback, name: "播放失败时切换平台")
-            Toggle("账号模式下用第三方音源播放会员歌曲", isOn: $vipThirdPartyFallback)
-                .settingFeedback(of: vipThirdPartyFallback, name: "账号模式下用第三方音源播放会员歌曲")
-            Toggle("第三方音源播放会员歌时提醒", isOn: $vipReminder)
-                .settingFeedback(of: vipReminder, name: "第三方音源播放会员歌时提醒")
         } header: {
             Text("音源")
         } footer: {
@@ -49,10 +40,7 @@ struct PlaybackSourceModeSection: View {
                 ? "当前没有启用的自定义音源，歌曲将无法播放。"
                 : "当前没有启用的自定义音源，只会使用官方接口。"
         }
-        text += settings.enableSourcePlatformFallback
-            ? "当前平台无法播放时，允许尝试其他平台的同名歌曲。"
-            : "单平台模式：只使用歌曲标记的平台，不跨平台匹配。"
-        text += "会员回退仅在账号模式、账号不是会员而歌曲需要会员时生效；官方只返回试听片段时会自动尝试第三方音源补完整版。已下载和已缓存的歌曲优先从本地播放。"
+        text += "已下载和已缓存的歌曲优先从本地播放；在面板里手动点选的音源与音质不受当前模式限制。"
         return text
     }
 }

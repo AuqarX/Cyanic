@@ -292,37 +292,16 @@ final class LXHostCoordinator {
         [origin] + LXQualityToken.searchablePlatforms.filter { $0 != origin }
     }
 
-    /// Tokens one entry is asked at, best round first: spatial
-    /// mixes when wanted, the effect tier when wanted, then the
-    /// ladder from the wanted tier down. Script words are used
-    /// (`spoken`), never canonical names the script did not declare.
+    /// Tokens one entry is asked at, best first (Coda
+    /// `CustomAudioSource.tokens`): spatial mixes when wanted,
+    /// the effect tier when wanted, then the ladder from the
+    /// wanted tier itself down — the master tier asks `master`
+    /// (or the script's `jymaster` word), never a basic-tier
+    /// ceiling. Script words are used (`spoken`), never
+    /// canonical names the script did not declare.
     private static func askTokens(declared: [String], goal: QualityRace.Goal) -> [String] {
-        let spoken = LXQualityToken.spoken(declared)
-        var tokens: [String] = []
-        if goal.spatial {
-            for token in LXQualityToken.spatialTokens {
-                if let word = spoken[LXQualityToken.named(token)?.canonical ?? token] {
-                    tokens.append(word)
-                }
-            }
-        }
-        if goal.wanted == .atmos, let word = spoken["jyeffect"] {
-            tokens.append(word)
-        }
-        // The ladder walks down from the wanted tier (spatial mixes
-        // ceiling at Hi-Res on the ladder); asking above the slider
-        // would spend quota and break the per-network tier intent.
-        let ceiling = round(of: AudioSourceTiers.basic(goal.wanted).lxType)
-        for token in LXQualityToken.ladder.reversed() {
-            guard round(of: token) <= ceiling else { continue }
-            if let word = spoken[token], !tokens.contains(word) {
-                tokens.append(word)
-            }
-        }
-        if tokens.isEmpty {
-            tokens = LXQualityToken.basicTokens.compactMap { spoken[$0] }
-        }
-        return tokens
+        LXQualityToken.tokens(for: goal.wanted, declared: declared,
+                              spatial: goal.spatial)
     }
 
     /// Asks one entry down its tokens; the first playable answer
@@ -355,17 +334,21 @@ final class LXHostCoordinator {
                         platform: entry.platform, quality: token,
                         musicInfo: Self.musicInfo(for: entry.track, platform: entry.platform))
                 }
-                guard let stream = Self.stream(
-                    from: address, pin: pin, token: token) else {
-                    let reason = "返回的是加密文件，当前链路无法解密播放"
+                let checked = await Self.checkedStream(
+                    from: address, pin: pin, token: token,
+                    durationMS: query.durationMS)
+                if Task.isCancelled { return .failed("请求被取消", nil) }
+                switch checked {
+                case .stream(let stream, let reached):
+                    results.record(query, pin, .found(.init(
+                        stream: stream, reached: reached,
+                        elapsed: Date().timeIntervalSince(askStart))))
+                    return .found(stream, stream.quality)
+                case .rejected(let reason):
                     results.record(query, pin, .failed(reason))
                     lastReason = reason
                     continue
                 }
-                results.record(query, pin, .found(.init(
-                    stream: stream, reached: true,
-                    elapsed: Date().timeIntervalSince(askStart))))
-                return .found(stream, stream.quality)
             } catch {
                 let reason = PlaybackFailure.describe(error)
                 results.record(query, pin, .failed(reason))
@@ -375,23 +358,45 @@ final class LXHostCoordinator {
         return .failed("「\(entry.sourceName)」\(lastReason)", nil)
     }
 
-    /// Builds a stream from a script's answer. Encrypted answers
-    /// (a `#cyanic-ekey=` / `#cyanic-spade=` fragment from the host
-    /// preload) return nil: Cyanic has no QMC/Qishui decryption, so
-    /// the pin is recorded failed and the race moves on.
-    private static func stream(from address: String, pin: CustomSourcePin,
-                               token: String) -> AudioSourceStream? {
+    private enum CheckedStream {
+        case stream(AudioSourceStream, reached: Bool)
+        case rejected(String)
+    }
+
+    /// Builds a stream from a script's answer, checked against
+    /// the file itself (Coda `CustomAudioSource.checked`): the
+    /// first 42 bytes name the real tier, so a master ask served
+    /// at high resolution is labelled master and a 16-bit file
+    /// is never inflated. Encrypted answers (a `#cyanic-ekey=` /
+    /// `#cyanic-spade=` fragment from the host preload) are
+    /// rejected: Cyanic has no QMC/Qishui decryption, so the pin
+    /// is recorded failed and the race moves on. A probe that
+    /// cannot connect returns the stream unchecked at the asked
+    /// tier — it does not veto the answer.
+    private static func checkedStream(from address: String, pin: CustomSourcePin,
+                                      token: String, durationMS: Int) async -> CheckedStream {
         if address.contains("#cyanic-ekey=") || address.contains("#cyanic-spade=") {
-            return nil
+            return .rejected("返回的是加密文件，当前链路无法解密播放")
         }
-        guard let url = LXScriptRuntime.url(address) else { return nil }
-        let tier = CustomSourcePin.quality(token: token)
-        return AudioSourceStream(
-            url: url, quality: tier, qualityToken: token,
-            title: CustomSourcePin.tokenTitle(token),
-            format: url.pathExtension.isEmpty ? nil : url.pathExtension,
-            expiresAt: CodaChainCustomSourceResults.expiry(of: url),
-            pin: pin)
+        guard let url = LXScriptRuntime.url(address), url.host != nil else {
+            return .rejected("返回的播放地址无效")
+        }
+        do {
+            let found = try await CodaChainAudioQualityCheck.checked(
+                url: url, durationMS: durationMS, token: token)
+            let tier = found.quality ?? CustomSourcePin.quality(token: token)
+            let stream = AudioSourceStream(
+                url: url, quality: tier, qualityToken: token,
+                bitrate: found.bitrate,
+                title: SourceQualityOption.unifiedTitle(quality: tier, bitrate: found.bitrate),
+                format: found.format
+                    ?? (url.pathExtension.isEmpty ? nil : url.pathExtension),
+                expiresAt: CodaChainCustomSourceResults.expiry(of: url),
+                pin: pin)
+            return .stream(stream, reached: found.reached)
+        } catch {
+            return .rejected(PlaybackFailure.describe(error))
+        }
     }
 
     /// The LX `musicInfo` for one platform's track. Core fields are

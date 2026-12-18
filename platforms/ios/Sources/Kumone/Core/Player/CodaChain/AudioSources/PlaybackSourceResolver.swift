@@ -126,8 +126,13 @@ enum PlaybackSourceResolver {
                         excluding excluded: Set<AudioSourceID> = []) async -> Resolution {
         let start = Date()
         let goal = QualityRace.Goal.current
+        // A tier named for this song (a panel pick) is judged
+        // strictly — picking master waits for the master round
+        // instead of settling for Hi-Res. The slider's 最高
+        // stop arrives as the current goal itself and stays
+        // non-strict.
         let wanted = goal.wanted == quality ? goal : QualityRace.Goal(
-            wanted: quality, strict: goal.strict,
+            wanted: quality, strict: true,
             spatial: QualityRace.Goal.spatialTiers.contains(quality))
         let mode = SettingsManager.shared.playbackSourceMode
         let query = AudioSourceQuery(track: track)
@@ -398,7 +403,11 @@ enum PlaybackSourceResolver {
                 from: resolved, track: track, requestedQuality: wanted)
             return resolution
         }
-        if let rawPreview = track.sourceMetadata["previewURL"],
+        // The platform preview is an official answer: in
+        // third-party mode it must not slip in as a cross-mode
+        // fallback.
+        if !excluded.contains(query.origin ?? .custom),
+           let rawPreview = track.sourceMetadata["previewURL"],
            let url = URL(string: rawPreview) {
             let stream = AudioSourceStream(url: url, quality: .standard,
                                            qualityToken: "preview", isTrial: true)

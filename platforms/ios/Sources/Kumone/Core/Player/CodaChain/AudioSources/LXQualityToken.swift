@@ -124,5 +124,78 @@ struct LXQualityToken: Sendable, Equatable {
     static let basicTokens = ["128k", "320k", "flac", "flac24bit"]
     /// Streams below this are previews or placeholders, not the track.
     static let minimumBitrate: Double = 96_000
+
+    // MARK: - Ask order (Coda `CustomAudioSource.token/tokens`, ported)
+
+    /// The ladder token a wanted tier asks at (Coda's `wanted`
+    /// mapping): the master tier asks `master` itself — never a
+    /// basic-tier ceiling — and the spatial / effect mixes ask
+    /// `hires` on the ladder (their own tokens go first).
+    static func wantedToken(for quality: AudioQuality) -> String {
+        switch quality {
+        case .standard: return "128k"
+        case .higher: return "192k"
+        case .exhigh: return "320k"
+        case .lossless: return "flac"
+        case .hires, .atmos, .dolby, .surround: return "hires"
+        case .master: return "master"
+        }
+    }
+
+    /// The highest declared token not above the wanted tier; the
+    /// lowest when all are above it; the wanted token when the
+    /// script lists none. 192k, which few scripts offer, becomes
+    /// 320k rather than 128k. Answers in the script's own word
+    /// (`spoken`): a script that lists only 24bit is asked 24bit.
+    static func token(for quality: AudioQuality, declared: [String]) -> String {
+        let spoken = spoken(declared)
+        // The effect tier （高清臻音） asks its own token first,
+        // as Coda's `.jyeffect` does.
+        if quality == .atmos, let effect = spoken["jyeffect"] { return effect }
+        if QualityRaceSpatialTiers.contains(quality),
+           let spatial = spatialTokens.first(where: { spoken[$0] != nil }) {
+            return spoken[spatial]!
+        }
+        let wanted = wantedToken(for: quality)
+        let known = ladder.filter { spoken[$0] != nil }
+        guard !known.isEmpty else {
+            if wanted == "192k" { return "320k" }
+            return basicTokens.contains(wanted) ? wanted : "flac24bit"
+        }
+        if wanted == "192k", !known.contains(wanted), known.contains("320k") {
+            return spoken["320k"]!
+        }
+        let limit = ladder.firstIndex(of: wanted)!
+        return spoken[known.last { ladder.firstIndex(of: $0)! <= limit } ?? known[0]]!
+    }
+
+    /// The tier from `token(for:)`, then each tier below it on
+    /// the ladder, best first (master heads the sequence); with
+    /// the spatial mix wanted, the declared spatial tokens come
+    /// first, and with the effect tier wanted, the declared
+    /// effect token.
+    static func tokens(for quality: AudioQuality, declared: [String],
+                       spatial: Bool = false) -> [String] {
+        let spoken = spoken(declared)
+        if spatial || QualityRaceSpatialTiers.contains(quality) {
+            var mixes = spatialTokens.compactMap { spoken[$0] }
+            if quality == .atmos, let effect = spoken["jyeffect"], !mixes.contains(effect) {
+                mixes.insert(effect, at: 0)
+            }
+            // A spatial preference rides ahead of the wanted
+            // tier's own ladder (master stays master); a
+            // spatial tier itself ladders from Hi-Res.
+            let restQuality = QualityRaceSpatialTiers.contains(quality) ? AudioQuality.hires : quality
+            let rest = tokens(for: restQuality, declared: declared)
+            return mixes + rest.filter { !mixes.contains($0) }
+        }
+        let first = token(for: quality, declared: declared)
+        let available = declared.isEmpty ? basicTokens : ladder.compactMap { spoken[$0] }
+        let rung = { (token: String) in
+            ladder.firstIndex(of: named(token)?.canonical ?? token)
+        }
+        guard let limit = rung(first) else { return [first] }
+        return [first] + available.filter { rung($0)! < limit }.reversed()
+    }
 }
 #endif

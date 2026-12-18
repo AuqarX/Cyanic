@@ -76,9 +76,7 @@ struct SettingsView: View {
     @AppStorage("moumusic.appLanguage") private var appLanguage = "system"
     @AppStorage("moumusic.mixWithOthers") private var mixWithOthers = false
     @AppStorage("moumusic.hapticsEnabled") private var hapticsEnabled = true
-    @AppStorage("moumusic.vipReminder") private var vipReminder = true
     @AppStorage("moumusic.qualityDowngradeNotice") private var qualityDowngradeNotice = true
-    @AppStorage("moumusic.vipThirdPartyFallback") private var vipThirdPartyFallback = false
     @AppStorage("moumusic.fadeEnabled") private var fadeEnabled = true
 #endif
     @State private var backupStore = AppDataBackupManager.shared
@@ -1402,7 +1400,6 @@ struct SettingsView: View {
         settings.enableUnblock = false
         settings.homeRecommendationMode = .lx
         settings.homeRecommendationPlatform = .wy
-        settings.enableSourcePlatformFallback = true
         settings.autoPauseOnRouteChange = true
         settings.resumePlaybackPosition = true
         settings.vocalSeparationEnabled = false
@@ -1429,9 +1426,7 @@ struct SettingsView: View {
         mixWithOthers = false
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: PlayerService.audioSessionMode, policy: PlayerService.audioSessionPolicy(mixing: false), options: [])
         hapticsEnabled = true
-        vipReminder = true
         qualityDowngradeNotice = true
-        vipThirdPartyFallback = false
         fadeEnabled = true
 
         highRefresh.isForced = false

@@ -127,6 +127,19 @@ enum AudioSourceResolver {
     static func resolve(_ track: Track, source id: AudioSourceID,
                         quality: AudioQuality) async -> Resolution {
         if id == .custom { return await resolve(track, quality: quality) }
+        if id.isLocal {
+            // A manual pick of a local row bypasses the source
+            // mode like every other pick: the file on disk
+            // answers directly.
+            switch await attempt(LocalAudioSource(), query: AudioSourceQuery(track: track),
+                                 quality: quality, timeout: timeout(for: id)) {
+            case .found(let stream):
+                return Resolution(source: ResolvedAudioSource(id: id, stream: stream),
+                                  attemptedSources: [id])
+            case .failed(let failure):
+                return Resolution(source: nil, attemptedSources: [id], failures: [failure])
+            }
+        }
         guard let source = platformSources.first(where: { $0.id == id }),
               await source.isAvailable() else {
             return Resolution(source: nil, attemptedSources: [])

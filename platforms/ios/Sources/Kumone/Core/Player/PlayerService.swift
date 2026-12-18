@@ -5422,11 +5422,19 @@ final class PlayerService {
         guard let track, let facts = await streamFacts(of: track) else { return nil }
         let lossless = facts.format == kAudioFormatFLAC || facts.format == kAudioFormatAppleLossless
         let dolby = facts.format == kAudioFormatEnhancedAC3 || facts.format == kAudioFormatAC3
-        let hiRes = lossless && (facts.sampleRate >= 88_200 || facts.bits >= 24 || facts.bitrate >= 1_800_000)
+        // Hi-Res class, as the resolve-time header probe judges
+        // it (Coda `losslessTier`): above 48 kHz or above
+        // 16 bit. The bitrate term covers FLAC tracks whose
+        // format description reports no bit depth.
+        let hiRes = lossless && (facts.sampleRate > 48_000 || facts.bits > 16 || facts.bitrate >= 1_800_000)
         let claim = (claimed ?? "").lowercased().replacingOccurrences(of: " ", with: "")
         switch claim {
         case "master", "jymaster", "master_quality", "master-quality":
-            if lossless, facts.sampleRate >= 176_400 { return "jymaster" }
+            // A master ask (or an official master label) served
+            // at high resolution is master — a 96 kHz master
+            // file is not demoted to Hi-Res for missing
+            // 176.4 kHz (Coda `labelled`).
+            if hiRes { return "jymaster" }
         case "atmos", "immersive", "spatial", "spatial-audio", "jyeffect":
             // A Hi-Res stereo file is just Hi-Res: Spatial needs more than two channels.
             if facts.channels >= 3 { return "atmos" }

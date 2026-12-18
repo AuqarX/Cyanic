@@ -486,7 +486,6 @@ final class SettingsManager {
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
         static let homeRecommendationMode = "settings.homeRecommendationMode"
         static let homeRecommendationPlatform = "settings.homeRecommendationPlatform"
-        static let sourcePlatformFallback = "settings.sourcePlatformFallback"
         static let autoPauseOnRouteChange = "settings.autoPauseOnRouteChange"
         static let resumePlaybackPosition = "settings.resumePlaybackPosition"
         static let vocalSeparation = "settings.vocalSeparation"
@@ -742,12 +741,6 @@ final class SettingsManager {
         didSet { UserDefaults.standard.set(homeRecommendationPlatform.rawValue, forKey: Keys.homeRecommendationPlatform) }
     }
 
-    /// Try other LX platform adapters when the selected playback source cannot
-    /// resolve a track. This is enabled by default for uninterrupted playback.
-    var enableSourcePlatformFallback: Bool {
-        didSet { UserDefaults.standard.set(enableSourcePlatformFallback, forKey: Keys.sourcePlatformFallback) }
-    }
-
     /// Pause playback when iOS reports that headphones or another output
     /// route was disconnected.  This mirrors the behavior users expect from
     /// a native music player, while keeping an explicit opt-out for speakers,
@@ -832,7 +825,6 @@ final class SettingsManager {
         if storedPlatformRaw != migratedPlatform.rawValue {
             defaults.set(migratedPlatform.rawValue, forKey: Keys.homeRecommendationPlatform)
         }
-        enableSourcePlatformFallback = defaults.object(forKey: Keys.sourcePlatformFallback) as? Bool ?? true
         autoPauseOnRouteChange = defaults.object(forKey: Keys.autoPauseOnRouteChange) as? Bool ?? true
         resumePlaybackPosition = defaults.object(forKey: Keys.resumePlaybackPosition) as? Bool ?? true
         let storedVocalSeparation = defaults.object(forKey: Keys.vocalSeparation) as? Bool ?? false
@@ -911,7 +903,6 @@ final class SettingsManager {
         homeRecommendationPlatform = Self.migratedHomePlatform(
             rawValue: defaults.string(forKey: Keys.homeRecommendationPlatform)
         )
-        enableSourcePlatformFallback = defaults.object(forKey: Keys.sourcePlatformFallback) as? Bool ?? true
         autoPauseOnRouteChange = defaults.object(forKey: Keys.autoPauseOnRouteChange) as? Bool ?? true
         resumePlaybackPosition = defaults.object(forKey: Keys.resumePlaybackPosition) as? Bool ?? true
         let storedVocalSeparation = defaults.object(forKey: Keys.vocalSeparation) as? Bool ?? false

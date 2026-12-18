@@ -325,8 +325,18 @@ struct LXCustomAudioSource: AudioSource {
 
     func resolve(_ query: AudioSourceQuery, quality: AudioQuality) async throws -> AudioSourceStream? {
         let goal = await MainActor.run {
-            var current = QualityRace.Goal.current
-            if current.wanted != quality { current = QualityRace.Goal(wanted: quality) }
+            let current = QualityRace.Goal.current
+            // A tier named for this song (a panel pick, a
+            // download) is judged strictly: picking master
+            // means Hi-Res does not count as met and the race
+            // waits for the master round. The slider's 最高
+            // stop reaches here as the current goal itself
+            // (wanted == quality) and stays non-strict.
+            if current.wanted != quality {
+                return QualityRace.Goal(
+                    wanted: quality, strict: true,
+                    spatial: QualityRace.Goal.spatialTiers.contains(quality))
+            }
             return current
         }
         return try await resolve(query, goal: goal, within: nil)
@@ -353,8 +363,12 @@ struct LXCustomAudioSource: AudioSource {
             }
         }
         guard !Task.isCancelled else { throw CancellationError() }
+        // The legacy layer speaks `AudioQuality.rawValue`
+        // (`master`), not LX tokens (`jymaster`): passing the
+        // token used to fall through to 320k and cap the
+        // fallback below master.
         let resolved = try await LXUserAPIService.shared.resolveMusicURL(
-            for: query.track, quality: goal.wanted.lxType, forceThirdParty: true)
+            for: query.track, quality: goal.wanted.rawValue, forceThirdParty: true)
         let served = AudioQuality(lxType: resolved.quality)
         return AudioSourceStream(
             url: resolved.url, quality: served, qualityToken: resolved.quality,
