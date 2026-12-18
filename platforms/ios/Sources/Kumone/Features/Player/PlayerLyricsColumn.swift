@@ -277,25 +277,25 @@ extension NowPlayingView {
         // response 0.45 / damping 0.78，放大带一次过冲。
         // 尺寸状态与队列形变（帧插值）正交叠乘，形变中
         // 点播放/暂停只改缩放目标、不跳变。
-        .scaleEffect(isExpanded && !playback.isPlaying && appSettings.shrinksPausedArtwork ? 0.733 : 1)
-        .animation(Theme.Animation.springGentle, value: playback.isPlaying)
+        .scaleEffect(isExpanded && !player.isPlaying && appSettings.shrinksPausedArtwork ? 0.733 : 1)
+        .animation(Theme.Animation.springGentle, value: player.isPlaying)
         .animation(Theme.Animation.springGentle, value: appSettings.shrinksPausedArtwork)
         .animation(ImmersiveArtworkTransition.animation, value: isExpanded)
     }
 
     private func shadowOpacity(isExpanded: Bool) -> Double {
         guard isExpanded else { return 0.22 }
-        return playback.isPlaying ? 0.38 : 0.28
+        return player.isPlaying ? 0.38 : 0.28
     }
 
     private func shadowRadius(isExpanded: Bool) -> CGFloat {
         guard isExpanded else { return 10 }
-        return playback.isPlaying ? 30 : 20
+        return player.isPlaying ? 30 : 20
     }
 
     private func shadowOffsetY(isExpanded: Bool) -> CGFloat {
         guard isExpanded else { return 4 }
-        return playback.isPlaying ? 14 : 9
+        return player.isPlaying ? 14 : 9
     }
 
     private func toggleAppleMusicLyrics() {
@@ -535,7 +535,6 @@ struct CompactTrackHeader: View {
         var id: String { rawValue }
     }
 
-    @ObservedObject private var playback = PlaybackSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
     @State private var activeSheet: ActiveSheet?
 
@@ -597,11 +596,11 @@ struct CompactTrackHeader: View {
                 // 硬性截断，文字不越出列外、不与按钮重叠。
                 VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                     PlayerTitleRow(
-                        name: playback.currentTrack?.name ?? "",
-                        vipLevel: playback.currentTrack?.vipLevel ?? 0,
+                        name: player.currentTrack?.name ?? "",
+                        vipLevel: player.currentTrack?.vipLevel ?? 0,
                         titleSize: showsExpandedArtwork ? 20 : 18,
                         centered: false,
-                        resetToken: playback.currentKey,
+                        resetToken: player.currentTrack?.playbackKey,
                         marqueeFrozen: marqueeFrozen
                     )
                     PlayerArtistLink(
@@ -618,7 +617,7 @@ struct CompactTrackHeader: View {
 
                 Color.clear.frame(width: 13, height: 1)
 
-            if let track = playback.currentTrack {
+            if let track = player.currentTrack {
                 TrackFavoriteStarButton(
                     onControlsInteraction: onControlsInteraction
                 )
@@ -713,14 +712,14 @@ struct CompactTrackHeader: View {
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .addToPlaylist:
-                if let track = playback.currentTrack {
+                if let track = player.currentTrack {
                     AddToPlaylistSheet(track: track)
                 } else {
                     EmptyView()
                 }
             case .lyricPoster:
                 #if os(iOS)
-                if let track = playback.currentTrack {
+                if let track = player.currentTrack {
                     LyricPosterSheet(track: track, lyrics: player.lyricsStore.lyrics, currentTime: player.karaokeTime)
                 } else {
                     EmptyView()
@@ -729,7 +728,7 @@ struct CompactTrackHeader: View {
                 EmptyView()
                 #endif
             case .comments:
-                if let track = playback.currentTrack {
+                if let track = player.currentTrack {
                     SongCommentsSheet(track: track)
                 } else {
                     EmptyView()
@@ -738,7 +737,7 @@ struct CompactTrackHeader: View {
                 LyricPresentationSheet()
             case .downloads:
                 #if os(iOS)
-                if let track = playback.currentTrack {
+                if let track = player.currentTrack {
                     DownloadOptionsSheet(tracks: [track])
                 } else {
                     EmptyView()

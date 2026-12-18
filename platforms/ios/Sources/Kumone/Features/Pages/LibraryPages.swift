@@ -3,13 +3,11 @@ import SwiftUI
 // MARK: - 最近播放
 
 struct RecentsView: View {
-    @ObservedObject private var playback = PlaybackSnapshot.shared
-    @ObservedObject private var recent = PlaybackRecentSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
     private var favorites = FavoritesStore.shared
     private var cloudFavorites = CloudFavoriteStore.shared
 
-    private var tracks: [Track] { recent.recentTracks }
+    private var tracks: [Track] { player.recentTracks }
 
     var body: some View {
         ScrollView {
@@ -54,17 +52,18 @@ struct RecentsView: View {
 
     private var recordList: some View {
         LazyVStack(spacing: Theme.Spacing.micro) {
+            let currentKey = player.currentTrack?.playbackKey
             ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
                 let rowKey = track.playbackKey
-                let isCurrent = rowKey == playback.currentKey
+                let isCurrent = rowKey == currentKey
                 TrackRow(
                     track: track,
                     playbackKey: rowKey,
                     index: index + 1,
                     style: .compact,
                     isCurrent: isCurrent,
-                    isPlayingCurrent: isCurrent && playback.isPlaying && !playback.showNowPlaying,
-                    servedQuality: isCurrent ? playback.servedQuality : nil,
+                    isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
+                    servedQuality: isCurrent ? player.servedQuality : nil,
                     isLocallyFavorite: favorites.contains(key: rowKey),
                     isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
                     onToggleFavorite: { toggleTrackFavoriteWithToast(track) }

@@ -3494,7 +3494,6 @@ private struct SearchArtistInfoSheet: View {
 /// 重新解析当前歌曲。
 struct QualityPreferenceMenu<LabelContent: View>: View {
     @Environment(SettingsManager.self) private var settings
-    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
 
     /// 播放页传 true：选档后当前歌曲立即按新档位重新取流。
@@ -3510,7 +3509,7 @@ struct QualityPreferenceMenu<LabelContent: View>: View {
             // the checkmark what was selected; this line says why
             // they differ instead of leaving a transient toast as
             // the only explanation.
-            if appliesToCurrentTrack, let notice = chrome.qualityPlaybackNotice {
+            if appliesToCurrentTrack, let notice = player.qualityPlaybackNotice {
                 Section {
                     Label(notice, systemImage: "waveform")
                 }
@@ -3552,17 +3551,17 @@ struct QualityPreferenceMenu<LabelContent: View>: View {
     /// Comparing by LX type keeps the legacy 320k alias (.higher)
     /// on the same stop as .exhigh.
     private func isSelected(_ tier: AudioQuality) -> Bool {
-        if appliesToCurrentTrack, let override = chrome.trackQualityOverride {
+        if appliesToCurrentTrack, let override = player.trackQualityOverride {
             if settings.alwaysHighestQuality, override == .master { return false }
             return override.lxType == tier.lxType
         }
         guard !settings.alwaysHighestQuality else { return false }
-        let actual = appliesToCurrentTrack ? chrome.currentQuality : settings.effectiveAudioQuality
+        let actual = appliesToCurrentTrack ? player.currentQuality : settings.effectiveAudioQuality
         return actual.lxType == tier.lxType
     }
 
     private var isAlwaysHighestSelected: Bool {
-        if appliesToCurrentTrack, let override = chrome.trackQualityOverride,
+        if appliesToCurrentTrack, let override = player.trackQualityOverride,
            override != .master {
             return false
         }

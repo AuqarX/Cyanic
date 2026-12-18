@@ -5,11 +5,8 @@ import SwiftUI
 #if os(iOS)
 
 struct CompactQueueContent: View {
-    @ObservedObject private var playback = PlaybackSnapshot.shared
-    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
-    @ObservedObject private var queue = PlaybackQueueSnapshot.shared
     // F4-18：队列行红心指示与单曲行同源（本地收藏
-    // + 云端镜像显示口径），父视图观察、行收快照值。
+    // + 云端镜像显示口径），父视图直读、行收值。
     private var favorites = FavoritesStore.shared
     private var cloudFavorites = CloudFavoriteStore.shared
     private var player: PlayerService { PlayerService.shared }
@@ -17,7 +14,10 @@ struct CompactQueueContent: View {
 
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 15) {
+        // 队列条目单次求值（#139 批 4）：queueEntries 为
+        // O(n) 计算属性，计数/空态/ForEach 共用同一份。
+        let entries = player.queueEntries
+        return VStack(alignment: .leading, spacing: 15) {
             // Apple Music 四胶囊：随机 / 循环 / 自动续播 / 自动过渡。
             // 量测（图1，3px/pt）：胶囊高 114px=38pt、间距
             // 40px≈13pt、圆角为半高、图标字形高约 19pt；
@@ -26,33 +26,33 @@ struct CompactQueueContent: View {
             // 约 88pt、两端与头部封面对齐）。
             HStack(spacing: 13) {
                 modeButton(
-                    label: chrome.shuffleEnabled ? "关闭随机播放" : "随机播放",
-                    isActive: chrome.shuffleEnabled,
+                    label: player.shuffleEnabled ? "关闭随机播放" : "随机播放",
+                    isActive: player.shuffleEnabled,
                     action: toggleShuffleWithBanner
                 ) {
                     Image(systemName: "shuffle")
                 }
                 modeButton(
                     label: repeatLabel,
-                    isActive: chrome.repeatMode != .off,
+                    isActive: player.repeatMode != .off,
                     action: cycleRepeatWithBanner
                 ) {
-                    Image(systemName: chrome.repeatMode == .one ? "repeat.1" : "repeat")
+                    Image(systemName: player.repeatMode == .one ? "repeat.1" : "repeat")
                 }
                 modeButton(
-                    label: chrome.autoPlayEnabled ? "关闭自动续播" : "自动续播",
-                    isActive: chrome.autoPlayEnabled,
-                    isEnabled: chrome.autoPlayAvailable,
+                    label: player.autoPlayEnabled ? "关闭自动续播" : "自动续播",
+                    isActive: player.autoPlayEnabled,
+                    isEnabled: player.autoPlayAvailable,
                     action: toggleAutoPlayWithBanner
                 ) {
                     Image(systemName: "infinity")
                 }
                 modeButton(
-                    label: chrome.crossfadeEnabled ? "关闭自动过渡" : "自动过渡",
-                    isActive: chrome.crossfadeEnabled,
+                    label: player.crossfadeEnabled ? "关闭自动过渡" : "自动过渡",
+                    isActive: player.crossfadeEnabled,
                     action: toggleTransitionWithBanner
                 ) {
-                    AutoTransitionGlyph(height: 17, onLight: chrome.crossfadeEnabled)
+                    AutoTransitionGlyph(height: 17, onLight: player.crossfadeEnabled)
                 }
             }
 
@@ -61,12 +61,12 @@ struct CompactQueueContent: View {
                     .font(AppFont.font(.title3, weight: .bold))
                     .foregroundStyle(.white)
                 Spacer()
-                Text("\(queue.queueEntries.count) 首")
+                Text("\(entries.count) 首")
                     .font(AppFont.font(.caption).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.46))
             }
 
-            if queue.queueEntries.isEmpty && playback.currentTrack == nil {
+            if entries.isEmpty && player.currentTrack == nil {
                 VStack(spacing: Theme.Spacing.md) {
                     Image(systemName: "list.bullet")
                         .font(.system(size: 28, weight: .light))
@@ -82,7 +82,7 @@ struct CompactQueueContent: View {
                     // 定位当前行，之后自由滚动不回弹锁定；
                     // 切歌不强制拉回（用户翻看中不打扰）。
                     List {
-                        ForEach(queue.queueEntries) { entry in
+                        ForEach(entries) { entry in
                             queueRow(entry: entry)
                         }
                         // 长按拖动调整待播段顺序（已播段不可拖）。
@@ -132,7 +132,7 @@ struct CompactQueueContent: View {
     }
 
     private var repeatLabel: String {
-        switch chrome.repeatMode {
+        switch player.repeatMode {
         case .off: return "开启列表循环"
         case .all: return "切换为单曲循环"
         case .one: return "关闭循环播放"
@@ -149,11 +149,11 @@ struct CompactQueueContent: View {
         // 或云端镜像显示命中）。
         let isFavorite = favorites.contains(entry.track)
             || cloudFavorites.displayContains(entry.track)
-        if entry.position == queue.currentQueuePosition {
+        if entry.position == player.currentIndex {
             CompactQueueRow(
                 track: entry.track, isCurrent: true,
-                currentQueuePosition: queue.currentQueuePosition,
-                isPlayingCurrent: playback.isPlaying,
+                currentQueuePosition: player.currentIndex,
+                isPlayingCurrent: player.isPlaying,
                 isFavorite: isFavorite,
                 onNavigate: openDestinationAction
             )
@@ -168,7 +168,7 @@ struct CompactQueueContent: View {
         } else {
             CompactQueueRow(
                 track: entry.track, position: entry.position,
-                currentQueuePosition: queue.currentQueuePosition,
+                currentQueuePosition: player.currentIndex,
                 isPlayingCurrent: false,
                 isFavorite: isFavorite,
                 onNavigate: openDestinationAction
@@ -185,9 +185,9 @@ struct CompactQueueContent: View {
             // 不再弹出）。已播行 moveDisabled 不可拖
             // 起，待播行可拖；落点守卫在
             // moveQueueEntries（只许落到当前行之后）。
-            .moveDisabled(entry.position <= queue.currentQueuePosition)
+            .moveDisabled(entry.position <= player.currentIndex)
             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                if entry.position > queue.currentQueuePosition {
+                if entry.position > player.currentIndex {
                     Button(role: .destructive) {
                         player.removeUpcoming(atPosition: entry.position)
                     } label: {
@@ -227,9 +227,8 @@ struct CompactQueueContent: View {
 
     // MARK: - 模式切换与说明横幅
 
-    // 模式切换后读 player 实时值定横幅文案：切换
-    // 同步落盘，快照镜像经发布者异步一跳，读镜像
-    // 会拿到切换前状态。
+    // 模式切换后读 player 实时值定横幅文案（切换
+    // 同步落盘，直读即新值）。
     private func toggleShuffleWithBanner() {
         player.toggleShuffle()
         showModeBanner(player.shuffleEnabled
@@ -283,10 +282,10 @@ private struct CompactQueueRow: View, Equatable {
     var isCurrent: Bool = false
     /// 生效序位置（待播行点播用）；当前行无位置。
     var position: Int? = nil
-    /// 当前生效序位置（快照值）：派生移除可见性与
+    /// 当前生效序位置（父视图直读 player.currentIndex）：派生移除可见性与
     /// 「下一首播放」动作形态。
     var currentQueuePosition: Int = -1
-    /// 当前行声波动画开关（快照 isPlaying 值）。
+    /// 当前行声波动画开关（父视图直读 player.isPlaying）。
     var isPlayingCurrent: Bool = false
     /// 已收藏指示（F4-18）：父视图按 TrackRow 同
     /// 口径解析后以值传入。
@@ -301,6 +300,7 @@ private struct CompactQueueRow: View, Equatable {
             && lhs.track.album == rhs.track.album
             && lhs.track.artists == rhs.track.artists
             && lhs.track.durationMS == rhs.track.durationMS
+            && lhs.track.vipLevel == rhs.track.vipLevel
             && lhs.isCurrent == rhs.isCurrent
             && lhs.position == rhs.position
             && lhs.canRemove == rhs.canRemove

@@ -1040,7 +1040,7 @@ func occurrenceOrdinals(for tracks: [Track]) -> [Int] {
 /// 只高亮一处，不再同曲多处同亮。无当前曲返回 nil。
 @MainActor
 func currentOccurrenceOrdinal(queue: [Track]) -> Int? {
-    guard let currentKey = PlaybackSnapshot.shared.currentKey else { return nil }
+    guard let currentKey = PlayerService.shared.currentTrack?.playbackKey else { return nil }
     let player = PlayerService.shared
     let playingQueue = player.queue
     guard playingQueue.count == queue.count, !queue.isEmpty,
@@ -1232,9 +1232,8 @@ struct TrackListView: View {
         return offsets
     }
 
-    /// 播放状态只读轻量快照（审计 #2 全量推广）：progress
+    /// 播放状态直读 @Observable（#139 批 4）：progress
     /// 与歌词发布不再触发列表重算；播放动作走 shared。
-    @ObservedObject private var playback = PlaybackSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
     @Environment(AccountStore.self) private var account
     private var favorites = FavoritesStore.shared
@@ -1282,9 +1281,9 @@ struct TrackListView: View {
             // Equatable value views and skip re-rendering when their
             // snapshot is unchanged. Snapshot reads only — progress
             // and lyric publishes never re-run this body.
-            let currentKey = playback.currentKey
-            let playingCurrent = playback.isPlaying && !playback.showNowPlaying
-            let currentServedQuality = playback.servedQuality
+            let currentKey = player.currentTrack?.playbackKey
+            let playingCurrent = player.isPlaying && !player.showNowPlaying
+            let currentServedQuality = player.servedQuality
             let visibleTracks = displayedTracks
             // 派生缓存（build130）：签名命中走缓存数组；
             // 未命中（首帧/列表刚变）当场算一份保正确，

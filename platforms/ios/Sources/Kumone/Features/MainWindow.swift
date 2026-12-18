@@ -6,7 +6,7 @@ struct MainWindow: View {
 #if os(macOS)
     @Environment(\.openWindow) private var openWindow
 #endif
-    @ObservedObject private var playback = PlaybackSnapshot.shared
+    private var player = PlayerService.shared
     @Environment(AccountStore.self) private var account
     @Environment(SettingsManager.self) private var settings
     @Environment(FeedbackCenter.self) private var feedback
@@ -50,7 +50,7 @@ struct MainWindow: View {
         #if os(macOS)
         // Immersive now-playing page: hide the whole window toolbar
         // (sidebar toggle, navigation title, search field).
-        .toolbar(playback.showNowPlaying ? .hidden : .automatic, for: .windowToolbar)
+        .toolbar(player.showNowPlaying ? .hidden : .automatic, for: .windowToolbar)
         #endif
         .playerChrome(detailWidth: detailWidth)
         .environment(\.openLogin, { showLogin = true })
@@ -70,8 +70,8 @@ struct MainWindow: View {
         // Collapse the sidebar while the immersive page is open: the split
         // view's divider keeps its resize-cursor rect active even underneath
         // an overlay, leaking the drag cursor onto the now-playing page (#6).
-        .onChange(of: playback.showNowPlaying) { _ in
-            if playback.showNowPlaying {
+        .onChange(of: player.showNowPlaying) { _ in
+            if player.showNowPlaying {
                 visibilityBeforeNowPlaying = columnVisibility
                 columnVisibility = .detailOnly
             } else {
@@ -83,7 +83,7 @@ struct MainWindow: View {
             LoginSheet()
         }
         .overlay {
-            if playback.showNowPlaying {
+            if player.showNowPlaying {
                 NowPlayingView()
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -91,7 +91,7 @@ struct MainWindow: View {
         .overlay(alignment: .top) {
             FeedbackBannerOverlay()
         }
-        .animation(AppAnimation.smooth, value: playback.showNowPlaying)
+        .animation(AppAnimation.smooth, value: player.showNowPlaying)
         .animation(Theme.Animation.springStandard, value: feedback.current)
     }
 

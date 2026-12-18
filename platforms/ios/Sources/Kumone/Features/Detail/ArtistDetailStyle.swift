@@ -2357,7 +2357,6 @@ struct ArtistAllSongsView: View {
     /// 第一页并误判耗尽。
     @State private var nextOffset = 0
 
-    @ObservedObject private var playback = PlaybackSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
     private var favorites = FavoritesStore.shared
     private var cloudFavorites = CloudFavoriteStore.shared
@@ -2391,18 +2390,19 @@ struct ArtistAllSongsView: View {
                     let rowIDs = occurrenceRowIDs(for: displayTracks)
                     let rowOrdinals = occurrenceOrdinals(for: displayTracks)
                     let currentOrdinal = currentOccurrenceOrdinal(queue: displayTracks)
+                    let currentKey = player.currentTrack?.playbackKey
                     ForEach(Array(rowIDs.enumerated()), id: \.element) { pair in
                         let index = pair.offset
                         let track = displayTracks[index]
                         let rowKey = track.playbackKey
                         let rowOrdinal = rowOrdinals[index]
-                        let isCurrent = rowKey == playback.currentKey
+                        let isCurrent = rowKey == currentKey
                             && rowOrdinal == currentOrdinal
                         TrackRow(
                             track: track, playbackKey: rowKey, index: index + 1, style: .artist,
                             isCurrent: isCurrent,
-                            isPlayingCurrent: isCurrent && playback.isPlaying && !playback.showNowPlaying,
-                            servedQuality: isCurrent ? playback.servedQuality : nil,
+                            isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
+                            servedQuality: isCurrent ? player.servedQuality : nil,
                             isLocallyFavorite: favorites.contains(key: rowKey),
                             isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
                             onToggleFavorite: { toggleTrackFavoriteWithToast(track) }

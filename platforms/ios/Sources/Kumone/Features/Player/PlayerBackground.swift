@@ -64,7 +64,7 @@ extension NowPlayingView {
     }
 
     var artworkBackdrop: some View {
-        ArtworkBackdropView(colors: colors, isPlaying: playback.isPlaying)
+        ArtworkBackdropView(colors: colors, isPlaying: player.isPlaying)
             .equatable()
     }
 

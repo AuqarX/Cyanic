@@ -9,7 +9,7 @@ import SwiftUI
 /// 输入（版式/界面显隐/底栏高/焦点偏移），父视图
 /// 因 chrome 变化重跑时输入不变即跳过本层 body。
 /// 层内动态量全部自观察、不靠父视图传递：当前曲与
-/// 网易云解析 id 读控件面快照，歌词数组读
+/// 网易云解析 id 直读 PlayerService，歌词数组读
 /// @Observable 的 LyricsStore，高亮行走本视图 @State
 /// 同步器，歌词设置经 @Observable 在本页与
 /// NowPlayingLyricsPage 的 body 内直读登记依赖
@@ -34,8 +34,6 @@ struct MeloXLyricsHost: View, Equatable {
             && lhs.isInterfaceHidden == rhs.isInterfaceHidden
     }
 
-    @ObservedObject private var playback = PlaybackSnapshot.shared
-    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
 
     @State private var highlightedLyricID: LyricLine.ID?
@@ -58,9 +56,9 @@ struct MeloXLyricsHost: View, Equatable {
 
     var body: some View {
         Group {
-            if let track = playback.currentTrack {
+            if let track = player.currentTrack {
                 NowPlayingLyricsPage(
-                    song: Song(track: track, neteaseID: chrome.resolvedNeteaseLyricID),
+                    song: Song(track: track, neteaseID: player.resolvedNeteaseLyricID),
                     lyrics: player.lyricsStore.lyrics,
                     errorMessage: player.lyricsStore.errorMessage,
                     highlightedLyricID: highlightedLyricID,
@@ -153,7 +151,6 @@ struct FloatingLyricsAlertModifier: ViewModifier {
 /// track's lyrics through MeloX's source race; the footer names the source
 /// that actually supplied the displayed lyrics.
 struct MeloXLyricsSourceMenu: View {
-    @ObservedObject private var playback = PlaybackSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
 
     private var currentSourceInfo: String {
@@ -192,7 +189,7 @@ struct MeloXLyricsSourceMenu: View {
         } label: {
             Label(player.lyricsStore.isLoading ? "歌词来源（加载中…）" : "歌词来源", systemImage: "quote.bubble")
         }
-        .disabled(playback.currentTrack == nil)
+        .disabled(player.currentTrack == nil)
         .accessibilityIdentifier("lyricsSourceMenu")
     }
 }

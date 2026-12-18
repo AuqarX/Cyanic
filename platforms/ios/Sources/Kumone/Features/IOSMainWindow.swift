@@ -7,19 +7,14 @@ import UIKit
 
 #if os(iOS)
 public struct IOSMainWindow: View {
-    // 根视图只观察轻量快照：原 @StateObject 观察
-    // PlayerService 时，其 42 个 @Published 任一变化
-    // （progress 约 2Hz、每句歌词高亮、音质字段）都
-    // 触发根 body 重算（TabView 结构+环 overlay+
-    // accessory 门控陪跑）。快照只在切歌/播放状态/
-    // 时长/导航等低频变化时发布；PlayerService 本体
-    // 仍经 environment 注入子页，动作与稳定
-    // 对象引用走计算属性直达单例。
-    @ObservedObject private var playback = PlaybackSnapshot.shared
-    /// 控件面快照（#137 续拆）：灵动岛环时长、搜索
-    /// 武装 token 与待导航只观察控件面，队列与最近
-    /// 播放变化不再触发根 body 重算。
-    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
+    // 根视图直读 @Observable 的 PlayerService（#139
+    // 批 4）：按读追踪，根 body 只读切歌/时长/呈现/
+    // 武装 token/待导航等低频属性，progress（约
+    // 2Hz）与歌词高亮等未读属性变化不触发根 body
+    // 重算（TabView 结构+环 overlay+accessory 门控
+    // 不陪跑）；队列与最近播放变化同样不触发根重算。
+    // PlayerService 本体仍经 environment 注入子页，
+    // 动作与稳定对象引用走计算属性直达单例。
     /// 根外观镜像（#138 P7）：根 body 只读外观与
     /// 「我的页沉浸背景」开关，经去重镜像订阅，
     /// SettingsManager 其余设置变化不再触发根
@@ -27,7 +22,7 @@ public struct IOSMainWindow: View {
     /// 收藏与本地歌单的观察已下沉到真正读取的
     /// 子视图（PadSidebarView、RootWallpaperLayer、
     /// MiniPlayerAccessoryView）；根只保留结构级
-    /// 依赖（播放快照、控件快照、外观镜像）与
+    /// 依赖（播放直读、外观镜像）与
     /// environment 注入（单例直达，不观察）。
     private var appearanceMirror = RootAppearanceMirror.shared
     private var player: PlayerService { PlayerService.shared }
@@ -48,15 +43,21 @@ public struct IOSMainWindow: View {
         appearanceMirror.appearance.colorScheme ?? systemColorScheme
     }
 
-    /// 播放页呈现绑定：读走快照（低频发布），写回
-    /// PlayerService 单一事实源（快照观察跟踪随即镜像，
-    /// 与原 $player.showNowPlaying 语义一致）。
+    /// 播放页呈现绑定：读直读 @Observable 的
+    /// PlayerService（按读追踪），写回同一事实源。
     private var showNowPlayingBinding: Binding<Bool> {
         Binding(
-            get: { playback.showNowPlaying },
+            get: { player.showNowPlaying },
             set: { PlayerService.shared.showNowPlaying = $0 }
         )
     }
+
+    /// 呈现绑定的追踪锚点（#139 批 4）：Binding 的 get
+    /// 本身不登记 @Observable 追踪，presentationRoot
+    /// body 显式读一次 showNowPlaying，保证其翻转时
+    /// 根 body 重算并重读绑定（不依赖环 overlay 等
+    /// 同伴读数兜底，删环也不会静默失效）。
+    private var showNowPlayingAnchor: Bool { player.showNowPlaying }
 
     @State private var selectedTab: IOSTab = .home
     /// iPad 双栏：右侧默认常驻播放页，点左侧功能项才换成对应页面。
@@ -153,7 +154,7 @@ public struct IOSMainWindow: View {
             // 搜索内点播武装：用户主动点播（自动切歌不递增
             // token）且当前在搜索 tab 时武装，迷你栏随即在
             // 搜索页出现；其余 tab 不受武装影响、恒显示。
-            .onChange(of: chrome.userPlayBeganToken) { _ in
+            .onChange(of: player.userPlayBeganToken) { _ in
                 if selectedTab == .search {
                     searchPlaybackArmed = true
                 }
@@ -174,7 +175,7 @@ public struct IOSMainWindow: View {
                 player.showNowPlaying = true
                 player.floatingLyricsController.completeRestoration(success: true)
             }
-            .onChange(of: chrome.pendingDestination) { destination in
+            .onChange(of: player.pendingDestination) { destination in
                 guard let destination else { return }
                 padPlayerActive = false
                 push(destination)
@@ -294,6 +295,9 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private var presentationRoot: some View {
+        // 追踪锚点：读一次 showNowPlaying 登记依赖
+        // （见 showNowPlayingAnchor 注释）。
+        let _ = showNowPlayingAnchor
         if UIDevice.current.userInterfaceIdiom == .phone {
             phoneStyleRoot
         } else {
@@ -375,7 +379,7 @@ public struct IOSMainWindow: View {
             }
         }
         // iPad 不盖全屏播放页：任何「打开正在播放」都回到右侧常驻播放页。
-        .onChange(of: playback.showNowPlaying) { show in
+        .onChange(of: player.showNowPlaying) { show in
             guard show else { return }
             padPlayerActive = true
             player.showNowPlaying = false
@@ -416,7 +420,7 @@ public struct IOSMainWindow: View {
     /// 读 clock.isPlaying，只在正在播放时显示，暂停隐藏）。
     @ViewBuilder
     private var dynamicIslandRingOverlay: some View {
-        if playback.currentTrack != nil, chrome.duration > 0, !playback.showNowPlaying {
+        if player.currentTrack != nil, player.duration > 0, !player.showNowPlaying {
             // GeometryReader 不加 ignoresSafeArea：加了之后
             // safeAreaInsets 归零、灵动岛判定失效。改为读
             // insets 后用安全区相对坐标定位（环中心在安全区
@@ -425,7 +429,7 @@ public struct IOSMainWindow: View {
                 dynamicIslandRing(geo: geo)
             }
             // 播放页 zoom 形变两端环淡入淡出，不硬切。
-            .animation(Theme.Animation.standard, value: playback.showNowPlaying)
+            .animation(Theme.Animation.standard, value: player.showNowPlaying)
         }
     }
 
@@ -440,10 +444,10 @@ public struct IOSMainWindow: View {
             nativeWidth: UIScreen.main.nativeBounds.width,
             isPhone: UIDevice.current.userInterfaceIdiom == .phone) {
             DynamicIslandProgressRing(layout: layout,
-                                      duration: chrome.duration)
+                                      duration: player.duration)
                 // 切歌换 identity：新歌进度从头画，不从上一首
                 // 的进度倒扫回来。
-                .id(playback.currentKey)
+                .id(player.currentTrack?.playbackKey)
                 .transition(.opacity)
                 .position(x: geo.size.width / 2,
                           y: layout.centerY - geo.safeAreaInsets.top)
@@ -578,7 +582,7 @@ public struct IOSMainWindow: View {
     /// 日志可导出。状态串当前隔离域拼好，落盘只捕获
     /// String。
     private func logWindowBarEvent(_ message: String, detail: String? = nil) {
-        let state = "showing=\(playback.showNowPlaying) tab=\(String(describing: selectedTab))"
+        let state = "showing=\(player.showNowPlaying) tab=\(String(describing: selectedTab))"
         let fullDetail = detail.map { "\($0) | \(state)" } ?? state
         Task { @MainActor in
             DiagnosticLogStore.shared.append(
@@ -609,7 +613,7 @@ public struct IOSMainWindow: View {
     @available(iOS 26.0, *)
     @ViewBuilder
     private var tabViewWithMiniPlayer: some View {
-        if playback.hasCurrentTrack {
+        if player.hasCurrentTrack {
             if #available(iOS 26.1, *) {
                 tabs
                     .tabViewBottomAccessory(
@@ -915,7 +919,7 @@ private struct PadSidebarView: View {
     private var qqMusic = QQMusicSessionStore.shared
     private var favorites = FavoritesStore.shared
     private var localPlaylists = LocalPlaylistStore.shared
-    @ObservedObject private var playback = PlaybackSnapshot.shared
+    private var player = PlayerService.shared
     /// 当前平台（非网易云）的账号歌单，侧栏随平台切换。
     @State private var padPlatformPlaylists: [PadPlaylistItem] = []
 
@@ -1117,7 +1121,7 @@ private struct PadSidebarView: View {
                 }
                 // iPad 分栏没有底部 dock，侧栏这条迷你播放器就是
                 // 迷你条本体：有当前歌曲时常驻显示。
-                if playback.hasCurrentTrack {
+                if player.hasCurrentTrack {
                     // 侧栏宽 232，用系统原生迷你栏（封面+歌
                     // 名歌手+播放/下一首；侧栏不在 accessory
                     // 内、placement 为 nil，恒展开布局）。
@@ -1134,7 +1138,7 @@ private struct PadSidebarView: View {
             }
             .padding(.bottom, Theme.Spacing.xl)
             .animation(Theme.Animation.springStandard,
-                       value: playback.hasCurrentTrack)
+                       value: player.hasCurrentTrack)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(PadSidebarPalette.panel,

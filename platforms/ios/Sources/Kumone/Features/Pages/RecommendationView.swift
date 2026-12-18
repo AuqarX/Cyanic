@@ -10,7 +10,6 @@ struct RecommendationView: View {
     @State private var sourceStore = LXSourceStore.shared
     @State private var sourceAPI = LXUserAPIService.shared
     @State private var playlists = LocalPlaylistStore.shared
-    @ObservedObject private var playback = PlaybackSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
     @State private var showSourceManager = false
 
@@ -19,7 +18,7 @@ struct RecommendationView: View {
             VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 header
 
-                if let track = playback.currentTrack {
+                if let track = player.currentTrack {
                     nowPlayingCard(track)
                 }
 

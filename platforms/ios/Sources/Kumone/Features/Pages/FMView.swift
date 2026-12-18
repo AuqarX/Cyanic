@@ -3,10 +3,8 @@ import SwiftUI
 /// 私人漫游 — immersive personal FM page.
 struct FMView: View {
     // 状态隔离（性能治理，审计 #2）：只观察变化才发布的
-    // 快照，播放进度/歌词发布不触发本页 body 重算；
+    // 直读，播放进度/歌词发布不触发本页 body 重算；
     // 播放动作走 PlayerService.shared。
-    @ObservedObject private var playback = PlaybackSnapshot.shared
-    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
     @Environment(AccountStore.self) private var account
     @Environment(\.openLogin) private var openLogin
@@ -26,7 +24,7 @@ struct FMView: View {
     }
 
     private var track: Track? {
-        chrome.isFMMode ? playback.currentTrack : nil
+        player.isFMMode ? player.currentTrack : nil
     }
 
     // MARK: - Backdrop
@@ -57,8 +55,8 @@ struct FMView: View {
             Spacer()
 
             coverArt
-                .scaleEffect(playback.isPlaying && chrome.isFMMode ? 1 : 0.94)
-                .animation(AppAnimation.bouncy, value: playback.isPlaying && chrome.isFMMode)
+                .scaleEffect(player.isPlaying && player.isFMMode ? 1 : 0.94)
+                .animation(AppAnimation.bouncy, value: player.isPlaying && player.isFMMode)
 
             VStack(spacing: Theme.Spacing.sm) {
                 HStack(spacing: Theme.Spacing.md) {
@@ -80,7 +78,7 @@ struct FMView: View {
             }
             .frame(maxWidth: 420)
 
-            if chrome.isFMMode {
+            if player.isFMMode {
                 controls
             } else {
                 Button {
@@ -155,7 +153,7 @@ struct FMView: View {
                         .fill(Theme.accentGradient)
                         .frame(width: 64, height: 64)
                         .shadow(color: Theme.accent.opacity(0.4), radius: 12, y: 4)
-                    Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 24, weight: .bold))
                         .foregroundStyle(.white)
                         .contentTransition(.opacity)

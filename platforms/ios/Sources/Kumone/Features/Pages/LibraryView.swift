@@ -44,7 +44,6 @@ struct LibraryView: View {
     private var cloudFavorites = CloudFavoriteStore.shared
     @State private var downloads = DownloadManager.shared
     @Environment(AccountStore.self) private var account
-    @ObservedObject private var playback = PlaybackSnapshot.shared
     private var pendingSync = PendingFavoriteSyncStore.shared
     private var player: PlayerService { PlayerService.shared }
     @State private var showImport = false
@@ -1908,9 +1907,10 @@ struct LibraryView: View {
             return record.id
         })
         return LazyVStack(spacing: Theme.Spacing.none) {
+            let currentKey = player.currentTrack?.playbackKey
             ForEach(Array(records.enumerated()), id: \.element.id) { index, record in
                 let rowKey = record.track.playbackKey
-                let isCurrent = rowKey == playback.currentKey
+                let isCurrent = rowKey == currentKey
                 TrackRow(
                     track: record.track,
                     playbackKey: rowKey,
@@ -1918,8 +1918,8 @@ struct LibraryView: View {
                     style: .compact,
                     trailingText: AudioQuality.resolvedDisplayName(record.quality),
                     isCurrent: isCurrent,
-                    isPlayingCurrent: isCurrent && playback.isPlaying && !playback.showNowPlaying,
-                    servedQuality: isCurrent ? playback.servedQuality : nil,
+                    isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
+                    servedQuality: isCurrent ? player.servedQuality : nil,
                     isLocallyFavorite: favorites.contains(key: rowKey),
                     isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: record.track),
                     onDeleteDownload: {

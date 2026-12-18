@@ -37,7 +37,7 @@ struct PlayerArtistPresentation: Identifiable {
 }
 
 struct PlayerArtistLink: View {
-    @ObservedObject private var playback = PlaybackSnapshot.shared
+    private var player = PlayerService.shared
     @Environment(\.openPlayerArtistAction) private var openPlayerArtistAction
     let font: Font
     let opacity: Double
@@ -58,7 +58,7 @@ struct PlayerArtistLink: View {
     }
 
     var body: some View {
-        if let track = track ?? playback.currentTrack, !track.artists.isEmpty {
+        if let track = track ?? player.currentTrack, !track.artists.isEmpty {
             // contentShape 把整行歌手名都算作点按区（跑马灯文
             // 字本身只有字形命中），点按优先于头部下滑收回：
             // 点按触发按钮、下滑拖动取消点按并走形变收回。

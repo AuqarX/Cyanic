@@ -28,7 +28,7 @@ struct MyProfileView: View {
 
     private var favorites = FavoritesStore.shared
     private var localStore = LocalPlaylistStore.shared
-    @ObservedObject private var recent = PlaybackRecentSnapshot.shared
+    private var player = PlayerService.shared
     private var pendingSync = PendingFavoriteSyncStore.shared
     @Environment(\.openLogin) private var openLogin
     /// 沉浸背景明暗（ArtworkPalette 按封面真实平均亮度判定）：
@@ -95,7 +95,7 @@ struct MyProfileView: View {
         .refreshable { await refreshProfilePage() }
         // 全屏沉浸背景（#123）：封面融合背景铺满整页（含
         // 状态栏下），与详情页同语言；背景层自成子树观察
-        // 播放快照，切歌只重绘背景层。前景自适应走
+        // 播放直读，切歌只重绘背景层。前景自适应走
         // colorScheme 环境翻转（.primary/.secondary、玻璃
         // 材质、平台字形 .primary 全部随之切换），判定
         // 来自 ArtworkPalette 对封面的真实平均亮度；
@@ -132,7 +132,7 @@ struct MyProfileView: View {
             refreshRailCaches()
         }
         .onChange(of: cloudSummaries) { _, _ in refreshRailCaches() }
-        .onChange(of: recent.recentArtistNames) { _, _ in refreshRailCaches() }
+        .onChange(of: player.recentArtistNames) { _, _ in refreshRailCaches() }
         .onChange(of: pendingSync.entries.map { "\($0.entityKey)|\($0.liked)" }) { _, _ in
             refreshRailCaches()
         }
@@ -1354,7 +1354,7 @@ struct MyProfileView: View {
             platform: activeProfilePlatform,
             official: officialCollections?.artists ?? [],
             favoriteItems: favorites.items,
-            recentNames: recent.recentArtistNames)
+            recentNames: player.recentArtistNames)
     }
 
     /// 横滑派生缓存重算（#137 A20）：只在输入变化
@@ -1429,7 +1429,7 @@ final class ProfileBackdropLightState {
 /// 「我的」页全屏沉浸背景（#123）：以当前歌曲封面为整页
 /// 背景，复用详情页融合背景（封面模糊铺满 + 取色渐变 +
 /// 融合罩，种子图先画、主图分档解码 1024）。背景层自成
-/// 子树观察播放快照：切歌只重绘背景，内容层不陪跑；
+/// 子树直读播放状态：切歌只重绘背景，内容层不陪跑；
 /// 明暗判定来自 ArtworkPalette 对封面小图的真实平均
 /// 亮度（brightness > 0.60 为浅），经 isLight 回报页面
 /// 翻转前景色。无当前歌曲时回退当前平台头像，头像也
@@ -1437,10 +1437,9 @@ final class ProfileBackdropLightState {
 private struct MyProfileImmersiveBackground: View {
     let fallbackAvatarURL: URL?
     @Binding var isLight: Bool
-    @ObservedObject private var playback = PlaybackSnapshot.shared
-
+    private var player = PlayerService.shared
     private var imageURL: URL? {
-        playback.currentTrack?.album.picUrl?.resizedImageURL(1024) ?? fallbackAvatarURL
+        player.currentTrack?.album.picUrl?.resizedImageURL(1024) ?? fallbackAvatarURL
     }
 
     var body: some View {

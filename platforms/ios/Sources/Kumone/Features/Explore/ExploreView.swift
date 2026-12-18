@@ -1330,8 +1330,8 @@ struct DiscoverView: View {
     @State private var home = HomeViewModel.shared
     @Environment(SettingsManager.self) private var settings
     @Environment(AccountStore.self) private var account
-    /// 播放状态只观察轻量快照（审计 #2）；动作走 shared。
-    @ObservedObject private var playback = PlaybackSnapshot.shared
+    /// 播放状态直读 @Observable 的 PlayerService（#139 批 4，
+    /// 计算属性 player 见下）；按读追踪，未读属性变化不陪跑。
     private var favorites = FavoritesStore.shared
     private var cloudFavorites = CloudFavoriteStore.shared
     private var pendingSync = PendingFavoriteSyncStore.shared
@@ -1983,12 +1983,13 @@ struct DiscoverView: View {
             }
             .buttonStyle(.plain)
             .collectionContextMenu(.toplist(chart))
+            let currentKey = player.currentTrack?.playbackKey
             ForEach(Array((home.chartPreviews[chart.id] ?? []).prefix(3).enumerated()),
                     id: \.element.playbackKey) { index, track in
                 RankedTrackRow(
                     track: track, rank: index + 1, coverSize: 48,
-                    isCurrent: track.playbackKey == playback.currentKey,
-                    isPlayingCurrent: track.playbackKey == playback.currentKey && playback.isPlaying
+                    isCurrent: track.playbackKey == currentKey,
+                    isPlayingCurrent: track.playbackKey == currentKey && player.isPlaying
                 ) {
                     playNetEaseChartTrack(chart: chart, track: track)
                 }
@@ -2017,12 +2018,13 @@ struct DiscoverView: View {
             }
             .buttonStyle(.plain)
             .collectionContextMenu(.lxPlaylist(chart))
+            let currentKey = player.currentTrack?.playbackKey
             ForEach(Array((home.lxChartPreviews[chart.id] ?? []).prefix(3).enumerated()),
                     id: \.element.playbackKey) { index, track in
                 RankedTrackRow(
                     track: track, rank: index + 1, coverSize: 48,
-                    isCurrent: track.playbackKey == playback.currentKey,
-                    isPlayingCurrent: track.playbackKey == playback.currentKey && playback.isPlaying
+                    isCurrent: track.playbackKey == currentKey,
+                    isPlayingCurrent: track.playbackKey == currentKey && player.isPlaying
                 ) {
                     playLXChartTrack(chart: chart, track: track)
                 }

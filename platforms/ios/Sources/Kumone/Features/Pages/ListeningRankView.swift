@@ -13,7 +13,6 @@ import SwiftUI
 /// 平台跟随「我的」页平台球（进入时传入），页内也可切换。
 struct ListeningRankView: View {
     @Environment(AccountStore.self) private var account
-    @ObservedObject private var playback = PlaybackSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
     @Environment(\.openLogin) private var openLogin
     private var favorites = FavoritesStore.shared
@@ -174,10 +173,11 @@ struct ListeningRankView: View {
 
     private var rankList: some View {
         LazyVStack(spacing: Theme.Spacing.micro) {
+            let currentKey = player.currentTrack?.playbackKey
             ForEach(Array(records.enumerated()), id: \.offset) { index, item in
                 let track = item.song.normalizedForLXPlayback()
                 let rowKey = track.playbackKey
-                let isCurrent = rowKey == playback.currentKey
+                let isCurrent = rowKey == currentKey
                 TrackRow(
                     track: track,
                     playbackKey: rowKey,
@@ -185,8 +185,8 @@ struct ListeningRankView: View {
                     style: .compact,
                     trailingText: item.playCount > 0 ? "\(item.playCount) 次" : nil,
                     isCurrent: isCurrent,
-                    isPlayingCurrent: isCurrent && playback.isPlaying && !playback.showNowPlaying,
-                    servedQuality: isCurrent ? playback.servedQuality : nil,
+                    isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
+                    servedQuality: isCurrent ? player.servedQuality : nil,
                     isLocallyFavorite: favorites.contains(key: rowKey),
                     isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
                     onToggleFavorite: { toggleTrackFavoriteWithToast(track) }

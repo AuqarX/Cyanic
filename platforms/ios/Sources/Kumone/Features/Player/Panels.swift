@@ -9,8 +9,11 @@ struct LyricsPanel: View {
     @State private var resumeTask: Task<Void, Never>?
 
     var body: some View {
-        VStack(spacing: Theme.Spacing.none) {
-            header
+        // 队列条目单次求值（#139 批 4）：queueEntries 为
+        // O(n) 计算属性，ForEach 与头部计数共用同一份。
+        let entries = player.queueEntries
+        return VStack(spacing: Theme.Spacing.none) {
+            header(count: entries.count)
             Divider().opacity(0.3)
             content
         }
@@ -148,8 +151,6 @@ struct LyricsPanel: View {
 // MARK: - Queue panel
 
 struct QueuePanel: View {
-    @ObservedObject private var playback = PlaybackSnapshot.shared
-    @ObservedObject private var queue = PlaybackQueueSnapshot.shared
     // F4-18：队列行红心与播放页队列同源同口径。
     private var favorites = FavoritesStore.shared
     private var cloudFavorites = CloudFavoriteStore.shared
@@ -159,7 +160,7 @@ struct QueuePanel: View {
         VStack(spacing: Theme.Spacing.none) {
             header
             Divider().opacity(0.3)
-            if playback.currentTrack != nil {
+            if player.currentTrack != nil {
                 // 完整队列（#125 不限量）：已播段在当前行
                 // 上方可向上翻看；打开时一次性定位当前行。
                 // F4-05 与播放页队列同步：List .onMove 拖动
@@ -170,7 +171,7 @@ struct QueuePanel: View {
                 // 能力，两处队列手势口径不一致。
                 ScrollViewReader { proxy in
                     List {
-                        ForEach(queue.queueEntries) { entry in
+                        ForEach(entries) { entry in
                             queueRow(entry: entry)
                                 .listRowBackground(Color.clear)
                                 .listRowSeparator(.hidden)
@@ -180,7 +181,7 @@ struct QueuePanel: View {
                                     bottom: Theme.Spacing.micro,
                                     trailing: Theme.Spacing.lg))
                                 .moveDisabled(
-                                    entry.position <= queue.currentQueuePosition)
+                                    entry.position <= player.currentIndex)
                         }
                         .onMove { player.moveQueueEntries(fromOffsets: $0, toOffset: $1) }
                     }
@@ -220,20 +221,20 @@ struct QueuePanel: View {
     /// 不在 List 内容闭包内写局部声明。
     @ViewBuilder
     private func queueRow(entry: QueueEntry) -> some View {
-        let isCurrent = entry.position == queue.currentQueuePosition
+        let isCurrent = entry.position == player.currentIndex
         // 「下一首播放」走移动语义（#135）：待播行把
         // 该出现位置提到下一首；当前行、已播行与已经
         // 是下一首的行隐藏该项。
         let playNextAction: TrackPlayNextAction =
-            entry.position > queue.currentQueuePosition + 1
+            entry.position > player.currentIndex + 1
             ? .move(position: entry.position)
             : .hidden
         QueueRow(
             track: entry.track, isCurrent: isCurrent,
-            isPlayingCurrent: isCurrent && playback.isPlaying,
+            isPlayingCurrent: isCurrent && player.isPlaying,
             isFavorite: favorites.contains(entry.track)
                 || cloudFavorites.displayContains(entry.track),
-            canRemove: entry.position > queue.currentQueuePosition,
+            canRemove: entry.position > player.currentIndex,
             playNextAction: playNextAction,
             onJump: { player.jumpToQueuePosition(entry.position) },
             onRemove: { player.removeUpcoming(atPosition: entry.position) }
@@ -242,11 +243,11 @@ struct QueuePanel: View {
         .id(isCurrent ? "queue-panel-current" : "queue-panel-\(entry.position)")
     }
 
-    private var header: some View {
+    private func header(count: Int) -> some View {
         HStack {
             Text("播放队列")
                 .font(AppFont.font(.headline))
-            Text("\(queue.queueEntries.count) 首")
+            Text("\(count) 首")
                 .font(AppFont.font(size: 11))
                 .foregroundStyle(.tertiary)
             Spacer()

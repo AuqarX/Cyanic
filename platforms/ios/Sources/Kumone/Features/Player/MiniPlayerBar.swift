@@ -50,13 +50,11 @@ import SwiftUI
 // resets the scroll.
 
 struct MiniPlayerBar: View {
-    // 观察轻量快照而非 PlayerService 本体：迷你栏只读
+    // 直读 @Observable 的 PlayerService（#139 批 4）：
+    // 按读追踪，迷你栏只读
     // currentTrack/isPlaying/isBuffering/showNowPlaying，
-    // 观察本体时 progress（约 2Hz）与每句歌词高亮发布
-    // 都会让本 body 陪跑重算（内容层虽有 Equatable
-    // 兜底，body 构造与 playbackKey 计算仍每帧发生）。
-    // 动作直调 PlayerService.shared，不观察其全量发布。
-    @ObservedObject private var playback = PlaybackSnapshot.shared
+    // progress（约 2Hz）与歌词高亮等未读属性变化不
+    // 触发本 body 重算（内容层另有 Equatable 兜底）。
     private var player: PlayerService { PlayerService.shared }
 
     let artworkTransitionID: String
@@ -71,15 +69,15 @@ struct MiniPlayerBar: View {
     let onExpand: () -> Void
 
     var body: some View {
-        if let track = playback.currentTrack {
+        if let track = player.currentTrack {
             MiniPlayerBarContent(
                 ink: ink,
                 title: track.name,
                 artist: track.artistNames,
                 artworkURL: track.album.picUrl?.resizedImageURL(128),
-                isPlaying: playback.isPlaying,
-                isBuffering: playback.isBuffering,
-                isPresenting: playback.showNowPlaying,
+                isPlaying: player.isPlaying,
+                isBuffering: player.isBuffering,
+                isPresenting: player.showNowPlaying,
                 resetToken: track.playbackKey,
                 artworkTransitionID: artworkTransitionID,
                 artworkTransitionNamespace: artworkTransitionNamespace,

@@ -27,7 +27,6 @@ struct DailySongsView: View {
     @State private var downloads = DownloadManager.shared
     #endif
 
-    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
     @Environment(AccountStore.self) private var account
     @Environment(\.openLogin) private var openLogin
@@ -232,7 +231,7 @@ struct DailySongsView: View {
                 .detailHeroFade(startY: 300, endY: 215, lift: 10)
 
             DailyActionRow(
-                isShuffleMode: chrome.shuffleEnabled,
+                isShuffleMode: player.shuffleEnabled,
                 downloadState: downloadState,
                 onToggleMode: { togglePlayMode() },
                 onPlay: { playAll() },

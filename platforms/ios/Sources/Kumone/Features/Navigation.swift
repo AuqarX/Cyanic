@@ -35,7 +35,7 @@ extension EnvironmentValues {
 }
 
 struct PlayerChromeModifier: ViewModifier {
-    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
+    private var player = PlayerService.shared
     let detailWidth: CGFloat
 
     func body(content: Content) -> some View {
@@ -47,12 +47,12 @@ struct PlayerChromeModifier: ViewModifier {
             .overlay(alignment: .trailing) {
                 rightPanel
             }
-            .animation(AppAnimation.standard, value: chrome.activePanel)
+            .animation(AppAnimation.standard, value: player.activePanel)
     }
 
     @ViewBuilder
     private var rightPanel: some View {
-        if let panel = chrome.activePanel {
+        if let panel = player.activePanel {
             Group {
                 switch panel {
                 case .lyrics:

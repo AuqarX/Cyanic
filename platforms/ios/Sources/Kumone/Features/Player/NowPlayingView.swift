@@ -72,15 +72,11 @@ struct NowPlayingView: View {
         let isInBackground: Bool
     }
 
-    /// 播放页观察面（#136 拆分）：只观察低频快照，
-    /// progress（约 2Hz）与逐句歌词发布不再触发整页
-    /// body 重算。播放动作与事件时刻的实时读数（任务
-    /// 内校验、sheet 构建、拖动后读数）直调
-    /// PlayerService.shared；凡参与 body 布局/显隐
-    /// 判定的读数一律走快照镜像（核心面 playback +
-    /// 控件面 chrome，#137 续拆）。
-    @ObservedObject var playback = PlaybackSnapshot.shared
-    @ObservedObject var chrome = PlaybackChromeSnapshot.shared
+    /// 播放页观察面（#139 批 4）：直读 @Observable 的
+    /// PlayerService，按读追踪——body 只读低频属性，
+    /// progress（约 2Hz）与逐句歌词等未读属性变化不
+    /// 触发整页 body 重算（进度走 PlaybackClock 子树、
+    /// 歌词走歌词层宿主各自追踪）。
     @Environment(SettingsManager.self) private var settings
     var player: PlayerService { PlayerService.shared }
     /// 播放器外观设置（背景样式/常亮/暂停缩小，#131）走 MeloX
@@ -256,7 +252,7 @@ struct NowPlayingView: View {
         // 嵌入 iPad 右栏时不强制整窗深色，否则左侧功能栏会跟着一起变暗。
         .preferredColorScheme(embedded ? nil : .dark)
         .keepsScreenAwake(keepsPlayerScreenAwake)
-        .task(id: playback.currentKey) {
+        .task(id: player.currentTrack?.playbackKey) {
             await loadArtwork()
         }
         // F4-16 形变冻结跨平台接线（呈现/队列/歌词
@@ -279,7 +275,7 @@ struct NowPlayingView: View {
             lastControlsInteraction = Date()
             startControlsAutoHideLoop()
         }
-        .onChange(of: playback.currentKey) { _ in
+        .onChange(of: player.currentTrack?.playbackKey) { _ in
             // 切歌后控件短暂显示，再按计时收起。
             noteControlsInteraction()
         }
@@ -311,7 +307,7 @@ struct NowPlayingView: View {
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .comments:
-                if let track = playback.currentTrack {
+                if let track = player.currentTrack {
                     SongCommentsSheet(track: track)
                 } else {
                     EmptyView()
@@ -320,7 +316,7 @@ struct NowPlayingView: View {
                 LyricPresentationSheet()
             case .downloads:
                 #if os(iOS)
-                if let track = playback.currentTrack {
+                if let track = player.currentTrack {
                     DownloadOptionsSheet(tracks: [track])
                 } else {
                     EmptyView()
@@ -329,14 +325,14 @@ struct NowPlayingView: View {
                 EmptyView()
                 #endif
             case .addToPlaylist:
-                if let track = playback.currentTrack {
+                if let track = player.currentTrack {
                     AddToPlaylistSheet(track: track)
                 } else {
                     EmptyView()
                 }
             case .lyricPoster:
                 #if os(iOS)
-                if let track = playback.currentTrack {
+                if let track = player.currentTrack {
                     LyricPosterSheet(track: track, lyrics: player.lyricsStore.lyrics, currentTime: player.karaokeTime)
                 } else {
                     EmptyView()
@@ -430,10 +426,10 @@ struct NowPlayingView: View {
     #endif
 
     var hasLyricsColumn: Bool {
-        // 快照门控镜像（有歌词或加载中）：版式判定
-        // 不再直读 LyricsStore，歌词数组本身的更新
-        // 只失效歌词层。
-        chrome.lyricsGateOpen
+        // 歌词门控直读（有歌词或加载中，#139 批 4）：
+        // 版式判定读门控两字段，歌词数组替换时整页
+        // body 重算一次（播放中数组稳定，多失效有限）。
+        (!player.lyricsStore.lyrics.isEmpty || player.lyricsStore.isLoading)
     }
 
     /// 屏幕常亮（#131）：按 AppSettings 的 PlayerScreenAwakeMode
@@ -456,8 +452,8 @@ struct NowPlayingView: View {
     @MainActor
     private var beatAnalysisTaskID: BeatAnalysisTaskID {
         BeatAnalysisTaskID(
-            songKey: playback.currentKey,
-            isPlaybackReady: !playback.isBuffering,
+            songKey: player.currentTrack?.playbackKey,
+            isPlaybackReady: !player.isBuffering,
             isEnabled: appSettings.playerBackgroundStyle == .flowingLight
                 && appSettings.playerBackgroundBeatEffectsEnabled,
             isInBackground: scenePhase == .background
@@ -768,19 +764,19 @@ struct NowPlayingView: View {
         .shadow(color: .black.opacity(0.35), radius: 28, y: 12)
         // 与沉浸封面同口径：播放全尺寸、暂停约 0.78 倍
         // （暂停缩小关闭时保持全尺寸，#131）。
-        .scaleEffect(playback.isPlaying || !appSettings.shrinksPausedArtwork ? 1 : 0.78)
-        .animation(AppAnimation.bouncy, value: playback.isPlaying)
+        .scaleEffect(player.isPlaying || !appSettings.shrinksPausedArtwork ? 1 : 0.78)
+        .animation(AppAnimation.bouncy, value: player.isPlaying)
         .animation(AppAnimation.bouncy, value: appSettings.shrinksPausedArtwork)
     }
 
     var trackMetaView: some View {
         VStack(alignment: .leading, spacing: 5) {
             PlayerTitleRow(
-                name: playback.currentTrack?.name ?? "",
-                vipLevel: playback.currentTrack?.vipLevel ?? 0,
+                name: player.currentTrack?.name ?? "",
+                vipLevel: player.currentTrack?.vipLevel ?? 0,
                 titleSize: 21,
                 centered: false,
-                resetToken: playback.currentKey,
+                resetToken: player.currentTrack?.playbackKey,
                 marqueeFrozen: marqueeMorphFrozen
             )
             PlayerArtistLink(font: AppFont.font(size: 13.5), opacity: 0.65,
@@ -796,11 +792,11 @@ struct NowPlayingView: View {
     private var compactTrackMetaView: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
             PlayerTitleRow(
-                name: playback.currentTrack?.name ?? "",
-                vipLevel: playback.currentTrack?.vipLevel ?? 0,
+                name: player.currentTrack?.name ?? "",
+                vipLevel: player.currentTrack?.vipLevel ?? 0,
                 titleSize: 21,
                 centered: false,
-                resetToken: playback.currentKey,
+                resetToken: player.currentTrack?.playbackKey,
                 marqueeFrozen: marqueeMorphFrozen
             )
             PlayerArtistLink(font: AppFont.font(size: 13.5), opacity: 0.65,
@@ -818,11 +814,11 @@ struct NowPlayingView: View {
     private var landscapeTrackHeader: some View {
         VStack(alignment: .leading, spacing: 3) {
             PlayerTitleRow(
-                name: playback.currentTrack?.name ?? "",
-                vipLevel: playback.currentTrack?.vipLevel ?? 0,
+                name: player.currentTrack?.name ?? "",
+                vipLevel: player.currentTrack?.vipLevel ?? 0,
                 titleSize: 20,
                 centered: false,
-                resetToken: playback.currentKey,
+                resetToken: player.currentTrack?.playbackKey,
                 marqueeFrozen: marqueeMorphFrozen
             )
             PlayerArtistLink(font: AppFont.font(size: 13.5), opacity: 0.65,
@@ -843,7 +839,7 @@ struct PlayerTitleRow: View {
     let vipLevel: Int
     let titleSize: CGFloat
     var centered = false
-    /// 跑马灯重置令牌（当前曲 playbackKey，快照值）。
+    /// 跑马灯重置令牌（当前曲 playbackKey）。
     var resetToken: String? = nil
     /// 形变期冻结跑马灯（F4-16）。
     var marqueeFrozen: Bool = false

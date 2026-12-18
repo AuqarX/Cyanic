@@ -674,6 +674,20 @@ final class PlayerService {
 
     var hasCurrentTrack: Bool { currentTrack != nil }
 
+    /// 最近播放的歌手名（按最近出现顺序去重）：关注歌手
+    /// 排序用（#139 批 4 自 PlaybackRecentSnapshot 迁入，
+    /// 派生逻辑逐字保留；读 recentTracks 注册追踪）。
+    var recentArtistNames: [String] {
+        var seen = Set<String>()
+        var names: [String] = []
+        for track in recentTracks {
+            for artist in track.artists where seen.insert(artist.name).inserted {
+                names.append(artist.name)
+            }
+        }
+        return names
+    }
+
     /// Whether the system can restore something meaningful after the app has
     /// been terminated or the AVPlayer item has been released.
     var hasResumablePlayback: Bool {

@@ -439,7 +439,6 @@ struct LXArtistDetailView: View {
     var artistID: String? = nil
 
     @State private var model = LXArtistDetailViewModel()
-    @ObservedObject private var playback = PlaybackSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
     private var favorites = FavoritesStore.shared
     private var cloudFavorites = CloudFavoriteStore.shared
@@ -952,18 +951,19 @@ struct LXArtistDetailView: View {
                 let rowOrdinals = occurrenceOrdinals(for: tracks)
                 let currentOrdinal = currentOccurrenceOrdinal(
                     queue: isSearching ? model.searchCorpus : model.tracks)
+                let currentKey = player.currentTrack?.playbackKey
                 ForEach(Array(rowIDs.enumerated()), id: \.element) { pair in
                     let index = pair.offset
                     let track = tracks[index]
                     let rowKey = track.playbackKey
                     let rowOrdinal = rowOrdinals[index]
-                    let isCurrent = rowKey == playback.currentKey
+                    let isCurrent = rowKey == currentKey
                         && rowOrdinal == currentOrdinal
                     TrackRow(
                         track: track, playbackKey: rowKey, index: index + 1, style: .artist,
                         isCurrent: isCurrent,
-                        isPlayingCurrent: isCurrent && playback.isPlaying && !playback.showNowPlaying,
-                        servedQuality: isCurrent ? playback.servedQuality : nil,
+                        isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
+                        servedQuality: isCurrent ? player.servedQuality : nil,
                         isLocallyFavorite: favorites.contains(key: rowKey),
                         isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }

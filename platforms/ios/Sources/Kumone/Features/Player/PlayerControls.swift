@@ -43,7 +43,7 @@ extension NowPlayingView {
         // 环在期限/500ms 节点现读实时值，拖动开始
         // 后至多一个环周期即阻断收起，不需要反应式
         // 镜像。
-        if embedded || !playback.isPlaying || activeSheet != nil
+        if embedded || !player.isPlaying || activeSheet != nil
             || artistPresentation != nil
             || showQueueOnMobile || moreMenuOpen || headerSheetOpen
             || player.isScrubbing {
@@ -128,7 +128,7 @@ extension NowPlayingView {
     var nowPlayingMoreMenu: some View {
         Menu {
             Group {
-                if let track = playback.currentTrack {
+                if let track = player.currentTrack {
                     nowPlayingMoreMenuContent(track)
                 }
             }
@@ -232,7 +232,7 @@ extension NowPlayingView {
         // Keep the bottom row focused on transport. Shuffle, repeat, AirPlay,
         // lyrics and collection actions live in the top-right overflow menu.
         HStack(spacing: Theme.Spacing.none) {
-            if chrome.isFMMode {
+            if player.isFMMode {
                 circleButton(icon: "trash", size: 18) {
                     player.fmTrash()
                 }
@@ -263,7 +263,7 @@ extension NowPlayingView {
                     .fill(.white)
                     .frame(width: 68, height: 68)
                     .shadow(color: .black.opacity(0.3), radius: 12, y: 4)
-                Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 25, weight: .bold))
                     .foregroundStyle(.black.opacity(0.85))
                     .contentTransition(.opacity)
@@ -390,7 +390,7 @@ enum TrackFavoriteAction {
 /// 收藏星星按钮（Apple Music 式）：••• 左侧的独立裸字形
 /// 按钮，命中区与 ••• 对齐。控件收起时点按只恢复控件不误触发。
 struct TrackFavoriteStarButton: View {
-    @ObservedObject private var playback = PlaybackSnapshot.shared
+    private var player = PlayerService.shared
     private var favorites = FavoritesStore.shared
     private var account = AccountStore.shared
     private var cloudFavorites = CloudFavoriteStore.shared
@@ -403,7 +403,7 @@ struct TrackFavoriteStarButton: View {
         // 收藏按钮不参与无操作渐隐（#97 用户要求）：控件
         // 渐隐后星星始终可见可点，点按直接收藏/取消并
         // 顺带重置渐隐计时。
-        if let track = playback.currentTrack {
+        if let track = player.currentTrack {
             let liked = TrackFavoriteAction.isLiked(track)
             Button {
                 onControlsInteraction?()
@@ -446,27 +446,25 @@ struct TrackFavoriteStarButton: View {
 
 #if os(iOS)
 struct CompactTransportControls: View {
-    @ObservedObject private var playback = PlaybackSnapshot.shared
-    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
-
+    private var player = PlayerService.shared
     var body: some View {
         // 官方同款：三键居中成簇（间距 48），上一首/下
         // 一首字形 34、播放字形 54。
         HStack(spacing: 48) {
-            Button(action: chrome.isFMMode ? PlayerService.shared.fmTrash : PlayerService.shared.previous) {
-                Image(systemName: chrome.isFMMode ? "trash" : "backward.fill")
+            Button(action: player.isFMMode ? PlayerService.shared.fmTrash : PlayerService.shared.previous) {
+                Image(systemName: player.isFMMode ? "trash" : "backward.fill")
                     .font(.system(size: 34, weight: .semibold))
                     .frame(width: 56, height: 64)
             }
-            .accessibilityLabel(chrome.isFMMode ? "不喜欢" : "上一首")
+            .accessibilityLabel(player.isFMMode ? "不喜欢" : "上一首")
 
             Button(action: PlayerService.shared.togglePlayPause) {
-                Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 54, weight: .bold))
                     .contentTransition(.opacity)
                     .frame(width: 72, height: 72)
             }
-            .accessibilityLabel(playback.isPlaying ? "暂停" : "播放")
+            .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
             Button(action: PlayerService.shared.next) {
                 Image(systemName: "forward.fill")
@@ -509,7 +507,7 @@ struct CompactVolumeControl: View {
         .accessibilityLabel("系统音量")
     }
 #else
-    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
+    private var player = PlayerService.shared
     @State private var isDragging = false
 
     var body: some View {
@@ -521,7 +519,7 @@ struct CompactVolumeControl: View {
             // the drag, so the volume slider did nothing (#37).
             GeometryReader { geo in
                 let width = geo.size.width
-                let fraction = min(max(CGFloat(chrome.volume), 0), 1)
+                let fraction = min(max(CGFloat(player.volume), 0), 1)
                 ZStack(alignment: .leading) {
                     Capsule().fill(.white.opacity(0.28))
                     Capsule().fill(.white.opacity(0.78))
@@ -547,7 +545,7 @@ struct CompactVolumeControl: View {
             .frame(height: 32)
             .accessibilityElement()
             .accessibilityLabel("音量")
-            .accessibilityValue("\(Int((chrome.volume * 100).rounded()))%")
+            .accessibilityValue("\(Int((player.volume * 100).rounded()))%")
             .accessibilityAdjustableAction(adjustVolume)
             Image(systemName: "speaker.wave.3.fill")
                 .font(.system(size: 16))
@@ -710,8 +708,7 @@ private struct MPSystemVolumeSlider: UIViewRepresentable {
 /// 无圆形/玻璃底，只显示主体；激活态点亮主题色。
 /// AirPlay 已移音量行右端。
 struct CompactSecondaryControls: View {
-    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
-
+    private var player = PlayerService.shared
     let showsLyrics: Bool
     let showsQueue: Bool
     let onToggleLyrics: () -> Void
@@ -788,9 +785,9 @@ struct CompactSecondaryControls: View {
 
     private var badgeSymbol: String? {
         QueueModeBadge.symbol(
-            shuffleEnabled: chrome.shuffleEnabled,
-            repeatMode: chrome.repeatMode,
-            autoPlayEnabled: chrome.autoPlayEnabled
+            shuffleEnabled: player.shuffleEnabled,
+            repeatMode: player.repeatMode,
+            autoPlayEnabled: player.autoPlayEnabled
         )
     }
 
@@ -893,15 +890,15 @@ struct AutoTransitionGlyph: View {
 
 // MARK: - Scrubber (white-on-dark variant)
 
-/// 进度条（#136 时钟隔离）：本体只观察低频快照
-/// （总时长/音质徽标），2Hz 进度发布只重算下方
+/// 进度条（#136 时钟隔离）：本体直读 PlayerService
+/// 的低频属性（总时长/音质徽标，按读追踪），2Hz 进度发布只重算下方
 /// 两个 PlaybackClock 子视图（轨道与时间行），
 /// 音质胶囊与播放页其余层不陪跑。拖动状态由本
 /// 体持有供轨道与时间行同步，拖动写直调
 /// PlayerService.shared。几何与改前逐项一致：
 /// 轨道命中框 32、胶囊行 44、时间行上移 10。
 struct NowPlayingScrubber: View {
-    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
+    private var player = PlayerService.shared
     let onShowQuality: (() -> Void)?
 
     @State private var isDragging = false
@@ -914,7 +911,7 @@ struct NowPlayingScrubber: View {
     var body: some View {
         VStack(spacing: Theme.Spacing.sm) {
             ScrubberTrackView(
-                duration: chrome.duration,
+                duration: player.duration,
                 isDragging: $isDragging,
                 dragProgress: $dragProgress
             )
@@ -956,7 +953,7 @@ struct NowPlayingScrubber: View {
                 Spacer()
             }
             ScrubberTimesView(
-                duration: chrome.duration,
+                duration: player.duration,
                 isDragging: isDragging,
                 dragProgress: dragProgress
             )
@@ -967,11 +964,11 @@ struct NowPlayingScrubber: View {
     }
 
     private var qualityDisplayName: String {
-        // 快照镜像的单一事实源：实际播放档位（已归一
+        // 单一事实源：实际播放档位（已归一
         // 化），解析未落定时为检测中；PlayerService
         // 内部以曲目 key 守卫，上一首的迟到结果不会
         // 漏进来。
-        chrome.servedQualityBadgeText
+        player.servedQualityBadgeText
     }
 }
 
