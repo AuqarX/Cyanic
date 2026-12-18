@@ -1,0 +1,174 @@
+import SwiftUI
+import MelismaControls
+
+/// MelismaControls 接入（2026-12-18 MelismaKit 全量接入）：
+/// 物理弹簧播放控件——播放/暂停矢量形变、上一曲/下一曲
+/// 三箭头接力，弹簧与形变由 Core Animation 渲染服务器
+/// 执行。几何口径与现行传输三键逐项对齐（#103 基准）：
+/// iOS 播放页三键间距 48、上一首/下一首命中框 56×64、
+/// 播放命中框 72×72；字形舞台按现行字形量测换算
+/// （播放字形 54、跳曲单箭头约占舞台 60% 故舞台 54）。
+/// 触觉与弹簧参数跟随设置；减少动态效果由控件内部按
+/// 系统环境降级（reduceMotionBehavior = .system）。
+enum MelismaTransport {
+
+    /// 由设置生成控件配置。tint 为字形色（播放页白、
+    /// 迷你栏墨色、macOS 白圆钮内深色）。
+    @MainActor
+    static func configuration(
+        settings: AppSettings,
+        tint: Color,
+        hitSize: CGFloat,
+        playSymbolSize: CGFloat,
+        skipSymbolSize: CGFloat,
+        spacing: CGFloat = 16
+    ) -> ControlConfiguration {
+        configuration(
+            haptics: settings.melismaControlHaptics,
+            springDuration: settings.melismaControlSpringDuration,
+            springBounce: settings.melismaControlSpringBounce,
+            tint: tint,
+            hitSize: hitSize,
+            playSymbolSize: playSymbolSize,
+            skipSymbolSize: skipSymbolSize,
+            spacing: spacing
+        )
+    }
+
+    static func configuration(
+        haptics: MelismaControlHaptics,
+        springDuration: Double,
+        springBounce: Double,
+        tint: Color,
+        hitSize: CGFloat,
+        playSymbolSize: CGFloat,
+        skipSymbolSize: CGFloat,
+        spacing: CGFloat = 16,
+        playAccessibilityLabel: String? = nil,
+        pauseAccessibilityLabel: String? = nil
+    ) -> ControlConfiguration {
+        var style = ControlStyle.standard
+        style.tintColor = ControlColor(tint)
+        style.hapticFeedback = hapticFeedback(for: haptics)
+        let motion = ControlMotionConfiguration.tuned(
+            playPause: ControlSpringParameters(
+                duration: springDuration,
+                bounce: springBounce
+            ),
+            skipRelease: ControlSpringParameters(
+                duration: min(springDuration * 1.33, 2.0),
+                bounce: springBounce
+            ),
+            skipRelay: ControlSpringParameters(
+                duration: springDuration * 1.07,
+                bounce: min(springBounce + 0.05, 0.6)
+            )
+        )
+        return ControlConfiguration(
+            metrics: ControlMetrics(
+                hitSize: hitSize,
+                playSymbolSize: playSymbolSize,
+                skipSymbolSize: skipSymbolSize,
+                spacing: spacing
+            ),
+            style: style,
+            motion: motion,
+            accessibilityLabels: ControlAccessibilityLabels(
+                play: playAccessibilityLabel
+                    ?? L10n.string("ui.common.play"),
+                pause: pauseAccessibilityLabel
+                    ?? L10n.string("ui.player.pause"),
+                previous: L10n.string("ui.player.previous"),
+                next: L10n.string("ui.player.next")
+            )
+        )
+    }
+
+    private static func hapticFeedback(
+        for haptics: MelismaControlHaptics
+    ) -> ControlHapticFeedback {
+        switch haptics {
+        case .automatic: .automatic
+        case .none: .none
+        case .light: .light
+        case .medium: .medium
+        case .selection: .selection
+        }
+    }
+}
+
+/// iOS 播放页传输三键（Melisma 版）：与现行
+/// CompactTransportControls 同几何（间距 48、跳曲
+/// 56×64、播放 72×72），FM 模式上一曲位保留垃圾桶
+/// （Melisma 无此字形，沿用现行按钮）。
+#if os(iOS)
+struct MelismaTransportControls: View {
+    private var player = PlayerService.shared
+    @Environment(AppSettings.self) private var settings
+
+    var body: some View {
+        HStack(spacing: 48) {
+            if player.isFMMode {
+                Button(action: PlayerService.shared.fmTrash) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 34, weight: .semibold))
+                        .frame(width: 56, height: 64)
+                }
+                .buttonStyle(.pressable)
+                .accessibilityLabel("不喜欢")
+            } else {
+                SkipButton(
+                    direction: .previous,
+                    configuration: skipConfiguration
+                ) {
+                    PlayerService.shared.previous()
+                }
+                .frame(width: 56, height: 64)
+            }
+
+            PlayPauseButton(
+                isPlaying: player.isPlaying,
+                configuration: playConfiguration
+            ) {
+                PlayerService.shared.togglePlayPause()
+            }
+            .frame(width: 72, height: 72)
+
+            SkipButton(
+                direction: .next,
+                configuration: skipConfiguration
+            ) {
+                PlayerService.shared.next()
+            }
+            .frame(width: 56, height: 64)
+        }
+        .frame(maxWidth: .infinity)
+        .foregroundStyle(.white)
+    }
+
+    private var playConfiguration: ControlConfiguration {
+        MelismaTransport.configuration(
+            settings: settings,
+            tint: .white,
+            hitSize: 72,
+            playSymbolSize: 54,
+            skipSymbolSize: 54,
+            spacing: 48
+        )
+    }
+
+    private var skipConfiguration: ControlConfiguration {
+        // 命中方框取外框长边 64：56×64 命中口径上下
+        // 不缩水（横向溢出 4pt 落入 48 间距内，字形
+        // 舞台 54 不变）。
+        MelismaTransport.configuration(
+            settings: settings,
+            tint: .white,
+            hitSize: 64,
+            playSymbolSize: 54,
+            skipSymbolSize: 54,
+            spacing: 48
+        )
+    }
+}
+#endif

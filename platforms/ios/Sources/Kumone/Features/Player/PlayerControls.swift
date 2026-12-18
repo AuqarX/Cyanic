@@ -1,4 +1,5 @@
 import SwiftUI
+import MelismaControls
 #if os(iOS)
 import MediaPlayer
 import UIKit
@@ -231,11 +232,28 @@ extension NowPlayingView {
     var controls: some View {
         // Keep the bottom row focused on transport. Shuffle, repeat, AirPlay,
         // lyrics and collection actions live in the top-right overflow menu.
+        // Melisma 弹簧控件开启时三键换形变/接力控件，
+        // 命中框与圆形衬底几何不变（2026-12-18 全量接入）。
         HStack(spacing: Theme.Spacing.none) {
             if player.isFMMode {
                 circleButton(icon: "trash", size: 18) {
                     player.fmTrash()
                 }
+                .frame(maxWidth: .infinity)
+            } else if appSettings.melismaControlsEnabled {
+                SkipButton(
+                    direction: .previous,
+                    configuration: MelismaTransport.configuration(
+                        settings: appSettings,
+                        tint: .white.opacity(0.8),
+                        hitSize: 40,
+                        playSymbolSize: 30,
+                        skipSymbolSize: 34
+                    )
+                ) {
+                    player.previous()
+                }
+                .background(.white.opacity(0.1), in: Circle())
                 .frame(maxWidth: .infinity)
             } else {
                 circleButton(icon: "backward.fill", size: 20) {
@@ -247,29 +265,63 @@ extension NowPlayingView {
             playPauseButton
                 .frame(maxWidth: .infinity)
 
-            circleButton(icon: "forward.fill", size: 20) {
-                player.next()
+            if appSettings.melismaControlsEnabled {
+                SkipButton(
+                    direction: .next,
+                    configuration: MelismaTransport.configuration(
+                        settings: appSettings,
+                        tint: .white.opacity(0.8),
+                        hitSize: 40,
+                        playSymbolSize: 30,
+                        skipSymbolSize: 34
+                    )
+                ) {
+                    player.next()
+                }
+                .background(.white.opacity(0.1), in: Circle())
+                .frame(maxWidth: .infinity)
+            } else {
+                circleButton(icon: "forward.fill", size: 20) {
+                    player.next()
+                }
+                .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: .infinity)
         }
     }
 
     private var playPauseButton: some View {
-        Button {
-            player.togglePlayPause()
-        } label: {
-            ZStack {
-                Circle()
-                    .fill(.white)
-                    .frame(width: 68, height: 68)
-                    .shadow(color: .black.opacity(0.3), radius: 12, y: 4)
-                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 25, weight: .bold))
-                    .foregroundStyle(.black.opacity(0.85))
-                    .contentTransition(.opacity)
+        ZStack {
+            Circle()
+                .fill(.white)
+                .frame(width: 68, height: 68)
+                .shadow(color: .black.opacity(0.3), radius: 12, y: 4)
+            if appSettings.melismaControlsEnabled {
+                PlayPauseButton(
+                    isPlaying: player.isPlaying,
+                    configuration: MelismaTransport.configuration(
+                        settings: appSettings,
+                        tint: .black.opacity(0.85),
+                        hitSize: 68,
+                        playSymbolSize: 30,
+                        skipSymbolSize: 34
+                    )
+                ) {
+                    player.togglePlayPause()
+                }
+            } else {
+                Button {
+                    player.togglePlayPause()
+                } label: {
+                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 25, weight: .bold))
+                        .foregroundStyle(.black.opacity(0.85))
+                        .contentTransition(.opacity)
+                        .frame(width: 68, height: 68)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.pressable)
             }
         }
-        .buttonStyle(.pressable)
     }
 
     private func circleButton(icon: String, size: CGFloat,
@@ -451,7 +503,19 @@ struct TrackFavoriteStarButton: View {
 #if os(iOS)
 struct CompactTransportControls: View {
     private var player = PlayerService.shared
+    @Environment(AppSettings.self) private var settings
     var body: some View {
+        // Melisma 弹簧控件（2026-12-18 全量接入）：开启时
+        // 三键换形变/接力控件，几何与下方经典版逐项一致；
+        // 关闭回退经典字形。
+        if settings.melismaControlsEnabled {
+            MelismaTransportControls()
+        } else {
+            classicTransportControls
+        }
+    }
+
+    private var classicTransportControls: some View {
         // 官方同款：三键居中成簇（间距 48），上一首/下
         // 一首字形 34、播放字形 54。
         HStack(spacing: 48) {

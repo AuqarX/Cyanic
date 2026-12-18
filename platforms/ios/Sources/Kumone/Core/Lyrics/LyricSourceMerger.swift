@@ -389,6 +389,32 @@ nonisolated enum LyricSourceMerger {
             || text == "此歌曲为没有填词的纯音乐，请您欣赏"
     }
 
+    /// 纯音乐占位行判定（供 MelismaFormats 修复门控）：
+    /// 全部非空行均为占位或制作信息行且至少一行占位。
+    /// 制作信息口径含平台水印行（与修复层清洗口径
+    /// 对齐），占位+水印组合不漏过门控。
+    static func isPureMusicPlaceholder(_ lines: [LyricLine]) -> Bool {
+        var sawPlaceholder = false
+        for line in lines {
+            let text = line.text.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+            if isPlaceholderLine(text) {
+                sawPlaceholder = true
+            } else if !text.isEmpty,
+                      !isCreditLine(text),
+                      !isWatermarkLine(text) {
+                return false
+            }
+        }
+        return sawPlaceholder
+    }
+
+    private static func isWatermarkLine(_ text: String) -> Bool {
+        let tokens = ["QQ音乐", "网易云音乐", "酷狗", "©", "@"]
+        return tokens.contains { text.contains($0) }
+    }
+
     private static func isCreditLine(_ text: String) -> Bool {
         let prefixes = [
             "作词", "作曲", "编曲", "制作人", "监制", "混音", "母带",

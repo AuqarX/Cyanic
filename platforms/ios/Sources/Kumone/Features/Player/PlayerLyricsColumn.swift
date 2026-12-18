@@ -181,6 +181,7 @@ extension NowPlayingView {
                         } else {
                             IOSImmersiveLyricsColumn(
                                 isInterfaceHidden: controlsHidden,
+                                stageActive: melismaStageActive,
                                 onInterfaceInteraction: { noteControlsInteraction() }
                             )
                         }
@@ -359,6 +360,7 @@ extension NowPlayingView {
         MeloXLyricsHost(
             presentation: .portrait,
             isInterfaceHidden: controlsHidden,
+            stageActive: melismaStageActive,
             onInterfaceInteraction: { noteControlsInteraction() }
         )
             .equatable()
@@ -419,12 +421,14 @@ struct LyricPresentationSheet: View {
 #if os(iOS)
 struct IOSImmersiveLyricsColumn: View {
     var isInterfaceHidden = false
+    var stageActive = false
     var onInterfaceInteraction: (() -> Void)? = nil
 
     var body: some View {
         MeloXLyricsHost(
             presentation: .portrait,
             isInterfaceHidden: isInterfaceHidden,
+            stageActive: stageActive,
             onInterfaceInteraction: onInterfaceInteraction
         )
             .equatable()

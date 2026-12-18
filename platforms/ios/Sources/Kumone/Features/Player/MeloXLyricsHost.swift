@@ -23,6 +23,9 @@ struct MeloXLyricsHost: View, Equatable {
     /// 播放页底部控件自动收起状态：为真时歌词区扩展占满，
     /// 且歌词行点按只恢复控件、不 seek（由歌词层拦截）。
     var isInterfaceHidden = false
+    /// MelismaStage 单画布舞台生效中：为真时歌词页只
+    /// 占位上报歌词区帧，歌词由播放页背景层舞台渲染。
+    var stageActive = false
     /// 歌词层一切用户交互（滚动、点按）的回调：播放页据此
     /// 恢复控件并重置收起计时。
     var onInterfaceInteraction: (() -> Void)? = nil
@@ -32,6 +35,7 @@ struct MeloXLyricsHost: View, Equatable {
             && lhs.bottomOverlayHeight == rhs.bottomOverlayHeight
             && lhs.focusAnchorOffset == rhs.focusAnchorOffset
             && lhs.isInterfaceHidden == rhs.isInterfaceHidden
+            && lhs.stageActive == rhs.stageActive
     }
 
     private var player: PlayerService { PlayerService.shared }
@@ -65,6 +69,7 @@ struct MeloXLyricsHost: View, Equatable {
                     isActive: true,
                     presentation: presentation,
                     isInterfaceHidden: isInterfaceHidden,
+                    stageActive: stageActive,
                     bottomOverlayHeight: bottomOverlayHeight,
                     showsSongHeader: false,
                     focusAnchorOffset: focusAnchorOffset,

@@ -16,7 +16,9 @@ extension NowPlayingView {
     /// 准，否则以静态壁纸的为准。背景判定走有效值，
     /// 存量数据（动态关同步、静态开同步）下开关显示
     /// 关时静态壁纸也不再同步进来。
-    private var effectiveWallpaperSyncToPlayer: Bool {
+    /// internal：NowPlayingView 的舞台生效判定同读此值
+    /// （壁纸优先时舞台不生效，#131 背景优先级）。
+    var effectiveWallpaperSyncToPlayer: Bool {
         dynamicWallpaper.isEnabled
             ? dynamicWallpaper.syncToPlayer
             : backgroundStore.syncToPlayer
@@ -51,6 +53,7 @@ extension NowPlayingView {
                         artworkImage: artworkImage,
                         artworkKey: artworkPlaybackKey,
                         isBehindLyrics: showLyricsOnMobile,
+                        isPlaying: player.isPlaying,
                         seedColors: colors
                     )
                     .equatable()

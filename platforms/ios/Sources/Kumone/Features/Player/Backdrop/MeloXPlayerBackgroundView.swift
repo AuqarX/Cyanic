@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import SwiftUI
+import MelismaBackground
 
 /// Player-page backdrop, ported from MeloX's `NowPlayingBackground`.
 ///
@@ -25,6 +26,9 @@ struct MeloXPlayerBackgroundView: View, Equatable {
     let artworkImage: PlatformImage?
     let artworkKey: String?
     let isBehindLyrics: Bool
+    /// 播放态（Melisma 流体背景的流动/暂停驱动）：
+    /// 进 == 比较，播放/暂停切换即重算背景。
+    let isPlaying: Bool
     /// 父级已同步提取的主色（#139 背景两态修复）：
     /// 异步 3×3 色板落地前以同色相种子作首帧，
     /// 不再闪蓝紫 fallback。
@@ -36,6 +40,7 @@ struct MeloXPlayerBackgroundView: View, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.artworkKey == rhs.artworkKey
             && lhs.isBehindLyrics == rhs.isBehindLyrics
+            && lhs.isPlaying == rhs.isPlaying
             && lhs.artworkImageIdentity == rhs.artworkImageIdentity
             && lhs.seedColors == rhs.seedColors
     }
@@ -48,11 +53,13 @@ struct MeloXPlayerBackgroundView: View, Equatable {
         artworkImage: PlatformImage?,
         artworkKey: String?,
         isBehindLyrics: Bool,
+        isPlaying: Bool = false,
         seedColors: ArtworkColors = .fallback
     ) {
         self.artworkImage = artworkImage
         self.artworkKey = artworkKey
         self.isBehindLyrics = isBehindLyrics
+        self.isPlaying = isPlaying
         self.seedColors = seedColors
         _flowingLightPalette = State(
             initialValue:
@@ -170,7 +177,44 @@ struct MeloXPlayerBackgroundView: View, Equatable {
 
         case .blurredArtwork:
             blurredArtworkBackground(in: size)
+
+        case .melismaFluid:
+            // MelismaBackground 流体背景（2026-12-18 全量
+            // 接入）：封面驱动的 Metal 流体洗，参数映射
+            // 现行背景设置（色彩/动态速度/画质/音乐响应）。
+            MelismaBackdropView(
+                artwork: artworkCGImage,
+                configuration: melismaBackdropConfiguration,
+                isPlaying: isPlaying
+            )
+            .frame(
+                width: size.width,
+                height: size.height
+            )
         }
+    }
+
+    /// Melisma 流体背景参数映射：色彩以 Melisma 基准
+    /// 1.80 为 100%，动态速度直映射，画质映射目标
+    /// 帧率；减少动态效果时流动速度归零（静态洗）。
+    private var melismaBackdropConfiguration: BackdropConfiguration {
+        var configuration = BackdropConfiguration.standard
+        configuration.saturation =
+            Float(settings.playerBackgroundSaturation) * 1.8
+        configuration.flowSpeed = accessibilityReduceMotion
+            ? 0
+            : Float(settings.playerBackgroundMotionIntensity)
+        configuration.audioReactivity =
+            settings.playerBackgroundAudioResponseEnabled ? 0.85 : 0
+        switch settings.playerBackgroundRenderQuality {
+        case .automatic, .standard:
+            configuration.preferredFramesPerSecond = 60
+        case .high:
+            configuration.preferredFramesPerSecond = 120
+        case .low:
+            configuration.preferredFramesPerSecond = 30
+        }
+        return configuration
     }
 
     @ViewBuilder
@@ -224,6 +268,8 @@ struct MeloXPlayerBackgroundView: View, Equatable {
             0.02
         case .blurredArtwork:
             0.10
+        case .melismaFluid:
+            0.04
         }
     }
 
@@ -242,6 +288,12 @@ struct MeloXPlayerBackgroundView: View, Equatable {
                 .black.opacity(0.04),
                 .black.opacity(0.12),
                 .black.opacity(0.48),
+            ]
+        case .melismaFluid:
+            [
+                .black.opacity(0.02),
+                .black.opacity(0.08),
+                .black.opacity(0.40),
             ]
         }
     }

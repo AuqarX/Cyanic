@@ -1,4 +1,5 @@
 import SwiftUI
+import MelismaControls
 
 #if os(iOS)
 
@@ -56,6 +57,7 @@ struct MiniPlayerBar: View {
     // progress（约 2Hz）与歌词高亮等未读属性变化不
     // 触发本 body 重算（内容层另有 Equatable 兜底）。
     private var player: PlayerService { PlayerService.shared }
+    @Environment(AppSettings.self) private var settings
 
     let artworkTransitionID: String
     let artworkTransitionNamespace: Namespace.ID
@@ -81,6 +83,12 @@ struct MiniPlayerBar: View {
                 resetToken: track.playbackKey,
                 artworkTransitionID: artworkTransitionID,
                 artworkTransitionNamespace: artworkTransitionNamespace,
+                melismaControls: MelismaMiniControlsConfig(
+                    enabled: settings.melismaControlsEnabled,
+                    haptics: settings.melismaControlHaptics,
+                    springDuration: settings.melismaControlSpringDuration,
+                    springBounce: settings.melismaControlSpringBounce
+                ),
                 onExpand: onExpand,
                 onTogglePlayPause: { player.togglePlayPause() },
                 onNext: { player.next() },
@@ -89,6 +97,15 @@ struct MiniPlayerBar: View {
             .equatable()
         }
     }
+}
+
+/// 迷你栏 Melisma 控件配置快照（Equatable 失效判定用）：
+/// 父级读设置生成，内容层据此决定经典字形或弹簧控件。
+struct MelismaMiniControlsConfig: Equatable {
+    let enabled: Bool
+    let haptics: MelismaControlHaptics
+    let springDuration: Double
+    let springBounce: Double
 }
 
 private struct MiniPlayerBarContent: View, Equatable {
@@ -107,6 +124,7 @@ private struct MiniPlayerBarContent: View, Equatable {
     let resetToken: String?
     let artworkTransitionID: String
     let artworkTransitionNamespace: Namespace.ID
+    let melismaControls: MelismaMiniControlsConfig
     let onExpand: () -> Void
     let onTogglePlayPause: () -> Void
     let onNext: () -> Void
@@ -157,6 +175,7 @@ private struct MiniPlayerBarContent: View, Equatable {
             && lhs.isPresenting == rhs.isPresenting
             && lhs.resetToken == rhs.resetToken
             && lhs.artworkTransitionID == rhs.artworkTransitionID
+            && lhs.melismaControls == rhs.melismaControls
     }
 
     /// The marquee scrolls only at rest: frozen while
@@ -359,7 +378,67 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// F5-05：缓冲期保留暂停入口——按钮恒可点，
     /// 缓冲指示以小转圈徽标与暂停/播放字形并存，
     /// 不再整键替换为不可点的 ProgressView。
+    /// Melisma 弹簧控件开启时换形变按钮（命中框与
+    /// 18pt 字形舞台不变，缓冲徽标保留）。
+    @ViewBuilder
     private var playPauseButton: some View {
+        if melismaControls.enabled {
+            PlayPauseButton(
+                isPlaying: isPlaying,
+                configuration: melismaPlayConfiguration
+            ) {
+                guardedTap(onTogglePlayPause)
+            }
+            .frame(width: playButtonWidth, height: controlButtonHeight)
+            .overlay(alignment: .topTrailing) {
+                if isBuffering {
+                    ProgressView()
+                        .tint(ink)
+                        .controlSize(.mini)
+                        .offset(x: 4, y: 2)
+                        .accessibilityHidden(true)
+                }
+            }
+        } else {
+            classicPlayPauseButton
+        }
+    }
+
+    /// 命中方框取外框长边：播放/下一首外框宽高不一，
+    /// 方框不小于外框任一边，命中区不缩水；字形舞台
+    /// 18/30 不变。缓冲时无障碍标签带「，正在缓冲」
+    /// 后缀，与经典版一致。
+    private var melismaPlayConfiguration: ControlConfiguration {
+        MelismaTransport.configuration(
+            haptics: melismaControls.haptics,
+            springDuration: melismaControls.springDuration,
+            springBounce: melismaControls.springBounce,
+            tint: ink,
+            hitSize: max(playButtonWidth, controlButtonHeight),
+            playSymbolSize: 18,
+            skipSymbolSize: 30,
+            playAccessibilityLabel: isBuffering
+                ? L10n.string("ui.common.play") + "，正在缓冲"
+                : nil,
+            pauseAccessibilityLabel: isBuffering
+                ? L10n.string("ui.player.pause") + "，正在缓冲"
+                : nil
+        )
+    }
+
+    private var melismaNextConfiguration: ControlConfiguration {
+        MelismaTransport.configuration(
+            haptics: melismaControls.haptics,
+            springDuration: melismaControls.springDuration,
+            springBounce: melismaControls.springBounce,
+            tint: ink,
+            hitSize: max(nextButtonWidth, controlButtonHeight),
+            playSymbolSize: 18,
+            skipSymbolSize: 30
+        )
+    }
+
+    private var classicPlayPauseButton: some View {
         Button { Haptics.tap(); guardedTap(onTogglePlayPause) } label: {
             Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                 .font(controlGlyphFont)
@@ -394,16 +473,27 @@ private struct MiniPlayerBarContent: View, Equatable {
         )
     }
 
+    @ViewBuilder
     private var nextButton: some View {
-        Button { Haptics.tap(); guardedTap(onNext) } label: {
-            Image(systemName: "forward.fill")
-                .font(controlGlyphFont)
-                .foregroundStyle(ink)
-                .frame(width: nextButtonWidth, height: controlButtonHeight)
-                .contentShape(.circle)
+        if melismaControls.enabled {
+            SkipButton(
+                direction: .next,
+                configuration: melismaNextConfiguration
+            ) {
+                guardedTap(onNext)
+            }
+            .frame(width: nextButtonWidth, height: controlButtonHeight)
+        } else {
+            Button { Haptics.tap(); guardedTap(onNext) } label: {
+                Image(systemName: "forward.fill")
+                    .font(controlGlyphFont)
+                    .foregroundStyle(ink)
+                    .frame(width: nextButtonWidth, height: controlButtonHeight)
+                    .contentShape(.circle)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: L10n.string("ui.player.next")))
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(Text(verbatim: L10n.string("ui.player.next")))
     }
 
     // MARK: - Gestures

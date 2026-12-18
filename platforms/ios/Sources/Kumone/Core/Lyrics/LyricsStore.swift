@@ -70,7 +70,7 @@ final class LyricsStore {
                 guard let self, generation == self.loadGeneration else {
                     return
                 }
-                self.lyrics = update.lines
+                self.lyrics = self.repaired(update.lines, for: song)
                 self.plainText = update.plainText
                 self.source = update.source
                 self.errorMessage = nil
@@ -79,7 +79,7 @@ final class LyricsStore {
             try Task.checkCancellation()
             guard generation == loadGeneration else { return }
 
-            lyrics = loaded.lines
+            lyrics = repaired(loaded.lines, for: song)
             plainText = loaded.plainText
             source = loaded.source
             errorMessage = loaded.lines.isEmpty && loaded.plainText == nil
@@ -105,7 +105,7 @@ final class LyricsStore {
         songID: Int
     ) {
         guard songID == self.songID else { return }
-        lyrics = lines
+        lyrics = currentSong.map { repaired(lines, for: $0) } ?? lines
         self.plainText = plainText
         self.source = source
         errorMessage = nil
@@ -117,6 +117,27 @@ final class LyricsStore {
             for: LyricsSongMetadata(song: song),
             onUpdate: { _ in }
         )
-        return resolved.lines
+        return repaired(resolved.lines, for: song)
+    }
+
+    /// MelismaFormats 修复（2026-12-18 全量接入）：取词
+    /// 输出发布前经 MelismaFormats 管线修复时间/结构并
+    /// 合并双语辅轨。设置关闭时原样发布；修复失败在桥
+    /// 内回退原行。纯音乐占位行不经修复（占位判定在
+    /// 取词层，修复层不改其语义）。
+    private func repaired(_ lines: [LyricLine], for song: Song) -> [LyricLine] {
+        let settings = AppSettings.shared
+        guard settings.melismaFormatsRepairEnabled,
+              !lines.isEmpty,
+              !LyricSourceMerger.isPureMusicPlaceholder(lines) else {
+            return lines
+        }
+        return MelismaFormatsBridge.repairedLines(
+            lines,
+            duration: TimeInterval(max(song.durationMS, 0)) / 1000,
+            stripCreditLines: settings.melismaStripCreditLines,
+            titleHint: song.name,
+            artistHint: song.artistText
+        )
     }
 }

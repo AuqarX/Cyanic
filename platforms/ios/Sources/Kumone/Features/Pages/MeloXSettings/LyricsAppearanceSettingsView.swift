@@ -1,4 +1,5 @@
 import SwiftUI
+import MelismaFormats
 
 #if os(iOS)
 // MeloX LyricsAppearanceSettingsView 移植：Form 分组改为 Echo 卡片
@@ -37,6 +38,28 @@ struct LyricsAppearanceSettingsView: View {
                         }
                     }
                     .settingFeedback(of: settings.usesMelismaRenderer, name: "MelismaKit")
+                    Toggle(isOn: $settings.melismaFormatsRepairEnabled) {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                            Text(verbatim: "歌词解析修复")
+                            Text(verbatim: "取词后经 MelismaFormats 修复时间与结构、合并双语辅轨；失败时自动回退原始歌词。")
+                                .font(AppFont.font(.caption))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .settingFeedback(of: settings.melismaFormatsRepairEnabled, name: "歌词解析修复")
+                    if settings.melismaFormatsRepairEnabled {
+                        Toggle("清洗制作信息行", isOn: $settings.melismaStripCreditLines)
+                            .settingFeedback(of: settings.melismaStripCreditLines, name: "清洗制作信息行")
+                    }
+                    Menu {
+                        Button("复制为 LRC") { copyLyricsExport(.lrc) }
+                        Button("复制为 LRC-A2（逐字）") { copyLyricsExport(.lrcA2) }
+                        Button("复制为 TTML") { copyLyricsExport(.ttml) }
+                    } label: {
+                        Label("导出当前歌词", systemImage: "square.and.arrow.up.on.square")
+                    }
+                    .disabled(PlayerService.shared.lyricsStore.lyrics.isEmpty)
                     Picker(
                         "ui.settings.lyrics.appearance.motion_preset",
                         selection: $appleMusicLyrics.motionPreset
@@ -259,6 +282,35 @@ struct LyricsAppearanceSettingsView: View {
                 }
             }
         }
+    }
+
+    /// MelismaFormats 导出：当前歌词序列化为 LRC /
+    /// LRC-A2 / TTML 并复制到剪贴板。
+    private func copyLyricsExport(_ format: LyricsExportFormat) {
+        let player = PlayerService.shared
+        let lines = player.lyricsStore.lyrics
+        let duration = TimeInterval(
+            max(player.currentTrack?.durationMS ?? 0, 0)
+        ) / 1000
+        guard let text = MelismaFormatsBridge.exportText(
+            lines: lines,
+            duration: duration,
+            format: format
+        ) else {
+            FeedbackCenter.shared.show("歌词导出失败", kind: .failure)
+            return
+        }
+        UIPasteboard.general.string = text
+        let formatName: String
+        switch format {
+        case .lrc: formatName = "LRC"
+        case .lrcA2: formatName = "LRC-A2"
+        case .ttml: formatName = "TTML"
+        }
+        FeedbackCenter.shared.show(
+            "已复制 \(formatName) 歌词",
+            kind: .success
+        )
     }
 
     private var styleDescription: String {

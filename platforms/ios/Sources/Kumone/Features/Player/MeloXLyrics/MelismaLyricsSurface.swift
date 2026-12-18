@@ -1,5 +1,7 @@
 import SwiftUI
 import MelismaKit
+import MelismaBackground
+import MelismaStage
 
 extension Notification.Name {
     /// 播放页收回开始信号（F4-10）：手柄点按、边缘
@@ -160,6 +162,63 @@ struct MelismaLyricsSurface {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
+    /// 共享更新路径入口：普通表面以自身环境值组装
+    /// 更新器；舞台表面以舞台的环境值组装同一更新器。
+    @MainActor func update(
+        _ view: LyricsView,
+        state: Coordinator,
+        hostBlend: Bool = true,
+        edgeFades: Bool = false
+    ) {
+        MelismaSurfaceUpdater(
+            environment: environment,
+            reduceMotion: reduceMotion,
+            scenePhase: scenePhase,
+            effectiveLyricsRefreshRate: effectiveLyricsRefreshRate,
+            lines: lines,
+            player: player,
+            settings: settings,
+            active: active,
+            foreground: foreground,
+            allowsBlur: allowsBlur,
+            horizontalPadding: horizontalPadding,
+            isInterfaceHidden: isInterfaceHidden,
+            onInterfaceInteraction: onInterfaceInteraction,
+            onInterfaceVisibilityChange: onInterfaceVisibilityChange,
+            onShareLyric: onShareLyric
+        ).update(
+            view,
+            state: state,
+            hostBlend: hostBlend,
+            edgeFades: edgeFades
+        )
+    }
+}
+
+/// Melisma 歌词表面更新器：环境值显式注入，普通表面
+/// 与单画布舞台表面共用同一更新逻辑（转场门控/配置/
+/// 滚动与点按回调）。舞台表面不是 SwiftUI 注入的
+/// Representable 本体，无法靠 @Environment 拿到宿主
+/// 环境，故环境值走显式参数。
+struct MelismaSurfaceUpdater {
+    let environment: EnvironmentValues
+    let reduceMotion: Bool
+    let scenePhase: ScenePhase
+    let effectiveLyricsRefreshRate: LyricsRefreshRate
+    let lines: [LyricLine]
+    let player: PlayerStore
+    let settings: AppSettings
+    let active: Bool
+    let foreground: Color
+    var allowsBlur = true
+    var horizontalPadding: Double? = nil
+    var isInterfaceHidden = false
+    var onInterfaceInteraction: (() -> Void)? = nil
+    var onInterfaceVisibilityChange: ((Bool) -> Void)? = nil
+    var onShareLyric: ((LyricLine) -> Void)? = nil
+
+    typealias Coordinator = MelismaLyricsSurface.Coordinator
+
     /// Melisma frame cap from the effective lyric rate
     /// (0 = native ProMotion at 120), with a critical
     /// thermal state pulling the Metal surface to 15 FPS.
@@ -187,7 +246,17 @@ struct MelismaLyricsSurface {
     }
     #endif
 
-    @MainActor private func update(_ view: LyricsView, state: Coordinator) {
+    /// 共享更新路径：普通表面与单画布舞台表面共用
+    /// （舞台表面把同一更新作用在 MelismaStageView 的
+    /// lyricsView 上）。hostBlend 为真时混合交给宿主
+    /// SwiftUI .plusLighter（普通表面）；舞台内部合成
+    /// 时传 false 并启用内置边缘羽化（edgeFades）。
+    @MainActor func update(
+        _ view: LyricsView,
+        state: Coordinator,
+        hostBlend: Bool = true,
+        edgeFades: Bool = false
+    ) {
         let becameVisible = active && !view.automaticDisplayUpdates
         if active != view.automaticDisplayUpdates { view.automaticDisplayUpdates = active }
         guard active else { return }
@@ -220,7 +289,10 @@ struct MelismaLyricsSurface {
         if view.copyLyricsMenuTitle != copyTitle { view.copyLyricsMenuTitle = copyTitle }
         // 宿主层已施加 .plusLighter（NowPlayingLyricsPage），让
         // 1.x 表面混合交给宿主，避免 Metal 管线与 SwiftUI 双重混合。
-        if !view.defersSurfaceBlendToHost { view.defersSurfaceBlendToHost = true }
+        // 舞台模式内部合成（hostBlend=false），混合不交给宿主。
+        if view.defersSurfaceBlendToHost != hostBlend {
+            view.defersSurfaceBlendToHost = hostBlend
+        }
 
         let color = foreground.resolve(in: environment)
         func ink(_ alpha: Double) -> LyricsColor {
@@ -315,9 +387,14 @@ struct MelismaLyricsSurface {
         config.effects.groupsEmphasisByWord = settings.lyricsLongSyllableDetectionMode == .word
         config.effects.glowExposure = min(6, max(0, settings.lyricsGlowIntensity * 5))
         // 宿主已在 NowPlayingLyricsPage 套了 viewportMask 羽化，
-        // 关闭 1.x 内置上下边缘羽化避免双重裁淡。
-        config.effects.topEdgeFadeFraction = 0
-        config.effects.bottomEdgeFadeFraction = 0
+        // 关闭 1.x 内置上下边缘羽化避免双重裁淡。舞台模式
+        // 无宿主遮罩，启用内置羽化（近似宿主遮罩口径）。
+        config.effects.topEdgeFadeFraction = edgeFades ? 0.06 : 0
+        // 底羽化跟随控件显隐：收起态歌词扩展占满，
+        // 羽化收窄到 0.08 与宿主遮罩收起口径一致。
+        config.effects.bottomEdgeFadeFraction = edgeFades
+            ? (isInterfaceHidden ? 0.08 : 0.18)
+            : 0
         config.content.showsTranslation = settings.lyricsTranslationEnabled
         config.content.showsRomanization = settings.lyricsRomanizationEnabled
         config.content.preferredTranslationLanguage = "zh-Hans"
@@ -514,6 +591,128 @@ extension MelismaLyricsSurface: UIViewRepresentable {
     func makeUIView(context: Context) -> LyricsView { LyricsView(frame: .zero) }
     func updateUIView(_ view: LyricsView, context: Context) { update(view, state: context.coordinator) }
     static func dismantleUIView(_ view: LyricsView, coordinator: Coordinator) {
+        coordinator.gateTask?.cancel()
+        view.releaseRenderingResources()
+    }
+}
+
+/// MelismaStage 单画布舞台表面（2026-12-18 全量接入）：
+/// 流体背景与歌词在同一 Metal 画布合成（单 drawable、
+/// 单命令缓冲），歌词驱动复用 MelismaLyricsSurface 的
+/// 共享更新路径（转场门控/配置/滚动与点按回调全保留），
+/// 仅混合改内部合成、边缘羽化改内置。舞台铺满播放页，
+/// 歌词布局区由 lyricsFrame 指定（歌词页占位经偏好键
+/// 上报的全局帧；舞台原点为屏幕原点，两坐标系一致）。
+struct MelismaStageSurface {
+    @Environment(\.self) private var environment
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.effectiveLyricsRefreshRate) private var effectiveLyricsRefreshRate
+    let lines: [LyricLine]
+    let player: PlayerStore
+    let settings: AppSettings
+    let active: Bool
+    let isPlaying: Bool
+    let artwork: CGImage?
+    /// 歌词布局区（舞台坐标）；零矩形表示尚未量测，
+    /// 舞台按全幅布局兜底。
+    let lyricsFrame: CGRect
+    /// 歌词水平内边距（与普通表面同口径：竖屏 32、
+    /// 横屏 20），由歌词页占位随帧一并上报。
+    var horizontalPadding: Double = 32
+    var isInterfaceHidden = false
+    var onInterfaceInteraction: (() -> Void)? = nil
+    var onInterfaceVisibilityChange: ((Bool) -> Void)? = nil
+    var onShareLyric: ((LyricLine) -> Void)? = nil
+
+    func makeCoordinator() -> MelismaLyricsSurface.Coordinator {
+        MelismaLyricsSurface.Coordinator()
+    }
+
+    @MainActor func updateStage(
+        _ view: MelismaStageView,
+        state: MelismaLyricsSurface.Coordinator
+    ) {
+        let updater = MelismaSurfaceUpdater(
+            environment: environment,
+            reduceMotion: reduceMotion,
+            scenePhase: scenePhase,
+            effectiveLyricsRefreshRate: effectiveLyricsRefreshRate,
+            lines: lines,
+            player: player,
+            settings: settings,
+            active: active,
+            foreground: .white,
+            horizontalPadding: horizontalPadding,
+            isInterfaceHidden: isInterfaceHidden,
+            onInterfaceInteraction: onInterfaceInteraction,
+            onInterfaceVisibilityChange: onInterfaceVisibilityChange,
+            onShareLyric: onShareLyric
+        )
+        // 先落封面/舞台配置再更新歌词，避免首帧以旧
+        // 封面渲染一帧后修正。
+        if view.artwork !== artwork {
+            view.artwork = artwork
+        }
+        let configuration = stageConfiguration
+        if view.stageConfiguration != configuration {
+            view.stageConfiguration = configuration
+        }
+        if view.isPlaying != isPlaying {
+            view.isPlaying = isPlaying
+        }
+        updater.update(
+            view.lyricsView,
+            state: state,
+            hostBlend: false,
+            edgeFades: true
+        )
+    }
+
+    /// 舞台背景参数映射与流体背景样式同口径（色彩/
+    /// 动态速度/画质/音乐响应）；背景隔帧渲染（stride
+    /// 2）与歌词帧率分工。减少动态效果时流动归零。
+    private var stageConfiguration: MelismaStageConfiguration {
+        var backdrop = BackdropConfiguration.standard
+        backdrop.saturation =
+            Float(settings.playerBackgroundSaturation) * 1.8
+        backdrop.flowSpeed = reduceMotion
+            ? 0
+            : Float(settings.playerBackgroundMotionIntensity)
+        backdrop.audioReactivity =
+            settings.playerBackgroundAudioResponseEnabled ? 0.85 : 0
+        switch settings.playerBackgroundRenderQuality {
+        case .automatic, .standard:
+            backdrop.preferredFramesPerSecond = 60
+        case .high:
+            backdrop.preferredFramesPerSecond = 120
+        case .low:
+            backdrop.preferredFramesPerSecond = 30
+        }
+        return MelismaStageConfiguration(
+            backdrop: backdrop,
+            backdropFrameStride: 2,
+            isPlaying: isPlaying,
+            lyricsFrame: lyricsFrame == .zero ? nil : lyricsFrame
+        )
+    }
+}
+
+extension MelismaStageSurface: UIViewRepresentable {
+    func makeUIView(context: Context) -> MelismaStageView {
+        let view = MelismaStageView(frame: .zero)
+        updateStage(view, state: context.coordinator)
+        return view
+    }
+
+    func updateUIView(_ view: MelismaStageView, context: Context) {
+        updateStage(view, state: context.coordinator)
+    }
+
+    static func dismantleUIView(
+        _ view: MelismaStageView,
+        coordinator: MelismaLyricsSurface.Coordinator
+    ) {
         coordinator.gateTask?.cancel()
         view.releaseRenderingResources()
     }

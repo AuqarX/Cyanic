@@ -129,6 +129,18 @@ final class AppSettings {
     // Users who never touched the toggle have no stored value and
     // follow this default; an explicitly stored false is respected.
     static let defaultUsesMelismaRenderer = true
+    // MelismaKit 全量接入（2026-12-18）：弹簧播放控件、歌词
+    // 解析修复、单画布舞台的默认值与参数范围。
+    static let defaultMelismaControlsEnabled = true
+    static let defaultMelismaControlHaptics: MelismaControlHaptics =
+        .automatic
+    static let defaultMelismaControlSpringDuration = 0.45
+    static let melismaControlSpringDurationRange = 0.2...0.8
+    static let defaultMelismaControlSpringBounce = 0.40
+    static let melismaControlSpringBounceRange = 0.0...0.6
+    static let defaultMelismaFormatsRepairEnabled = true
+    static let defaultMelismaStripCreditLines = true
+    static let defaultMelismaStageEnabled = false
 
     private enum Key {
         static let appleMusicLyricsInterfaceAutoHideDelay =
@@ -255,6 +267,17 @@ final class AppSettings {
         static let systemNowPlayingLyricsTitleFormat =
             "systemNowPlayingLyricsTitleFormat"
         static let usesMelismaRenderer = "lyrics.useMelisma"
+        static let melismaControlsEnabled = "cyanic.melismaControlsEnabled"
+        static let melismaControlHaptics = "cyanic.melismaControlHaptics"
+        static let melismaControlSpringDuration =
+            "cyanic.melismaControlSpringDuration"
+        static let melismaControlSpringBounce =
+            "cyanic.melismaControlSpringBounce"
+        static let melismaFormatsRepairEnabled =
+            "cyanic.melismaFormatsRepairEnabled"
+        static let melismaStripCreditLines =
+            "cyanic.melismaStripCreditLines"
+        static let melismaStageEnabled = "cyanic.melismaStageEnabled"
     }
 
     var systemFavoriteCommandEnabled: Bool {
@@ -391,6 +414,78 @@ final class AppSettings {
 
     var usesMelismaRenderer: Bool {
         didSet { defaults.set(usesMelismaRenderer, forKey: Key.usesMelismaRenderer) }
+    }
+
+    /// MelismaKit 物理弹簧播放控件（形变播放/暂停、三箭头
+    /// 接力上一曲/下一曲）。关闭时回退经典 SF 字形按钮。
+    var melismaControlsEnabled: Bool {
+        didSet {
+            defaults.set(
+                melismaControlsEnabled,
+                forKey: Key.melismaControlsEnabled
+            )
+        }
+    }
+
+    var melismaControlHaptics: MelismaControlHaptics {
+        didSet {
+            defaults.set(
+                melismaControlHaptics.rawValue,
+                forKey: Key.melismaControlHaptics
+            )
+        }
+    }
+
+    /// 弹簧控件的感知时长（秒），经 ControlMotionConfiguration
+    /// .tuned 按比例缩放各弹簧。
+    var melismaControlSpringDuration: Double {
+        didSet {
+            defaults.set(
+                melismaControlSpringDuration,
+                forKey: Key.melismaControlSpringDuration
+            )
+        }
+    }
+
+    var melismaControlSpringBounce: Double {
+        didSet {
+            defaults.set(
+                melismaControlSpringBounce,
+                forKey: Key.melismaControlSpringBounce
+            )
+        }
+    }
+
+    /// 取词输出经 MelismaFormats 管线做时间/结构修复与双语
+    /// 辅轨合并；关闭或修复失败时用现行管线原样输出。
+    var melismaFormatsRepairEnabled: Bool {
+        didSet {
+            defaults.set(
+                melismaFormatsRepairEnabled,
+                forKey: Key.melismaFormatsRepairEnabled
+            )
+        }
+    }
+
+    /// 修复管线是否清洗制作信息行（作词/作曲/编曲等）。
+    var melismaStripCreditLines: Bool {
+        didSet {
+            defaults.set(
+                melismaStripCreditLines,
+                forKey: Key.melismaStripCreditLines
+            )
+        }
+    }
+
+    /// MelismaStage 单画布舞台：流体背景与歌词同画布渲染。
+    /// 仅在 MelismaKit 渲染器开启时生效，默认关。
+    var melismaStageEnabled: Bool {
+        didSet {
+            defaults.set(
+                melismaStageEnabled,
+                forKey: Key.melismaStageEnabled
+            )
+        }
     }
 
     var lyricsStyle: LyricsStyle {
@@ -1006,6 +1101,39 @@ final class AppSettings {
         usesMelismaRenderer = defaults.object(
             forKey: Key.usesMelismaRenderer
         ) as? Bool ?? Self.defaultUsesMelismaRenderer
+        melismaControlsEnabled = defaults.object(
+            forKey: Key.melismaControlsEnabled
+        ) as? Bool ?? Self.defaultMelismaControlsEnabled
+        melismaControlHaptics = MelismaControlHaptics(
+            rawValue: defaults.string(forKey: Key.melismaControlHaptics) ?? ""
+        ) ?? Self.defaultMelismaControlHaptics
+        melismaControlSpringDuration = min(
+            max(
+                defaults.object(
+                    forKey: Key.melismaControlSpringDuration
+                ) as? Double ?? Self.defaultMelismaControlSpringDuration,
+                Self.melismaControlSpringDurationRange.lowerBound
+            ),
+            Self.melismaControlSpringDurationRange.upperBound
+        )
+        melismaControlSpringBounce = min(
+            max(
+                defaults.object(
+                    forKey: Key.melismaControlSpringBounce
+                ) as? Double ?? Self.defaultMelismaControlSpringBounce,
+                Self.melismaControlSpringBounceRange.lowerBound
+            ),
+            Self.melismaControlSpringBounceRange.upperBound
+        )
+        melismaFormatsRepairEnabled = defaults.object(
+            forKey: Key.melismaFormatsRepairEnabled
+        ) as? Bool ?? Self.defaultMelismaFormatsRepairEnabled
+        melismaStripCreditLines = defaults.object(
+            forKey: Key.melismaStripCreditLines
+        ) as? Bool ?? Self.defaultMelismaStripCreditLines
+        melismaStageEnabled = defaults.object(
+            forKey: Key.melismaStageEnabled
+        ) as? Bool ?? Self.defaultMelismaStageEnabled
         // Retired style raw values fall back to .appleMusic via the
         // nil-coalescing below.
         let storedLyricsStyle = defaults.string(forKey: Key.lyricsStyle) ?? ""
@@ -1429,6 +1557,15 @@ final class AppSettings {
         lyricsLiveActivityScrollPause =
             Self.defaultLyricsLiveActivityScrollPause
         usesMelismaRenderer = Self.defaultUsesMelismaRenderer
+        melismaControlsEnabled = Self.defaultMelismaControlsEnabled
+        melismaControlHaptics = Self.defaultMelismaControlHaptics
+        melismaControlSpringDuration =
+            Self.defaultMelismaControlSpringDuration
+        melismaControlSpringBounce = Self.defaultMelismaControlSpringBounce
+        melismaFormatsRepairEnabled =
+            Self.defaultMelismaFormatsRepairEnabled
+        melismaStripCreditLines = Self.defaultMelismaStripCreditLines
+        melismaStageEnabled = Self.defaultMelismaStageEnabled
         lyricsStyle = .appleMusic
         lyricsInterlude.reset()
         appleMusicLyricsInterfaceAutoHideDelay =
@@ -1557,6 +1694,9 @@ enum PlayerBackgroundStyle: String, CaseIterable, Identifiable {
     case appleMusicBackdrop
     case flowingLight
     case blurredArtwork
+    /// MelismaBackground 流体背景（封面驱动的 Metal 流体洗，
+    /// 2026-12-18 MelismaKit 全量接入新增）。
+    case melismaFluid
 
     var id: String { rawValue }
 
@@ -1568,6 +1708,35 @@ enum PlayerBackgroundStyle: String, CaseIterable, Identifiable {
             L10n.string("ui.settings.player_background.flowing_light")
         case .blurredArtwork:
             L10n.string("ui.settings.player_background.blurred_artwork")
+        case .melismaFluid:
+            L10n.string("ui.settings.player_background.melisma_fluid")
+        }
+    }
+}
+
+/// MelismaControls 触觉反馈档位（设置面镜像
+/// ControlHapticFeedback，避免设置层直接依赖控件模块类型）。
+enum MelismaControlHaptics: String, CaseIterable, Identifiable {
+    case automatic
+    case none
+    case light
+    case medium
+    case selection
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .automatic:
+            L10n.string("ui.settings.melisma_controls.haptics.automatic")
+        case .none:
+            L10n.string("ui.settings.melisma_controls.haptics.none")
+        case .light:
+            L10n.string("ui.settings.melisma_controls.haptics.light")
+        case .medium:
+            L10n.string("ui.settings.melisma_controls.haptics.medium")
+        case .selection:
+            L10n.string("ui.settings.melisma_controls.haptics.selection")
         }
     }
 }

@@ -17,6 +17,10 @@ let package = Package(
             name: "KumoneCore",
             dependencies: [
                 .product(name: "MelismaKit", package: "melismakit"),
+                .product(name: "MelismaControls", package: "melismakit"),
+                .product(name: "MelismaFormats", package: "melismakit"),
+                .product(name: "MelismaBackground", package: "melismakit"),
+                .product(name: "MelismaStage", package: "melismakit"),
             ],
             path: "Sources/Kumone",
             exclude: ["Resources", "BeatNet-NOTICE.md", "Features/Player/MeloXLyrics/Skyline", "Features/Player/MeloXLyrics/EVA", "Features/Player/MeloXLyrics/TextPV", "Features/Player/MeloXLyrics/FloatingLyrics/FloatingLyricsButton.swift", "Features/Player/MeloXLyrics/Shared/LyricAnnotationLayout.swift"],

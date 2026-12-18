@@ -475,6 +475,7 @@ struct SettingsView: View {
             playbackBehaviorGroup
         case .playerInterface:
             playerBackgroundGroup
+            melismaControlsGroup
             playerScreenGroup
         case .lyrics, .systemLyrics, .floatingLyrics:
             // iOS 上由 settingsDetailPage 直接呈现 MeloX 页；
@@ -961,6 +962,72 @@ struct SettingsView: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
+    /// MelismaKit 播放控件与舞台（2026-12-18 全量接入）：
+    /// 弹簧控件开关、触觉档位、弹簧时长/回弹、单画布
+    /// 舞台开关。舞台仅在 MelismaKit 渲染器开启且处于
+    /// 歌词态时生效。
+    private var melismaControlsGroup: some View {
+        settingsGroupCard("Melisma 播放控件") {
+            melismaControlsControls
+        }
+    }
+
+    @ViewBuilder
+    private var melismaControlsControls: some View {
+        @Bindable var appSettings = appSettings
+        Toggle("物理弹簧播放控件", isOn: $appSettings.melismaControlsEnabled)
+            .settingFeedback(of: appSettings.melismaControlsEnabled, name: "物理弹簧播放控件")
+        Text("播放/暂停形变与上一曲/下一曲三箭头接力由 MelismaKit 的 Core Animation 弹簧驱动；关闭时回退经典字形按钮。")
+            .font(AppFont.font(.caption))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        if appSettings.melismaControlsEnabled {
+            Picker("触觉反馈", selection: $appSettings.melismaControlHaptics) {
+                ForEach(MelismaControlHaptics.allCases) { haptics in
+                    Text(haptics.title).tag(haptics)
+                }
+            }
+            .pickerStyle(.menu)
+            .settingFeedback(of: appSettings.melismaControlHaptics, message: { (haptics: MelismaControlHaptics) in
+                "触觉反馈已切换为\(haptics.title)"
+            })
+            playerBackgroundSlider(
+                title: "弹簧时长",
+                value: $appSettings.melismaControlSpringDuration,
+                range: AppSettings.melismaControlSpringDurationRange,
+                step: 0.05,
+                valueText: String(
+                    format: "%.2f 秒",
+                    appSettings.melismaControlSpringDuration
+                ),
+                feedback: {
+                    String(
+                        format: "弹簧时长已调整为 %.2f 秒",
+                        appSettings.melismaControlSpringDuration
+                    )
+                }
+            )
+            playerBackgroundSlider(
+                title: "弹簧回弹",
+                value: $appSettings.melismaControlSpringBounce,
+                range: AppSettings.melismaControlSpringBounceRange,
+                step: 0.05,
+                valueText: "\(Int((appSettings.melismaControlSpringBounce * 100).rounded()))%",
+                feedback: {
+                    "弹簧回弹已调整为 \(Int((appSettings.melismaControlSpringBounce * 100).rounded()))%"
+                }
+            )
+        }
+#if os(iOS)
+        Toggle("单画布舞台", isOn: $appSettings.melismaStageEnabled)
+            .settingFeedback(of: appSettings.melismaStageEnabled, name: "单画布舞台")
+        Text("流体背景与歌词在同一 Metal 画布合成。仅在 MelismaKit 歌词渲染开启且播放页处于歌词态时生效；背景参数跟随上方背景设置。")
+            .font(AppFont.font(.caption))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+#endif
+    }
+
     /// 壁纸同步到播放页的有效值，与播放页 backdrop
     /// 判定同口径（动态启用时以动态同步值为准）。
     private var wallpaperSyncToPlayerEffective: Bool {
@@ -979,6 +1046,8 @@ struct SettingsView: View {
             base = L10n.string("ui.settings.player_appearance.background.flowing_light.footer")
         case .blurredArtwork:
             base = L10n.string("ui.settings.player_appearance.background.blurred_artwork.footer")
+        case .melismaFluid:
+            base = L10n.string("ui.settings.player_appearance.background.melisma_fluid.footer")
         }
         // F4-19：壁纸同步开启时播放页优先显示壁纸，
         // 本组背景设置暂不生效，脚注明示避免静默失效。

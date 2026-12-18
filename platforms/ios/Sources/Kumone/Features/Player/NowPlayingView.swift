@@ -53,6 +53,10 @@ struct NowPlayingView: View {
         case downloads
         case addToPlaylist
         case lyricPoster
+        /// 舞台模式歌词分享（呈现数据在
+        /// stageSharePresentation，与其他 sheet 共用
+        /// 同一个 item 呈现口，避免双 sheet 同帧冲突）。
+        case stageLyricShare
         var id: String { rawValue }
     }
 
@@ -99,6 +103,10 @@ struct NowPlayingView: View {
     /// （fullScreenCover + navigationTransition(.zoom)），
     /// 背景仍恒不透明。
     @State var showLyricsOnMobile = false
+    /// MelismaStage 歌词区帧（歌词页占位经偏好键上报）。
+    @State var stageLyricsFrameValue = StageLyricsFrameValue()
+    /// 舞台模式歌词分享呈现（普通模式由歌词页自理）。
+    @State var stageSharePresentation: LyricSharePresentation?
     @State var activeSheet: ActiveSheet?
     /// 歌手页呈现（iPhone 全屏播放页内）：点歌手名时在播放页
     /// 之上盖一层歌手页，播放页不收起，返回即回到播放页。
@@ -131,23 +139,79 @@ struct NowPlayingView: View {
     @State var headerSheetOpen = false
 
     /// 背景层（拆出 body 防类型检查超时，行为不变）。
+    /// MelismaStage 单画布舞台开启且处于歌词态时，背景
+    /// 层换舞台（流体背景+歌词同画布，歌词区帧由歌词
+    /// 页占位上报）；其余情况走现行背景。
     @ViewBuilder
     private var playerBackground: some View {
-        if embedded {
-            #if os(iOS)
+        #if os(iOS)
+        if melismaStageActive {
+            MelismaStageBackdropView(
+                artworkImage: artworkImage,
+                artworkKey: artworkPlaybackKey,
+                seedColors: colors,
+                lyricsFrame: stageLyricsFrameValue.frame,
+                lyricsHorizontalPadding:
+                    stageLyricsFrameValue.horizontalPadding,
+                isInterfaceHidden: controlsHidden,
+                onInterfaceInteraction: { noteControlsInteraction() },
+                onInterfaceVisibilityChange: { shows in
+                    if shows { noteControlsInteraction() }
+                },
+                onShareLyric: { line in
+                    guard let track = player.currentTrack else { return }
+                    stageSharePresentation = LyricSharePresentation(
+                        song: Song(
+                            track: track,
+                            neteaseID: player.resolvedNeteaseLyricID
+                        ),
+                        lyrics: player.lyricsStore.lyrics,
+                        initialLyricID: line.id,
+                        officialURL: OfficialShareLinkBuilder
+                            .trackURL(track)
+                    )
+                    activeSheet = .stageLyricShare
+                }
+            )
+            .ignoresSafeArea()
+        } else if embedded {
             MeloXPlayerBackgroundView(
                 artworkImage: artworkImage,
                 artworkKey: artworkPlaybackKey,
                 isBehindLyrics: showLyricsOnMobile,
+                isPlaying: player.isPlaying,
                 seedColors: colors
             )
             .equatable()
-            #else
-            artworkBackdrop
-            #endif
         } else {
             backdrop
         }
+        #else
+        if embedded {
+            artworkBackdrop
+        } else {
+            backdrop
+        }
+        #endif
+    }
+
+    /// 单画布舞台生效条件：iOS 非嵌入、歌词态、舞台
+    /// 开关开、Melisma 渲染器开、Apple Music 歌词样式。
+    /// 壁纸同步到播放页时不生效（#131 背景优先级：
+    /// 壁纸 > 播放器背景，舞台属背景层不得绕过）。
+    /// 歌词为空时舞台背景视图内部回退现行背景。
+    /// internal：歌词列扩展（PlayerLyricsColumn）同判。
+    var melismaStageActive: Bool {
+        #if os(iOS)
+        !embedded
+            && showLyricsOnMobile
+            && appSettings.melismaStageEnabled
+            && appSettings.usesMelismaRenderer
+            && appSettings.lyricsStyle == .appleMusic
+            && !effectiveWallpaperSyncToPlayer
+        #else
+        false
+        #endif
     }
 
     /// 布局分支（拆出 body 防类型检查超时，行为不变）。
@@ -231,6 +295,11 @@ struct NowPlayingView: View {
         // Pin to the screen width so an intrinsically-wide child can never
         // stretch the ZStack and push the corner overlays off-screen.
         .frame(width: size.width, height: size.height)
+        .onPreferenceChange(StageLyricsFrameKey.self) { value in
+            if value != stageLyricsFrameValue {
+                stageLyricsFrameValue = value
+            }
+        }
         #if os(iOS)
         // 控件自动收起的交互感知：点按恢复控件并重置计时，
         // simultaneous 与按钮共存不抢手势；拖动类交互由各
@@ -357,6 +426,17 @@ struct NowPlayingView: View {
                 #if os(iOS)
                 if let track = player.currentTrack {
                     LyricPosterSheet(track: track, lyrics: player.lyricsStore.lyrics, currentTime: player.karaokeTime)
+                } else {
+                    EmptyView()
+                }
+                #else
+                EmptyView()
+                #endif
+            case .stageLyricShare:
+                #if os(iOS)
+                if let presentation = stageSharePresentation {
+                    LyricsShareExperienceView(presentation: presentation)
+                        .presentationDetents([.large])
                 } else {
                     EmptyView()
                 }
@@ -722,6 +802,7 @@ struct NowPlayingView: View {
     private var padSplitLyrics: some View {
         IOSImmersiveLyricsColumn(
             isInterfaceHidden: controlsHidden,
+            stageActive: melismaStageActive,
             onInterfaceInteraction: { noteControlsInteraction() }
         )
     }

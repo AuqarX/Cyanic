@@ -1,5 +1,28 @@
 import SwiftUI
 
+/// MelismaStage 歌词区帧上报（舞台模式）：歌词页占位
+/// 把自身全局帧经偏好键报给播放页，播放页背景层的
+/// 舞台据此设定 lyricsFrame。舞台铺满全屏、原点为
+/// 屏幕原点，全局帧即舞台坐标。
+/// MelismaStage 歌词区帧上报值：帧与歌词水平内边距
+/// 一并上报，舞台歌词布局与普通表面逐项一致。
+struct StageLyricsFrameValue: Equatable {
+    var frame: CGRect = .zero
+    var horizontalPadding: Double = 32
+}
+
+struct StageLyricsFrameKey: PreferenceKey {
+    static var defaultValue: StageLyricsFrameValue =
+        StageLyricsFrameValue()
+    static func reduce(
+        value: inout StageLyricsFrameValue,
+        nextValue: () -> StageLyricsFrameValue
+    ) {
+        let next = nextValue()
+        if next.frame != .zero { value = next }
+    }
+}
+
 enum NowPlayingLyricsPresentation: Equatable {
     case portrait
     case landscape
@@ -21,6 +44,9 @@ struct NowPlayingLyricsPage: View {
     let isActive: Bool
     let presentation: NowPlayingLyricsPresentation
     let isInterfaceHidden: Bool
+    /// MelismaStage 舞台生效中（播放页判定后传入）：
+    /// 为真时 Melisma 内容只占位上报帧。
+    let stageActive: Bool
     // Echo seam: MeloX's artworkNamespace/usesArtworkTransition only fed
     // NowPlayingSongHeader (player chrome, not ported); Echo has its own
     // title area. bottomOverlayHeight replaces the value MeloX derived
@@ -42,6 +68,7 @@ struct NowPlayingLyricsPage: View {
         isActive: Bool = true,
         presentation: NowPlayingLyricsPresentation = .portrait,
         isInterfaceHidden: Bool = false,
+        stageActive: Bool = false,
         bottomOverlayHeight: CGFloat = 0,
         showsSongHeader: Bool = false,
         focusAnchorOffset: CGFloat? = nil,
@@ -56,6 +83,7 @@ struct NowPlayingLyricsPage: View {
         self.isActive = isActive
         self.presentation = presentation
         self.isInterfaceHidden = isInterfaceHidden
+        self.stageActive = stageActive
         self.bottomOverlayHeight = bottomOverlayHeight
         // Echo seam: always take the showsSongHeader == false path; the
         // header is Echo's own title area outside this page.
@@ -205,7 +233,8 @@ struct NowPlayingLyricsPage: View {
             longPressToShare: settings.lyricsLongPressToShare,
             tapToSeek: settings.lyricsTapToSeek,
             refreshRate: effectiveLyricsRefreshRate,
-            scenePhase: scenePhase
+            scenePhase: scenePhase,
+            stageEnabled: stageActive
         )
     }
 
@@ -280,6 +309,9 @@ private struct MelismaSettingsSnapshot: Equatable {
     let tapToSeek: Bool
     let refreshRate: LyricsRefreshRate
     let scenePhase: ScenePhase
+    /// 单画布舞台开关：参与 Equatable，切换即重跑
+    /// 内容视图在表面/舞台占位间切换。
+    let stageEnabled: Bool
 }
 
 /// Isolates the MelismaKit surface, viewport mask, and additive blend mode from
@@ -340,6 +372,24 @@ private struct MelismaLyricsPageContent: View, Equatable {
             )
             let bottomClear: CGFloat = isInterfaceHidden ? 1.0 : visibleRatio
             let bottomOpaque: CGFloat = isInterfaceHidden ? 0.92 : visibleRatio * 0.84
+            if settingsSnapshot.stageEnabled {
+                // 舞台模式：歌词由播放页背景层的
+                // MelismaStage 单画布渲染，此处只占位
+                // 并上报歌词区帧（舞台 lyricsFrame）。
+                Color.clear
+                    .preference(
+                        key: StageLyricsFrameKey.self,
+                        value: StageLyricsFrameValue(
+                            frame: proxy.frame(in: .global),
+                            horizontalPadding:
+                                presentation == .portrait ? 32 : 20
+                        )
+                    )
+                    // 占位不拦截触摸：滚动/点按穿透到
+                    // 背景层舞台的歌词视图。
+                    .allowsHitTesting(false)
+                    .onAppear { onInitialFocusPrepared?() }
+            } else {
             MelismaLyricsSurface(
                 lines: lyrics,
                 player: player,
@@ -365,6 +415,7 @@ private struct MelismaLyricsPageContent: View, Equatable {
             )
             .blendMode(.plusLighter)
             .onAppear { onInitialFocusPrepared?() }
+            }
         }
         .padding(.horizontal, presentation == .portrait ? -32 : 0)
     }
