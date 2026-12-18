@@ -320,7 +320,7 @@ struct MyProfileView: View {
     }
 
     /// A 个人主页式结构（#123 定版，#124 平台切换改回
-    /// 头像右下玻璃圆钮）：沉浸账号卡 → 四入口 → 听歌
+    /// 头像右下玻璃圆钮）：沉浸账号卡 → 三入口 → 听歌
     /// 报告卡 → 我的歌单横滑 →
     /// 收藏歌手横滑。资料库保留全量管理（排序/筛选/新建/
     /// 导入），本页歌单/歌手为快捷入口，「查看全部」回
@@ -384,7 +384,7 @@ struct MyProfileView: View {
                 CardStat(slot: HeaderSlot(label: "粉丝", value: account.profile?.followeds),
                          destination: neteaseSocialDestination(kind: .fans)),
                 CardStat(slot: HeaderSlot(label: "听歌", value: account.profile?.listenSongs),
-                         destination: account.isLoggedIn ? .listeningRank(.wy) : nil),
+                         destination: account.isLoggedIn ? .listeningReport : nil),
             ],
             avatarAction: { previewAvatar() },
             login: { openLogin() }
@@ -717,21 +717,19 @@ struct MyProfileView: View {
         previewImage = PreviewImage(url: url, title: title)
     }
 
-    // MARK: - 四入口（取代三小球）
+    // MARK: - 三入口（取代三小球）
 
-    /// 红心歌曲 / 最近播放 / 听歌排行 / 下载管理一行四入口：
-    /// 圆形玻璃图标 + 文字，红心实心红、其余中性（随
-    /// colorScheme 环境在沉浸背景下自适应）。下载管理跳
-    /// 资料库已下载段（echoOpenLibrary 通知切 tab + 切段，
-    /// 与 iPad 侧栏收藏入口同机制）。
+    /// 红心歌曲 / 最近播放 / 下载管理一行三入口（听歌
+    /// 排行已并入听歌报告页，入口撤除）：圆形玻璃图标
+    /// + 文字，红心实心红、其余中性（随 colorScheme
+    /// 环境在沉浸背景下自适应）。下载管理跳资料库已
+    /// 下载段（echoOpenLibrary 通知切 tab + 切段，与
+    /// iPad 侧栏收藏入口同机制）。
     private var quickEntries: some View {
         HStack(spacing: Theme.Spacing.none) {
             entryLink("红心歌曲", icon: "heart.fill", tint: .red, destination: .likedSongs)
             Spacer(minLength: Theme.Spacing.none)
             entryLink("最近播放", icon: "clock.fill", tint: .primary, destination: .recents)
-            Spacer(minLength: Theme.Spacing.none)
-            entryLink("听歌排行", icon: "chart.bar.fill", tint: .primary,
-                      destination: .listeningRank(activeProfilePlatform))
             Spacer(minLength: Theme.Spacing.none)
             Button {
                 openLibrary(segment: .downloads)
@@ -1465,16 +1463,23 @@ private struct MyProfileImmersiveBackground: View {
 }
 
 /// 完整听歌报告页（Destination.listeningReport）：报告卡
-/// 点按进入，内容与原「我的」页内嵌报告同一份
-/// ListeningReportContent（本机听歌记录口径不变）。
+/// 点按进入。2026-12-19 重做（方向 A 沉浸封面打底 +
+/// 方向 B 图表板块）：背景取所选范围内最常听歌曲
+/// 封面色场，数据全部来自本机 ListeningStatsStore
+/// （daily 每日秒数 + 逐曲事件日志）；逐曲板块在
+/// 事件积累不足时如实空态，不编造。
 struct ListeningReportPage: View {
     private var stats = ListeningStatsStore.shared
+    @State private var range: ListeningReportRange = .week
+    @State private var snapshot: ListeningReportSnapshot?
+    @State private var backgroundIsLight = false
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: Theme.Spacing.page) {
+            LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 if stats.totalPlayCount == 0 {
-                    Text("还没有听歌记录，听几首歌后这里会生成你的报告")
+                    Text("本机还没有听歌记录，听几首歌后这里会生成你的报告")
                         .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1482,450 +1487,1474 @@ struct ListeningReportPage: View {
                         .background(Color(.secondarySystemGroupedBackground),
                                     in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                         .padding(.horizontal, Theme.Spacing.page)
+                    // 官方排行与本机计数无关：本机零记录时
+                    // 也照常呈现（换机/重装用户的主入口）。
+                    OfficialRankSections()
+                        .padding(.horizontal, Theme.Spacing.page)
                 } else {
-                    ListeningReportContent(horizontalPadding: 16)
+                    ListeningReportContent(snapshot: effectiveSnapshot, range: $range)
                 }
                 PlayerClearanceSpacer()
             }
             .padding(.top, Theme.Spacing.xl)
         }
         .detailSoftTopScrollEdge()
+        .background { reportBackground }
+        .environment(\.colorScheme, effectiveColorScheme)
+        .gatedAnimation(Theme.Animation.smooth, value: backgroundIsLight)
         .navigationTitle("听歌报告")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarColorScheme(effectiveColorScheme, for: .navigationBar)
+        .task(id: range) { rebuildSnapshot() }
+        .onChange(of: stats.events.count) { rebuildSnapshot() }
+        .onChange(of: stats.totalSeconds) { rebuildSnapshot() }
+    }
+
+    /// 沉浸背景：范围内最常听歌曲封面（无逐曲数据时
+    /// 回退当前歌曲封面）；封面也取不到时回退系统底色。
+    @ViewBuilder
+    private var reportBackground: some View {
+        if let coverURL = effectiveSnapshot.coverURL {
+            ArtistFusedBackground(imageURL: coverURL, isLight: $backgroundIsLight)
+        } else {
+            Color(.systemBackground).ignoresSafeArea()
+        }
+    }
+
+    private var effectiveColorScheme: ColorScheme {
+        effectiveSnapshot.coverURL != nil
+            ? (backgroundIsLight ? .light : .dark)
+            : colorScheme
+    }
+
+    /// 首帧 task 未跑时同步兜底，避免空白一帧。
+    private var effectiveSnapshot: ListeningReportSnapshot {
+        snapshot ?? ListeningReportSnapshot.make(stats: stats, range: range)
+    }
+
+    private func rebuildSnapshot() {
+        snapshot = ListeningReportSnapshot.make(stats: stats, range: range)
     }
 }
 
-private struct ListeningRibbon: View {
-    let days: [(label: String, minutes: Double)]
-    @Binding var selected: Int?
-    var endDate: Date = Calendar.current.startOfDay(for: Date())
+/// 报告时间范围：近 7 天 / 近 30 天 / 今年。
+private enum ListeningReportRange: String, CaseIterable, Identifiable {
+    case week
+    case month
+    case year
 
-    private let calendar = Calendar.current
-    private let cellHeight: CGFloat = 30
-    private let cellSpacing: CGFloat = 5
-    private let weekdaySymbols = ["一", "二", "三", "四", "五", "六", "日"]
+    var id: String { rawValue }
 
-    init(
-        days: [(label: String, minutes: Double)],
-        selected: Binding<Int?>,
-        endDate: Date = Calendar.current.startOfDay(for: Date())
-    ) {
-        self.days = days
-        self._selected = selected
-        self.endDate = endDate
+    var title: String {
+        switch self {
+        case .week: return "近 7 天"
+        case .month: return "近 30 天"
+        case .year: return "今年"
+        }
+    }
+
+    /// 区间 [start, end)：end 恒为明天零点（包含今天）。
+    func bounds(now: Date = Date()) -> (start: Date, end: Date) {
+        let cal = Calendar.current
+        let tomorrow = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: now)) ?? now
+        switch self {
+        case .week:
+            return (cal.date(byAdding: .day, value: -6, to: cal.startOfDay(for: now)) ?? now, tomorrow)
+        case .month:
+            return (cal.date(byAdding: .day, value: -29, to: cal.startOfDay(for: now)) ?? now, tomorrow)
+        case .year:
+            let year = cal.component(.year, from: now)
+            let jan1 = cal.date(from: DateComponents(year: year, month: 1, day: 1)) ?? now
+            return (jan1, tomorrow)
+        }
+    }
+
+    /// 上一周期（环比对照）：等长紧邻区间；今年对去年同期。
+    func previousBounds(now: Date = Date()) -> (start: Date, end: Date) {
+        let cal = Calendar.current
+        let current = bounds(now: now)
+        switch self {
+        case .week, .month:
+            let length = current.end.timeIntervalSince(current.start)
+            return (current.start.addingTimeInterval(-length), current.start)
+        case .year:
+            let start = cal.date(byAdding: .year, value: -1, to: current.start) ?? current.start
+            let end = cal.date(byAdding: .year, value: -1, to: current.end) ?? current.end
+            return (start, end)
+        }
+    }
+}
+
+/// 报告派生快照：全部板块一次算好，body 只读。
+private struct ListeningReportSnapshot {
+    struct Bar: Identifiable {
+        var id: Date { date }
+        var date: Date
+        var label: String
+        var minutes: Double
+        var isCurrent: Bool
+    }
+
+    struct PlatformShare: Identifiable {
+        var id: String { key }
+        var key: String
+        var label: String
+        var seconds: Double
+    }
+
+    struct ArtistStat: Identifiable {
+        var id: String { key }
+        var key: String
+        var name: String
+        var artistID: Int
+        var providerID: String?
+        var platformKey: String
+        var avatarURL: URL?
+        var count: Int
+        var seconds: Double
+    }
+
+    struct TrackStat: Identifiable {
+        var id: String { track.playbackKey }
+        var track: Track
+        var count: Int
+        var seconds: Double
+    }
+
+    var range: ListeningReportRange
+    var rangeSeconds: Double
+    var deltaPercent: Double?
+    var playCount: Int
+    var averageMinutes: Double
+    var peakBarMinutes: Double
+    var bars: [Bar]
+    var barAverageMinutes: Double
+    var platformShares: [PlatformShare]
+    var hourBuckets: [Double]
+    var peakWindowText: String?
+    var topArtists: [ArtistStat]
+    var topTracks: [TrackStat]
+    var persona: String?
+    var coverURL: URL?
+    var hasEvents: Bool
+    var coverageStart: Date?
+    var eventsByBar: [Date: [TrackStat]]
+
+    @MainActor
+    static func make(stats: ListeningStatsStore, range: ListeningReportRange) -> ListeningReportSnapshot {
+        let cal = Calendar.current
+        let now = Date()
+        let bounds = range.bounds(now: now)
+        let previous = range.previousBounds(now: now)
+        let rangeSeconds = stats.seconds(from: bounds.start, to: bounds.end)
+        let previousSeconds = stats.seconds(from: previous.start, to: previous.end)
+        let delta: Double? = previousSeconds > 0
+            ? (rangeSeconds - previousSeconds) / previousSeconds * 100
+            : nil
+        let events = stats.events(from: bounds.start, to: bounds.end)
+
+        // 柱状：7/30 天按天，今年按月。
+        var bars: [Bar] = []
+        var eventsByBar: [Date: [TrackStat]] = [:]
+        switch range {
+        case .week, .month:
+            let symbols = ["日", "一", "二", "三", "四", "五", "六"]
+            var day = bounds.start
+            while day < bounds.end {
+                let weekday = cal.component(.weekday, from: day) - 1
+                let label = range == .week
+                    ? symbols[weekday]
+                    : "\(cal.component(.day, from: day))"
+                bars.append(Bar(date: day, label: label,
+                                minutes: stats.minutes(on: day),
+                                isCurrent: cal.isDateInToday(day)))
+                day = cal.date(byAdding: .day, value: 1, to: day) ?? bounds.end
+            }
+        case .year:
+            let year = cal.component(.year, from: now)
+            for month in 1...12 {
+                guard let monthStart = cal.date(from: DateComponents(year: year, month: month, day: 1)),
+                      monthStart < bounds.end else { continue }
+                let monthEnd = cal.date(byAdding: .month, value: 1, to: monthStart) ?? bounds.end
+                let minutes = stats.seconds(from: monthStart, to: min(monthEnd, bounds.end)) / 60
+                bars.append(Bar(date: monthStart, label: "\(month)月",
+                                minutes: minutes,
+                                isCurrent: month == cal.component(.month, from: now)))
+            }
+        }
+        let barAverage = bars.isEmpty ? 0 : bars.reduce(0) { $0 + $1.minutes } / Double(bars.count)
+
+        // 逐曲聚合：歌曲 / 歌手 / 平台 / 时段。
+        var trackGroups: [String: TrackStat] = [:]
+        var artistGroups: [String: ArtistStat] = [:]
+        var platformSeconds: [String: Double] = [:]
+        var hourBuckets = Array(repeating: 0.0, count: 24)
+        for event in events {
+            let key = event.track.playbackKey
+            if var stat = trackGroups[key] {
+                stat.count += 1
+                stat.seconds += event.seconds
+                stat.track = event.track
+                trackGroups[key] = stat
+            } else {
+                trackGroups[key] = TrackStat(track: event.track, count: 1, seconds: event.seconds)
+            }
+            for artist in event.track.artists {
+                let artistKey = artist.providerID.map { "\(event.platformKey):\($0)" }
+                    ?? (artist.id > 0 ? "\(event.platformKey):\(artist.id)" : "\(event.platformKey):name:\(artist.name)")
+                if var stat = artistGroups[artistKey] {
+                    stat.count += 1
+                    stat.seconds += event.seconds
+                    if stat.avatarURL == nil {
+                        stat.avatarURL = artist.picUrl.flatMap { URL(string: $0) }
+                            ?? event.track.album.picUrl.flatMap { URL(string: $0) }
+                    }
+                    artistGroups[artistKey] = stat
+                } else {
+                    artistGroups[artistKey] = ArtistStat(
+                        key: artistKey, name: artist.name, artistID: artist.id,
+                        providerID: artist.providerID, platformKey: event.platformKey,
+                        avatarURL: artist.picUrl.flatMap { URL(string: $0) }
+                            ?? event.track.album.picUrl.flatMap { URL(string: $0) },
+                        count: 1, seconds: event.seconds)
+                }
+            }
+            platformSeconds[event.platformKey, default: 0] += event.seconds
+            let hour = cal.component(.hour, from: event.startedAt)
+            if hourBuckets.indices.contains(hour) {
+                hourBuckets[hour] += event.seconds
+            }
+        }
+        let topTracks = trackGroups.values
+            .sorted { ($0.count, $0.seconds) > ($1.count, $1.seconds) }
+        let topArtists = artistGroups.values
+            .sorted { ($0.count, $0.seconds) > ($1.count, $1.seconds) }
+        let platformShares = platformSeconds
+            .filter { $0.value > 0 }
+            .map { PlatformShare(key: $0.key, label: platformLabel($0.key), seconds: $0.value) }
+            .sorted { $0.seconds > $1.seconds }
+
+        // 每柱 Top3（点柱展开）。
+        for bar in bars {
+            let barEnd: Date
+            switch range {
+            case .week, .month:
+                barEnd = cal.date(byAdding: .day, value: 1, to: bar.date) ?? bar.date
+            case .year:
+                barEnd = cal.date(byAdding: .month, value: 1, to: bar.date) ?? bar.date
+            }
+            var groups: [String: TrackStat] = [:]
+            for event in events where event.startedAt >= bar.date && event.startedAt < barEnd {
+                let key = event.track.playbackKey
+                if var stat = groups[key] {
+                    stat.count += 1
+                    stat.seconds += event.seconds
+                    stat.track = event.track
+                    groups[key] = stat
+                } else {
+                    groups[key] = TrackStat(track: event.track, count: 1, seconds: event.seconds)
+                }
+            }
+            eventsByBar[bar.date] = groups.values
+                .sorted { ($0.count, $0.seconds) > ($1.count, $1.seconds) }
+                .prefix(3).map { $0 }
+        }
+
+        // 时段峰值：3 小时滑动窗（跨零点环绕）。
+        var peakWindowText: String?
+        var peakShare = 0.0
+        var peakStartHour = 0
+        let hourTotal = hourBuckets.reduce(0, +)
+        if hourTotal > 0 {
+            for start in 0..<24 {
+                let window = hourBuckets[start]
+                    + hourBuckets[(start + 1) % 24]
+                    + hourBuckets[(start + 2) % 24]
+                if window / hourTotal > peakShare {
+                    peakShare = window / hourTotal
+                    peakStartHour = start
+                }
+            }
+            peakWindowText = "峰值 \(peakStartHour)–\((peakStartHour + 3) % 24) 点"
+        }
+
+        // 听歌人格：单曲循环 > 时段峰值 > 平台偏好。
+        var persona: String?
+        if events.count >= 20 {
+            if let top = topTracks.first, top.count >= 10 {
+                persona = "单曲循环型 · 《\(top.track.name)》循环 \(top.count) 次"
+            } else if peakShare >= 0.35 {
+                let label: String
+                switch peakStartHour {
+                case 21, 22, 23, 0, 1: label = "深夜型"
+                case 5, 6, 7, 8: label = "清晨型"
+                case 11, 12, 13: label = "午间型"
+                case 18, 19, 20: label = "晚间型"
+                default: label = "高峰型"
+                }
+                persona = "\(label) · \(peakStartHour) 点后占 \(Int((peakShare * 100).rounded()))%"
+            } else if let top = platformShares.first {
+                let total = platformShares.reduce(0) { $0 + $1.seconds }
+                if total > 0, top.seconds / total >= 0.7 {
+                    persona = "\(top.label)偏好型 · 占 \(Int((top.seconds / total * 100).rounded()))%"
+                }
+            }
+        }
+
+        let coverURL = topTracks.first?.track.album.picUrl.flatMap { URL(string: $0) }
+            ?? PlayerService.shared.currentTrack?.album.picUrl.flatMap { URL(string: $0) }
+        let dayCount = max(1.0, bounds.end.timeIntervalSince(bounds.start) / 86400)
+        let coverageStart: Date? = range == .year
+            ? stats.daily.keys.sorted().first.flatMap { key in
+                guard key.count == 8,
+                      let year = Int(key.prefix(4)),
+                      let month = Int(key.dropFirst(4).prefix(2)),
+                      let day = Int(key.suffix(2)) else { return nil }
+                return cal.date(from: DateComponents(year: year, month: month, day: day))
+            }
+            : nil
+
+        return ListeningReportSnapshot(
+            range: range,
+            rangeSeconds: rangeSeconds,
+            deltaPercent: delta,
+            playCount: events.count,
+            averageMinutes: rangeSeconds / 60 / dayCount,
+            peakBarMinutes: bars.map(\.minutes).max() ?? 0,
+            bars: bars,
+            barAverageMinutes: barAverage,
+            platformShares: platformShares,
+            hourBuckets: hourBuckets,
+            peakWindowText: peakWindowText,
+            topArtists: Array(topArtists.prefix(3)),
+            topTracks: Array(topTracks.prefix(5)),
+            persona: persona,
+            coverURL: coverURL,
+            hasEvents: !events.isEmpty,
+            coverageStart: coverageStart,
+            eventsByBar: eventsByBar
+        )
+    }
+
+    static func platformLabel(_ key: String) -> String {
+        switch key {
+        case "wy", "163", "netease", "neteasecloudmusic", "netease-cloud-music", "cloudmusic":
+            return "网易云"
+        case "tx", "qq", "qqmusic", "qq-music":
+            return "QQ 音乐"
+        case "kg", "kugou":
+            return "酷狗"
+        case "kw", "kuwo":
+            return "酷我"
+        case "local", "file":
+            return "本地"
+        default:
+            return LXCatalogPlatform.displayName(for: key)
+        }
+    }
+
+    static func platformColor(_ key: String) -> Color {
+        switch key {
+        case "wy", "163", "netease", "neteasecloudmusic", "netease-cloud-music", "cloudmusic":
+            return Theme.accent
+        case "tx", "qq", "qqmusic", "qq-music":
+            return Color(red: 0.13, green: 0.78, blue: 0.45)
+        case "kg", "kugou":
+            return Color(red: 0.20, green: 0.55, blue: 0.95)
+        case "kw", "kuwo":
+            return Color(red: 0.95, green: 0.60, blue: 0.15)
+        case "local", "file":
+            return Color(red: 0.55, green: 0.55, blue: 0.60)
+        default:
+            return Color(red: 0.65, green: 0.45, blue: 0.95)
+        }
+    }
+}
+
+/// 听歌报告内容（方向 A 沉浸打底 + 方向 B 图表板块）。
+private struct ListeningReportContent: View {
+    var snapshot: ListeningReportSnapshot
+    @Binding var range: ListeningReportRange
+
+    private var stats = ListeningStatsStore.shared
+    private var player = PlayerService.shared
+    @State private var selectedBar: Date?
+    @State private var barsShown = false
+    @State private var shareImage: ReportShareImage?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+
+    init(snapshot: ListeningReportSnapshot, range: Binding<ListeningReportRange>) {
+        self.snapshot = snapshot
+        self._range = range
     }
 
     var body: some View {
-        let peak = max(days.map(\.minutes).max() ?? 1, 1)
-        // 近三天 / 近七天用柱状，柱少时数值看得清；
-        // 一个月和自选区间天数多，改用按周排列的小方格日历。
-        let dense = days.count > 10
-        VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
-            if dense {
-                calendarHeatGrid(peak: peak)
-            } else {
-                barChart(peak: peak)
+        VStack(alignment: .leading, spacing: Theme.Spacing.section) {
+            hero
+            rangeSwitcher
+            coreCards
+            smallMetrics
+            platformSection
+            chartSection
+            hourSection
+            artistSection
+            OfficialRankSections()
+            posterButton
+        }
+        .padding(.horizontal, Theme.Spacing.page)
+        .onAppear {
+            barsShown = false
+            withAnimation(Theme.Animation.gated(Theme.Animation.emphasis, reduceMotion: reduceMotion)) {
+                barsShown = true
             }
-            footer(peak: peak, dense: dense)
+        }
+        .onChange(of: range) { selectedBar = nil }
+        .sheet(item: $shareImage) { item in
+            ReportShareSheet(image: item.image)
         }
     }
 
-    private func barChart(peak: Double) -> some View {
-        HStack(alignment: .bottom, spacing: Theme.Spacing.md) {
-            ForEach(Array(days.enumerated()), id: \.offset) { index, day in
-                let ratio = peak > 0 ? min(day.minutes / peak, 1) : 0
-                let active = selected == index
-                VStack(spacing: Theme.Spacing.md) {
-                    Group {
-                        if day.minutes > 0 {
-                            Text(ListeningRibbon.shortDuration(day.minutes))
-                                .font(AppFont.font(size: 9, weight: .semibold, design: .rounded))
-                                .foregroundStyle(active ? Theme.accent : .secondary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.6)
-                        } else {
-                            Color.clear
-                        }
-                    }
-                    .frame(height: 11)
-                    RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: day.minutes > 0
-                                    ? [Theme.accent.opacity(active ? 1 : 0.78), Theme.accent.opacity(active ? 0.55 : 0.28)]
-                                    : [Color.primary.opacity(0.08), Color.primary.opacity(0.04)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                        .frame(height: max(8, 92 * ratio))
-                        .shadow(color: active ? Theme.accent.opacity(0.28) : .clear, radius: 8, y: 3)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
-                                .strokeBorder(Color.white.opacity(active ? 0.28 : 0.08), lineWidth: 1)
-                        }
-                    Text(day.label)
-                        .font(AppFont.font(size: 10, weight: active ? .semibold : .medium))
-                        .foregroundStyle(active ? .primary : .secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-                .frame(maxWidth: .infinity)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    withAnimation(Theme.Animation.springStandard) {
-                        selected = active ? nil : index
-                    }
-                }
-                .accessibilityLabel("\(day.label) \(Int(day.minutes)) 分钟")
-            }
-        }
-        .frame(height: 132, alignment: .bottom)
-    }
+    // MARK: - 头部
 
-    /// 按周排列的日期热力历：顶部标注区间与星期，每格自带日期与时长。
-    private func calendarHeatGrid(peak: Double) -> some View {
-        let blanks = Array(repeating: -1, count: leadingBlanks)
-        let cells = blanks + Array(days.indices)
-        return VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(rangeText)
-                    .font(AppFont.font(.footnote, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                Spacer(minLength: Theme.Spacing.md)
-                legend
-            }
-            HStack(spacing: cellSpacing) {
-                ForEach(weekdaySymbols, id: \.self) { symbol in
-                    Text(symbol)
-                        .font(AppFont.font(size: 10, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .frame(maxWidth: .infinity)
-                }
-            }
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: cellSpacing), count: 7),
-                      spacing: cellSpacing) {
-                ForEach(Array(cells.enumerated()), id: \.offset) { _, index in
-                    if index < 0 {
-                        Color.clear.frame(height: cellHeight)
-                    } else {
-                        heatCell(index: index, peak: peak)
-                    }
-                }
-            }
-        }
-    }
-
-    private func heatCell(index: Int, peak: Double) -> some View {
-        let day = days[index]
-        let ratio = peak > 0 ? min(day.minutes / peak, 1) : 0
-        let active = selected == index
-        return VStack(spacing: Theme.Spacing.micro) {
-            Text("\(calendar.component(.day, from: date(at: index)))")
-                .font(AppFont.font(size: 10, weight: .semibold, design: .rounded))
-                .foregroundStyle(day.minutes > 0 ? Color.white.opacity(0.82) : Color.secondary)
+    private var hero: some View {
+        VStack(spacing: Theme.Spacing.sm) {
+            Text(stats.formattedDuration)
+                .font(AppFont.font(size: 44, weight: .bold, design: .rounded))
                 .monospacedDigit()
-            Text(day.minutes > 0 ? ListeningRibbon.shortDuration(day.minutes) : "–")
-                .font(AppFont.font(size: 9, weight: .bold, design: .rounded))
-                .foregroundStyle(day.minutes > 0 ? Color.white.opacity(0.95) : Color.secondary.opacity(0.5))
-                .lineLimit(1)
-                .minimumScaleFactor(0.55)
+                .contentTransition(.numericText())
+                .gatedAnimation(Theme.Animation.smooth, value: stats.totalSeconds)
+            Text("累计听歌")
+                .font(AppFont.font(.subheadline))
+                .foregroundStyle(.secondary)
+            if let delta = snapshot.deltaPercent {
+                Text(deltaText(delta))
+                    .font(AppFont.font(.caption, weight: .semibold))
+                    .padding(.horizontal, Theme.Spacing.lg)
+                    .padding(.vertical, Theme.Spacing.xs)
+                    .compatGlass(in: Capsule())
+            }
+            if let persona = snapshot.persona {
+                Text(persona)
+                    .font(AppFont.font(.subheadline, weight: .medium))
+                    .multilineTextAlignment(.center)
+                    .padding(.top, Theme.Spacing.xs)
+            }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: cellHeight)
-        .background {
-            RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
-                .fill(day.minutes > 0
-                      ? AnyShapeStyle(Theme.accent.opacity(0.16 + 0.72 * ratio))
-                      : AnyShapeStyle(Color.primary.opacity(0.055)))
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
-                .strokeBorder(active ? Theme.accent : Color.primary.opacity(0.06),
-                              lineWidth: active ? 2 : 1)
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            withAnimation(Theme.Animation.springSnappy) {
-                selected = active ? nil : index
-            }
-        }
-        .accessibilityLabel("\(dateLabel(index)) \(Int(day.minutes)) 分钟")
+        .padding(.vertical, Theme.Spacing.section)
     }
 
-    private var legend: some View {
+    private func deltaText(_ delta: Double) -> String {
+        let value = Int(abs(delta).rounded())
+        let period = snapshot.range == .year ? "去年同期" : "上一周期"
+        if value == 0 { return "与\(period)持平" }
+        return delta > 0 ? "比\(period)多 \(value)% ↑" : "比\(period)少 \(value)% ↓"
+    }
+
+    private var rangeSwitcher: some View {
         HStack(spacing: Theme.Spacing.xs) {
-            Text("少")
-                .font(AppFont.font(size: 9, weight: .medium))
-                .foregroundStyle(.tertiary)
-            ForEach([0.18, 0.44, 0.70, 0.92], id: \.self) { level in
-                RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
-                    .fill(Theme.accent.opacity(level))
-                    .frame(width: 10, height: 10)
+            ForEach(ListeningReportRange.allCases) { item in
+                Button {
+                    withAnimation(Theme.Animation.gated(Theme.Animation.springSnappy, reduceMotion: reduceMotion)) {
+                        range = item
+                    }
+                } label: {
+                    Text(item.title)
+                        .font(AppFont.font(.subheadline, weight: range == item ? .semibold : .medium))
+                        .foregroundStyle(range == item ? Color.white : Color.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, Theme.Spacing.md)
+                        .background {
+                            if range == item {
+                                Capsule().fill(Theme.accent)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
             }
-            Text("多")
-                .font(AppFont.font(size: 9, weight: .medium))
-                .foregroundStyle(.tertiary)
+        }
+        .padding(Theme.Spacing.xs)
+        .compatGlass(in: Capsule())
+    }
+
+    // MARK: - 核心指标
+
+    private var coreCards: some View {
+        HStack(spacing: Theme.Spacing.lg) {
+            coreCard("今日", minutesText(stats.minutes(on: Date())), "sun.max")
+            coreCard("连续聆听", "\(stats.streakDays) 天", "flame")
+            coreCard("区间播放", "\(snapshot.playCount)", "play.fill")
         }
     }
 
-    /// 下方说明：加粗主文案 + 辅助行，替代原先的小号灰字。
-    private func footer(peak: Double, dense: Bool) -> some View {
-        HStack(alignment: .center, spacing: Theme.Spacing.lg) {
-            RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
-                .fill(Theme.accent.opacity(0.85))
-                .frame(width: 3, height: 32)
-            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                if let selected, days.indices.contains(selected) {
-                    Text(dateLabel(selected))
-                        .font(AppFont.font(.subheadline, weight: .semibold))
-                    Text(ListeningRibbon.duration(days[selected].minutes)
-                         + (peak > 0 ? " · 占本区间最高 \(Int((days[selected].minutes / peak * 100).rounded()))%" : ""))
-                        .font(AppFont.font(.footnote))
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text(dense ? "颜色越深，当天听得越久" : "柱高代表当天听了多久")
-                        .font(AppFont.font(.subheadline, weight: .semibold))
-                    Text(dense ? "轻点任意方格查看当天日期与时长" : "轻点任意柱子查看具体时长")
-                        .font(AppFont.font(.footnote))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Spacer(minLength: Theme.Spacing.none)
+    private func coreCard(_ title: String, _ value: String, _ symbol: String) -> some View {
+        VStack(spacing: Theme.Spacing.sm) {
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Theme.accent)
+                .frame(width: 32, height: 32)
+                .background(Theme.accent.opacity(0.14), in: Circle())
+            Text(value)
+                .font(AppFont.font(size: 17, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .contentTransition(.numericText())
+                .gatedAnimation(Theme.Animation.smooth, value: value)
+            Text(title)
+                .font(AppFont.font(.caption2))
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, Theme.Spacing.xl)
+        .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+    }
+
+    private var smallMetrics: some View {
+        HStack(spacing: Theme.Spacing.lg) {
+            smallMetric("日均", minutesText(snapshot.averageMinutes))
+            smallMetric("区间总时长", minutesText(snapshot.rangeSeconds / 60))
+            smallMetric(snapshot.range == .year ? "最久一月" : "最久一天",
+                        minutesText(snapshot.peakBarMinutes))
         }
         .padding(.horizontal, Theme.Spacing.xl)
         .padding(.vertical, Theme.Spacing.lg)
-        .background(Color.primary.opacity(0.04),
-                    in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
     }
 
-    private var leadingBlanks: Int {
-        guard let first = days.indices.first else { return 0 }
-        // Calendar 的 weekday 从周日=1 开始，这里换算成「周一为第一列」。
-        let weekday = calendar.component(.weekday, from: date(at: first))
-        return (weekday + 5) % 7
-    }
-
-    private func date(at index: Int) -> Date {
-        let back = days.count - 1 - index
-        return calendar.date(byAdding: .day, value: -back, to: endDate) ?? endDate
-    }
-
-    private func dateLabel(_ index: Int) -> String {
-        let date = date(at: index)
-        let month = calendar.component(.month, from: date)
-        let day = calendar.component(.day, from: date)
-        let weekday = calendar.component(.weekday, from: date)
-        let names = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
-        return "\(month)月\(day)日 \(names[(weekday - 1) % 7])"
-    }
-
-    private static let rangeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "M月d日"
-        return formatter
-    }()
-
-    private var rangeText: String {
-        guard !days.isEmpty else { return "" }
-        let start = date(at: 0)
-        let end = date(at: days.count - 1)
-        let formatter = Self.rangeFormatter
-        if calendar.isDate(start, equalTo: end, toGranularity: .month) {
-            return "\(formatter.string(from: start)) – \(calendar.component(.day, from: end))日"
+    private func smallMetric(_ title: String, _ value: String) -> some View {
+        VStack(spacing: Theme.Spacing.micro) {
+            Text(value)
+                .font(AppFont.font(size: 14, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+            Text(title)
+                .font(AppFont.font(.caption2))
+                .foregroundStyle(.secondary)
         }
-        return "\(formatter.string(from: start)) – \(formatter.string(from: end))"
+        .frame(maxWidth: .infinity)
     }
 
-    static func shortDuration(_ minutes: Double) -> String {
+    // MARK: - 平台占比
+
+    @ViewBuilder
+    private var platformSection: some View {
+        sectionTitle("平台占比")
+        if !snapshot.hasEvents {
+            emptyCard("逐曲统计从本次更新后开始积累，听几首歌后这里会出现平台占比")
+        } else if snapshot.platformShares.isEmpty {
+            emptyCard("本区间播放时长尚未结算，稍后再来看看")
+        } else if snapshot.platformShares.count <= 1 {
+            HStack(spacing: Theme.Spacing.lg) {
+                if let share = snapshot.platformShares.first {
+                    Circle()
+                        .fill(ListeningReportSnapshot.platformColor(share.key))
+                        .frame(width: 10, height: 10)
+                    Text(share.label)
+                        .font(AppFont.font(.subheadline, weight: .medium))
+                    Spacer()
+                    Text(minutesText(share.seconds / 60))
+                        .font(AppFont.font(.subheadline, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                }
+            }
+            .padding(Theme.Spacing.page)
+            .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        } else {
+            HStack(spacing: Theme.Spacing.section) {
+                donut
+                VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                    ForEach(snapshot.platformShares) { share in
+                        HStack(spacing: Theme.Spacing.md) {
+                            Circle()
+                                .fill(ListeningReportSnapshot.platformColor(share.key))
+                                .frame(width: 9, height: 9)
+                            Text(share.label)
+                                .font(AppFont.font(.subheadline))
+                            Spacer(minLength: Theme.Spacing.md)
+                            Text("\(Int((share.seconds / max(snapshot.platformShares.reduce(0) { $0 + $1.seconds }, 1) * 100).rounded()))%")
+                                .font(AppFont.font(.subheadline, weight: .semibold, design: .rounded))
+                                .monospacedDigit()
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .padding(Theme.Spacing.page)
+            .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        }
+    }
+
+    private struct DonutSegment: Identifiable {
+        var id: String { share.id }
+        var share: ListeningReportSnapshot.PlatformShare
+        var start: Double
+        var end: Double
+    }
+
+    private var donut: some View {
+        let total = max(snapshot.platformShares.reduce(0) { $0 + $1.seconds }, 1)
+        var segments: [DonutSegment] = []
+        var cursor = 0.0
+        for share in snapshot.platformShares {
+            let fraction = share.seconds / total
+            segments.append(DonutSegment(share: share, start: cursor, end: cursor + fraction))
+            cursor += fraction
+        }
+        return ZStack {
+            ForEach(segments) { segment in
+                Circle()
+                    .trim(from: segment.start, to: max(segment.end - 0.004, segment.start))
+                    .stroke(ListeningReportSnapshot.platformColor(segment.share.key),
+                            style: StrokeStyle(lineWidth: 13, lineCap: .butt))
+                    .rotationEffect(.degrees(-90))
+            }
+            VStack(spacing: Theme.Spacing.micro) {
+                Text(minutesText(snapshot.platformShares.reduce(0) { $0 + $1.seconds } / 60))
+                    .font(AppFont.font(size: 14, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                Text(snapshot.range.title)
+                    .font(AppFont.font(.caption2))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, Theme.Spacing.xxl)
+        }
+        .frame(width: 104, height: 104)
+    }
+
+    // MARK: - 每日柱状
+
+    @ViewBuilder
+    private var chartSection: some View {
+        sectionTitle("聆听分布")
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+            barChart
+            if let coverage = snapshot.coverageStart, snapshot.range == .year {
+                Text("本机记录自 \(coverageText(coverage)) 起，此前月份无数据")
+                    .font(AppFont.font(.caption2))
+                    .foregroundStyle(.secondary)
+            }
+            selectedBarDetail
+        }
+        .padding(Theme.Spacing.page)
+        .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+    }
+
+    private func coverageText(_ date: Date) -> String {
+        let cal = Calendar.current
+        return "\(cal.component(.month, from: date))月\(cal.component(.day, from: date))日"
+    }
+
+    private var barChart: some View {
+        let peak = max(snapshot.bars.map(\.minutes).max() ?? 1, 1)
+        let chartHeight: CGFloat = 110
+        return VStack(spacing: Theme.Spacing.md) {
+            ZStack(alignment: .bottom) {
+                HStack(alignment: .bottom, spacing: snapshot.bars.count > 14 ? 3 : Theme.Spacing.md) {
+                    ForEach(snapshot.bars) { bar in
+                        barColumn(bar, peak: peak, chartHeight: chartHeight)
+                    }
+                }
+                if snapshot.barAverageMinutes > 0 {
+                    averageLine(peak: peak, chartHeight: chartHeight)
+                }
+            }
+            .frame(height: chartHeight + 16, alignment: .bottom)
+            HStack(spacing: snapshot.bars.count > 14 ? 3 : Theme.Spacing.md) {
+                ForEach(snapshot.bars) { bar in
+                    Text(bar.label)
+                        .font(AppFont.font(size: 9, weight: bar.isCurrent ? .bold : .medium))
+                        .foregroundStyle(bar.isCurrent ? Theme.accent : Color.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+        }
+    }
+
+    private func barColumn(_ bar: ListeningReportSnapshot.Bar, peak: Double, chartHeight: CGFloat) -> some View {
+        let ratio = peak > 0 ? min(bar.minutes / peak, 1) : 0
+        let active = selectedBar == bar.date
+        let showValue = snapshot.bars.count <= 12 || active || bar.isCurrent
+        return VStack(spacing: Theme.Spacing.xs) {
+            Group {
+                if showValue && bar.minutes > 0 {
+                    Text(shortDuration(bar.minutes))
+                        .font(AppFont.font(size: 8, weight: .semibold, design: .rounded))
+                        .foregroundStyle(active ? Theme.accent : Color.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                } else {
+                    Color.clear
+                }
+            }
+            .frame(height: 10)
+            RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
+                .fill(LinearGradient(
+                    colors: bar.minutes > 0
+                        ? [Theme.accent.opacity(bar.isCurrent || active ? 1 : 0.78),
+                           Theme.accent.opacity(bar.isCurrent || active ? 0.55 : 0.28)]
+                        : [Color.primary.opacity(0.08), Color.primary.opacity(0.04)],
+                    startPoint: .top, endPoint: .bottom))
+                .frame(height: barsShown ? max(6, chartHeight * ratio) : 6)
+                .overlay {
+                    RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
+                        .strokeBorder(active ? Theme.accent : Color.white.opacity(0.08),
+                                      lineWidth: active ? 2 : 1)
+                }
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            withAnimation(Theme.Animation.gated(Theme.Animation.springStandard, reduceMotion: reduceMotion)) {
+                selectedBar = active ? nil : bar.date
+            }
+        }
+        .accessibilityLabel("\(bar.label) \(minutesText(bar.minutes))")
+    }
+
+    private func averageLine(peak: Double, chartHeight: CGFloat) -> some View {
+        let ratio = peak > 0 ? min(snapshot.barAverageMinutes / peak, 1) : 0
+        return VStack(spacing: Theme.Spacing.micro) {
+            HStack {
+                Spacer()
+                Text("\(snapshot.range == .year ? "月均" : "日均") \(shortDuration(snapshot.barAverageMinutes))")
+                    .font(AppFont.font(size: 8, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            Rectangle()
+                .fill(Color.secondary.opacity(0.55))
+                .frame(height: 1)
+        }
+        .padding(.bottom, chartHeight * ratio)
+        .allowsHitTesting(false)
+    }
+
+    @ViewBuilder
+    private var selectedBarDetail: some View {
+        if let selectedBar, let bar = snapshot.bars.first(where: { $0.date == selectedBar }) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                HStack {
+                    Text(barDetailTitle(bar))
+                        .font(AppFont.font(.subheadline, weight: .semibold))
+                    Spacer()
+                    Text(minutesText(bar.minutes))
+                        .font(AppFont.font(.subheadline, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                }
+                if (snapshot.eventsByBar[bar.date] ?? []).isEmpty {
+                    Text(bar.minutes > 0
+                         ? "当天逐曲记录尚未积累（逐曲统计从本次更新后开始）"
+                         : "这天没有听歌记录")
+                        .font(AppFont.font(.footnote))
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array((snapshot.eventsByBar[bar.date] ?? []).enumerated()), id: \.offset) { index, stat in
+                        trackRow(stat, rank: index + 1)
+                    }
+                }
+            }
+            .padding(.top, Theme.Spacing.xs)
+        } else {
+            Text("轻点任意柱子查看当天最常听的歌")
+                .font(AppFont.font(.footnote))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func barDetailTitle(_ bar: ListeningReportSnapshot.Bar) -> String {
+        let cal = Calendar.current
+        if snapshot.range == .year {
+            return "\(cal.component(.month, from: bar.date))月"
+        }
+        let names = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+        let weekday = cal.component(.weekday, from: bar.date)
+        return "\(cal.component(.month, from: bar.date))月\(cal.component(.day, from: bar.date))日 \(names[(weekday - 1) % 7])"
+    }
+
+    // MARK: - 聆听时段
+
+    @ViewBuilder
+    private var hourSection: some View {
+        HStack {
+            Text("聆听时段")
+                .font(AppFont.font(.headline, weight: .semibold))
+            Spacer()
+            if let peak = snapshot.peakWindowText {
+                Text(peak)
+                    .font(AppFont.font(.caption, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+            }
+        }
+        if !snapshot.hasEvents {
+            emptyCard("逐曲统计从本次更新后开始积累，听几首歌后这里会出现你的聆听时段")
+        } else {
+            VStack(spacing: Theme.Spacing.md) {
+                HStack(alignment: .bottom, spacing: 2) {
+                    ForEach(Array(snapshot.hourBuckets.enumerated()), id: \.offset) { _, seconds in
+                        hourBar(seconds: seconds)
+                    }
+                }
+                .frame(height: 44, alignment: .bottom)
+                HStack {
+                    Text("0 点")
+                    Spacer()
+                    Text("6 点")
+                    Spacer()
+                    Text("12 点")
+                    Spacer()
+                    Text("18 点")
+                    Spacer()
+                    Text("24 点")
+                }
+                .font(AppFont.font(size: 9))
+                .foregroundStyle(.secondary)
+            }
+            .padding(Theme.Spacing.page)
+            .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        }
+    }
+
+    private func hourBar(seconds: Double) -> some View {
+        let peak = max(snapshot.hourBuckets.max() ?? 1, 1)
+        let ratio = seconds / peak
+        return RoundedRectangle(cornerRadius: 2, style: .continuous)
+            .fill(seconds > 0
+                  ? Theme.accent.opacity(0.25 + 0.75 * ratio)
+                  : Color.primary.opacity(0.07))
+            .frame(maxWidth: .infinity)
+            .frame(height: barsShown ? max(4, 44 * ratio) : 4)
+    }
+
+    // MARK: - 歌手 / 歌曲榜单
+
+    @ViewBuilder
+    private var artistSection: some View {
+        sectionTitle("最常听歌手")
+        if snapshot.topArtists.isEmpty {
+            emptyCard("逐曲统计从本次更新后开始积累，听几首歌后这里会出现你的歌手榜单")
+        } else {
+            VStack(spacing: Theme.Spacing.md) {
+                ForEach(snapshot.topArtists) { artist in
+                    artistRow(artist)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func artistRow(_ artist: ListeningReportSnapshot.ArtistStat) -> some View {
+        if let destination = artistDestination(artist) {
+            NavigationLink(value: destination) { artistRowContent(artist) }
+                .buttonStyle(.plain)
+        } else {
+            artistRowContent(artist)
+        }
+    }
+
+    private func artistRowContent(_ artist: ListeningReportSnapshot.ArtistStat) -> some View {
+        HStack(spacing: Theme.Spacing.lg) {
+            CachedAsyncImage(url: artist.avatarURL?.absoluteString.resizedImageURL(200) ?? artist.avatarURL,
+                             animated: false) {
+                Circle().fill(Theme.accent.opacity(0.18))
+                    .overlay {
+                        Text(String(artist.name.prefix(1)))
+                            .font(AppFont.font(.subheadline, weight: .bold))
+                            .foregroundStyle(Theme.accent)
+                    }
+            }
+            .frame(width: 42, height: 42)
+            .clipShape(Circle())
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                Text(artist.name)
+                    .font(AppFont.font(.subheadline, weight: .semibold))
+                    .lineLimit(1)
+                Text("\(artist.count) 次 · \(minutesText(artist.seconds / 60))")
+                    .font(AppFont.font(.caption2))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if artistDestination(artist) != nil {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(Theme.Spacing.lg)
+        .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+    }
+
+    private func artistDestination(_ artist: ListeningReportSnapshot.ArtistStat) -> Destination? {
+        switch artist.platformKey {
+        case "wy", "163", "netease", "neteasecloudmusic", "netease-cloud-music", "cloudmusic":
+            guard artist.artistID > 0 else { return nil }
+            return .artist(artist.artistID, seedName: artist.name, seedAvatarURL: artist.avatarURL)
+        case "tx", "qq", "qqmusic", "qq-music":
+            return .lxArtist(source: .tx, name: artist.name,
+                             avatarURL: artist.avatarURL?.absoluteString,
+                             artistID: artist.providerID)
+        case "kg", "kugou":
+            return .lxArtist(source: .kg, name: artist.name,
+                             avatarURL: artist.avatarURL?.absoluteString,
+                             artistID: artist.providerID)
+        case "kw", "kuwo":
+            return .lxArtist(source: .kw, name: artist.name,
+                             avatarURL: artist.avatarURL?.absoluteString,
+                             artistID: artist.providerID)
+        default:
+            return nil
+        }
+    }
+
+    private func trackRow(_ stat: ListeningReportSnapshot.TrackStat, rank: Int) -> some View {
+        HStack(spacing: Theme.Spacing.lg) {
+            Text("\(rank)")
+                .font(AppFont.font(size: 15, weight: .bold, design: .rounded))
+                .foregroundStyle(Theme.accent)
+                .frame(width: 18)
+            CachedAsyncImage(url: stat.track.album.picUrl?.resizedImageURL(200)
+                             ?? stat.track.album.picUrl.flatMap { URL(string: $0) },
+                             animated: false) {
+                RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous)
+                    .fill(Theme.accent.opacity(0.16))
+            }
+            .frame(width: 42, height: 42)
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                Text(stat.track.name)
+                    .font(AppFont.font(.subheadline, weight: .semibold))
+                    .lineLimit(1)
+                Text(stat.track.artistNames)
+                    .font(AppFont.font(.caption2))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Text("\(stat.count) 次")
+                .font(AppFont.font(.caption, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - 分享海报
+
+    private var posterButton: some View {
+        Button {
+            shareImage = renderPoster()
+        } label: {
+            HStack(spacing: Theme.Spacing.md) {
+                Image(systemName: "square.and.arrow.up")
+                Text("生成分享海报")
+                    .font(AppFont.font(.subheadline, weight: .semibold))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, Theme.Spacing.lg)
+            .compatGlass(interactive: true, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    @MainActor
+    private func renderPoster() -> ReportShareImage? {
+        let cover = snapshot.coverURL.flatMap { ImageCache.shared.cachedImageVariant(for: $0) }
+        let colors = cover.map { ArtworkPalette.extract(from: $0, cacheKey: snapshot.coverURL?.absoluteString ?? "report") }
+            ?? .fallback
+        let poster = ListeningReportPoster(
+            snapshot: snapshot,
+            totalText: stats.formattedDuration,
+            cover: cover,
+            colors: colors)
+        let renderer = ImageRenderer(content: poster)
+        renderer.scale = 3
+        guard let image = renderer.uiImage else { return nil }
+        return ReportShareImage(image: image)
+    }
+
+    // MARK: - 通用
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(AppFont.font(.headline, weight: .semibold))
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func emptyCard(_ text: String) -> some View {
+        Text(text)
+            .font(AppFont.font(.footnote))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(Theme.Spacing.page)
+            .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+    }
+
+    private func shortDuration(_ minutes: Double) -> String {
         if minutes >= 60 {
             return String(format: "%.1fh", minutes / 60)
         }
         return "\(Int(minutes.rounded()))m"
     }
 
-    static func duration(_ minutes: Double) -> String {
-        let total = max(0, Int((minutes * 60).rounded()))
-        let hours = total / 3600
-        let mins = (total % 3600) / 60
-        if hours > 0 { return "\(hours)小时\(mins)分" }
-        return "\(mins)分钟"
-    }
-}
-
-private enum ListeningBlockSpan { case threeDays, week, month, custom }
-
-/// 听歌报告内容（累计时长、播放/连续/今日/日均/近 7 天/
-/// 最久一天瓷砖、聆听分布色带）：「我的」页内嵌分区呈现。
-private struct ListeningReportContent: View {
-    var horizontalPadding: CGFloat = 16
-
-    private var stats = ListeningStatsStore.shared
-    @State private var selectedDay: Int?
-    @State private var blockSpan: ListeningBlockSpan = .week
-    @State private var blockStart = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
-    @State private var blockEnd = Date()
-    @State private var showBlockRange = false
-
-    init(horizontalPadding: CGFloat = 16) {
-        self.horizontalPadding = horizontalPadding
-    }
-
-    var body: some View {
-            VStack(spacing: Theme.Spacing.none) {
-                VStack(spacing: Theme.Spacing.sm) {
-                    Text(stats.formattedDuration)
-                        .font(AppFont.font(size: 34, weight: .bold, design: .rounded))
-                    Text("累计听歌")
-                        .font(AppFont.font(.subheadline))
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, Theme.Spacing.section)
-
-                VStack(spacing: Theme.Spacing.lg) {
-                    HStack(spacing: Theme.Spacing.lg) {
-                        reportTile("播放", "\(stats.totalPlayCount)", "play.fill", wide: true)
-                        reportTile("连续", "\(stats.streakDays) 天", "flame")
-                    }
-                    HStack(spacing: Theme.Spacing.lg) {
-                        reportTile("今日", minutesText(todayMinutes), "sun.max")
-                        reportTile("日均", minutesText(averageMinutes), "chart.bar")
-                    }
-                    HStack(spacing: Theme.Spacing.lg) {
-                        reportTile("近 7 天", minutesText(weekMinutes), "calendar", wide: true)
-                        reportTile("最久一天", minutesText(peakMinutes), "star")
-                    }
-                }
-                .padding(.horizontal, horizontalPadding)
-                .padding(.top, Theme.Spacing.md)
-
-                VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
-                    HStack {
-                        Text("聆听分布")
-                            .font(AppFont.font(.headline, weight: .semibold))
-                        Spacer()
-                        Menu {
-                            Button("近三天") { blockSpan = .threeDays }
-                            Button("近七天") { blockSpan = .week }
-                            Button("近一个月") { blockSpan = .month }
-                            Button("自选区间") {
-                                blockSpan = .custom
-                                showBlockRange = true
-                            }
-                        } label: {
-                            HStack(spacing: Theme.Spacing.xs) {
-                                Text(blockTitle)
-                                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
-                            }
-                            .font(AppFont.font(.caption, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        }
-                    }
-                    ListeningRibbon(days: blockDays, selected: $selectedDay, endDate: blockEndDay)
-                }
-                .padding(.horizontal, horizontalPadding)
-                .padding(.vertical, Theme.Spacing.page)
-            }
-        .sheet(isPresented: $showBlockRange) {
-            NavigationStack {
-                Form {
-                    DatePicker("开始", selection: $blockStart, displayedComponents: .date)
-                    DatePicker("结束", selection: $blockEnd, displayedComponents: .date)
-                }
-                .navigationTitle("自选区间")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
-                .background(FullScreenPopGestureInstaller())
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("完成") { showBlockRange = false }
-                    }
-                }
-            }
-            .presentationDetents([.medium])
-        }
-    }
-
-    private func reportTile(_ title: String, _ value: String, _ symbol: String, wide: Bool = false) -> some View {
-        HStack(spacing: Theme.Spacing.lg) {
-            Image(systemName: symbol)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Theme.accent)
-                .frame(width: 30, height: 30)
-                .background(Theme.accent.opacity(0.12), in: Circle())
-            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                Text(value)
-                    .font(AppFont.font(size: wide ? 20 : 16, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-                Text(title)
-                    .font(AppFont.font(.caption2))
-                    .foregroundStyle(.secondary)
-            }
-            Spacer(minLength: Theme.Spacing.none)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, Theme.Spacing.xl)
-        .padding(.vertical, Theme.Spacing.xl)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-    }
-
-
-
-    private var blockTitle: String {
-        switch blockSpan {
-        case .threeDays: return "近三天"
-        case .week: return "近七天"
-        case .month: return "近一个月"
-        case .custom: return "自选区间"
-        }
-    }
-
-    private var blockEndDay: Date {
-        let calendar = Calendar.current
-        return calendar.startOfDay(for: blockSpan == .custom ? max(blockStart, blockEnd) : Date())
-    }
-
-    private var blockDays: [(label: String, minutes: Double)] {
-        let calendar = Calendar.current
-        let symbols = ["日", "一", "二", "三", "四", "五", "六"]
-        let end = blockEndDay
-        let count: Int
-        switch blockSpan {
-        case .threeDays: count = 3
-        case .week: count = 7
-        case .month: count = 30
-        case .custom:
-            let start = calendar.startOfDay(for: min(blockStart, blockEnd))
-            count = min(max(calendar.dateComponents([.day], from: start, to: end).day ?? 0, 0) + 1, 42)
-        }
-        return (0..<count).map { offset in
-            let date = calendar.date(byAdding: .day, value: -(count - 1 - offset), to: end) ?? end
-            let weekday = calendar.component(.weekday, from: date) - 1
-            let label = count <= 7 ? symbols[weekday] : "\(calendar.component(.day, from: date))"
-            return (label, stats.minutes(on: date))
-        }
-    }
-
-    private var week: [(label: String, minutes: Double)] { stats.lastSevenDays() }
-    private var weekMinutes: Double { week.reduce(0) { $0 + $1.minutes } }
-    private var todayMinutes: Double { week.last?.minutes ?? 0 }
-    private var averageMinutes: Double { week.isEmpty ? 0 : weekMinutes / Double(week.count) }
-    private var peakMinutes: Double { week.map(\.minutes).max() ?? 0 }
-
-
     private func minutesText(_ minutes: Double) -> String {
         let total = Int(minutes.rounded())
         if total >= 60 { return "\(total / 60)小时\(total % 60)分" }
         return "\(total)分钟"
     }
-
 }
+
+/// 官方排行板块（最常听 Top 5 + 听歌排行全量）：
+/// 数据来自网易云官方播放记录（/api/v1/play/record），
+/// 与本机范围切换无关；自原排行页整页迁入，接口
+/// 调用与行口径原样。独立成视图：本机零记录时
+/// 报告页也照常呈现。
+private struct OfficialRankSections: View {
+    @Environment(AccountStore.self) private var account
+    @Environment(SettingsManager.self) private var settings
+    @Environment(\.openLogin) private var openLogin
+    private var player = PlayerService.shared
+    private var favorites = FavoritesStore.shared
+    private var cloudFavorites = CloudFavoriteStore.shared
+
+    @State private var rankPlatform: LXCatalogPlatform = .wy
+    @State private var didInitPlatform = false
+    @State private var rankWeek = true
+    @State private var weekRecords: [PlayRecordItem] = []
+    @State private var allRecords: [PlayRecordItem] = []
+    @State private var allLoaded = false
+    @State private var loadedUID = 0
+    @State private var rankLoading = false
+    @State private var rankError: String?
+    @State private var rankGeneration = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.section) {
+            topFiveSection
+            rankSection
+        }
+        .onAppear {
+            if !didInitPlatform {
+                didInitPlatform = true
+                // 初始平台跟随「我的」页平台球同口径。
+                let derived = settings.homeRecommendationMode == .netease
+                    ? LXCatalogPlatform.wy : settings.homeRecommendationPlatform
+                rankPlatform = derived == .aggregate ? .wy : derived
+            }
+        }
+        .task(id: "\(account.profile?.userId ?? 0)-\(rankWeek)-\(rankGeneration)") {
+            await loadCurrentRank()
+        }
+        .refreshable {
+            allLoaded = false
+            rankGeneration += 1
+        }
+    }
+
+    // MARK: - 数据加载
+
+    private var rankRecords: [PlayRecordItem] {
+        rankWeek ? weekRecords : allRecords
+    }
+
+    private var rankTracks: [Track] {
+        rankRecords.map { $0.song.normalizedForLXPlayback() }
+    }
+
+    private var topFiveRecords: [PlayRecordItem] {
+        Array(weekRecords.prefix(5))
+    }
+
+    /// 按当前周/总口径加载：账号切换（uid 变化）先
+    /// 清两榜缓存再拉，避免上一账号数据残留；重试
+    /// 只需 bump rankGeneration，task 按当前口径重拉。
+    @MainActor private func loadCurrentRank() async {
+        let uid = account.profile?.userId ?? 0
+        if uid != loadedUID {
+            loadedUID = uid
+            weekRecords = []
+            allRecords = []
+            allLoaded = false
+            rankError = nil
+        }
+        guard account.isLoggedIn, uid != 0 else { return }
+        if rankWeek {
+            await loadRank(uid: uid, week: true)
+        } else if !allLoaded {
+            await loadRank(uid: uid, week: false)
+        }
+    }
+
+    @MainActor private func loadRank(uid: Int, week: Bool) async {
+        rankLoading = true
+        rankError = nil
+        defer { rankLoading = false }
+        do {
+            let records = try await NeteaseAPI.playRecords(uid: uid, week: week)
+            if week {
+                weekRecords = records
+            } else {
+                allRecords = records
+                allLoaded = true
+            }
+        } catch {
+            if error is CancellationError { return }
+            rankError = "排行暂时无法读取，请稍后重试"
+        }
+    }
+
+    // MARK: - 最常听 Top 5（官方周榜）
+
+    @ViewBuilder
+    private var topFiveSection: some View {
+        sectionTitle("最常听歌曲 · 网易云官方周榜")
+        if !account.isLoggedIn {
+            emptyCard("登录网易云后，这里会显示官方周榜前五")
+        } else if rankLoading && weekRecords.isEmpty {
+            ProgressView()
+                .frame(maxWidth: .infinity, minHeight: 80)
+                .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        } else if let rankError, weekRecords.isEmpty {
+            HStack(spacing: Theme.Spacing.md) {
+                Text(rankError)
+                    .font(AppFont.font(.footnote))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("重试") { rankGeneration += 1 }
+                    .font(AppFont.font(.footnote, weight: .semibold))
+            }
+            .padding(Theme.Spacing.page)
+            .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        } else if topFiveRecords.isEmpty {
+            emptyCard("暂无官方排行，多听几首歌再来看看")
+        } else {
+            VStack(spacing: Theme.Spacing.md) {
+                ForEach(Array(topFiveRecords.enumerated()), id: \.offset) { index, item in
+                    Button {
+                        // 队列为周榜全量，点哪首从哪首起播。
+                        player.play(tracks: weekRecords.map { $0.song.normalizedForLXPlayback() },
+                                    source: .none, startAtIndex: index)
+                    } label: {
+                        officialTrackRow(item, rank: index + 1)
+                            .padding(Theme.Spacing.lg)
+                            .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func officialTrackRow(_ item: PlayRecordItem, rank: Int) -> some View {
+        let track = item.song.normalizedForLXPlayback()
+        return HStack(spacing: Theme.Spacing.lg) {
+            Text("\(rank)")
+                .font(AppFont.font(size: 15, weight: .bold, design: .rounded))
+                .foregroundStyle(Theme.accent)
+                .frame(width: 18)
+            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(200)
+                             ?? track.album.picUrl.flatMap { URL(string: $0) },
+                             animated: false) {
+                RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous)
+                    .fill(Theme.accent.opacity(0.16))
+            }
+            .frame(width: 42, height: 42)
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                Text(track.name)
+                    .font(AppFont.font(.subheadline, weight: .semibold))
+                    .lineLimit(1)
+                Text(track.artistNames)
+                    .font(AppFont.font(.caption2))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Text(item.playCount > 0 ? "\(item.playCount) 次" : "—")
+                .font(AppFont.font(.caption, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - 听歌排行（官方数据，原排行页整页迁入）
+
+    @ViewBuilder
+    private var rankSection: some View {
+        sectionTitle("听歌排行 · 官方数据")
+        rankHeader
+        rankContent
+    }
+
+    private var rankHeader: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
+            HStack(spacing: Theme.Spacing.lg) {
+                Menu {
+                    ForEach(LXCatalogPlatform.switcherCases) { candidate in
+                        Button {
+                            rankPlatform = candidate
+                        } label: {
+                            if rankPlatform == candidate {
+                                Label {
+                                    Text(candidate.displayName).fontWeight(.semibold)
+                                } icon: {
+                                    PlatformGlyph(platform: candidate, size: 18)
+                                }
+                            } else {
+                                Label {
+                                    Text(candidate.displayName)
+                                } icon: {
+                                    PlatformGlyph(platform: candidate, size: 18)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: Theme.Spacing.sm) {
+                        PlatformGlyph(platform: rankPlatform, size: 20)
+                            .foregroundStyle(.primary)
+                        Text(rankPlatform.displayName)
+                            .font(AppFont.font(size: 17, weight: .bold))
+                            .foregroundStyle(.primary)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .accessibilityLabel("切换排行平台，当前\(rankPlatform.displayName)")
+
+                Spacer(minLength: Theme.Spacing.md)
+
+                if rankPlatform == .wy, !rankRecords.isEmpty {
+                    Button {
+                        player.play(tracks: rankTracks, source: .none, startAtIndex: nil)
+                    } label: {
+                        Label("播放全部", systemImage: "play.fill")
+                            .font(AppFont.font(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, Theme.Spacing.xxl)
+                            .padding(.vertical, Theme.Spacing.md)
+                            .background(Theme.accentGradient, in: Capsule())
+                    }
+                    .buttonStyle(.pressable)
+
+                    Button {
+                        player.play(tracks: rankTracks, source: .none, startAtIndex: nil, shuffleOrder: true)
+                    } label: {
+                        Label("随机播放", systemImage: "shuffle")
+                            .font(AppFont.font(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, Theme.Spacing.xxl)
+                            .padding(.vertical, Theme.Spacing.md)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                    }
+                    .buttonStyle(.pressable)
+                }
+            }
+
+            if rankPlatform == .wy {
+                Picker("排行范围", selection: $rankWeek) {
+                    Text("最近一周").tag(true)
+                    Text("全部").tag(false)
+                }
+                .pickerStyle(.segmented)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var rankContent: some View {
+        if !OfficialCollectionsService.isLoggedIn(rankPlatform) {
+            VStack(spacing: Theme.Spacing.page) {
+                EmptyStateView(icon: "chart.bar",
+                               title: "登录\(rankPlatform.displayName)查看听歌排行",
+                               subtitle: "排行来自\(rankPlatform.displayName)账号的真实播放记录")
+                    .frame(maxWidth: .infinity, minHeight: 220)
+                Button("登录\(rankPlatform.displayName)") { openLogin() }
+                    .buttonStyle(.borderedProminent)
+            }
+        } else if rankPlatform != .wy {
+            EmptyStateView(icon: "chart.bar",
+                           title: "该平台暂无听歌排行数据",
+                           subtitle: "\(rankPlatform.displayName)暂未开放逐曲播放次数的排行接口，有数据后这里会直接展示")
+                .frame(maxWidth: .infinity, minHeight: 220)
+        } else if rankLoading && rankRecords.isEmpty {
+            ProgressView().frame(maxWidth: .infinity, minHeight: 260)
+        } else if let rankError, rankRecords.isEmpty {
+            ErrorStateView(message: rankError) { rankGeneration += 1 }
+                .frame(minHeight: 260)
+        } else if rankRecords.isEmpty {
+            EmptyStateView(icon: "chart.bar", title: "暂无排行", subtitle: "多听几首歌再来看看")
+                .frame(maxWidth: .infinity, minHeight: 260)
+        } else {
+            rankList
+        }
+    }
+
+    private var rankList: some View {
+        LazyVStack(spacing: Theme.Spacing.micro) {
+            let currentKey = player.currentTrack?.playbackKey
+            ForEach(Array(rankRecords.enumerated()), id: \.offset) { index, item in
+                let track = item.song.normalizedForLXPlayback()
+                let rowKey = track.playbackKey
+                let isCurrent = rowKey == currentKey
+                TrackRow(
+                    track: track,
+                    playbackKey: rowKey,
+                    index: index + 1,
+                    style: .compact,
+                    trailingText: item.playCount > 0 ? "\(item.playCount) 次" : nil,
+                    isCurrent: isCurrent,
+                    isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
+                    servedQuality: isCurrent ? player.servedQuality : nil,
+                    isLocallyFavorite: favorites.contains(key: rowKey),
+                    isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
+                    onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
+                ) {
+                    // 队列=排行完整曲目，位置落在被点行（重复歌
+                    // 按行号落位，与详情内搜索点播同口径）。
+                    player.play(tracks: rankTracks, source: .none, startAtIndex: index)
+                }
+                .equatable()
+            }
+        }
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(AppFont.font(.headline, weight: .semibold))
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func emptyCard(_ text: String) -> some View {
+        Text(text)
+            .font(AppFont.font(.footnote))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(Theme.Spacing.page)
+            .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+    }
+}
+
+/// 分享海报图（ImageRenderer 渲染，3 倍图）。
+private struct ListeningReportPoster: View {
+    var snapshot: ListeningReportSnapshot
+    var totalText: String
+    var cover: PlatformImage?
+    var colors: ArtworkColors
+
+    init(snapshot: ListeningReportSnapshot, totalText: String,
+         cover: PlatformImage?, colors: ArtworkColors) {
+        self.snapshot = snapshot
+        self.totalText = totalText
+        self.cover = cover
+        self.colors = colors
+    }
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                stops: [
+                    .init(color: Color(hue: colors.hue, saturation: min(colors.saturation * 1.1, 0.9),
+                                       brightness: min(max(colors.brightness, 0.30), 0.46)), location: 0),
+                    .init(color: Color(hue: colors.hue, saturation: colors.saturation * 0.7,
+                                       brightness: 0.16), location: 1)
+                ],
+                startPoint: .top, endPoint: .bottom)
+            VStack(spacing: 14) {
+                if let cover {
+                    Image(platformImage: cover)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 92, height: 92)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                VStack(spacing: 4) {
+                    Text(totalText)
+                        .font(.system(size: 36, weight: .bold, design: .rounded))
+                    Text("累计听歌 · \(snapshot.range.title) \(posterMinutes(snapshot.rangeSeconds / 60))")
+                        .font(.system(size: 12))
+                        .opacity(0.75)
+                }
+                if let persona = snapshot.persona {
+                    Text(persona)
+                        .font(.system(size: 13, weight: .medium))
+                        .multilineTextAlignment(.center)
+                }
+                if !snapshot.topArtists.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(snapshot.topArtists) { artist in
+                            HStack {
+                                Text(artist.name)
+                                    .font(.system(size: 13, weight: .semibold))
+                                Spacer()
+                                Text("\(artist.count) 次")
+                                    .font(.system(size: 12))
+                                    .opacity(0.75)
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .background(Color.white.opacity(0.10),
+                                in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                posterBars
+                Spacer(minLength: 0)
+                Text("Cyanic 听歌报告")
+                    .font(.system(size: 11, weight: .semibold))
+                    .opacity(0.6)
+            }
+            .foregroundStyle(.white)
+            .padding(22)
+        }
+        .frame(width: 360, height: 480)
+    }
+
+    private var posterBars: some View {
+        let bars = Array(snapshot.bars.suffix(14))
+        let peak = max(bars.map(\.minutes).max() ?? 1, 1)
+        return HStack(alignment: .bottom, spacing: 4) {
+            ForEach(bars) { bar in
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .fill(Color.white.opacity(bar.isCurrent ? 0.95 : 0.55))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: max(4, 52 * min(bar.minutes / peak, 1)))
+            }
+        }
+        .frame(height: 52, alignment: .bottom)
+    }
+
+    private func posterMinutes(_ minutes: Double) -> String {
+        let total = Int(minutes.rounded())
+        if total >= 60 { return "\(total / 60)小时\(total % 60)分" }
+        return "\(total)分钟"
+    }
+}
+
+private struct ReportShareImage: Identifiable {
+    var id = UUID()
+    var image: UIImage
+}
+
+/// 系统分享面板（存相册/分享走系统活动）。
+private struct ReportShareSheet: UIViewControllerRepresentable {
+    var image: UIImage
+
+    init(image: UIImage) {
+        self.image = image
+    }
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [image], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
 
 /// Light/dark toggle. The change is revealed with a circle that grows from
 /// the button over a snapshot of the previous appearance.

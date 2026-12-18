@@ -18,8 +18,19 @@ final class ListeningStatsStore {
     private(set) var totalPlayCount: Int
 
     @ObservationIgnored private let dailyKey = "moumusic.listening.daily.v1"
-    /// 每天的听歌秒数（yyyyMMdd → 秒），保留最近 60 天。
+    /// 每天的听歌秒数（yyyyMMdd → 秒），保留最近 400 天
+    /// （听歌报告「今年」范围与去年同期环比需要跨年
+    /// 数据；旧 60 天口径下已淘汰的历史无法补回）。
     private(set) var daily: [String: Double] = [:]
+
+    @ObservationIgnored private let eventsKey = "moumusic.listening.events.v1"
+    /// 逐曲播放事件（听歌报告歌手/歌曲/时段/平台统计
+    /// 的数据源）：与播放计数同口径落账（首曲基线
+    /// 不计、重复 key 不重计），秒数随段结算累加到
+    /// 当前事件。保留最近 400 天且至多 4000 条。
+    private(set) var events: [ListeningEvent] = []
+    /// 当前播放事件的 id（flush 时把结算秒数归到它）。
+    @ObservationIgnored private var currentEventID: UUID?
 
     @ObservationIgnored private var segmentStart: TimeInterval?
     @ObservationIgnored private var bag = Set<AnyCancellable>()
@@ -47,6 +58,10 @@ final class ListeningStatsStore {
            let decoded = try? JSONDecoder().decode([String: Double].self, from: data) {
             daily = decoded
         }
+        if let data = UserDefaults.standard.data(forKey: "moumusic.listening.events.v1"),
+           let decoded = try? JSONDecoder().decode([ListeningEvent].self, from: data) {
+            events = decoded
+        }
     }
 
     private static func dayKey(_ date: Date) -> String {
@@ -58,9 +73,8 @@ final class ListeningStatsStore {
         guard seconds > 0 else { return }
         let key = Self.dayKey(Date())
         daily[key, default: 0] += seconds
-        if daily.count > 60 {
-            for old in daily.keys.sorted().prefix(daily.count - 60) { daily[old] = nil }
-        }
+        let cutoffKey = Self.dayKey(Date().addingTimeInterval(-400 * 86400))
+        for old in daily.keys where old < cutoffKey { daily[old] = nil }
         if let data = try? JSONEncoder().encode(daily) {
             defaults.set(data, forKey: dailyKey)
         }
@@ -68,6 +82,26 @@ final class ListeningStatsStore {
 
     func minutes(on date: Date) -> Double {
         (daily[Self.dayKey(date)] ?? 0) / 60
+    }
+
+    /// 区间总秒数（按天粒度，[start, end) 内每天的
+    /// daily 秒数求和）：听歌报告环比与区间总时长用。
+    func seconds(from start: Date, to end: Date) -> Double {
+        let cal = Calendar.current
+        var total = 0.0
+        var day = cal.startOfDay(for: start)
+        let limit = cal.startOfDay(for: end)
+        while day < limit {
+            total += daily[Self.dayKey(day)] ?? 0
+            guard let next = cal.date(byAdding: .day, value: 1, to: day) else { break }
+            day = next
+        }
+        return total
+    }
+
+    /// 区间内播放事件（按 startedAt 落入 [start, end)）。
+    func events(from start: Date, to end: Date) -> [ListeningEvent] {
+        events.filter { $0.startedAt >= start && $0.startedAt < end }
     }
 
     /// 最近 7 天（含今天）的听歌分钟数与星期标签，旧 → 新。
@@ -101,10 +135,11 @@ final class ListeningStatsStore {
         // 曲目 key 做基线观察（等价旧订阅的即时发射加 dropFirst），
         // 再挂跟踪；isPlaying 基线在下方 playingChanged 后落定。
         trackingGeneration += 1
+        currentEventID = nil
         lastPlaying = nil
         didDropFirstKey = false
         lastCountedKey = nil
-        observeTrackKey(player.currentTrack?.playbackKey)
+        observeTrackKey(player.currentTrack)
         trackPlayer(player, generation: trackingGeneration)
         // 刷盘 Timer 间隔随场景切换（#137 P5 +
         // 发热治理 H04）：前台 60 秒、后台 60 秒
@@ -145,7 +180,7 @@ final class ListeningStatsStore {
                     self.lastPlaying = player.isPlaying
                     self.playingChanged(player.isPlaying)
                 }
-                self.observeTrackKey(player.currentTrack?.playbackKey)
+                self.observeTrackKey(player.currentTrack)
                 self.trackPlayer(player, generation: generation)
             }
         }
@@ -157,8 +192,9 @@ final class ListeningStatsStore {
     /// 已在播曲目与 attach 后首播曲目两种旧语义）；其后与上
     /// 一个已见 key 不同才计数（removeDuplicates，中间的 nil
     /// 不重置基线）。
-    private func observeTrackKey(_ key: String?) {
-        guard let key else { return }
+    private func observeTrackKey(_ track: Track?) {
+        guard let track else { return }
+        let key = track.playbackKey
         guard didDropFirstKey else {
             didDropFirstKey = true
             lastCountedKey = key
@@ -166,13 +202,16 @@ final class ListeningStatsStore {
         }
         guard key != lastCountedKey else { return }
         lastCountedKey = key
-        countPlay()
+        countPlay(track)
     }
 
     private func sceneBackgrounded() {
-        guard segmentStart != nil else { return }
-        flush(continueSegment: true, forcePersist: true)
-        scheduleFlushTimer(interval: 60)
+        if segmentStart != nil {
+            flush(continueSegment: true, forcePersist: true)
+            scheduleFlushTimer(interval: 60)
+        }
+        // 进后台强制落事件盘（防节流窗内被杀丢增量）。
+        persistEvents(force: true)
     }
 
     private func sceneForegrounded() {
@@ -197,9 +236,46 @@ final class ListeningStatsStore {
         flushTimer = timer
     }
 
-    private func countPlay() {
+    private func countPlay(_ track: Track) {
+        // 切歌先把上一首未结算的段秒数落到旧事件，
+        // 再开新事件，避免跨曲串账（段结算口径与
+        // 暂停/定时 flush 一致）。
+        flush(continueSegment: segmentStart != nil, forcePersist: true)
         totalPlayCount += 1
         defaults.set(totalPlayCount, forKey: playCountKey)
+        let event = ListeningEvent(track: track, startedAt: Date())
+        events.append(event)
+        currentEventID = event.id
+        pruneEvents()
+        persistEvents()
+    }
+
+    /// 事件保留窗：最近 400 天且至多 4000 条，超限
+    /// 从最旧淘汰（与 daily 400 天口径对齐）。
+    private func pruneEvents() {
+        let cutoff = Date().addingTimeInterval(-400 * 86400)
+        events.removeAll { $0.startedAt < cutoff }
+        if events.count > 4000 {
+            events.removeFirst(events.count - 4000)
+        }
+        if let currentEventID, !events.contains(where: { $0.id == currentEventID }) {
+            self.currentEventID = nil
+        }
+    }
+
+    @ObservationIgnored private var lastEventsPersistAt: TimeInterval = 0
+
+    /// 事件落盘节流：全量编码至多每 10 秒一次，
+    /// 切歌的 flush+append 双写合并为一次；暂停与
+    /// 进后台的 flush 仍会把窗口内事件带出（最坏
+    /// 丢失最近 10 秒内的事件增量）。
+    private func persistEvents(force: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard force || now - lastEventsPersistAt >= 10 else { return }
+        lastEventsPersistAt = now
+        if let data = try? JSONEncoder().encode(events) {
+            defaults.set(data, forKey: eventsKey)
+        }
     }
 
     private func playingChanged(_ playing: Bool) {
@@ -235,6 +311,11 @@ final class ListeningStatsStore {
         totalSeconds += accumulated
         addToday(accumulated)
         defaults.set(totalSeconds, forKey: durationKey)
+        if accumulated > 0, let currentEventID,
+           let index = events.firstIndex(where: { $0.id == currentEventID }) {
+            events[index].seconds += accumulated
+            persistEvents()
+        }
     }
 
     /// 例如「12小时34分」「45分钟」「30秒」
@@ -245,6 +326,30 @@ final class ListeningStatsStore {
         if h > 0 { return "\(h)小时\(m)分" }
         if m > 0 { return "\(m)分钟" }
         return "\(s)秒"
+    }
+}
+
+/// 一次播放的逐曲记录：起播时刻 + 实际收听秒数
+/// （随段结算累加，暂停不计）。曲目本体整存，
+/// 报告页的封面/歌手/点播队列直接复用，不再
+/// 回查目录。平台归属按曲目 source 判定。
+struct ListeningEvent: Codable, Identifiable, Sendable {
+    var id: UUID
+    var track: Track
+    var startedAt: Date
+    var seconds: Double
+
+    init(track: Track, startedAt: Date) {
+        self.id = UUID()
+        self.track = track
+        self.startedAt = startedAt
+        self.seconds = 0
+    }
+
+    /// 平台桶键：曲目 source（缺省网易云），小写归一。
+    var platformKey: String {
+        let raw = track.source ?? track.sourceMetadata["source"] ?? "wy"
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 }
 #endif
