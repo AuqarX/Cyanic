@@ -98,7 +98,7 @@ enum CodaChainResolveError: Error, LocalizedError, Sendable {
         let reason: String
     }
 
-    enum Kind: String, Sendable, Equatable {
+    enum Kind: String, Sendable, Equatable, Hashable {
         case signatureExpired
         case noPermission
         case network
@@ -380,7 +380,7 @@ final class CodaChainSourceResolver {
 
 /// A pick in the source picker (Coda `PlaybackSourceChoice`):
 /// what the listener chose, landed by `PlayerService`.
-enum PlaybackSourceChoice: Sendable, Equatable {
+enum PlaybackSourceChoice: Sendable, Equatable, Hashable {
     case official(AudioQuality)
     case platform(AudioSourceID, AudioQuality)
     case custom(CustomSourcePin)

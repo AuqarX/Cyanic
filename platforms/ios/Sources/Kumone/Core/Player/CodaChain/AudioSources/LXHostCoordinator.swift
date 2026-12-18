@@ -572,6 +572,87 @@ final class LXHostCoordinator {
         await AudioSourceTrackMatcher.matchedTrack(query, on: platform)
     }
 
+    // MARK: - Lyrics (LX `lyric` action)
+
+    /// One script's lyric answer, normalized to the LX fields
+    /// (`LXHostPreload` does the field picking and length
+    /// checks; `url` is followed here when no inline text came).
+    struct ResolvedLyrics: Sendable {
+        let lyric: String
+        let tlyric: String?
+        let rlyric: String?
+        let lxlyric: String?
+        let yrc: String?
+    }
+
+    /// Asks the ready hosts for a song's lyrics, in store
+    /// (priority) order: the track's own platform first, then
+    /// the other platforms a script declares `lyric` for, with
+    /// the catalogue-matched copy as the request track. Nil
+    /// when no host serves lyrics for the song — the caller
+    /// then falls through to the catalogue sources.
+    func resolveLyrics(for track: Track) async -> ResolvedLyrics? {
+        let query = AudioSourceQuery(track: track)
+        let hosts = await readyHosts(budget: Self.hostWaitBudget)
+        guard !hosts.isEmpty else { return nil }
+        var tracksByPlatform: [String: Track] = [query.originCode: query.track]
+        for host in hosts {
+            let declared = host.runtime.lyricPlatformsSnapshot()
+            guard !declared.isEmpty else { continue }
+            for platform in Self.platformOrder(origin: query.originCode)
+            where declared.contains(platform) {
+                let requestTrack: Track
+                if let known = tracksByPlatform[platform] {
+                    requestTrack = known
+                } else if let matched = await AudioSourceTrackMatcher
+                    .matchedTrack(query, on: platform) {
+                    tracksByPlatform[platform] = matched
+                    requestTrack = matched
+                } else {
+                    continue
+                }
+                for attempt in 0..<2 {
+                    if Task.isCancelled { return nil }
+                    if let fields = try? await host.runtime.lyric(
+                        platform: platform,
+                        musicInfo: Self.musicInfo(for: requestTrack, platform: platform)),
+                       let lyrics = await Self.resolvedLyrics(from: fields) {
+                        return lyrics
+                    }
+                    if attempt == 0 {
+                        try? await Task.sleep(for: .milliseconds(350))
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Builds the answer from the runtime's normalized fields:
+    /// inline text wins, a bare `yrc` stands in for the lyric,
+    /// and a lyric-file `url` is followed when neither came.
+    private static func resolvedLyrics(from fields: [String: String]) async -> ResolvedLyrics? {
+        func text(_ key: String) -> String? {
+            guard let value = fields[key],
+                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return nil }
+            return value
+        }
+        var lyric = text("lyric") ?? text("yrc")
+        if lyric == nil, let urlString = text("url"),
+           let url = URL(string: urlString),
+           let (data, response) = try? await URLSession.shared.data(from: url),
+           (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true {
+            lyric = String(data: data, encoding: .utf8)
+        }
+        guard let lyric,
+              !lyric.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return ResolvedLyrics(
+            lyric: lyric, tlyric: text("tlyric"), rlyric: text("rlyric"),
+            lxlyric: text("lxlyric"), yrc: text("yrc"))
+    }
+
     /// Loads one script's runtime for the search object.
     func loadRuntime(sourceID: String) async throws
         -> (LXScriptRuntime, LXScriptRuntime.Capabilities) {

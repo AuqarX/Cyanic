@@ -261,7 +261,7 @@ struct AudioSourceCandidate<Payload> {
 /// restriction that keeps the named tier from playing
 /// (`restriction`). Unavailable tiers carry the reason so the
 /// panel can grey them out instead of hiding them.
-struct SourceQualityOption: Sendable, Identifiable, Equatable {
+struct SourceQualityOption: Sendable, Identifiable, Equatable, Hashable {
     let quality: AudioQuality
     /// LX token (`320k`, `flac`, …) the tier is asked at.
     let token: String

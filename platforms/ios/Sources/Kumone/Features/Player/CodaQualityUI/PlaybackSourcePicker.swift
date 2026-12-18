@@ -402,7 +402,7 @@ struct PlaybackSourcePicker: View {
 
     private func rowDetail(_ option: SourceQualityOption) -> String {
         var parts: [String] = []
-        if let detail = option.detail, !detail.isEmpty { parts.append(detail) }
+        if !option.detail.isEmpty { parts.append(option.detail) }
         if option.cachedFrom != nil { parts.append("已缓存") }
         if let failed = failedRows[option.id] { parts.append(failed) }
         return parts.joined(separator: " · ")

@@ -28,7 +28,8 @@ final class CodaChainQualityPickerDataSource: QualityPickerDataSource {
             resolved: resolved, pin: player.servingPin,
             sourceID: player.servingSourceID,
             quality: player.currentQuality, bitrate: player.currentServedBitrate)
-        if let quality = player.currentQuality, let resolved {
+        if let resolved {
+            let quality = player.currentQuality
             let option = SourceQualityOption(
                 quality: quality, token: resolved.qualityToken ?? quality.lxType,
                 title: "", sourceID: resolved.sourceID)
@@ -90,7 +91,7 @@ final class CodaChainQualityPickerDataSource: QualityPickerDataSource {
             return QualityPickerAccount(
                 platformName: "网易云音乐",
                 nickname: store.profile?.nickname,
-                avatarURL: store.profile.flatMap { URL(string: $0.avatarUrl) },
+                avatarURL: store.profile?.avatarUrl.flatMap { URL(string: $0) },
                 memberBadge: store.isLoggedIn ? store.vipLabel : nil,
                 isLoggedIn: store.isLoggedIn)
         case .qq:
