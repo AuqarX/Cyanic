@@ -1021,7 +1021,7 @@ final class PlayerService {
             self.persistPosition(landed)
             self.updateSystemLyric()
             self.reanchorSystemSurfaces(landed: landed)
-            if fadeIn { self.fadeVolume(to: 1, duration: 0.6) }
+            if fadeIn, !self.tailActivated { self.fadeVolume(to: 1, duration: 0.6) }
             if let pending = self.pendingSeek {
                 // A seek arrived while the chain was loading; apply it
                 // now (drainSeek flushes its queued completions).
@@ -3320,7 +3320,10 @@ final class PlayerService {
         guard isPlaying else { return }
         fadeTask?.cancel()
         fadeDeadline = .distantPast
-        if backendGain < 1 { backendGain = 1 }
+        // During a transition overlap the ramp owns the main
+        // gain; a seek landing (repeat-one restart) must not
+        // slam it back to unity over the outgoing tail.
+        if backendGain < 1, !tailActivated { backendGain = 1 }
 #if os(iOS)
         if activeBackend == .engine {
             if enginePlayer?.isPlaying == false { enginePlayer?.play() }
@@ -3812,6 +3815,27 @@ final class PlayerService {
     /// True while a transition-initiated start is in flight, so
     /// startPlaying does not cancel the outgoing tail it owns.
     @ObservationIgnored private var transitionStartInFlight = false
+    /// Muted-sync loop keeping the pre-loaded tail playing in
+    /// lockstep with the main chain ahead of the trigger, so
+    /// the handoff needs no seek at all (2026-12-18 fix: the
+    /// old seek-at-trigger handoff left an audible gap while
+    /// the main chain had already advanced).
+    @ObservationIgnored private var tailSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var tailMutedSyncing = false
+    /// Latest muted-sync observations (refreshed every sync
+    /// tick): whether the tail is actually rendering and its
+    /// position drift against the main chain.
+    @ObservationIgnored private var tailSyncRendering = false
+    @ObservationIgnored private var tailSyncDrift: TimeInterval = 0
+    /// Readiness handoff in flight: the tail is seeking /
+    /// starting while the main chain keeps carrying the
+    /// outgoing song; the advance waits for the tail.
+    @ObservationIgnored private var tailHandoffTask: Task<Void, Never>?
+    @ObservationIgnored private var transitionHandoffPending = false
+    /// True once the tail's latest seek has anchored (seek
+    /// completion landed); position samples before that are
+    /// seek-target jumps, not rendering evidence.
+    @ObservationIgnored private var tailSeekAnchored = false
 
     private var transitionActive: Bool {
         outgoingTailPlayer != nil || outgoingTailEngine != nil
@@ -3941,8 +3965,9 @@ final class PlayerService {
     }
 
     /// Pre-loads the outgoing tail player (muted, paused) at
-    /// the prepare window so the handoff seek is fast and the
-    /// tail timeline can start exactly at the trigger.
+    /// the prepare window; muted sync starts it playing in
+    /// lockstep near the trigger so the handoff needs no
+    /// seek (see startMutedTailSyncIfNeeded).
     private func preCaptureOutgoingTail() {
         guard autoMixEnabled, isPlaying, backendHasItem, currentTrack != nil,
               tailPreparedGeneration != resolveGeneration,
@@ -3977,14 +4002,15 @@ final class PlayerService {
     }
 
     /// Begins the overlap when the remaining time enters the
-    /// transition window: the pre-loaded tail seeks to the
-    /// live position and starts carrying the outgoing song at
-    /// full gain while the main chain advances; the gain ramp
-    /// is anchored to the incoming track's first audio and to
-    /// the tail's own remaining time, so neither side's
-    /// envelope assumes a start that has not happened yet.
-    /// The current track switches at handoff, so lyrics, Now
-    /// Playing and the scrubber follow the incoming song.
+    /// transition window: the tail (muted-synced ahead of the
+    /// trigger, or readied by the handoff task) takes over
+    /// the outgoing song at full gain in the same turn the
+    /// main chain advances; the gain ramp is anchored to the
+    /// incoming track's first audio and to the tail's own
+    /// remaining time, so neither side's envelope assumes a
+    /// start that has not happened yet. The current track
+    /// switches at handoff, so lyrics, Now Playing and the
+    /// scrubber follow the incoming song.
     private func beginTransitionIfNeeded() {
         guard autoMixEnabled, isPlaying,
               backendHasItem, currentTrack != nil,
@@ -4007,6 +4033,22 @@ final class PlayerService {
             transitionLog("过渡跳过", detail: plan.detail)
             return
         case .singleDeckFade:
+            // Energy state may have flipped mid-sync: stop
+            // the muted tail so it does not decode silently
+            // through the single-deck fade.
+            tailSyncTask?.cancel()
+            tailSyncTask = nil
+            tailMutedSyncing = false
+            tailSyncRendering = false
+            tailSeekAnchored = false
+            outgoingTailPlayer?.pause()
+            outgoingTailPlayer?.replaceCurrentItem(with: nil)
+            outgoingTailPlayer = nil
+#if os(iOS)
+            outgoingTailEngine?.stop()
+            outgoingTailEngine = nil
+#endif
+            tailPreparedGeneration = -1
             transitionBeganGeneration = resolveGeneration
             singleDeckFadeGeneration = resolveGeneration
             let generation = resolveGeneration
@@ -4036,13 +4078,48 @@ final class PlayerService {
         }
         let overlap = min(plan.overlapSeconds, remaining)
         guard overlap > 0.2 else { return }
-        guard activateOutgoingTail() else { return }
         transitionBeganGeneration = resolveGeneration
+        // Seamless handoff (2026-12-18): the main chain must
+        // not leave the outgoing song before the tail is
+        // audibly carrying it. A muted-synced tail commits
+        // instantly; otherwise the handoff waits for tail
+        // readiness while the main chain keeps playing.
+        if tailReadyNow() {
+            commitTransitionStart(plan: plan, handoffWait: 0, drift: tailSyncDrift)
+            return
+        }
+        guard ensureTailExists() else {
+            transitionLog("过渡放弃", detail: "尾巴不可用，自然曲末衔接")
+            return
+        }
+        startTailHandoff(plan: plan, generation: resolveGeneration)
+    }
+
+    /// Commits the overlap once the tail is rendering the
+    /// outgoing song in sync: mute the main chain, unmute
+    /// the tail, advance, then ramp. All in one main-actor
+    /// turn, so no render quantum carries both decks at
+    /// full gain and none carries neither.
+    private func commitTransitionStart(plan: TransitionPlanner.Plan, handoffWait: TimeInterval, drift: TimeInterval) {
+        transitionHandoffPending = false
+        tailHandoffTask = nil
+        tailSyncTask?.cancel()
+        tailSyncTask = nil
+        tailMutedSyncing = false
+        let remaining = max(duration - livePlaybackTime, 0)
+        let overlap = min(plan.overlapSeconds, remaining)
+        guard overlap > 0.2 else {
+            abandonTransitionHandoff(reason: "交接时剩余不足")
+            return
+        }
+        transitionMainGain = 0
+        backendGain = 0
+        unmuteTail()
         outgoingDuration = duration
         tailActivated = true
         transitionLog("过渡开始", detail: String(
-            format: "剩余 %.1f 秒，目标重叠 %.1f 秒，下一首《%@》；%@",
-            remaining, overlap, peekNextTrack()?.name ?? "-", plan.detail))
+            format: "剩余 %.1f 秒，目标重叠 %.1f 秒，交接等待 %.2f 秒，尾巴漂移 %.2f 秒，下一首《%@》；%@",
+            remaining, overlap, handoffWait, drift, peekNextTrack()?.name ?? "-", plan.detail))
         transitionStartInFlight = true
         if repeatMode == .one {
             // Settle the finished pass before resetting, mirroring the
@@ -4068,51 +4145,316 @@ final class PlayerService {
         rampTransition(plan: plan, maxDuration: overlap)
     }
 
-    /// Starts the outgoing tail at the live position: the
-    /// pre-loaded tail seeks (zero tolerance) and plays; a
-    /// fresh capture does the same after loading. Returns
-    /// false when no tail can be captured, in which case
-    /// the natural end performs the ordinary handoff.
-    private func activateOutgoingTail() -> Bool {
+    /// True when the muted-synced tail is rendering within
+    /// tolerance of the main chain, so the handoff can
+    /// commit with no seek and no wait.
+    private func tailReadyNow() -> Bool {
+        guard tailMutedSyncing, tailSyncRendering else { return false }
+        guard let tailPos = outgoingTailPosition() else { return false }
+        return abs(livePlaybackTime - tailPos) <= 0.12
+    }
+
+    /// Creates the tail player when pre-capture missed
+    /// (short track, late seek). The tail starts muted;
+    /// readiness is the handoff task's job. False only
+    /// when no source URL exists.
+    private func ensureTailExists() -> Bool {
         let position = livePlaybackTime
         let rate = playbackRate
 #if os(iOS)
         if activeBackend == .engine {
-            if let tail = outgoingTailEngine {
-                tail.setGain(1)
-                tail.seek(to: position, autoplay: true) {}
-                return true
-            }
+            if outgoingTailEngine != nil { return true }
             guard let url = currentResolvedURL else { return false }
             let tail = EngineAudioPlayer()
             // The tail meters nothing: its tap feed would replace
             // the spectrum store and freeze the bars after the fade.
             tail.feedsSpectrum = false
             tail.onEvent = nil
+            tail.setGain(0)
             outgoingTailEngine = tail
-            tail.setGain(1)
-            Task { await tail.load(url: url, logLabel: "transition-tail", startAt: position, rate: rate, autoplay: true) }
+            Task { await tail.load(url: url, logLabel: "transition-tail", startAt: position, rate: rate, autoplay: false) }
             return true
         }
 #endif
-        if let tail = outgoingTailPlayer {
-            tail.volume = 1
-            tail.seek(to: CMTime(seconds: position, preferredTimescale: 600),
-                      toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-                Task { @MainActor in tail.playImmediately(atRate: rate) }
-            }
-            return true
-        }
+        if outgoingTailPlayer != nil { return true }
         guard let url = currentResolvedURL else { return false }
         let item = AVPlayerItem(asset: AVURLAsset(url: url))
         let tail = AVPlayer(playerItem: item)
-        tail.volume = 1
+        tail.volume = 0
         outgoingTailPlayer = tail
-        tail.seek(to: CMTime(seconds: position, preferredTimescale: 600),
-                  toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-            Task { @MainActor in tail.playImmediately(atRate: rate) }
-        }
         return true
+    }
+
+    /// Readiness handoff for a tail that is not muted-synced:
+    /// seek the tail to the live position and wait until it
+    /// is rendering in sync (one corrective seek allowed)
+    /// while the main chain keeps carrying the outgoing
+    /// song. Timeout or near-end commits only if the tail
+    /// is rendering; otherwise the transition is abandoned
+    /// and the natural end advances.
+    private func startTailHandoff(plan: TransitionPlanner.Plan, generation: Int) {
+        transitionHandoffPending = true
+        tailSyncTask?.cancel()
+        tailSyncTask = nil
+        tailMutedSyncing = false
+        tailHandoffTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let started = Date()
+            var corrections = 0
+            var lastSeekAt = Date()
+            var prevPos: TimeInterval = -1
+            var samplesSinceSeek = 0
+            var lastRate: Float = -1
+            var renderingNow = false
+            self.tailSeekAndPlay(to: self.livePlaybackTime)
+            while !Task.isCancelled {
+                guard self.transitionHandoffPending,
+                      generation == self.resolveGeneration,
+                      self.isPlaying else { return }
+                if self.playbackRate != lastRate {
+                    self.setTailRate(self.playbackRate)
+                    // AVPlayer rate only applies while playing;
+                    // keep retrying until it actually lands.
+                    if self.tailIsEngine || self.outgoingTailTimeControlPlaying() {
+                        lastRate = self.playbackRate
+                    }
+                }
+                let remaining = max(self.duration - self.livePlaybackTime, 0)
+                let elapsed = Date().timeIntervalSince(started)
+                var drift: TimeInterval = .infinity
+                if let tailPos = self.outgoingTailPosition() {
+                    // Rendering evidence needs two post-seek
+                    // samples with real advancement: the first
+                    // sample after a seek is the jump target
+                    // (AVPlayer clock / engine anchor), not
+                    // proof of audio.
+                    if samplesSinceSeek == 0 {
+                        prevPos = tailPos
+                        samplesSinceSeek = 1
+                        renderingNow = false
+                    } else {
+                        renderingNow = self.tailSeekAnchored
+                            && tailPos > prevPos + 0.01
+                            && (self.tailIsEngine || self.outgoingTailTimeControlPlaying())
+                        prevPos = tailPos
+                        samplesSinceSeek += 1
+                    }
+                    drift = self.livePlaybackTime - tailPos
+                    if renderingNow {
+                        if abs(drift) <= 0.12 {
+                            self.commitTransitionStart(plan: plan, handoffWait: elapsed, drift: drift)
+                            return
+                        }
+                        if corrections < 1, Date().timeIntervalSince(lastSeekAt) > 0.3 {
+                            corrections += 1
+                            lastSeekAt = Date()
+                            samplesSinceSeek = 0
+                            prevPos = -1
+                            self.tailSeekAndPlay(to: self.livePlaybackTime + 0.02)
+                        }
+                    }
+                }
+                if !renderingNow,
+                   self.tailSeekStalled(sinceSeek: Date().timeIntervalSince(lastSeekAt)) {
+                    // Tail never anchored (load still in
+                    // flight, seek queued, clock not finite)
+                    // or anchored but stalled: re-issue,
+                    // throttled so an engine reader rebuild
+                    // is not starved.
+                    lastSeekAt = Date()
+                    samplesSinceSeek = 0
+                    prevPos = -1
+                    self.tailSeekAndPlay(to: self.livePlaybackTime)
+                }
+                if remaining <= 0.25 || elapsed > 2.5 {
+                    // samplesSinceSeek == 0 means a seek was
+                    // just issued this tick; its pre-seek
+                    // evidence must not commit the handoff.
+                    if renderingNow, samplesSinceSeek > 0, abs(drift) <= 0.35 {
+                        self.commitTransitionStart(plan: plan, handoffWait: elapsed, drift: drift)
+                    } else {
+                        self.abandonTransitionHandoff(reason: "尾巴就绪超时")
+                    }
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 40_000_000)
+            }
+        }
+    }
+
+    /// Gives up this track's transition without touching
+    /// the main chain (still playing the outgoing song at
+    /// unity): stop the tail, clear handoff state. The
+    /// natural end performs the ordinary advance.
+    private func abandonTransitionHandoff(reason: String) {
+        transitionLog("过渡放弃", detail: "\(reason)，自然曲末衔接")
+        finishTransition()
+    }
+
+    /// Starts muted tail sync inside the trigger's lead
+    /// window: the pre-loaded tail plays muted in lockstep
+    /// with the main chain, correcting drift with inaudible
+    /// muted seeks, so the trigger handoff is a pure
+    /// unmute. Runs only in the last stretch before the
+    /// trigger, not the whole prepare window.
+    private func startMutedTailSyncIfNeeded() {
+        guard autoMixEnabled, isPlaying, backendHasItem,
+              !tailActivated, !tailMutedSyncing, !transitionHandoffPending,
+              transitionBeganGeneration != resolveGeneration,
+              outgoingTailPlayer != nil || outgoingTailEngine != nil else { return }
+        let plan = currentTransitionPlan()
+        guard plan.kind == .smart || plan.kind == .fixed else { return }
+        let remaining = max(duration - livePlaybackTime, 0)
+        guard remaining <= max(plan.triggerRemainingSeconds + 14, 25) else { return }
+        tailMutedSyncing = true
+        tailSyncRendering = false
+        tailSeekAnchored = false
+        let generation = resolveGeneration
+        transitionLog("尾巴同步开始", detail: String(
+            format: "剩余 %.1f 秒，触发剩余 %.1f 秒，静音同步播放", remaining, plan.triggerRemainingSeconds))
+        tailSyncTask = Task { @MainActor [weak self] in
+            var prevPos: TimeInterval = -1
+            var samplesSinceSeek = 0
+            var lastSeekAt = Date.distantPast
+            var lastRate: Float = -1
+            while !Task.isCancelled {
+                guard let self, generation == self.resolveGeneration,
+                      self.tailMutedSyncing, !self.tailActivated,
+                      self.isPlaying else { return }
+                let mainPos = self.livePlaybackTime
+                if self.playbackRate != lastRate {
+                    self.setTailRate(self.playbackRate)
+                    if self.tailIsEngine || self.outgoingTailTimeControlPlaying() {
+                        lastRate = self.playbackRate
+                    }
+                }
+                if let tailPos = self.outgoingTailPosition() {
+                    // Same evidence discipline as the handoff:
+                    // the first post-seek sample is the jump
+                    // target, rendering needs anchored
+                    // advancement across two samples.
+                    if samplesSinceSeek == 0 {
+                        prevPos = tailPos
+                        samplesSinceSeek = 1
+                        self.tailSyncRendering = false
+                    } else {
+                        self.tailSyncRendering = self.tailSeekAnchored
+                            && tailPos > prevPos + 0.005
+                            && (self.tailIsEngine || self.outgoingTailTimeControlPlaying())
+                        prevPos = tailPos
+                        samplesSinceSeek += 1
+                    }
+                    self.tailSyncDrift = mainPos - tailPos
+                    if self.tailSyncRendering, abs(mainPos - tailPos) > 0.12,
+                              Date().timeIntervalSince(lastSeekAt) > 0.6 {
+                        lastSeekAt = Date()
+                        samplesSinceSeek = 0
+                        prevPos = -1
+                        self.tailSyncRendering = false
+                        self.tailSeekAndPlay(to: mainPos + 0.03)
+                    }
+                }
+                if !self.tailSyncRendering,
+                   self.tailSeekStalled(sinceSeek: Date().timeIntervalSince(lastSeekAt)) {
+                    lastSeekAt = Date()
+                    samplesSinceSeek = 0
+                    prevPos = -1
+                    self.tailSeekAndPlay(to: mainPos)
+                }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+        }
+    }
+
+    /// Tail media position, nil when no tail exists or the
+    /// AVPlayer clock is not finite yet.
+    private func outgoingTailPosition() -> TimeInterval? {
+#if os(iOS)
+        if let tail = outgoingTailEngine {
+            return tail.currentTime
+        }
+#endif
+        guard let tail = outgoingTailPlayer else { return nil }
+        let t = tail.currentTime().seconds
+        return t.isFinite ? t : nil
+    }
+
+    /// AVPlayer tail render state; the engine tail reports
+    /// rendering through position advancement instead (its
+    /// clock stays at the anchor until first audio).
+    private func outgoingTailTimeControlPlaying() -> Bool {
+#if os(iOS)
+        if outgoingTailEngine != nil { return false }
+#endif
+        return outgoingTailPlayer?.timeControlStatus == .playing
+    }
+
+    private var tailIsEngine: Bool {
+#if os(iOS)
+        return outgoingTailEngine != nil
+#else
+        return false
+#endif
+    }
+
+    /// Whether the tail's latest seek should be re-issued:
+    /// never while an engine reader rebuild may still be
+    /// anchoring (re-seeking would starve it), and only
+    /// after a stall window once anchored.
+    private func tailSeekStalled(sinceSeek: TimeInterval) -> Bool {
+        if tailSeekAnchored { return sinceSeek > 3 }
+        return sinceSeek > (tailIsEngine ? 1.5 : 0.8)
+    }
+
+    /// Seeks the tail (muted) to `position` and starts it.
+    /// Engine seeks no-op until the load lands; callers
+    /// re-issue on their poll cadence. The seek completion
+    /// marks the tail anchored; rendering still requires
+    /// post-seek position advancement.
+    private func tailSeekAndPlay(to position: TimeInterval) {
+        tailSeekAnchored = false
+#if os(iOS)
+        if let tail = outgoingTailEngine {
+            guard tail.hasLoadedTrack else { return }
+            tail.seek(to: position, autoplay: true) { [weak self] in
+                guard let self, self.outgoingTailEngine === tail else { return }
+                self.tailSeekAnchored = true
+            }
+            return
+        }
+#endif
+        guard let tail = outgoingTailPlayer else { return }
+        let tailID = ObjectIdentifier(tail)
+        tail.seek(to: CMTime(seconds: position, preferredTimescale: 600),
+                  toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            Task { @MainActor in
+                guard finished, let self, let current = self.outgoingTailPlayer,
+                      ObjectIdentifier(current) == tailID else { return }
+                current.playImmediately(atRate: self.playbackRate)
+                self.tailSeekAnchored = true
+            }
+        }
+    }
+
+    private func setTailRate(_ rate: Float) {
+#if os(iOS)
+        if let tail = outgoingTailEngine {
+            tail.setRate(rate)
+            return
+        }
+#endif
+        // AVPlayer.rate starts playback when paused; only
+        // retime a tail that is already playing.
+        if let tail = outgoingTailPlayer, tail.timeControlStatus == .playing {
+            tail.rate = rate
+        }
+    }
+
+    private func unmuteTail() {
+        outgoingTailPlayer?.volume = 1
+#if os(iOS)
+        outgoingTailEngine?.setGain(1)
+#endif
     }
 
     /// Seconds of outgoing audio the tail still has to play,
@@ -4188,6 +4530,14 @@ final class PlayerService {
     private func finishTransition() {
         transitionRampTask?.cancel()
         transitionRampTask = nil
+        tailSyncTask?.cancel()
+        tailSyncTask = nil
+        tailHandoffTask?.cancel()
+        tailHandoffTask = nil
+        transitionHandoffPending = false
+        tailMutedSyncing = false
+        tailSyncRendering = false
+        tailSeekAnchored = false
         outgoingTailPlayer?.pause()
         outgoingTailPlayer?.replaceCurrentItem(with: nil)
         outgoingTailPlayer = nil
@@ -4223,7 +4573,16 @@ final class PlayerService {
             fadeTask?.cancel()
             if isPlaying { backendGain = 1 }
         }
-        guard transitionActive || transitionRampTask != nil else { return }
+        guard transitionActive || transitionRampTask != nil
+                || transitionHandoffPending || tailMutedSyncing else { return }
+        // A handoff cancelled before commit (seek back,
+        // pause/resume) may re-arm on the next tick; a
+        // committed transition and a consumed sleep-timer
+        // stop must not.
+        if !tailActivated, !sleepStopAtTrackEnd,
+           transitionBeganGeneration == resolveGeneration {
+            transitionBeganGeneration = -1
+        }
         transitionLog("过渡取消", detail: String(
             format: "尾巴剩余 %.1f 秒，主链增益 %.2f，落到主链全音量",
             outgoingTailRemaining(), transitionMainGain))
@@ -4448,6 +4807,7 @@ final class PlayerService {
             if autoMixEnabled {
                 computeTransitionPlanIfNeeded()
                 preCaptureOutgoingTail()
+                startMutedTailSyncIfNeeded()
             }
         }
         if remaining <= 3 {
@@ -5300,9 +5660,12 @@ final class PlayerService {
             // waiting for AVPlayer to buffer ahead; nothing is written to disk.
             engine.automaticallyWaitsToMinimizeStalling = false
             fadeTask?.cancel()
-            if fadeEnabled { engine.volume = 0 }
+            // During a transition overlap the ramp owns the
+            // gain (attach already applied transitionMainGain);
+            // the entry fade-in must not fight it.
+            if fadeEnabled, !tailActivated { engine.volume = 0 }
             engine.playImmediately(atRate: playbackRate)
-            fadeVolume(to: 1, duration: 0.6)
+            if !tailActivated { fadeVolume(to: 1, duration: 0.6) }
         }
         isPlaying = true
         // 条目就绪前排队的 seek 回调（无条目时 seek 记下的）在放声时执行完，
