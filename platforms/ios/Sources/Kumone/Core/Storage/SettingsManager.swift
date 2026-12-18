@@ -67,7 +67,7 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
     var unifiedName: String {
         switch self {
         case .master: return "母带"
-        case .atmos: return "全景声"
+        case .atmos: return "高清臻音"
         case .dolby: return "杜比全景声"
         case .surround: return "沉浸环绕声"
         case .hires: return "Hi-Res"
@@ -166,7 +166,7 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
     var shortName: String {
         switch self {
         case .master: return "母带"
-        case .atmos: return "全景声"
+        case .atmos: return "高清臻音"
         case .dolby: return "杜比"
         case .surround: return "环绕声"
         case .hires: return "Hi-Res"
@@ -275,6 +275,9 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
 /// matching catalogue, then fall back to enabled LX sources when it cannot
 /// provide a full-length URL.
 enum PlaybackSourceMode: String, CaseIterable, Identifiable {
+    /// Whether this mode asks the custom sources (Coda).
+    var usesCustom: Bool { self != .official }
+
     case automatic
     case official
     case thirdParty
@@ -283,22 +286,25 @@ enum PlaybackSourceMode: String, CaseIterable, Identifiable {
 
     var displayName: String {
         switch self {
-        case .automatic: return String(localized: "自动（账号优先，三方备用）")
-        case .official: return String(localized: "账号音源（官方）")
-        case .thirdParty: return String(localized: "第三方音源")
+        case .automatic: return "自动"
+        case .official: return "官方"
+        case .thirdParty: return "第三方"
         }
     }
 
-    var explanation: String {
+    /// The mode footer's first sentence (Coda `summary`).
+    var summary: String {
         switch self {
         case .automatic:
-            return String(localized: "优先使用已登录账号的完整音频；账号不可用时按已启用的 LX 音源顺序回退")
+            return "同时查询所有已启用平台的官方接口与自定义音源，最先返回且满足期望音质的音源用于播放。"
         case .official:
-            return String(localized: "网易云、QQ 音乐按对应平台使用已登录账号的官方播放；未登录或不可用时不会偷偷换源")
+            return "同时查询所有已启用平台的官方接口（含登录与游客状态），最先返回且满足期望音质的平台用于播放。"
         case .thirdParty:
-            return String(localized: "只使用已导入并启用的 LX 音源")
+            return "只使用已启用的自定义音源，所有歌曲都从自定义音源获取。"
         }
     }
+
+    var explanation: String { summary }
 }
 
 /// The expected quality on one kind of network (Coda
@@ -481,8 +487,7 @@ final class SettingsManager {
         #endif
         static let volume = "settings.volume"
         static let fmMode = "settings.fmMode"
-        static let unblock = "settings.enableUnblock"
-        static let desktopLyrics = "settings.showDesktopLyrics"
+            static let desktopLyrics = "settings.showDesktopLyrics"
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
         static let homeRecommendationMode = "settings.homeRecommendationMode"
         static let homeRecommendationPlatform = "settings.homeRecommendationPlatform"
@@ -715,11 +720,6 @@ final class SettingsManager {
 
     #endif
 
-    /// Resolve gray tracks from third-party sources (UnblockNeteaseMusic-style).
-    var enableUnblock: Bool {
-        didSet { UserDefaults.standard.set(enableUnblock, forKey: Keys.unblock) }
-    }
-
     /// Floating desktop lyrics window (LyricsX-style).
     var showDesktopLyrics: Bool {
         didSet { UserDefaults.standard.set(showDesktopLyrics, forKey: Keys.desktopLyrics) }
@@ -811,7 +811,6 @@ final class SettingsManager {
         lockScreenAnimatedArtworkLowResolution = defaults.object(forKey: Keys.lockScreenAnimatedLowResolution) as? Bool ?? false
         profileImmersiveBackground = defaults.object(forKey: Keys.profileImmersiveBackground) as? Bool ?? true
         #endif
-        enableUnblock = defaults.object(forKey: Keys.unblock) as? Bool ?? false
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
         homeRecommendationMode = defaults.string(forKey: Keys.homeRecommendationMode)
@@ -859,8 +858,15 @@ final class SettingsManager {
             let cellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
             let offline = path.status != .satisfied
             Task { @MainActor [weak self] in
-                self?.isCellularConnection = cellular
-                self?.isOffline = offline
+                guard let self else { return }
+                let flipped = self.isCellularConnection != cellular
+                self.isCellularConnection = cellular
+                self.isOffline = offline
+                // The network flipped: the playing song migrates
+                // to the new network's desired quality (Coda).
+                if flipped, !offline {
+                    PlayerService.shared.migrateToCurrentNetworkQuality()
+                }
             }
         }
         pathMonitor.start(queue: DispatchQueue(label: "moumusic.network-path"))
@@ -893,7 +899,6 @@ final class SettingsManager {
         lockScreenAnimatedArtworkLowResolution = defaults.object(forKey: Keys.lockScreenAnimatedLowResolution) as? Bool ?? false
         profileImmersiveBackground = defaults.object(forKey: Keys.profileImmersiveBackground) as? Bool ?? true
 #endif
-        enableUnblock = defaults.object(forKey: Keys.unblock) as? Bool ?? false
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
         homeRecommendationMode = defaults.string(forKey: Keys.homeRecommendationMode)

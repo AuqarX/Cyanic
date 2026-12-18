@@ -263,13 +263,13 @@ globalThis.__cyanic_setup__ = (key, scriptInfo) => {
           const ekey = holder && (holder.ekey || holder.qmc2_ekey)
           const address = holder && (holder.url || holder.playUrl || holder.music_url)
           if (ekey && typeof address === 'string' && /^https?:/i.test(address) && address.length <= 4096) {
-            send('reply', { id, ok: true, url: address.split('#')[0] + '#cyanic-ekey=' + encodeURIComponent(String(ekey)) })
+            send('reply', { id, ok: true, url: address.split('#')[0] + '#coda-ekey=' + encodeURIComponent(String(ekey)) })
             return
           }
           // Qishui's encrypted MP4 comes with its `spade_a`, likewise.
           const spade = holder && (holder.spade_a || holder.spadeA || holder.play_auth)
           if (!ekey && spade && typeof address === 'string' && /^https?:/i.test(address) && address.length <= 4096) {
-            send('reply', { id, ok: true, url: address.split('#')[0] + '#cyanic-spade=' + encodeURIComponent(String(spade)) })
+            send('reply', { id, ok: true, url: address.split('#')[0] + '#coda-spade=' + encodeURIComponent(String(spade)) })
             return
           }
           if (ekey) throw new Error('返回的是加密文件（' + (holder.format || '未知格式') + '），但没有给出文件地址')

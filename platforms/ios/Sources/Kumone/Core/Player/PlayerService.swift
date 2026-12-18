@@ -230,7 +230,7 @@ final class PlayerService {
     /// (LX types, NetEase levels, bitrate labels) to this form, so the
     /// badge, the menu hint and the log can never disagree about what
     /// is playing. The menu checkmark is the separate selection truth
-    /// (`currentQuality` / `trackQualityOverride`).
+    /// (`currentQuality`).
     private(set) var servedQuality: String?
     /// The tier label exactly as the source returned it (before
     /// normalization), kept for the menu hint and the four-value log.
@@ -249,26 +249,14 @@ final class PlayerService {
     /// any tier); the only cap left is the per-track compat fallback
     /// after an engine-chain failure.
     private(set) var requestedQualityTier: AudioQuality?
-    /// Kept for the badge log's shape: the CodaChain decodes
-    /// every tier on its own chain, so no processing cap ever
-    /// applies anymore and this stays false.
-    private(set) var qualityCappedForProcessing = false
-    /// The route that supplied the playable URL for the current track. This
-    /// is intentionally separate from `servedQuality`: a third-party source
-    /// can advertise a tier that the logged-in account does not own.
-    private(set) var servedSourceLabel: String?
+    /// The route that supplied the playable URL for the
+    /// current track, derived from the loaded stream (Coda
+    /// reads the serving source, never a stored label).
+    var servedSourceLabel: String? { currentLoadedSource?.sourceLabel }
     /// The resolved quality belongs to one concrete track. Keeping the key
     /// next to the label prevents a late resolver from making the next song
     /// appear to have the previous song's quality.
     private(set) var servedQualityTrackKey: String?
-    /// Tier pinned to the playing track by an in-player pick. The
-    /// menu also writes the pick to the network preference (so later
-    /// tracks follow it), but the override keeps this track's
-    /// selection — and therefore the menu checkmark — stable if the
-    /// settings tier or network changes mid-track. Cleared when a
-    /// different track starts.
-    private(set) var trackQualityOverride: AudioQuality?
-    private(set) var unblockSource: String?
     private(set) var isTrial = false
     let clock = PlaybackClock()
     /// MeloX lyric engine state (Core/Lyrics). PlayerService owns the store
@@ -756,11 +744,9 @@ final class PlayerService {
     }
 
     var currentQuality: AudioQuality {
-        // Per-network tiers + 总是最高 resolve in SettingsManager.
-        // Processing does not override this: the engine chain decodes
-        // the selected tier as-is (only a per-track engine failure
-        // falls back to a capped compat resolve).
-        trackQualityOverride ?? SettingsManager.shared.effectiveAudioQuality
+        // The current network's desired tier (Coda reads the
+        // preference directly; no per-track override).
+        SettingsManager.shared.effectiveAudioQuality
     }
 
     /// The tier the current stream is actually playing at, normalized
@@ -842,7 +828,6 @@ final class PlayerService {
         servedQualityProviderLabel = nil
         servedQualityMeasuredTier = nil
         servedQualityMeasured = false
-        servedSourceLabel = nil
         servedQualityTrackKey = nil
         if previousDisplay != nil {
             logServedQualityBadge(track: track, providerLabel: nil,
@@ -862,9 +847,6 @@ final class PlayerService {
                                        basis: String) {
         let selection = qualitySelectionTier ?? currentQuality
         let requested = requestedQualityTier ?? selection
-        let capNote = qualityCappedForProcessing
-            ? "（兼容模式封顶：所选「\(selection.displayName)」→ 请求「\(requested.displayName)」）"
-            : ""
         let providerCanonical = Self.canonicalQualityType(providerLabel)
         let providerLine: String = {
             guard let providerLabel else { return "无" }
@@ -880,7 +862,7 @@ final class PlayerService {
             detail: [
                 "歌曲：\(track.name) · \(track.artistNames)",
                 "所选音质：\(selection.displayName)（\(selection.lxType)）",
-                "请求档：\(requested.displayName)（\(requested.lxType)）\(capNote)",
+                "请求档：\(requested.displayName)（\(requested.lxType)）",
                 "解析档（音源返回）：\(providerLine)",
                 "实测档：\(measuredTier ?? "未测出")",
                 "显示档：\(displayLine)\(display.map { "（\($0)）" } ?? "")",
@@ -987,6 +969,32 @@ final class PlayerService {
     var currentServedBitrate: Int? {
         guard servedQualityTrackKey == currentTrack?.playbackKey else { return nil }
         return currentLoadedSource?.bitrate
+    }
+#if os(iOS)
+    /// The resolved source serving now (the picker's current
+    /// line reads it).
+    var servingResolvedSource: ResolvedSource? { currentResolvedSource }
+    /// The custom pin serving now, when a script is playing.
+    var servingPin: CustomSourcePin? {
+        servingSourceID == .custom ? currentResolvedSource?.pin : nil
+    }
+#endif
+    /// AutoMix transition progress for the quality capsule
+    /// (Coda `AutoMixTransitionStatus`).
+    let autoMixTransition = AutoMixTransitionStatus()
+
+    /// The network flipped under a playing song: migrate to
+    /// the new network's desired quality (Coda).
+    func migrateToCurrentNetworkQuality() {
+        guard isPlaying, let track = currentTrack else { return }
+        let target = SettingsManager.shared.effectiveAudioQuality
+        let serving = currentServedQuality ?? requestedQualityTier
+        guard target != serving else { return }
+        Task { @MainActor [weak self] in
+            await self?.selectQualityAndWait(
+                target, alwaysHighest: SettingsManager.shared.alwaysHighestQuality,
+                track: track)
+        }
     }
     /// Fade gain applied on top of the chain volume (1 = unity;
     /// on iOS the system owns output volume, fades dip below
@@ -1193,11 +1201,16 @@ final class PlayerService {
             guard let self else { return }
             self.transitionBeganGeneration = self.resolveGeneration
             self.beginHandoffBackgroundTask(reason: "自动过渡")
+            self.autoMixTransition.begin(title: nil)
+        }
+        coordinator.onTransitionProgress = { [weak self] fraction in
+            self?.autoMixTransition.update(fraction: fraction)
         }
         coordinator.onPlaybackHandoff = { [weak self] context in
             self?.adoptAutoMixHandoff(context)
         }
         coordinator.onTransitionCompleted = { [weak self] context in
+            self?.autoMixTransition.end()
             self?.completeAutoMixHandoff(context)
         }
         coordinator.onSingleDeckFallback = { [weak self] context in
@@ -1282,7 +1295,6 @@ final class PlayerService {
 
     private enum ChainOpenOutcome {
         case opened(LoadedSource)
-        case burstBlocked(count: Int)
         case noSourceAvailable
         case failed(Error)
         case superseded
@@ -1316,13 +1328,6 @@ final class PlayerService {
             }
             await CodaChainSourceResolver.shared.streamFailed(
                 prepared, track: track, error: autoMixEngine.error)
-        }
-        let cachedEntry = await MusicCacheManager.shared.entry(
-            for: track, requestedQuality: requestedQuality)
-        let isLocalHit = DownloadManager.shared.record(for: track) != nil
-            || cachedEntry != nil
-        if !isLocalHit, let burst = burstBlockedCount(for: track) {
-            return .burstBlocked(count: burst)
         }
         var passes = 0
         while passes < 6 {
@@ -1363,9 +1368,6 @@ final class PlayerService {
         }
         return .failed(CodaChainResolveError.allSourcesFailed([]))
 #else
-        if let burst = burstBlockedCount(for: track) {
-            return .burstBlocked(count: burst)
-        }
         do {
             let loaded = try await resolveMacOSSource(
                 track: track, quality: requestedQuality)
@@ -1454,8 +1456,7 @@ final class PlayerService {
             requestedQuality: requestedQuality,
             servedQuality: resolved.qualityToken ?? resolved.quality?.lxType,
             providerLabel: nil,
-            sourceLabel: (resolved.sourceID == .netease || resolved.sourceID == .qq)
-                ? "官方账号" : resolved.displayName,
+            sourceLabel: resolved.displayName,
             platform: resolved.pin?.platform ?? resolved.sourceID.platformCode,
             settings: chainEngine.settings)
         if let writer = activeCacheWriter {
@@ -1473,8 +1474,7 @@ final class PlayerService {
             requestedQuality: requestedQuality,
             servedQuality: resolved.qualityToken ?? resolved.quality?.lxType,
             providerLabel: nil,
-            sourceLabel: (resolved.sourceID == .netease || resolved.sourceID == .qq)
-                ? "官方账号" : resolved.displayName,
+            sourceLabel: resolved.displayName,
             platform: resolved.pin?.platform ?? resolved.sourceID.platformCode,
             settings: chainEngine.settings)
         if let writer = standbyCacheWriter {
@@ -1521,26 +1521,6 @@ final class PlayerService {
     }
 #endif
 
-    /// The resolve-burst guard: the same track resolved more
-    /// than six times in 30 s is stopped (preview churn makes
-    /// URL dedupe useless). Local hits never reach here — the
-    /// resolver answers them before any network resolve.
-    private func burstBlockedCount(for track: Track) -> Int? {
-        let key = track.playbackKey
-        let now = Date()
-        var recent = (resolveBursts[key] ?? []).filter {
-            now.timeIntervalSince($0) <= 30
-        }
-        recent.append(now)
-        resolveBursts[key] = recent
-        if resolveBursts.count > 50 {
-            resolveBursts = resolveBursts.filter { _, stamps in
-                stamps.contains { now.timeIntervalSince($0) <= 30 }
-            }
-        }
-        return recent.count > 6 ? recent.count : nil
-    }
-
     // MARK: Resolve and load
 
     private func resolveAndLoad(_ track: Track, generation: Int,
@@ -1562,13 +1542,6 @@ final class PlayerService {
             publishLoadedSource(loaded, track: track, generation: generation,
                                 basis: "音源解析档")
             landAfterChainLoad(track: track, startAt: startAt)
-        case .burstBlocked(let count):
-            DiagnosticLogStore.shared.append(
-                level: .warning, category: "播放换源",
-                message: "《\(track.name)》解析过于频繁，已停下",
-                detail: "30 秒内反复解析 \(count) 次")
-            FeedbackCenter.shared.show("音源解析过于频繁，已停止播放", kind: .failure)
-            stopAfterPlaybackFailure()
         case .noSourceAvailable:
             if currentStartWasAutoAdvance {
                 skipAfterHandoffFailure(track: track, reason: "没有可用的播放音源")
@@ -1587,8 +1560,9 @@ final class PlayerService {
     }
 
     /// A start whose every source failed: an auto-advance
-    /// start retries once, then skips; a manual start stops
-    /// with the real reason.
+    /// start skips to the next song; a manual start stops
+    /// with the real reason (Coda has no retry-once round —
+    /// the resolver's own attempts are the budget).
     private func handleOpenFailure(track: Track, generation: Int,
                                    requestedQuality: AudioQuality,
                                    startAt: TimeInterval, error: Error) {
@@ -1597,18 +1571,8 @@ final class PlayerService {
             message: "《\(track.name)》音源解析失败",
             detail: AutoMix017Failure.describe(error))
         if currentStartWasAutoAdvance {
-            if autoAdvanceRetriesUsed < 1 {
-                autoAdvanceRetriesUsed += 1
-                resolveTask = Task { [weak self] in
-                    guard let self else { return }
-                    await self.resolveAndLoad(
-                        track, generation: generation,
-                        requestedQuality: requestedQuality)
-                }
-            } else {
-                skipAfterHandoffFailure(
-                    track: track, reason: "音源解析失败：\(error.localizedDescription)")
-            }
+            skipAfterHandoffFailure(
+                track: track, reason: "音源解析失败：\(error.localizedDescription)")
         } else {
             FeedbackCenter.shared.show(
                 "《\(track.name)》音源不可用：\(error.localizedDescription)",
@@ -1622,7 +1586,6 @@ final class PlayerService {
     private func publishLoadedSource(_ loaded: LoadedSource, track: Track,
                                      generation: Int, basis: String) {
         isTrial = loaded.isTrial
-        servedSourceLabel = loaded.sourceLabel
         publishServedQuality(
             displayRaw: loaded.displayRaw,
             providerLabel: loaded.qualityToken ?? loaded.quality?.lxType,
@@ -1707,8 +1670,6 @@ final class PlayerService {
             // is a preview fragment wearing a full tier's label.
             if !loaded.isTrial, assetSeconds > 0, assetSeconds <= 35,
                track.duration >= 60 {
-                self.previewRejects[track.playbackKey, default: []]
-                    .insert(loaded.url.absoluteString)
 #if os(iOS)
                 if let resolved = self.currentResolvedSource {
                     await CodaChainSourceResolver.shared.streamFailed(
@@ -1721,8 +1682,7 @@ final class PlayerService {
                     detail: String(format: "实测时长 %.0f 秒，曲库时长 %.0f 秒", assetSeconds, track.duration))
                 self.startPlaying(track, indexUnchanged: true,
                                   resumeAt: self.progress > 3 ? self.progress : nil,
-                                  preserveTrackQualityOverride: true,
-                                  autoAdvance: self.currentStartWasAutoAdvance)
+                                                                    autoAdvance: self.currentStartWasAutoAdvance)
                 return
             }
             let verified = self.verifiedServedQuality(
@@ -1733,14 +1693,6 @@ final class PlayerService {
                 providerLabel: loaded.qualityToken ?? loaded.quality?.lxType,
                 measuredTier: measured,
                 basis: measured != nil ? "文件实测档" : "音源解析档", for: track)
-            if let requested = self.requestedQualityTier,
-               let served = self.currentServedQuality,
-               Self.qualityTierRank(served) > Self.qualityTierRank(requested),
-               !loaded.isTrial {
-                FeedbackCenter.shared.show(
-                    "这首歌没有「\(requested.displayName)」音源，当前按 \(served.sourceDisplayName) 播放",
-                    kind: .info)
-            }
             await self.realignLyrics(
                 for: track,
                 servedPlatform: loaded.platformCode,
@@ -1767,7 +1719,7 @@ final class PlayerService {
         let previousLoaded = currentLoadedSource
         let previousServed = (
             servedQuality, servedQualityProviderLabel, servedQualityMeasuredTier,
-            servedQualityMeasured, servedSourceLabel, servedQualityTrackKey, isTrial)
+            servedQualityMeasured, servedQualityTrackKey, isTrial)
 #if os(iOS)
         let previousResolved = currentResolvedSource
         let previousLease = currentCacheLease
@@ -1811,9 +1763,8 @@ final class PlayerService {
             servedQualityProviderLabel = previousServed.1
             servedQualityMeasuredTier = previousServed.2
             servedQualityMeasured = previousServed.3
-            servedSourceLabel = previousServed.4
-            servedQualityTrackKey = previousServed.5
-            isTrial = previousServed.6
+            servedQualityTrackKey = previousServed.4
+            isTrial = previousServed.5
 #if os(iOS)
             servingSourceID = previousServingID
 #endif
@@ -1824,99 +1775,181 @@ final class PlayerService {
     }
 
 #if os(iOS)
-    /// The quality picker's cross-source landing: resolve the
-    /// picked row's source, then switch streams with rollback.
-    func switchSource(to option: QualityPickerOption, track: Track) async
-        -> QualityPickerSwitchResult {
-        guard currentTrack?.playbackKey == track.playbackKey else {
-            return .failed("歌曲已切换，请重新打开音源面板")
+    /// The picker's pick landing (Coda `switchSource(to:choice)`):
+    /// resolve the chosen source exactly, then switch streams
+    /// at the live position with rollback. Offline and
+    /// still-loading picks only save the preference.
+    func switchSource(to choice: PlaybackSourceChoice, quality: AudioQuality,
+                      track: Track) async {
+        guard currentTrack?.playbackKey == track.playbackKey else { return }
+        guard !isSwitchingSource else { return }
+        if SettingsManager.shared.isOffline {
+            FeedbackCenter.shared.show("联网后才能切换音源", kind: .info)
+            return
+        }
+        let replacesLoading = !backendHasItem || isBuffering
+        if replacesLoading {
+            FeedbackCenter.shared.show("音质偏好已保存，下次载入时生效", kind: .info)
+            return
+        }
+        // Same source, same tier: nothing to land.
+        if isCurrentChoice(choice, quality: quality) {
+            let actual = currentServedQuality
+            if let actual, actual != quality,
+               !SettingsManager.shared.alwaysHighestQuality {
+                FeedbackCenter.shared.show(
+                    "当前可播放音质为\(actual.unifiedName)", kind: .info)
+            }
+            return
         }
         isSwitchingSource = true
         defer { isSwitchingSource = false }
         let resolved: ResolvedSource
         do {
-            resolved = try await CodaChainSourceResolver.shared.resolve(
-                track: track, source: option.sourceID, quality: option.quality)
+            resolved = try await resolveChoice(choice, quality: quality, track: track)
         } catch {
-            return .failed(error.localizedDescription)
+            FeedbackCenter.shared.show(
+                "该音源暂时无法播放：\(error.localizedDescription)", kind: .failure)
+            return
         }
-        let loaded = LoadedSource(resolved: resolved)
-        let switched = await switchStream(to: loaded, resolved: resolved, track: track)
-        return switched ? .switched : .failed("音源切换失败，已恢复原音源")
+        if resolved.isTrial {
+            FeedbackCenter.shared.show(
+                "此音质仅可试听，继续原音质完整播放", kind: .failure)
+            return
+        }
+        requestedQualityTier = quality
+        qualitySelectionTier = quality
+        let switched = await switchStream(
+            to: LoadedSource(resolved: resolved), resolved: resolved, track: track)
+        if switched {
+            FeedbackCenter.shared.show(
+                choice.switchedMessage(quality: resolved.quality), kind: .success)
+            if let actual = resolved.quality, actual != quality,
+               !SettingsManager.shared.alwaysHighestQuality {
+                FeedbackCenter.shared.show(
+                    "当前可播放音质为\(actual.unifiedName)", kind: .info)
+            }
+        }
+    }
+
+    private func isCurrentChoice(_ choice: PlaybackSourceChoice,
+                                 quality: AudioQuality) -> Bool {
+        switch choice {
+        case .custom(let pin):
+            return servingPin == pin
+        case .downloaded:
+            return servingSourceID == .local
+        case .cached:
+            return servingSourceID == .cache
+        case .official:
+            guard let currentTrack else { return false }
+            return servingSourceID == AudioSourceQuery(track: currentTrack).origin
+                && currentServedQuality == quality
+        case .platform(let id, _):
+            return servingSourceID == id && currentServedQuality == quality
+        }
+    }
+
+    private func resolveChoice(_ choice: PlaybackSourceChoice, quality: AudioQuality,
+                               track: Track) async throws -> ResolvedSource {
+        switch choice {
+        case .custom(let pin):
+            return try await CodaChainSourceResolver.shared.resolvePin(
+                track: track, pin: pin)
+        case .platform(let id, _):
+            return try await CodaChainSourceResolver.shared.resolve(
+                track: track, source: id, quality: quality)
+        case .official:
+            // An official pick also becomes the current
+            // network's desired quality (Coda).
+            SettingsManager.shared.setDesiredQualityTier(
+                DesiredQualityTier(legacyQuality: quality, alwaysHighest: false),
+                metered: SettingsManager.shared.isCellularConnection)
+            guard let own = AudioSourceQuery(track: track).origin else {
+                throw AudioSourceMiss.noStream("没有官方音源")
+            }
+            return try await CodaChainSourceResolver.shared.resolve(
+                track: track, source: own, quality: quality)
+        case .downloaded, .cached:
+            let copies = await CodaChainCacheBridge.shared.localCopies(for: track)
+            let wantedDownload = choice == .downloaded
+            guard let copy = copies.first(where: { $0.isDownload == wantedDownload })
+            else {
+                throw AudioSourceMiss.noStream("本地文件已不可用")
+            }
+            return await CodaChainCacheBridge.shared.resolvedSource(
+                from: ResolvedAudioSource(
+                    id: copy.isDownload ? .local : .cache, stream: copy.stream),
+                track: track, requestedQuality: quality)
+        }
     }
 #endif
 
-    /// In-player tier pick: pin the tier to this track and
-    /// switch streams at the live position (the settings
-    /// write for later tracks rides the picker's
-    /// `applyQualityChoice`).
+    /// In-player tier pick (Coda `switchAudioQuality`): the
+    /// desired tier moves and the playing song follows at the
+    /// live position; offline or still-loading picks only
+    /// save the preference.
     func selectQuality(_ quality: AudioQuality) {
         Task { @MainActor [weak self] in
-            _ = await self?.selectQualityAndWait(quality)
+            guard let self, let track = self.currentTrack else { return }
+            await self.selectQualityAndWait(
+                quality, alwaysHighest: SettingsManager.shared.alwaysHighestQuality,
+                track: track)
         }
     }
 
-    /// The quality switch the picker awaits: resolves the tier
-    /// and lands it on the chain at the live position, rolling
-    /// back to the previous stream on failure. Returns whether
-    /// the new tier is actually playing.
     @discardableResult
-    func selectQualityAndWait(_ quality: AudioQuality) async -> Bool {
-        guard let track = currentTrack else { return false }
+    func selectQualityAndWait(_ quality: AudioQuality, alwaysHighest: Bool,
+                              track: Track) async -> Bool {
+        guard currentTrack?.playbackKey == track.playbackKey else { return false }
+        guard !isSwitchingSource else { return false }
+        if SettingsManager.shared.isOffline {
+            FeedbackCenter.shared.show("音质偏好已保存，联网播放时生效", kind: .info)
+            return false
+        }
+        if !backendHasItem || isBuffering {
+            FeedbackCenter.shared.show("音质偏好已保存，下次载入时生效", kind: .info)
+            return false
+        }
+        if currentServedQuality == quality, !alwaysHighest {
+            return true
+        }
         isSwitchingSource = true
         defer { isSwitchingSource = false }
-        trackQualityOverride = quality.menuTier
-        qualitySelectionTier = quality.menuTier
-        requestedQualityTier = quality.menuTier
-        let generation = resolveGeneration
-        guard generation == resolveGeneration,
-              currentTrack?.playbackKey == track.playbackKey else { return false }
+        qualitySelectionTier = quality
+        requestedQualityTier = quality
 #if os(iOS)
         let resolved: ResolvedSource
         do {
             resolved = try await CodaChainSourceResolver.shared.resolve(
-                track: track, quality: quality.menuTier, purpose: .playback)
+                track: track, quality: quality, purpose: .playback)
         } catch {
             FeedbackCenter.shared.show(
-                "音质切换失败：\(error.localizedDescription)，继续按原音质播放",
-                kind: .failure)
+                "当前音源暂不支持此音质，继续原音质播放", kind: .failure)
             return false
         }
-        guard generation == resolveGeneration,
-              currentTrack?.playbackKey == track.playbackKey else { return false }
-        return await switchStream(
+        guard currentTrack?.playbackKey == track.playbackKey else { return false }
+        if resolved.isTrial {
+            FeedbackCenter.shared.show(
+                "此音质仅可试听，继续原音质完整播放", kind: .failure)
+            return false
+        }
+        let switched = await switchStream(
             to: LoadedSource(resolved: resolved), resolved: resolved, track: track)
+        if switched, let actual = resolved.quality, actual != quality, !alwaysHighest {
+            FeedbackCenter.shared.show(
+                "当前可播放音质为\(actual.unifiedName)", kind: .info)
+        }
+        return switched
 #else
         do {
-            let loaded = try await resolveMacOSSource(
-                track: track, quality: quality.menuTier)
+            let loaded = try await resolveMacOSSource(track: track, quality: quality)
             return await switchStream(to: loaded, track: track)
         } catch {
             FeedbackCenter.shared.show(
-                "音质切换失败：\(error.localizedDescription)，继续按原音质播放",
-                kind: .failure)
+                "当前音源暂不支持此音质，继续原音质播放", kind: .failure)
             return false
         }
-#endif
-    }
-
-    /// Tiers the current track can play at, for the legacy
-    /// quality menu: the resolver's official/local rows
-    /// (custom sources are probed only on demand now).
-    func availableQualitiesForCurrentTrack(forceRefresh: Bool = false) async -> [AudioQuality] {
-        guard let track = currentTrack else { return [] }
-#if os(iOS)
-        let options = await CodaChainSourceResolver.shared.availableQualities(track: track)
-        var tiers: [AudioQuality] = []
-        for option in options where option.available {
-            let tier = option.quality.menuTier
-            if !tiers.contains(tier) { tiers.append(tier) }
-        }
-        return tiers.sorted {
-            Self.qualityTierRank($0) < Self.qualityTierRank($1)
-        }
-#else
-        return AudioQuality.tiersLowToHigh.reversed()
 #endif
     }
 
@@ -1936,28 +1969,30 @@ final class PlayerService {
     // MARK: Chain failure handling
 
     /// A stream that failed mid-play (or never started):
-    /// report it to the resolver (exclusion + cache cleanup),
-    /// then re-resolve at the frozen position. Four rounds,
-    /// then the auto-advance skip / manual stop split.
+    /// report it to the resolver (the pin or source is set
+    /// aside by `StreamAttempts`), then re-resolve at the
+    /// frozen position. Exhaustion is the resolver's: when
+    /// every source is set aside the re-resolve fails and
+    /// `handleOpenFailure` skips or stops.
     private func handleChainFailure(_ error: Error) {
         guard let track = currentTrack, !chainLoadInFlight else { return }
         let position = backendPosition
         if position.isFinite, duration > 30, position > duration - 3 { return }
-        guard streamFailureRounds < 4 else {
+        streamFailureRounds += 1
+        guard streamFailureRounds <= 12 else {
             if currentStartWasAutoAdvance {
                 skipAfterHandoffFailure(
-                    track: track, reason: "换源四轮仍失败：\(error.localizedDescription)")
+                    track: track, reason: "换源仍失败：\(error.localizedDescription)")
             } else {
                 DiagnosticLogStore.shared.append(
                     level: .error, category: "播放换源",
-                    message: "《\(track.name)》换源四轮仍失败，已停止播放",
+                    message: "《\(track.name)》换源仍失败，已停止播放",
                     detail: AutoMix017Failure.describe(error))
                 FeedbackCenter.shared.show("《\(track.name)》音源不可用，已停止播放", kind: .failure)
                 stopAfterPlaybackFailure()
             }
             return
         }
-        streamFailureRounds += 1
 #if os(iOS)
         if let resolved = currentResolvedSource {
             Task { await CodaChainSourceResolver.shared.streamFailed(
@@ -1978,7 +2013,6 @@ final class PlayerService {
             "音源地址无法播放（\(shortReason)），正在换源重试", kind: .failure)
         let resumeAt = progress > 3 ? progress : nil
         startPlaying(track, indexUnchanged: true, resumeAt: resumeAt,
-                     preserveTrackQualityOverride: true,
                      autoAdvance: currentStartWasAutoAdvance)
     }
 
@@ -2058,9 +2092,9 @@ final class PlayerService {
     }
 
 #if os(macOS)
-    /// Desktop resolve: the official playback URL chain, then
-    /// the unblock fallback when enabled (the pre-chain macOS
-    /// behaviour, unchanged).
+    /// Desktop resolve: the official playback URL chain
+    /// only (the unblock fallback is retired with the rest
+    /// of Cyanic's own source layer).
     private func resolveMacOSSource(track: Track, quality: AudioQuality) async throws -> LoadedSource {
         let isLXCatalogTrack = track.source != nil
         var data: SongURLData?
@@ -2071,16 +2105,6 @@ final class PlayerService {
             if let urlString = data?.url {
                 resolvedURL = URL(string: urlString.replacingOccurrences(
                     of: "http://", with: "https://"))
-            }
-        }
-        var unblockedSource: String?
-        if resolvedURL == nil || data?.freeTrialInfo != nil,
-           SettingsManager.shared.enableUnblock {
-            if let unblocked = await UnblockService.resolve(track) {
-                resolvedURL = unblocked.url
-                unblockedSource = unblocked.source
-                unblockSource = unblocked.source
-                data = nil
             }
         }
         guard let url = resolvedURL else {
@@ -2098,7 +2122,7 @@ final class PlayerService {
             qualityToken: level,
             bitrate: nil,
             format: url.pathExtension.isEmpty ? nil : url.pathExtension,
-            sourceLabel: unblockedSource.map { "第三方音源：\($0)" } ?? "官方账号",
+            sourceLabel: "网易云",
             isLocal: url.isFileURL,
             isTrial: data?.freeTrialInfo != nil)
     }
@@ -2550,12 +2574,6 @@ final class PlayerService {
     /// 续播时正处在「先 seek 后放声」的窗口内：此时引擎时间还是 0，
     /// 歌词和进度都必须以 `progress`（恢复的位置）为准。
     @ObservationIgnored private var isRestoringSeek = false
-    /// URLs already found to be 30-second previews, per track, so the re-resolve asks for another one.
-    @ObservationIgnored private var previewRejects: [String: Set<String>] = [:]
-    /// 同一首歌最近的解析时间。部分音源每次解析都会生成新地址，
-    /// 基于 URL 的去重拦不住，这里用次数上限兜底，避免
-    /// 「解析 → 播放失败 → 再解析」的循环拖垮 CPU。
-    @ObservationIgnored private var resolveBursts: [String: [Date]] = [:]
     @ObservationIgnored private var consecutiveFailures = 0
 
     // MARK: - Background handoff (曲末衔接)
@@ -2612,7 +2630,6 @@ final class PlayerService {
     /// The current start came from an automatic advance (track end /
     /// skip), not a user tap: failures retry once, then skip.
     @ObservationIgnored private var currentStartWasAutoAdvance = false
-    @ObservationIgnored private var autoAdvanceRetriesUsed = 0
     /// Set when an auto-advance start is waiting for its first audio;
     /// the first-audio hooks release the handoff background task.
     @ObservationIgnored private var handoffAwaitingFirstAudio = false
@@ -3094,8 +3111,7 @@ final class PlayerService {
                     self.startPlaying(
                         track, indexUnchanged: true,
                         resumeAt: self.progress > 3 ? self.progress : nil,
-                        preserveTrackQualityOverride: true,
-                        autoAdvance: self.currentStartWasAutoAdvance)
+                                                autoAdvance: self.currentStartWasAutoAdvance)
                 }
             } else if self.isPlaying {
                 self.backendPlay()
@@ -3451,8 +3467,7 @@ final class PlayerService {
                 track,
                 indexUnchanged: true,
                 resumeAt: resumeAt,
-                preserveTrackQualityOverride: true
-            )
+                            )
             return true
         }
 
@@ -3569,7 +3584,7 @@ final class PlayerService {
             // Restored session: re-resolve the source and keep the saved position.
             let resumeAt = SettingsManager.shared.resumePlaybackPosition ? pendingSeek : nil
             startPlaying(track, indexUnchanged: true, resumeAt: resumeAt,
-                         preserveTrackQualityOverride: true)
+                         autoAdvance: currentStartWasAutoAdvance)
             return
         } else {
             resumeWithFade()
@@ -3936,7 +3951,6 @@ final class PlayerService {
             // that fetch must not race app suspension. A fresh
             // auto-advance target also gets its own one-retry budget.
             beginHandoffBackgroundTask(reason: "曲末衔接")
-            autoAdvanceRetriesUsed = 0
         }
         if isFMMode {
             Task { await fmAdvance() }
@@ -4430,9 +4444,7 @@ final class PlayerService {
         progress = backendPosition
         qualitySelectionTier = currentQuality
         requestedQualityTier = SettingsManager.shared.effectiveAudioQuality
-        qualityCappedForProcessing = false
         clearServedQuality(for: incoming)
-        unblockSource = nil
         highlightedLyricID = nil
         lastSystemLyricText = nil
         resolvedNeteaseLyricID = nil
@@ -5169,18 +5181,8 @@ final class PlayerService {
 
     // MARK: - Source resolution
 
-    /// The tier a track's stream should be requested at, given the
-    /// user's selection. The CodaChain decodes every tier on its
-    /// own chain, so the request is the selection as-is (the old
-    /// processing cap belonged to the retired compat chain).
-    private func resolveRequest(for track: Track, selectionTier: AudioQuality)
-        -> (requested: AudioQuality, cappedForProcessing: Bool) {
-        (selectionTier, false)
-    }
-
     private func startPlaying(_ track: Track, indexUnchanged: Bool = false,
                               resumeAt: TimeInterval? = nil,
-                              preserveTrackQualityOverride: Bool = false,
                               autoAdvance: Bool = false,
                               transitionEntry: Bool = false) {
         // A single-deck AutoMix entry: the outgoing side
@@ -5200,9 +5202,6 @@ final class PlayerService {
         pendingSingleDeckFallback = nil
         sleepStopAtTrackEnd = false
         let track = track.normalizedForLXPlayback()
-        if !preserveTrackQualityOverride {
-            trackQualityOverride = nil
-        }
         currentStartWasAutoAdvance = autoAdvance
         handoffAwaitingFirstAudio = autoAdvance
         endWatchdogTask?.cancel()
@@ -5230,8 +5229,7 @@ final class PlayerService {
         // before the old task gets scheduled, making the new song inherit the
         // previous song's lossless request.
         let selectionTier = currentQuality
-        let (requestedQuality, cappedForProcessing) = resolveRequest(
-            for: track, selectionTier: selectionTier)
+        let requestedQuality = selectionTier
         // Stop and detach the previous item before starting an asynchronous
         // URL/lyric resolution. Otherwise a fast next/previous tap leaves the
         // old AVPlayerItem audible until the new source responds.
@@ -5293,9 +5291,7 @@ final class PlayerService {
         // checkmark/hint pair from different resolves).
         qualitySelectionTier = selectionTier
         requestedQualityTier = requestedQuality
-        qualityCappedForProcessing = cappedForProcessing
         clearServedQuality(for: track)
-        unblockSource = nil
         isTrial = false
         highlightedLyricID = nil
         lastSystemLyricText = nil
@@ -6290,9 +6286,36 @@ final class PlayerService {
               let track = currentTrack else { return }
         startRuntime()
         startPlaying(track, indexUnchanged: true, resumeAt: pendingSeek,
-                     preserveTrackQualityOverride: true)
+                     autoAdvance: currentStartWasAutoAdvance)
     }
 
     private static let stateFileURL: URL =
         supportDirectoryURL.appendingPathComponent("player-state.json")
+}
+
+
+/// AutoMix transition progress (Coda `AutoMixTransitionStatus`):
+/// percent nil means no transition is running.
+@MainActor
+@Observable
+final class AutoMixTransitionStatus {
+    private(set) var percent: Int?
+    private(set) var incomingTitle: String?
+
+    var isActive: Bool { percent != nil }
+
+    func begin(title: String?) {
+        incomingTitle = title
+        percent = 0
+    }
+
+    func update(fraction: Double) {
+        guard percent != nil else { return }
+        percent = min(100, max(0, Int((fraction * 100).rounded(.down))))
+    }
+
+    func end() {
+        percent = nil
+        incomingTitle = nil
+    }
 }

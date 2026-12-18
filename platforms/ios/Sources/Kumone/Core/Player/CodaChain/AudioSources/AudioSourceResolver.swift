@@ -79,6 +79,11 @@ enum AudioSourceResolver {
         platformSources.first { $0.id == query.origin }
     }
 
+    /// One platform's own source by id (the picker's sections).
+    static func platformSource(_ id: AudioSourceID) -> (any AudioSource)? {
+        platformSources.first { $0.id == id }
+    }
+
     /// The enabled custom sources alone. An encrypted winner that
     /// cannot be decrypted is set aside and the next one asked.
     static func resolve(

@@ -31,16 +31,13 @@ struct PlaybackSourceModeSection: View {
     }
 
     private var footer: String {
-        var text = settings.playbackSourceMode.explanation + "。"
-        if settings.playbackSourceMode == .automatic {
-            text += "官方接口只返回试听片段或目标音质不可用时，再回退到已启用的三方音源，避免歌曲播放 30 秒后停止；最终显示以接口实际返回的音质为准。"
-        }
-        if settings.playbackSourceMode != .official, !hasCustomSources {
+        var text = settings.playbackSourceMode.summary
+        if !hasCustomSources, settings.playbackSourceMode != .official {
             text += settings.playbackSourceMode == .thirdParty
                 ? "当前没有启用的自定义音源，歌曲将无法播放。"
                 : "当前没有启用的自定义音源，只会使用官方接口。"
         }
-        text += "已下载和已缓存的歌曲优先从本地播放；在面板里手动点选的音源与音质不受当前模式限制。"
+        text += "已下载和已缓存的歌曲优先从本地播放。"
         return text
     }
 }
@@ -65,8 +62,6 @@ struct DesiredQualitySection: View {
     @Environment(SettingsManager.self) private var settings
     let onCommitActive: (DesiredQualityTier) -> Void
 
-    @AppStorage("moumusic.qualityDowngradeNotice") private var qualityDowngradeNotice = true
-
     var body: some View {
         @Bindable var settings = settings
         Section {
@@ -77,12 +72,10 @@ struct DesiredQualitySection: View {
             }
             .accessibilityIdentifier("preferSpatialAudio")
             .settingFeedback(of: settings.preferSpatialAudio, name: "优先全景声")
-            Toggle("音质降级时提示", isOn: $qualityDowngradeNotice)
-                .settingFeedback(of: qualityDowngradeNotice, name: "音质降级时提示")
         } header: {
             Text("期望音质")
         } footer: {
-            Text("按当前网络使用对应的期望音质：标准 128k、较高 192k、极高 320k、无损 16bit、Hi-Res 24bit；“母带”只在找不到母带时降级，“最高”为音源可提供的最高音质。音源达不到期望音质时，使用能找到的最高音质。开启“优先全景声”后先查找杜比全景声等全景声版本，没有时按期望音质播放，从下一首歌开始生效。音质降级提示在所选音质这首歌没有、改按较低音质播放时弹出，关闭后只在诊断日志里记录。音质受歌曲版权和账号权限限制；均衡器、左右声道或人声分离开启时按所选音质播放并实时处理。")
+            Text("按当前网络使用对应的期望音质：标准 128k、较高 192k、极高 320k、无损 16bit、Hi-Res 24bit；“母带”只在找不到母带时降级，“最高”为音源可提供的最高音质。音源达不到期望音质时，使用能找到的最高音质。开启“优先全景声”后先查找杜比全景声等全景声版本，没有时按期望音质播放，从下一首歌开始生效。音质受歌曲版权和账号权限限制。")
         }
     }
 }

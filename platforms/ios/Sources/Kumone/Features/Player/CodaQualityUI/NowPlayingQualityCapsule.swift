@@ -41,8 +41,11 @@ struct NowPlayingQualityCapsule: View {
     }
 
     var body: some View {
-        if !title.isEmpty {
+        if player.autoMixTransition.isActive {
+            AutoMixStatusPill(status: player.autoMixTransition)
+        } else if !title.isEmpty {
             Button {
+                guard !player.autoMixTransition.isActive else { return }
                 onTap()
             } label: {
                 HStack(spacing: 4) {
@@ -104,5 +107,34 @@ private struct QualityWaveMark: Shape {
             }
         }
         return path
+    }
+}
+
+
+/// The capsule's AutoMix face (Coda `AutoMixStatusPill`):
+/// while a transition runs the quality capsule gives its
+/// place to the mix progress and refuses to open.
+private struct AutoMixStatusPill: View {
+    let status: AutoMixTransitionStatus
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "waveform")
+                .symbolEffect(.pulse)
+            Text("混音中")
+            ProgressView(value: Double(status.percent ?? 0), total: 100)
+                .frame(width: 44)
+            Text("\(status.percent ?? 0)%")
+                .monospacedDigit()
+        }
+        .font(.system(size: 10.5, weight: .medium))
+        .foregroundStyle(.white.opacity(0.70))
+        .padding(.horizontal, 7)
+        .frame(height: 21)
+        .compatGlass(interactive: false, flattenOnWallpaper: false, in: Capsule())
+        .fixedSize(horizontal: true, vertical: false)
+        .frame(minHeight: 44)
+        .allowsHitTesting(false)
+        .accessibilityLabel("正在过渡到\(status.incomingTitle ?? "下一首")，\(status.percent ?? 0)%")
     }
 }

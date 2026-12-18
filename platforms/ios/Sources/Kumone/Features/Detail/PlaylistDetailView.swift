@@ -667,7 +667,15 @@ struct PlaylistDetailView: View {
     // MARK: - Actions (unchanged logic)
 
     private var playable: [Track] {
-        if SettingsManager.shared.enableUnblock { return model.tracks }
+        // With a custom source enabled and a mode that asks
+        // it, catalogue-gray tracks still resolve (Coda's
+        // mode-aware playability).
+        #if os(iOS)
+        if CodaChainCustomSourceStore.shared.hasEnabledSources,
+           SettingsManager.shared.playbackSourceMode.usesCustom {
+            return model.tracks
+        }
+        #endif
         return model.tracks.filter {
             $0.playability(privilege: model.privileges[$0.id],
                            isLoggedIn: account.isLoggedIn,

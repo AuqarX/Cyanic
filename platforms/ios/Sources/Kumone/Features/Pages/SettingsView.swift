@@ -74,7 +74,6 @@ struct SettingsView: View {
     @AppStorage("moumusic.appLanguage") private var appLanguage = "system"
     @AppStorage("moumusic.mixWithOthers") private var mixWithOthers = false
     @AppStorage("moumusic.hapticsEnabled") private var hapticsEnabled = true
-    @AppStorage("moumusic.qualityDowngradeNotice") private var qualityDowngradeNotice = true
     @AppStorage("moumusic.fadeEnabled") private var fadeEnabled = true
 #endif
     @State private var backupStore = AppDataBackupManager.shared
@@ -1394,7 +1393,6 @@ struct SettingsView: View {
         // 播放器背景/常亮/暂停缩小（#131）同在该入口内重置。
         AppSettings.shared.resetLyrics()
 #endif
-        settings.enableUnblock = false
         settings.homeRecommendationMode = .lx
         settings.homeRecommendationPlatform = .wy
         settings.autoPauseOnRouteChange = true
@@ -1423,7 +1421,6 @@ struct SettingsView: View {
         mixWithOthers = false
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: PlayerService.audioSessionMode, policy: PlayerService.audioSessionPolicy(mixing: false), options: [])
         hapticsEnabled = true
-        qualityDowngradeNotice = true
         fadeEnabled = true
 
         highRefresh.isForced = false

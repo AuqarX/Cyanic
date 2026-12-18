@@ -2,421 +2,565 @@
 import SwiftUI
 
 /// 音源优选 (Coda `PlaybackSourcePicker`), opened from the
-/// liquid-glass quality capsule under the scrubber: the current
-/// playback, the source mode and desired quality, the song's
-/// local copies, its own platform's tiers, the other account
-/// platform's tiers, and the custom sources' answers. 酷狗/酷我
-/// have no panel sections (user, 2026-12-18) — they stay
-/// search-aggregate and playback-race sources, just not panel
-/// rows. Picking a
-/// row moves playback there at the current position; the best
-/// is marked. All data comes through `QualityPickerDataSource`.
+/// liquid-glass quality capsule: the current playback, the
+/// source mode and desired quality, the best source, the
+/// song's local copies, its own platform's official tiers,
+/// the other account platform's tiers, and one section per
+/// custom script. 酷狗/酷我 have no panel sections (user,
+/// 2026-12-18) — they stay search-aggregate and playback-race
+/// sources, just not panel rows. Picking a row moves playback
+/// there at the current position. All data comes through
+/// `QualityPickerDataSource`.
 struct PlaybackSourcePicker: View {
     let track: Track
-    var dataSource: any QualityPickerDataSource = CodaChainQualityPickerDataSource.shared
+    let dataSource: any QualityPickerDataSource
 
     @Environment(SettingsManager.self) private var settings
     @Environment(\.dismiss) private var dismiss
 
-    @State private var options: [QualityPickerOption] = []
-    @State private var loadState = LoadState.loading
-    @State private var seededBestOffer: BestOffer?
-    @State private var isSwitching = false
-    /// The row whose switch is landing (it spins; the rest
-    /// are disabled).
-    @State private var switchingOptionID: String?
-    /// Rows whose switch failed, with the reason shown.
-    @State private var failedRows: [String: String] = [:]
-    @State private var isQueryingCustom = false
     @State private var current = QualityPickerCurrentState()
+    @State private var officialState = SectionState.loading
+    @State private var platformStates: [AudioSourceID: SectionState] = [:]
+    @State private var localOptions: [SourceQualityOption] = []
+    @State private var measuredBitrate: Int?
+    @State private var isSwitching = false
+    @State private var switchingID: String?
+    @State private var failedRows: [String: String] = [:]
+    @State private var search: CodaChainCustomSourceSearch?
 
-    private enum LoadState: Equatable {
-        case loading, loaded, failed(String)
+    private enum SectionState: Equatable {
+        case loading
+        case restricted(String)
+        case loaded(PlaybackSourceResolver.SectionResult)
+        case failed(String)
+
+        static func == (lhs: SectionState, rhs: SectionState) -> Bool {
+            switch (lhs, rhs) {
+            case (.loading, .loading): true
+            case (.restricted(let a), .restricted(let b)): a == b
+            case (.failed(let a), .failed(let b)): a == b
+            case (.loaded(let a), .loaded(let b)):
+                a.options == b.options && a.failure == b.failure
+            default: false
+            }
+        }
+    }
+
+    private var hasCustomSources: Bool {
+        CodaChainCustomSourceStore.shared.hasEnabledSources
+    }
+
+    private var platformIDs: [AudioSourceID] {
+        let own = AudioSourceQuery(track: track).origin
+        return [AudioSourceID.netease, .qq].filter { $0 != own }
     }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(track.name)
-                            .font(AppFont.font(.headline))
-                            .lineLimit(2)
-                        if !current.description.isEmpty {
-                            Text(current.description)
-                                .font(AppFont.font(.subheadline))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                        if let warning = current.warning {
-                            Text(warning)
-                                .font(AppFont.font(.caption))
-                                .foregroundStyle(.red)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        if best?.isCurrent == true {
-                            Label("当前已是最佳音质", systemImage: "checkmark.seal.fill")
-                                .font(AppFont.font(.caption))
-                                .foregroundStyle(.green)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-                // Without a custom source the mode has nothing to
-                // choose between; it stays only to undo a
-                // third-party-only setting.
-                if dataSource.hasCustomSources || settings.playbackSourceMode == .thirdParty {
-                    PlaybackSourceModeSection(hasCustomSources: dataSource.hasCustomSources)
+                headerSection
+                if hasCustomSources || settings.playbackSourceMode == .thirdParty {
+                    PlaybackSourceModeSection(hasCustomSources: hasCustomSources)
                 }
                 DesiredQualitySection { tier in
-                    Task { await dataSource.applyDesiredQuality(tier) }
-                }
-                Section {
-                    Button { if let best { choose(best) } } label: {
-                        SourceOptionLabel(title: "切换到最佳音源", detail: bestDescription,
-                                          isLoading: (isComparing && best == nil)
-                                              || (switchingOptionID != nil && switchingOptionID == best?.id),
-                                          isAvailable: best != nil && !(best?.isCurrent ?? false))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(best == nil || (best?.isCurrent ?? false) || isSwitching)
-                } footer: {
-                    Text(bestFooter)
-                }
-                if loadState == .loaded, options.isEmpty {
-                    Section {
-                        Label("暂无可用音质", systemImage: "music.note.slash")
-                            .font(AppFont.font(.callout))
-                            .foregroundStyle(.secondary)
-                    } footer: {
-                        Text("所有音源都没有返回这首歌可播放的音质，可稍后重试或检查账号与网络。")
+                    Task {
+                        await dataSource.applyDesiredQuality(
+                            track: track, quality: tier.requestedQuality,
+                            alwaysHighest: tier == .highest)
+                        refreshCurrent()
                     }
                 }
+                bestSection
                 localSection
-                if showsOfficialSection {
-                    officialSection
-                }
-                ForEach(platformSourceIDs, id: \.self) { id in platformSection(id) }
-                if dataSource.hasCustomSources {
-                    customSection
+                officialSection
+                ForEach(platformIDs, id: \.self) { id in platformSection(id) }
+                if hasCustomSources, let search {
+                    CustomSourceSections(
+                        search: search, current: current,
+                        switchingID: switchingID, failedRows: failedRows,
+                        choose: { pin in chooseCustom(pin) })
                 }
             }
             .navigationTitle("音源优选")
-            #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
-            #endif
+            .disabled(isSwitching)
+            .overlay {
+                if isSwitching {
+                    ProgressView("正在切换音源…")
+                        .padding(20)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }
-                if dataSource.hasCustomSources {
+                if hasCustomSources, let search {
                     ToolbarItem(placement: .primaryAction) {
-                        Button { queryCustom() } label: { Label("查询其余", systemImage: "magnifyingglass") }
-                            .disabled(isQueryingCustom || loadState == .loading || isSwitching)
-                            .help("查询自定义音源，每个平台查到可用音质即停")
+                        Button { search.start() } label: {
+                            Label("查询其余", systemImage: "magnifyingglass")
+                        }
+                        .disabled(search.isSearching || !search.hasUnasked)
+                        .help("查询自定义音源，每个平台查到可用音质即停")
                     }
                 }
             }
-        }
-        .task { await load() }
-        .onChange(of: PlayerService.shared.currentTrack?.playbackKey) { _, key in
-            if key != track.playbackKey { dismiss() }
+            .task {
+                search = dataSource.customSearch(track: track)
+                refreshCurrent()
+                await loadLocal()
+                await loadOfficial()
+            }
+            .task(id: bitrateKey) {
+                measuredBitrate = await dataSource.measuredBitrate(track: track)
+                refreshCurrent()
+            }
+            .task {
+                for id in platformIDs { await loadPlatform(id) }
+            }
+            .onDisappear { search?.cancel() }
+            .onChange(of: PlayerService.shared.currentTrack?.playbackKey) { _, _ in
+                dismiss()
+            }
         }
     }
 
-    // MARK: - Sections
+    private var bitrateKey: String {
+        "\(track.playbackKey)|\(current.servingSourceID?.rawValue ?? "")|\(current.quality?.rawValue ?? "")"
+    }
+
+    private func refreshCurrent() {
+        current = dataSource.currentState(track: track)
+        if let measuredBitrate, current.servedBitrate == nil {
+            current.servedBitrate = measuredBitrate
+        }
+    }
+
+    private var headerSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(track.name)
+                    .font(AppFont.font(.headline))
+                    .lineLimit(2)
+                if let description = current.description {
+                    Text(description)
+                        .font(AppFont.font(.subheadline))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                if let warning = checkedWarning {
+                    Text(warning)
+                        .font(AppFont.font(.caption))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if current.isTrial {
+                    Label("当前为试听片段", systemImage: "exclamationmark.triangle")
+                        .font(AppFont.font(.caption))
+                        .foregroundStyle(.orange)
+                }
+                if bestChoice?.isCurrent == true {
+                    Label("当前已是最佳音质", systemImage: "checkmark.seal.fill")
+                        .font(AppFont.font(.caption))
+                        .foregroundStyle(.green)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private var checkedWarning: String? {
+        guard let quality = current.quality else { return current.warning }
+        let option = SourceQualityOption(
+            quality: quality, token: quality.lxType, title: "",
+            sourceID: current.servingSourceID ?? .custom)
+            .served(quality)
+        return option.checked(bitrate: measuredBitrate ?? current.servedBitrate).warning
+            ?? current.warning
+    }
+
+    private struct BestCandidate {
+        var choice: PlaybackSourceChoice
+        var quality: AudioQuality
+        var label: String
+        var isCurrent: Bool
+        var preference: Int
+    }
+
+    private var isComparing: Bool {
+        if case .loading = officialState { return true }
+        return platformStates.values.contains { $0 == .loading }
+    }
+
+    private var bestChoice: BestCandidate? {
+        var candidates: [BestCandidate] = []
+        for option in localOptions {
+            candidates.append(BestCandidate(
+                choice: option.sourceID == .local ? .downloaded : .cached,
+                quality: option.effectiveQuality,
+                label: option.title,
+                isCurrent: current.servingSourceID == option.sourceID,
+                preference: Self.preference(option.effectiveQuality)))
+        }
+        if case .loaded(let result) = officialState {
+            for option in result.options where option.available {
+                candidates.append(BestCandidate(
+                    choice: .official(option.quality),
+                    quality: option.effectiveQuality,
+                    label: "\(AudioSourceQuery(track: track).origin?.displayName ?? "官方") · \(option.title)",
+                    isCurrent: current.servingSourceID == AudioSourceQuery(track: track).origin
+                        && current.quality == option.effectiveQuality,
+                    preference: Self.preference(option.effectiveQuality)))
+            }
+        }
+        for id in platformIDs {
+            if case .loaded(let result) = platformStates[id] {
+                for option in result.options where option.available {
+                    candidates.append(BestCandidate(
+                        choice: .platform(id, option.quality),
+                        quality: option.effectiveQuality,
+                        label: "\(id.displayName) · \(option.title)",
+                        isCurrent: current.servingSourceID == id
+                            && current.quality == option.effectiveQuality,
+                        preference: Self.preference(option.effectiveQuality)))
+                }
+            }
+        }
+        if let pin = search?.bestPin,
+           let found = search?.sources.flatMap(\.platforms).flatMap(\.rows)
+               .first(where: { $0.pin == pin })?.result?.found,
+           let quality = found.quality {
+            candidates.append(BestCandidate(
+                choice: .custom(pin), quality: quality,
+                label: "\(pin.sourceName) · \(pin.platformName) · \(quality.unifiedName)",
+                isCurrent: current.servingPin == pin,
+                preference: Self.preference(quality)))
+        }
+        return candidates.reduce(nil) { best, candidate in
+            guard let best else { return candidate }
+            return candidate.preference > best.preference ? candidate : best
+        }
+    }
+
+    private static func preference(_ quality: AudioQuality) -> Int {
+        var value = AudioSourceTiers.rank(quality) * 10
+        switch quality {
+        case .surround: value += 3
+        case .master: value += 2
+        case .atmos, .dolby: value += 1
+        default: break
+        }
+        return value
+    }
+
+    private var bestDescription: String {
+        if let best = bestChoice { return best.label }
+        return isComparing ? "正在比对各平台…" : "没有可用的音源"
+    }
+
+    private var bestFooter: String {
+        hasCustomSources
+            ? "按音质高低从官方接口与自定义音源中选最好的，音质相同时优先本地文件。"
+            : "按音质高低从官方接口中选最好的，音质相同时优先本地文件。"
+    }
+
+    private var bestSection: some View {
+        Section {
+            Button {
+                if let best = bestChoice {
+                    choose(best.choice, quality: best.quality, id: "best")
+                }
+            } label: {
+                SourceOptionLabel(
+                    title: "切换到最佳音源", detail: bestDescription,
+                    isLoading: (isComparing && bestChoice == nil) || switchingID == "best",
+                    isAvailable: bestChoice != nil && !(bestChoice?.isCurrent ?? false))
+            }
+            .buttonStyle(.plain)
+            .disabled(bestChoice == nil || (bestChoice?.isCurrent ?? false) || isSwitching)
+        } footer: {
+            Text(bestFooter)
+        }
+    }
 
     @ViewBuilder
     private var localSection: some View {
-        let locals = options.filter(\.isLocal)
-        if !locals.isEmpty {
-            Section {
-                ForEach(locals) { option in row(option) }
-            } header: {
-                Text("本地")
-            } footer: {
-                Text("已下载和已缓存的文件，无需联网即可播放。")
+        if !localOptions.isEmpty {
+            Section("本地") {
+                ForEach(localOptions, id: \.id) { option in
+                    optionRow(option, choice: option.sourceID == .local ? .downloaded : .cached)
+                }
             }
         }
+    }
+
+    private func loadLocal() async {
+        localOptions = await dataSource.localQualities(track: track)
     }
 
     @ViewBuilder
     private var officialSection: some View {
         Section {
-            switch loadState {
+            switch officialState {
             case .loading:
-                HStack(spacing: Theme.Spacing.md) {
-                    ProgressView().controlSize(.small)
-                    Text("正在获取音质…").foregroundStyle(.secondary)
+                HStack {
+                    ProgressView()
+                    Text("正在查询官方音质…").foregroundStyle(.secondary)
                 }
-            case .failed(let reason):
-                Text(reason)
-                    .font(AppFont.font(.callout))
-                    .foregroundStyle(.secondary)
-            case .loaded:
-                let officials = options.filter { $0.sourceID == ownSourceID }
+            case .restricted(let reason), .failed(let reason):
+                Text(reason).foregroundStyle(.red)
+            case .loaded(let result):
+                if result.isRestricted, let failure = result.failure {
+                    Text(failure).foregroundStyle(.red)
+                }
+                ForEach(result.options, id: \.id) { option in
+                    optionRow(option, choice: .official(option.quality))
+                }
                 if current.isTrial {
-                    restrictionNotice("当前为试听片段，官方音质切换后仍为试听；其他平台与自定义音源可能提供完整版")
+                    Label("当前歌曲仅可试听，完整播放需要会员或购买",
+                          systemImage: "exclamationmark.triangle")
+                        .font(AppFont.font(.caption))
+                        .foregroundStyle(.orange)
                 }
-                if officials.isEmpty {
-                    Text("官方音源暂无可播放音质")
-                        .font(AppFont.font(.callout))
-                        .foregroundStyle(.secondary)
-                } else if !officials.contains(where: \.isAvailable) {
-                    restrictionNotice(officials.first?.unavailableReason ?? "当前账号没有这首歌的播放权限")
-                }
-                ForEach(officials) { option in row(option) }
             }
         } header: {
-            Text(ownSourceID.displayName)
+            if let account = dataSource.accountHeader(track: track) {
+                PlaybackSourceAccountHeader(account: account)
+            } else {
+                Text("官方")
+            }
         } footer: {
-            Text("选择官方音质会同时设为当前网络的期望音质。")
+            Text("选择官方音质会同时设为当前网络的期望音质")
         }
     }
 
-    private func platformSection(_ id: AudioSourceID) -> some View {
-        Section {
-            let rows = options.filter { $0.sourceID == id }
-            if loadState == .loading {
-                HStack(spacing: Theme.Spacing.md) {
-                    ProgressView().controlSize(.small)
-                    Text("正在获取音质…").foregroundStyle(.secondary)
-                }
-            } else if rows.isEmpty {
-                Text("没有找到这首歌或暂无可播放音质")
-                    .font(AppFont.font(.callout))
-                    .foregroundStyle(.secondary)
-            } else {
-                if !rows.contains(where: \.isAvailable) {
-                    restrictionNotice(rows.first?.unavailableReason ?? "当前账号没有这首歌的播放权限")
-                }
-                ForEach(rows) { option in row(option) }
-            }
-        } header: {
-            Text(id.displayName)
+    private func loadOfficial() async {
+        let result = await dataSource.officialQualities(track: track)
+        if result.options.isEmpty, let failure = result.failure {
+            officialState = result.isRestricted ? .restricted(failure) : .failed(failure)
+        } else {
+            officialState = .loaded(result)
         }
     }
 
     @ViewBuilder
-    private var customSection: some View {
-        Section {
-            let rows = options.filter { $0.sourceID == .custom }
-            if isQueryingCustom {
-                HStack(spacing: Theme.Spacing.md) {
-                    ProgressView().controlSize(.small)
-                    Text("正在查询自定义音源…").foregroundStyle(.secondary)
+    private func platformSection(_ id: AudioSourceID) -> some View {
+        Section(id.displayName) {
+            switch platformStates[id] ?? .loading {
+            case .loading:
+                HStack {
+                    ProgressView()
+                    Text("正在查询…").foregroundStyle(.secondary)
+                }
+            case .restricted(let reason), .failed(let reason):
+                Text(reason).foregroundStyle(.red)
+            case .loaded(let result):
+                if result.isRestricted, let failure = result.failure {
+                    Text(failure).foregroundStyle(.red)
+                }
+                ForEach(result.options, id: \.id) { option in
+                    optionRow(option, choice: .platform(id, option.quality))
                 }
             }
-            if rows.isEmpty && loadState != .loading && !isQueryingCustom {
-                Text("尚未查询，点按右上角「查询其余」")
-                    .font(AppFont.font(.callout))
-                    .foregroundStyle(.secondary)
-            }
-            ForEach(rows) { option in row(option) }
-        } header: {
-            Text("自定义音源")
         }
     }
 
-    private func row(_ option: QualityPickerOption) -> some View {
-        Button { if !option.isCurrent { choose(option) } } label: {
-            SourceOptionLabel(title: option.title,
-                              detail: rowDetail(option),
-                              warning: option.warning,
-                              isLoading: switchingOptionID == option.id,
-                              isAvailable: option.isAvailable || option.isCurrent,
-                              isBest: option.isBest,
-                              isCurrent: option.isCurrent,
-                              isFailed: failedRows[option.id] != nil)
+    private func loadPlatform(_ id: AudioSourceID) async {
+        platformStates[id] = .loading
+        let result = await dataSource.platformQualities(track: track, source: id)
+        if result.options.isEmpty, let failure = result.failure {
+            platformStates[id] = result.isRestricted ? .restricted(failure) : .failed(failure)
+        } else {
+            platformStates[id] = .loaded(result)
+        }
+    }
+
+    @ViewBuilder
+    private func optionRow(_ option: SourceQualityOption,
+                           choice: PlaybackSourceChoice) -> some View {
+        let isCurrent = isCurrentRow(option, choice: choice)
+        let checked = isCurrent
+            ? option.checked(bitrate: measuredBitrate ?? current.servedBitrate)
+            : option
+        Button {
+            guard option.available, !isCurrent else { return }
+            choose(choice, quality: option.quality, id: option.id)
+        } label: {
+            SourceOptionLabel(
+                title: option.title,
+                detail: rowDetail(option),
+                warning: checked.warning,
+                isCurrent: isCurrent,
+                isBest: bestChoice?.choice == choice && bestChoice?.quality == option.effectiveQuality,
+                isLoading: switchingID == option.id,
+                isAvailable: option.available,
+                isFailed: failedRows[option.id] != nil)
         }
         .buttonStyle(.plain)
-        .disabled(!option.isAvailable || isSwitching)
+        .disabled(!option.available || isSwitching)
     }
 
-    private func rowDetail(_ option: QualityPickerOption) -> String {
+    private func rowDetail(_ option: SourceQualityOption) -> String {
         var parts: [String] = []
-        if option.isCurrent { parts.append("正在播放") }
-        if option.sourceID == ownSourceID, isDesired(option.quality) { parts.append("期望音质") }
-        if !option.detail.isEmpty { parts.append(option.detail) }
-        if let facts = option.factsText { parts.append(facts) }
-        if let failure = failedRows[option.id] { parts.append(failure) }
-        if let reason = option.unavailableReason, !option.isCurrent { parts.append(reason) }
+        if let detail = option.detail, !detail.isEmpty { parts.append(detail) }
+        if option.cachedFrom != nil { parts.append("已缓存") }
+        if let failed = failedRows[option.id] { parts.append(failed) }
         return parts.joined(separator: " · ")
     }
 
-    private func restrictionNotice(_ reason: String) -> some View {
-        Label(reason, systemImage: "lock.fill")
-            .font(AppFont.font(.callout))
-            .foregroundStyle(.red)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    // MARK: - Best
-
-    /// The highest effective tier on offer. Ties break by the
-    /// faster measured response, then by source order (a local
-    /// file first, then the song's own platform, the other
-    /// platforms, then the custom sources). Unavailable tiers
-    /// are left out.
-    private var best: QualityPickerOption? {
-        var result: QualityPickerOption?
-        for option in options where option.isAvailable {
-            guard let current = result else { result = option; continue }
-            if isPreferred(option, over: current) { result = option }
-        }
-        return result
-    }
-
-    private func isPreferred(_ candidate: QualityPickerOption, over current: QualityPickerOption) -> Bool {
-        let candidateTier = tierRank(candidate)
-        let currentTier = tierRank(current)
-        if candidateTier != currentTier { return candidateTier > currentTier }
-        // Same effective tier: the faster answer wins; an
-        // unmeasured row loses to a measured one.
-        switch (candidate.responseTimeMS, current.responseTimeMS) {
-        case let (candidateMS?, currentMS?) where candidateMS != currentMS:
-            return candidateMS < currentMS
-        case (_?, nil):
-            return true
-        case (nil, _?):
-            return false
-        default:
-            break
-        }
-        return sourceRank(candidate) > sourceRank(current)
-    }
-
-    private func tierRank(_ option: QualityPickerOption) -> Int {
-        // Spatial mixes share the top band; 优先全景声 puts the
-        // spatial mix ahead of the master stereo file.
-        var rank = AudioSourceTiers.rank(option.effectiveQuality)
-        if settings.preferSpatialAudio, QualityRaceSpatialTiers.contains(option.effectiveQuality) {
-            rank += 1000
-        }
-        return rank
-    }
-
-    private func sourceRank(_ option: QualityPickerOption) -> Int {
-        if option.isLocal { return 3 }
-        if option.sourceID == ownSourceID { return 2 }
-        if option.sourceID == .custom { return 0 }
-        return 1
-    }
-
-    private var bestDescription: String {
-        if let best {
-            return "\(best.sourceID.displayName) · \(SourceQualityOption.unifiedTitle(quality: best.effectiveQuality))"
-        }
-        if let offer = seededBestOffer, let quality = offer.quality {
-            return "\(SourceQualityOption.unifiedTitle(quality: quality))（上次比对）"
-        }
-        return isComparing ? "正在比对各平台…" : "没有可用的音源"
-    }
-
-    private var bestFooter: String {
-        if loadState == .loaded, best == nil {
-            return "没有可切换的音源：所有音源都没有返回可播放的音质（账号权限、版权或网络原因见各分区说明）。"
-        }
-        if best?.isCurrent == true {
-            return "当前播放的已经是比对出的最佳音质，无需切换。"
-        }
-        return dataSource.hasCustomSources
-            ? "比对本地文件、网易云与 QQ 音乐及已查到的自定义音源结果，切换到实际音质最高的一个，只影响当前歌曲；音质相同时响应更快的优先，其次本地文件。自定义音源不会自动发出请求，可点右上角「查询其余」补全。"
-            : "比对本地文件与网易云、QQ 音乐的结果，切换到实际音质最高的一个，只影响当前歌曲。音质相同时响应更快的优先，其次本地文件。"
-    }
-
-    private var isComparing: Bool {
-        loadState == .loading || isQueryingCustom
-    }
-
-    // MARK: - Loading and actions
-
-    private var ownSourceID: AudioSourceID {
-        AudioSourceQuery(track: track).origin ?? .netease
-    }
-
-    /// The own-platform section shows while loading (it hosts
-    /// the progress and failure states) and for the two account
-    /// platforms. A 酷狗/酷我-origin song lists 网易云/QQ as
-    /// platform sections instead — no 酷狗/酷我 section exists.
-    private var showsOfficialSection: Bool {
-        loadState != .loaded || ownSourceID == .netease || ownSourceID == .qq
-    }
-
-    private var platformSourceIDs: [AudioSourceID] {
-        var seen = Set<AudioSourceID>()
-        var ids: [AudioSourceID] = []
-        for option in options where !option.isLocal && option.sourceID != ownSourceID && option.sourceID != .custom
-            && option.sourceID != .kugou && option.sourceID != .kuwo {
-            if seen.insert(option.sourceID).inserted { ids.append(option.sourceID) }
-        }
-        return ids
-    }
-
-    private func isDesired(_ quality: AudioQuality) -> Bool {
-        settings.desiredQualityTier.quality == quality
-    }
-
-    /// Marks the best row on the model itself, so the row's
-    /// 最佳 badge and the 切换到最佳音源 row read the same fact.
-    private func markingBest(_ loaded: [QualityPickerOption]) -> [QualityPickerOption] {
-        var marked = loaded
-        var bestIndex: Int?
-        for (index, option) in marked.enumerated() where option.isAvailable {
-            if let current = bestIndex {
-                if isPreferred(option, over: marked[current]) { bestIndex = index }
-            } else {
-                bestIndex = index
-            }
-        }
-        if let bestIndex { marked[bestIndex].isBest = true }
-        return marked
-    }
-
-    private func load() async {
-        current = dataSource.currentState(track: track)
-        seededBestOffer = await dataSource.bestOffer(track: track)
-        let loaded = await dataSource.availableQualities(track: track)
-        guard !Task.isCancelled else { return }
-        options = markingBest(loaded)
-        loadState = .loaded
-        current = dataSource.currentState(track: track)
-    }
-
-    private func queryCustom() {
-        isQueryingCustom = true
-        Task {
-            let loaded = await dataSource.queryCustomSources(track: track)
-            guard !Task.isCancelled else { return }
-            options = markingBest(loaded)
-            loadState = .loaded
-            isQueryingCustom = false
-            current = dataSource.currentState(track: track)
+    private func isCurrentRow(_ option: SourceQualityOption,
+                              choice: PlaybackSourceChoice) -> Bool {
+        switch choice {
+        case .downloaded:
+            return current.servingSourceID == .local
+        case .cached:
+            return current.servingSourceID == .cache
+        case .official:
+            return current.servingSourceID == AudioSourceQuery(track: track).origin
+                && current.quality == option.effectiveQuality
+        case .platform(let id, _):
+            return current.servingSourceID == id
+                && current.quality == option.effectiveQuality
+        case .custom(let pin):
+            return current.servingPin == pin
         }
     }
 
-    private func choose(_ option: QualityPickerOption) {
+    private func choose(_ choice: PlaybackSourceChoice, quality: AudioQuality, id: String) {
+        guard !isSwitching else { return }
         isSwitching = true
-        switchingOptionID = option.id
-        failedRows[option.id] = nil
+        switchingID = id
+        failedRows[id] = nil
         Task {
-            let result = await dataSource.switchSource(option: option)
+            await dataSource.switchSource(track: track, choice: choice, quality: quality)
+            refreshCurrent()
+            let landed = isCurrentRow(
+                SourceQualityOption(quality: quality, token: quality.lxType,
+                                    title: "", sourceID: .custom),
+                choice: choice)
+            if !landed, current.quality != quality {
+                failedRows[id] = "切换未生效，已继续原音质播放"
+            }
             isSwitching = false
-            switchingOptionID = nil
-            switch result {
-            case .switched:
-                FeedbackCenter.shared.show("已切换到\(option.sourceID.displayName) · \(option.title)", kind: .success)
-                current = dataSource.currentState(track: track)
-                options = markingBest(await dataSource.availableQualities(track: track))
-                current = dataSource.currentState(track: track)
-            case .savedPreferenceOnly(let note):
-                FeedbackCenter.shared.show(note, kind: .info)
-            case .failed(let reason):
-                failedRows[option.id] = reason
-                FeedbackCenter.shared.show(reason, kind: .failure)
-                current = dataSource.currentState(track: track)
+            switchingID = nil
+        }
+    }
+
+    private func chooseCustom(_ pin: CustomSourcePin) {
+        choose(.custom(pin), quality: pin.quality, id: "custom|\(pin.sourceID)|\(pin.platform)|\(pin.token)")
+    }
+}
+
+/// The account line over the official tiers (Coda
+/// `PlaybackSourceAccountHeader`): platform, avatar, nickname,
+/// member badge or 未登录.
+struct PlaybackSourceAccountHeader: View {
+    let account: QualityPickerAccount
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(account.platformName)
+            if let avatarURL = account.avatarURL {
+                AsyncImage(url: avatarURL) { image in
+                    image.resizable().scaledToFill()
+                } placeholder: {
+                    Color.secondary.opacity(0.2)
+                }
+                .frame(width: 18, height: 18)
+                .clipShape(Circle())
+            }
+            if let nickname = account.nickname {
+                Text(nickname)
+            }
+            if let badge = account.memberBadge {
+                Text(badge)
+                    .font(AppFont.font(.caption2))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(.secondary.opacity(0.2), in: Capsule())
+            } else if !account.isLoggedIn {
+                Text("未登录").foregroundStyle(.tertiary)
             }
         }
+        .textCase(nil)
+    }
+}
+
+/// One section per custom script (Coda `CustomSourceSections`):
+/// the script's name, then its platform rows. A found row
+/// picks; an unasked row asks.
+struct CustomSourceSections: View {
+    @Bindable var search: CodaChainCustomSourceSearch
+    let current: QualityPickerCurrentState
+    let switchingID: String?
+    let failedRows: [String: String]
+    let choose: (CustomSourcePin) -> Void
+
+    var body: some View {
+        ForEach(search.sources) { source in
+            Section {
+                if let failure = source.failure {
+                    Text(failure)
+                        .font(AppFont.font(.callout))
+                        .foregroundStyle(.red)
+                } else if source.platforms.isEmpty {
+                    Text(source.isLoading ? "正在加载音源" : "尚未加载，查询时载入")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(source.platforms) { platform in
+                        ForEach(platform.rows) { row in
+                            rowView(row)
+                        }
+                    }
+                }
+            } header: {
+                HStack(spacing: 6) {
+                    Text(source.sourceName)
+                    if source.isLoading { ProgressView() }
+                }
+                .textCase(nil)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func rowView(_ row: CodaChainCustomSourceSearch.Row) -> some View {
+        let isCurrent = current.servingPin == row.pin
+        let rowID = "custom|\(row.pin.sourceID)|\(row.pin.platform)|\(row.pin.token)"
+        Button {
+            if row.result?.found != nil {
+                choose(row.pin)
+            } else if row.result == nil {
+                search.query(row.pin)
+            }
+        } label: {
+            SourceOptionLabel(
+                title: "\(row.pin.platformName) · \(row.pin.tokenTitle)",
+                detail: detail(for: row, isCurrent: isCurrent),
+                warning: search.warning(for: row),
+                isCurrent: isCurrent,
+                isBest: search.bestPin == row.pin,
+                isLoading: row.isQuerying || switchingID == rowID,
+                isAvailable: row.result?.found != nil || row.result == nil,
+                isFailed: failedRows[rowID] != nil)
+        }
+        .buttonStyle(.plain)
+        .disabled(switchingID != nil)
+    }
+
+    private func detail(for row: CodaChainCustomSourceSearch.Row, isCurrent: Bool) -> String {
+        var text = search.detail(for: row)
+        if let failed = failedRows["custom|\(row.pin.sourceID)|\(row.pin.platform)|\(row.pin.token)"] {
+            text = failed
+        }
+        if isCurrent, case .failed = row.result {
+            return "正在播放 · 本次查询：\(text)"
+        }
+        if search.warning(for: row) != nil, row.result?.found != nil {
+            let parts = text.components(separatedBy: " · ")
+            if parts.count > 1 { return parts.dropFirst().joined(separator: " · ") }
+        }
+        return text
     }
 }
 #endif

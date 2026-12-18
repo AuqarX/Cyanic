@@ -122,8 +122,10 @@ final class CodaChainCustomSourceResults {
         return records.compactMap { key, record -> (pin: CustomSourcePin, found: Found)? in
             guard key.playbackKey == query.playbackKey, record.expiry > now,
                   case .found(let found) = record.outcome else { return nil }
-            let pin = CustomSourcePin(
-                sourceID: key.sourceID, sourceName: key.sourceID,
+            let pin = found.stream.pin ?? CustomSourcePin(
+                sourceID: key.sourceID,
+                sourceName: CodaChainCustomSourceStore.shared.sources
+                    .first(where: { $0.id == key.sourceID })?.name ?? key.sourceID,
                 platform: key.platform, token: key.token)
             guard !hasFailedPlaying(query, pin) else { return nil }
             return (pin, found)

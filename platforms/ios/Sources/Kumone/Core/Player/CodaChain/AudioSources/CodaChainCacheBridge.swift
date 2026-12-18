@@ -84,8 +84,7 @@ final class CodaChainCacheBridge {
         } else if !resolved.url.isFileURL, !resolved.isTrial {
             let streamURL = resolved.url
             let servedQuality = resolved.qualityToken ?? resolved.quality?.lxType
-            let sourceLabel = resolved.id == .netease || resolved.id == .qq
-                ? "\(resolved.displayName)官方账号音源" : resolved.displayName
+            let sourceLabel = resolved.displayName
             let platform = resolved.pin?.platform ?? resolved.id.platformCode
             Task {
                 await MusicCacheManager.shared.cacheStream(
@@ -127,7 +126,9 @@ final class CodaChainCacheBridge {
     /// by streaming.
     func prefetchStore(track: Track, requestedQuality: AudioQuality,
                        source: CodaChainPrefetchSource) async throws -> Int64? {
-        guard source.headers.isEmpty else { return nil }
+        guard source.headers.isEmpty,
+              !CodaChainEncryptedAudio.isEncrypted(source.url),
+              !CodaChainEncryptedAudio.looksEncrypted(source.url) else { return nil }
         return try await MusicCacheManager.shared.prefetchDownload(
             track: track, requestedQuality: requestedQuality,
             streamURL: NeteaseCDNHost.preferred(for: source.url),
@@ -138,3 +139,56 @@ final class CodaChainCacheBridge {
     }
 }
 #endif
+
+extension CodaChainCacheBridge {
+    /// One local copy of a song, for the picker's local section
+    /// and the post-race better-copy check (Coda `LocalCopy`).
+    struct LocalCopy {
+        let stream: AudioSourceStream
+        let isDownload: Bool
+        /// Where a cached copy came from (its entry's source label).
+        let cachedFrom: String?
+        /// The cached copy's tier, corrected by its file.
+        let cachedQuality: AudioQuality?
+        let entry: MusicCacheManager.Entry?
+    }
+
+    /// Every local copy of the song: the download first, then
+    /// the best cached copy across stored tiers.
+    func localCopies(for track: Track) async -> [LocalCopy] {
+        var copies: [LocalCopy] = []
+        if let downloaded = await downloadedSource(for: track) {
+            copies.append(LocalCopy(
+                stream: downloaded, isDownload: true,
+                cachedFrom: nil, cachedQuality: nil, entry: nil))
+        }
+        var bestCached: LocalCopy?
+        for tier in AudioQuality.tiersLowToHigh {
+            guard let entry = await cachedEntry(for: track, requestedQuality: tier)
+            else { continue }
+            let url = MusicCacheManager.shared.fileURL(for: entry)
+            let reported = AudioQuality(lxType: entry.servedQuality ?? "")
+                ?? AudioQuality(rawValue: entry.quality)
+            let measured = CodaChainAudioQualityCheck.localLevel(
+                url: url, reported: reported)
+            let stream = AudioSourceStream(
+                url: url, quality: measured,
+                qualityToken: entry.servedQuality ?? measured?.lxType,
+                format: url.pathExtension.isEmpty ? nil : url.pathExtension)
+            let copy = LocalCopy(
+                stream: stream, isDownload: false,
+                cachedFrom: entry.sourceLabel, cachedQuality: measured,
+                entry: entry)
+            if let current = bestCached {
+                if AudioSourceTiers.rank(measured ?? .standard)
+                    > AudioSourceTiers.rank(current.cachedQuality ?? .standard) {
+                    bestCached = copy
+                }
+            } else {
+                bestCached = copy
+            }
+        }
+        if let bestCached { copies.append(bestCached) }
+        return copies
+    }
+}

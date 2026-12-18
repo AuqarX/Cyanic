@@ -324,8 +324,11 @@ final class CodaChainQueuePrefetcher {
     /// prefetched file is the file playback would have streamed.
     /// Trial fragments are left to playback.
     static func resolveSongURL(track: Track, quality: AudioQuality) async -> CodaChainPrefetchSource? {
-        let resolution = await PlaybackSourceResolver.resolve(
-            track, quality: quality, purpose: .prefetch)
+        let resolution = await CodaChainCustomSourcePriority.$current
+            .withValue(.prefetch) {
+                await PlaybackSourceResolver.resolve(
+                    track, quality: quality, purpose: .prefetch)
+            }
         guard let source = resolution.source, !source.isTrial, !source.isLocal else {
             return nil
         }
@@ -333,8 +336,7 @@ final class CodaChainQueuePrefetcher {
             url: source.url,
             servedQuality: source.qualityToken ?? source.quality?.lxType,
             providerLabel: source.pin.map { "\($0.sourceName)/\($0.platform)/\($0.token)" },
-            sourceLabel: source.sourceID == .netease || source.sourceID == .qq
-                ? "\(source.displayName)官方账号音源" : source.displayName,
+            sourceLabel: source.displayName,
             platform: source.pin?.platform ?? source.sourceID.platformCode,
             headers: source.headers,
             expiresAt: source.expiresAt)

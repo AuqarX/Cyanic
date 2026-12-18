@@ -124,6 +124,8 @@ struct LXQualityToken: Sendable, Equatable {
     static let basicTokens = ["128k", "320k", "flac", "flac24bit"]
     /// Streams below this are previews or placeholders, not the track.
     static let minimumBitrate: Double = 96_000
+    /// The LX Music user agent script servers expect (Coda `CustomAudioSource.lxUserAgent`).
+    static let lxUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 lx-music-mobile/1.0.0"
 
     // MARK: - Ask order (Coda `CustomAudioSource.token/tokens`, ported)
 

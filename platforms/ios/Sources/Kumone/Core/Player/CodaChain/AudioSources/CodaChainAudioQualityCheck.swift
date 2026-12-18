@@ -1,4 +1,5 @@
 #if os(iOS)
+import AudioToolbox
 import Foundation
 
 // CodaChain port for Cyanic — adapted from Coda 0.1.7
@@ -88,6 +89,63 @@ enum CodaChainAudioQualityCheck {
         let format: String?
         /// Whether the probe reached the file at all.
         let reached: Bool
+        /// The file's total size, when the server named one.
+        var byteCount: Int64? = nil
+    }
+
+    // MARK: - Local files (Coda `localLevel` / `localBitrate` / `localTier`)
+
+    /// The tier a local file answers for a reported tier: a
+    /// lossless-class report is corrected by the file itself, a
+    /// lossy report stands (Coda `localLevel`).
+    static func localLevel(url: URL, reported: AudioQuality?) -> AudioQuality? {
+        guard let reported else { return localTier(url: url) }
+        if AudioSourceTiers.rank(reported) >= AudioSourceTiers.rank(.lossless),
+           let measured = localTier(url: url) {
+            return measured
+        }
+        return reported
+    }
+
+    /// The container's own bitrate, when it reports one (Coda
+    /// `localBitrate`, `kAudioFilePropertyBitRate`).
+    static func localBitrate(url: URL) -> Int? {
+        var file: AudioFileID?
+        guard AudioFileOpenURL(url as CFURL, .readPermission, 0, &file) == noErr,
+              let file else { return nil }
+        defer { AudioFileClose(file) }
+        var bitRate: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioFileGetProperty(
+            file, kAudioFilePropertyBitRate, &size, &bitRate) == noErr,
+            bitRate > 0 else { return nil }
+        return Int(bitRate)
+    }
+
+    /// The tier a local file's own format declares (Coda
+    /// `localTier`): FLAC/ALAC/PCM by sample rate and bit depth,
+    /// lossy codecs by bitrate.
+    static func localTier(url: URL) -> AudioQuality? {
+        var file: AudioFileID?
+        guard AudioFileOpenURL(url as CFURL, .readPermission, 0, &file) == noErr,
+              let file else { return nil }
+        defer { AudioFileClose(file) }
+        var format = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        guard AudioFileGetProperty(
+            file, kAudioFilePropertyDataFormat, &size, &format) == noErr
+        else { return nil }
+        let depths: [UInt32: Int] = [1: 16, 2: 20, 3: 24, 4: 32]
+        switch format.mFormatID {
+        case kAudioFormatFLAC, kAudioFormatAppleLossless, kAudioFormatLinearPCM:
+            let depth = depths[format.mFormatFlags & 0xFF] ?? Int(format.mBitsPerChannel)
+            return losslessTier(
+                sampleRate: format.mSampleRate, bitDepth: depth > 0 ? depth : 16)
+        case kAudioFormatMPEG4AAC, kAudioFormatMPEGLayer3, kAudioFormatOpus:
+            return lossyTier(bitrate: localBitrate(url: url).map(Double.init))
+        default:
+            return lossyTier(bitrate: localBitrate(url: url).map(Double.init))
+        }
     }
 
     private static let probeSession: URLSession = {
@@ -105,11 +163,13 @@ enum CodaChainAudioQualityCheck {
     /// fragment) rejects the address; a probe that cannot
     /// connect or times out returns `reached == false` with no
     /// tier, and the caller plays the answer unchecked.
-    static func checked(url: URL, durationMS: Int, token: String?) async throws -> Checked {
+    static func checked(url: URL, durationMS: Int, token: String?,
+                        decryptor: CodaChainQMCDecryptor? = nil) async throws -> Checked {
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else {
             return Checked(quality: nil, bitrate: nil, format: nil, reached: false)
         }
-        guard let (file, bitrate) = try await audioFile(at: url, durationMS: durationMS) else {
+        guard let (file, bitrate) = try await audioFile(
+            at: url, durationMS: durationMS, decryptor: decryptor) else {
             return Checked(quality: nil, bitrate: nil, format: nil, reached: false)
         }
         let served = labelled(
@@ -120,15 +180,30 @@ enum CodaChainAudioQualityCheck {
             quality: served,
             bitrate: bitrate.map { Int($0) },
             format: CodaChainAudioContainer.sniff(file.header)?.rawValue,
-            reached: true)
+            reached: true,
+            byteCount: file.byteCount.map { Int64($0) })
+    }
+
+    /// The download check (Coda `downloadProbe`): like `checked`,
+    /// but a file whose size the server will not name cannot be
+    /// downloaded — its completeness could never be verified.
+    static func downloadProbe(url: URL, durationMS: Int, token: String?,
+                              decryptor: CodaChainQMCDecryptor? = nil) async throws -> Checked {
+        let found = try await checked(
+            url: url, durationMS: durationMS, token: token, decryptor: decryptor)
+        guard found.reached, found.byteCount != nil else {
+            throw AudioSourceMiss.noStream("音源未提供文件大小")
+        }
+        return found
     }
 
     /// The probed file and its estimated bitrate, or nil when
     /// the probe could not connect.
-    private static func audioFile(at url: URL, durationMS: Int) async throws -> (file: Probe, bitrate: Double?)? {
-        var result = await probe(url, ranged: true)
+    private static func audioFile(at url: URL, durationMS: Int,
+                                  decryptor: CodaChainQMCDecryptor? = nil) async throws -> (file: Probe, bitrate: Double?)? {
+        var result = await probe(url, ranged: true, decryptor: decryptor)
         // Some servers refuse a range but serve the file.
-        if case .refused = result { result = await probe(url, ranged: false) }
+        if case .refused = result { result = await probe(url, ranged: false, decryptor: decryptor) }
         let file: Probe
         switch result {
         case .file(let found): file = found
@@ -159,10 +234,18 @@ enum CodaChainAudioQualityCheck {
         var isCompact: Bool { [.m4a, .aac, .ogg].contains(CodaChainAudioContainer.sniff(header)) }
     }
 
-    private static func probe(_ url: URL, ranged: Bool) async -> ProbeResult {
+    private static func probe(_ url: URL, ranged: Bool,
+                              decryptor: CodaChainQMCDecryptor? = nil) async -> ProbeResult {
         // Some servers take several seconds to send the first
         // bytes of a large lossless file (8 s budget, as Coda).
-        var request = URLRequest(url: url, timeoutInterval: 8)
+        // An encrypted file is judged by its decrypted bytes:
+        // the ID3 skip below runs on decrypted bytes too.
+        var request = URLRequest(
+            url: CodaChainEncryptedAudio.remote(url), timeoutInterval: 8)
+        request.setValue(LXQualityToken.lxUserAgent, forHTTPHeaderField: "User-Agent")
+        for (field, value) in CodaChainEncryptedAudio.downloadHeaders(for: url) {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
         if ranged { request.setValue("bytes=0-41", forHTTPHeaderField: "Range") }
         guard let (bytes, response) = try? await probeSession.bytes(for: request),
               let http = response as? HTTPURLResponse else { return .unknown }
@@ -178,10 +261,11 @@ enum CodaChainAudioQualityCheck {
                 if header.count == 42 { break }
             }
         } catch { return .unknown }
+        if let decryptor { header = decryptor.decrypt(header, offset: 0) }
         // An ID3 tag in front (QQ Music puts one on FLAC too)
         // hides the audio's own header: read the bytes past it.
         if ranged, let tagEnd = CodaChainAudioContainer.id3End([UInt8](header)),
-           let inner = await audioBytes(of: url, from: tagEnd),
+           let inner = await audioBytes(of: url, from: tagEnd, decryptor: decryptor),
            CodaChainAudioContainer.sniff(inner) != nil {
             header = inner
         }
@@ -203,8 +287,10 @@ enum CodaChainAudioQualityCheck {
     }
 
     /// 42 bytes from `offset`, or nil when the server will not send them.
-    private static func audioBytes(of url: URL, from offset: Int) async -> Data? {
-        var request = URLRequest(url: url, timeoutInterval: 8)
+    private static func audioBytes(of url: URL, from offset: Int,
+                                   decryptor: CodaChainQMCDecryptor? = nil) async -> Data? {
+        var request = URLRequest(
+            url: CodaChainEncryptedAudio.remote(url), timeoutInterval: 8)
         request.setValue("bytes=\(offset)-\(offset + 41)", forHTTPHeaderField: "Range")
         guard let (bytes, response) = try? await probeSession.bytes(for: request),
               (response as? HTTPURLResponse)?.statusCode == 206 else { return nil }
@@ -215,6 +301,7 @@ enum CodaChainAudioQualityCheck {
                 if data.count == 42 { break }
             }
         } catch { return nil }
+        if let decryptor { data = decryptor.decrypt(data, offset: offset) }
         return data
     }
 }

@@ -131,7 +131,14 @@ final class DownloadManager: NSObject {
         return nil
     }
 
-    func download(_ track: Track, quality: AudioQuality? = nil) {
+    /// The preferred download tier: the current network's
+    /// desired quality, or the highest a source serves.
+    var preferredDownloadQuality: AudioQuality {
+        SettingsManager.shared.effectiveAudioQuality
+    }
+
+    func download(_ track: Track, quality: AudioQuality? = nil,
+                  pin: CustomSourcePin? = nil) {
         let normalized = track.normalizedForLXPlayback()
         let key = normalized.playbackKey
         guard record(for: normalized) == nil else {
@@ -140,7 +147,7 @@ final class DownloadManager: NSObject {
         }
         guard tasks[key] == nil else { return }
 
-        let requestedQuality = quality ?? SettingsManager.shared.audioQuality
+        let requestedQuality = pin?.quality ?? quality ?? preferredDownloadQuality
         activeDownloads[key] = ActiveDownload(id: key, track: normalized,
                                               requestedQuality: requestedQuality,
                                               fraction: nil)
@@ -153,16 +160,19 @@ final class DownloadManager: NSObject {
                 self.tasks[key] = nil
             }
             do {
-                guard CodaChainCustomSourceStore.shared.hasEnabledSources else {
-                    throw DownloadError.noCustomSource
+                // Downloads come only from the custom sources
+                // (Coda `CustomSourceDownload`): a named pin
+                // when picked, else the full custom race.
+                let resource: CodaChainCustomSourceDownload.Resource
+                if let pin {
+                    resource = try await CodaChainCustomSourceDownload.resource(
+                        track: normalized, pin: pin)
+                } else {
+                    resource = try await CodaChainCustomSourceDownload.resource(
+                        track: normalized, quality: requestedQuality)
                 }
-                let stream = try await LXCustomAudioSource().resolve(
-                    AudioSourceQuery(track: normalized), quality: requestedQuality)
-                guard let stream, !stream.isTrial else {
-                    throw DownloadError.noStream
-                }
-                let (temporaryURL, response) = try await self.downloadFile(from: stream.url,
-                                                                            key: key)
+                let (temporaryURL, response) = try await self.downloadFile(
+                    from: resource.url, headers: resource.headers, key: key)
                 if let response = response as? HTTPURLResponse,
                    !(200..<300).contains(response.statusCode) {
                     throw DownloadError.http(response.statusCode)
@@ -170,13 +180,22 @@ final class DownloadManager: NSObject {
 
                 try FileManager.default.createDirectory(at: Self.downloadDirectory,
                                                          withIntermediateDirectories: true)
-                let ext = Self.fileExtension(for: stream.url, format: stream.format)
-                let fileName = "\(UUID().uuidString).\(ext)"
+                let fileName = "\(UUID().uuidString).\(resource.format)"
                 let destination = Self.downloadDirectory.appendingPathComponent(fileName)
                 try? FileManager.default.removeItem(at: destination)
-                try FileManager.default.moveItem(at: temporaryURL, to: destination)
+                if let decryptor = resource.decryptor {
+                    // An encrypted download is stored decrypted
+                    // (the key trailer is kept, as Coda keeps it).
+                    _ = try CodaChainEncryptedAudio.decryptFile(
+                        temporaryURL, to: destination, decryptor: decryptor,
+                        keepsTrailer: true)
+                    try? FileManager.default.removeItem(at: temporaryURL)
+                } else {
+                    try FileManager.default.moveItem(at: temporaryURL, to: destination)
+                }
                 let item = Record(id: key, track: normalized,
-                                  quality: stream.qualityToken ?? stream.quality?.lxType ?? requestedQuality.lxType,
+                                  quality: resource.pin?.token
+                                      ?? resource.servedQuality.lxType,
                                   fileName: fileName, createdAt: Date())
                 records.insert(item, at: 0)
                 save()
@@ -194,16 +213,23 @@ final class DownloadManager: NSObject {
         for track in tracks { download(track, quality: quality) }
     }
 
-    func availableQualities(for track: Track) async -> [AudioQuality] {
-        let normalized = track.normalizedForLXPlayback()
-        let options = (try? await LXCustomAudioSource().qualityOptions(
-            AudioSourceQuery(track: normalized))) ?? []
-        var seenTypes = Set<String>()
-        let result = AudioQuality.allCases.filter { quality in
-            options.contains { $0.quality == quality }
-                && seenTypes.insert(quality.lxType).inserted
+    /// Tiers the custom sources are already known to serve
+    /// for this song (the download sheet's automatic menu
+    /// reads the search object's known answers; asking is
+    /// the sheet's own 查询其余）.
+    func knownQualities(for track: Track) -> [AudioQuality] {
+        let search = CodaChainCustomSourceSearch(track: track.normalizedForLXPlayback())
+        var seen = Set<String>()
+        var tiers: [AudioQuality] = []
+        for source in search.sources {
+            for platform in source.platforms {
+                for row in platform.rows {
+                    guard let quality = row.result?.found?.quality else { continue }
+                    if seen.insert(quality.lxType).inserted { tiers.append(quality) }
+                }
+            }
         }
-        return result.isEmpty ? [.standard] : result
+        return tiers.sorted { AudioSourceTiers.rank($0) > AudioSourceTiers.rank($1) }
     }
 
     func delete(_ record: Record) {
@@ -216,10 +242,13 @@ final class DownloadManager: NSObject {
         save()
     }
 
-    private func downloadFile(from url: URL, key: String) async throws -> (URL, URLResponse) {
+    private func downloadFile(from url: URL, headers: [String: String],
+                              key: String) async throws -> (URL, URLResponse) {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let task = session.downloadTask(with: url)
+                var request = URLRequest(url: url)
+                for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
+                let task = session.downloadTask(with: request)
                 task.taskDescription = key
                 continuations[task.taskIdentifier] = continuation
                 task.resume()

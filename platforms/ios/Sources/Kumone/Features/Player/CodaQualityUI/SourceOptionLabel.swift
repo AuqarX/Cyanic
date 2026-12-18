@@ -9,10 +9,10 @@ struct SourceOptionLabel: View {
     /// In red under the detail: no permission, or a tier the file
     /// does not hold.
     var warning: String? = nil
+    var isCurrent = false
+    var isBest = false
     var isLoading = false
     var isAvailable = true
-    var isBest = false
-    var isCurrent = false
     /// This row's switch (or probe) failed: the red warning
     /// triangle takes the trailing edge.
     var isFailed = false
@@ -49,12 +49,16 @@ struct SourceOptionLabel: View {
             Spacer(minLength: Theme.Spacing.md)
             if isLoading {
                 ProgressView().controlSize(.small)
-            } else if isFailed || warning != nil {
+            } else if isCurrent {
+                Image(systemName: "checkmark")
+                    .font(AppFont.font(.body, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+            } else if isFailed {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(AppFont.font(.body, weight: .semibold))
                     .foregroundStyle(.red)
                     .accessibilityLabel("切换失败")
-            } else if isCurrent {
+            } else if false {
                 Image(systemName: "checkmark")
                     .font(AppFont.font(.body, weight: .semibold))
                     .foregroundStyle(Theme.accent)

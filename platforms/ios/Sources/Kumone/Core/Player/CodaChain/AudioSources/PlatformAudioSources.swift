@@ -12,16 +12,17 @@ import Foundation
 struct NeteaseAudioSource: AudioSource {
     let id = AudioSourceID.netease
 
-    func isAvailable() async -> Bool {
+    func isAvailable() async -> Bool { true }
+
+    func isSignedIn() async -> Bool {
         MeloXNeteaseDirectClient.shared.isLoggedIn
     }
 
-    func isSignedIn() async -> Bool { await isAvailable() }
-
     func resolve(_ query: AudioSourceQuery, quality: AudioQuality) async throws -> AudioSourceStream? {
-        guard await isAvailable() else {
-            throw AudioSourceMiss.noPermission("网易云账号未登录")
-        }
+        // Signed out, the official outer link still answers for
+        // freely playable songs (Coda asks the official interface
+        // in guest state too); the refusal reason names the
+        // account when nothing plays.
         let track: Track
         if query.originCode == "wy" {
             track = query.track
@@ -61,7 +62,6 @@ struct NeteaseAudioSource: AudioSource {
     }
 
     func qualityOptions(_ query: AudioSourceQuery) async throws -> [SourceQualityOption] {
-        guard await isAvailable() else { return [] }
         let track: Track
         if query.originCode == "wy" {
             track = query.track
@@ -77,13 +77,54 @@ struct NeteaseAudioSource: AudioSource {
             for: track.id, duration: track.duration,
             allowPremium: allowPremium,
             availability: track.audioAvailability)
-        return names.compactMap { token in
-            guard let tier = AudioQuality(lxType: token) else { return nil }
-            return SourceQualityOption(
-                quality: tier, token: token,
-                title: SourceQualityOption.unifiedTitle(quality: tier),
-                sourceID: id)
+        let playable = Set(names)
+        let signedIn = await isSignedIn()
+        // The song's own resource table names every tier it has
+        // a file for; tiers this account cannot play stay listed
+        // with their restriction instead of vanishing.
+        var options: [SourceQualityOption] = []
+        for tier in [AudioQuality.master, .atmos, .dolby, .surround,
+                     .hires, .lossless, .exhigh, .standard] {
+            let hasFile = track.audioAvailability.supports(
+                neteaseLevel: tier.neteaseLevel)
+            if hasFile == false { continue }
+            if playable.contains(tier.lxType) {
+                options.append(SourceQualityOption(
+                    quality: tier, token: tier.lxType,
+                    title: SourceQualityOption.unifiedTitle(
+                        quality: tier, provider: "wy"),
+                    sourceID: id))
+            } else if hasFile == true {
+                let restriction = signedIn
+                    ? SourceQualityOption.noTierPermission
+                    : "网易云账号未登录"
+                options.append(SourceQualityOption(
+                    quality: tier, token: tier.lxType,
+                    title: SourceQualityOption.unifiedTitle(
+                        quality: tier, provider: "wy"),
+                    sourceID: id, available: false,
+                    unavailableKind: .noPermission,
+                    unavailableReason: restriction,
+                    restriction: restriction))
+            }
         }
+        if options.isEmpty, !playable.isEmpty {
+            options = playable.compactMap { token in
+                AudioQuality(lxType: token).map {
+                    SourceQualityOption(
+                        quality: $0, token: token,
+                        title: SourceQualityOption.unifiedTitle(
+                            quality: $0, provider: "wy"),
+                        sourceID: id)
+                }
+            }
+        }
+        if options.isEmpty {
+            throw CodaChainResolveError.noPermission(
+                source: id,
+                reason: signedIn ? "当前账号没有这首歌的播放权限" : "网易云账号未登录")
+        }
+        return SourceQualityOption.unified(options)
     }
 }
 
@@ -91,11 +132,11 @@ struct NeteaseAudioSource: AudioSource {
 struct QQAudioSource: AudioSource {
     let id = AudioSourceID.qq
 
-    func isAvailable() async -> Bool {
+    func isAvailable() async -> Bool { true }
+
+    func isSignedIn() async -> Bool {
         await MainActor.run { QQMusicSessionStore.shared.isLoggedIn }
     }
-
-    func isSignedIn() async -> Bool { await isAvailable() }
 
     func resolve(_ query: AudioSourceQuery, quality: AudioQuality) async throws -> AudioSourceStream? {
         let cookie = await MainActor.run { QQMusicSessionStore.shared.cookie }
@@ -155,15 +196,23 @@ struct QQAudioSource: AudioSource {
         }
         // The platform's own per-song file table is exact when it answers.
         if let tiers = await PlatformQualityInfo.shared.tiers(for: track), !tiers.isEmpty {
+            let signedIn = await isSignedIn()
             return tiers.compactMap { token in
                 guard let tier = AudioQuality(lxType: token) else { return nil }
                 return SourceQualityOption(
                     quality: tier, token: token,
                     title: SourceQualityOption.unifiedTitle(quality: tier),
-                    sourceID: id)
+                    sourceID: id,
+                    available: signedIn,
+                    unavailableKind: signedIn ? nil : .noPermission,
+                    unavailableReason: signedIn ? nil : "QQ 音乐账号未登录",
+                    restriction: signedIn ? nil : "QQ 音乐账号未登录")
             }.sorted { AudioSourceTiers.rank($0.quality) > AudioSourceTiers.rank($1.quality) }
         }
-        guard await isAvailable() else { return [] }
+        guard await isSignedIn() else {
+            throw CodaChainResolveError.noPermission(
+                source: id, reason: "QQ 音乐账号未登录")
+        }
         return try await AudioSourceTiers.probe(
             self, AudioSourceQuery(track: track),
             [.master, .atmos, .dolby, .surround, .hires, .lossless, .exhigh, .standard])
@@ -270,42 +319,42 @@ struct LocalAudioSource: AudioSource {
 
     func qualityOptions(_ query: AudioSourceQuery) async throws -> [SourceQualityOption] {
         var options: [SourceQualityOption] = []
-        if let local = await CodaChainCacheBridge.shared.downloadedSource(for: query.track),
-           let tier = local.quality {
-            options.append(Self.localOption(
-                stream: local, tier: tier, token: "local-download",
-                label: "已下载", track: query.track))
-        }
-        // The cached copy, at whatever tier it was stored: the
-        // panel's local section lists it beside the download so
-        // either can be picked for offline continuation.
-        for tier in AudioQuality.tiersLowToHigh.reversed() {
-            if let cached = await CodaChainCacheBridge.shared.cachedSource(
-                for: query.track, requestedQuality: tier),
-               let cachedTier = cached.quality {
-                options.append(Self.localOption(
-                    stream: cached, tier: cachedTier, token: "local-cache",
-                    label: "已缓存", track: query.track))
-                break
-            }
+        for copy in await CodaChainCacheBridge.shared.localCopies(for: query.track) {
+            guard let tier = copy.stream.quality else { continue }
+            options.append(Self.localOption(copy: copy, tier: tier, track: query.track))
         }
         return options
     }
 
     private static func localOption(
-        stream: AudioSourceStream, tier: AudioQuality, token: String, label: String, track: Track
+        copy: CodaChainCacheBridge.LocalCopy, tier: AudioQuality, track: Track
     ) -> SourceQualityOption {
-        let size = (try? FileManager.default.attributesOfItem(atPath: stream.url.path))?[.size] as? Int64
-        let bitrate: Int? = {
-            guard let size, track.duration > 0 else { return nil }
+        let url = copy.stream.url
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+            .map(Int64.init)
+        let containerBitrate = CodaChainAudioQualityCheck.localBitrate(url: url)
+        let estimated: Int? = {
+            guard containerBitrate == nil, let size, track.duration > 0 else { return nil }
             return Int(Double(size) * 8 / track.duration)
         }()
+        let format = copy.stream.format
+            ?? (url.pathExtension.isEmpty ? nil : url.pathExtension)
+        let label: String
+        if copy.isDownload {
+            label = "已下载" + (format.map { " · \($0.uppercased())" } ?? "")
+        } else {
+            label = "已缓存" + (copy.cachedFrom.map { " · \($0)" } ?? "")
+        }
         return SourceQualityOption(
-            quality: tier, token: token,
-            title: SourceQualityOption.unifiedTitle(quality: tier, bitrate: bitrate),
-            sourceID: .local, bitrate: bitrate,
-            format: stream.format ?? (stream.url.pathExtension.isEmpty ? nil : stream.url.pathExtension),
-            fileSizeBytes: size, detail: label)
+            quality: tier, token: copy.isDownload ? "local-download" : "local-cache",
+            title: SourceQualityOption.unifiedLocal(
+                quality: tier, bitrate: containerBitrate ?? estimated,
+                estimated: containerBitrate == nil),
+            sourceID: copy.isDownload ? .local : .cache,
+            bitrate: containerBitrate ?? estimated,
+            format: format,
+            fileSizeBytes: size, detail: label,
+            cachedFrom: copy.cachedFrom, cachedQuality: copy.cachedQuality)
     }
 }
 
@@ -345,11 +394,14 @@ struct LXCustomAudioSource: AudioSource {
     func resolve(_ query: AudioSourceQuery, goal: QualityRace.Goal,
                  within deadline: QualityRace.Deadline?) async throws -> AudioSourceStream? {
         try await LXHostCoordinator.shared.customResolve(
-            query: query, goal: goal, within: deadline)
+            query: query, goal: goal, within: deadline,
+            priority: CodaChainCustomSourcePriority.current)
     }
 
+    /// Custom tiers are listed by the search object on demand
+    /// (Coda returns no options here either).
     func qualityOptions(_ query: AudioSourceQuery) async throws -> [SourceQualityOption] {
-        try await LXHostCoordinator.shared.probeOptions(query: query)
+        []
     }
 }
 #endif

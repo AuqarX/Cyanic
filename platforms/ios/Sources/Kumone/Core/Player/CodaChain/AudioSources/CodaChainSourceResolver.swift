@@ -59,7 +59,7 @@ struct ResolvedSource: Sendable {
     /// The script / platform / tier that gave the address (custom sources).
     let pin: CustomSourcePin?
 
-    var displayName: String { pin.map { "\($0.sourceName) · \($0.platform)" } ?? sourceID.displayName }
+    var displayName: String { pin.map { "\($0.sourceName) · \($0.platformName)" } ?? sourceID.displayName }
 }
 
 /// Why a resolve failed, split finely enough for the source picker
@@ -298,7 +298,7 @@ final class CodaChainSourceResolver {
                 .init(source: $0.source, kind: $0.kind, reason: $0.reason)
             })
         }
-        return try await CodaChainCacheBridge.shared.resolvedSource(
+        return await CodaChainCacheBridge.shared.resolvedSource(
             from: try await resolved.playable(), track: track, requestedQuality: quality)
     }
 
@@ -325,18 +325,30 @@ final class CodaChainSourceResolver {
         prefetcher.cancel()
     }
 
-    /// Every tier the sources serve for this song, for the source
-    /// picker: the track's own platform's official tiers first
-    /// (per-song, from the platform's own answers), then the other
-    /// sources'. Tiers a source refuses carry the reason.
-    func availableQualities(track: Track, forPicker: Bool = false) async -> [SourceQualityOption] {
-        await PlaybackSourceResolver.availableQualities(track: track, forPicker: forPicker)
+    /// The own platform's official tiers for the picker.
+    func officialQualities(track: Track) async -> PlaybackSourceResolver.SectionResult {
+        await PlaybackSourceResolver.officialQualities(track: track)
     }
 
-    /// Custom (LX script) tiers only, probed on demand for the
-    /// picker's 「查询其余」 (see `PlaybackSourceResolver`).
-    func customQualities(track: Track) async -> [SourceQualityOption] {
-        await PlaybackSourceResolver.customQualities(track: track)
+    /// One other platform's tiers for the picker.
+    func platformQualities(track: Track, source id: AudioSourceID) async -> PlaybackSourceResolver.SectionResult {
+        await PlaybackSourceResolver.platformQualities(track: track, source: id)
+    }
+
+    /// The local copies' picker rows.
+    func localQualities(track: Track) async -> [SourceQualityOption] {
+        await PlaybackSourceResolver.localQualities(track: track)
+    }
+
+    /// Resolves one named custom pin (the picker's custom-row
+    /// pick), playable and cache-bridged like any resolution.
+    func resolvePin(track: Track, pin: CustomSourcePin) async throws -> ResolvedSource {
+        let stream = try await LXHostCoordinator.shared.resolvePin(
+            query: AudioSourceQuery(track: track), pin: pin)
+        let resolved = ResolvedAudioSource(id: .custom, stream: stream)
+        return await CodaChainCacheBridge.shared.resolvedSource(
+            from: try await resolved.playable(), track: track,
+            requestedQuality: pin.quality)
     }
 
     /// The remembered best offer for the song at the current goal,
@@ -365,3 +377,30 @@ final class CodaChainSourceResolver {
     }
 }
 #endif
+
+/// A pick in the source picker (Coda `PlaybackSourceChoice`):
+/// what the listener chose, landed by `PlayerService`.
+enum PlaybackSourceChoice: Sendable, Equatable {
+    case official(AudioQuality)
+    case platform(AudioSourceID, AudioQuality)
+    case custom(CustomSourcePin)
+    case downloaded
+    case cached
+
+    /// The success line (Coda `switchedMessage`).
+    func switchedMessage(quality: AudioQuality?) -> String {
+        let tier = quality.map { "（\($0.unifiedName)）" } ?? ""
+        switch self {
+        case .official:
+            return "已切换到官方音源\(tier)"
+        case .platform(let id, _):
+            return "已切换到\(id.displayName)\(tier)"
+        case .custom(let pin):
+            return "已切换到\(pin.sourceName) · \(pin.platformName)\(tier)"
+        case .downloaded:
+            return "已切换到已下载的文件\(tier)"
+        case .cached:
+            return "已切换到已缓存的文件\(tier)"
+        }
+    }
+}

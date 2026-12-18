@@ -65,13 +65,6 @@ final class LXHostCoordinator {
     /// reporting the custom sources unavailable. Preloaded hosts
     /// make this a cold-start-only path.
     static let hostWaitBudget: TimeInterval = 6
-    /// Per-ask budget inside one entry's token walk.
-    static let slotBudget: TimeInterval = 8
-    /// Per-entry budget: an entry stops starting new token asks
-    /// past this, so an all-fail race ends inside the resolver's
-    /// 25 s imported-source attempt instead of being cancelled
-    /// by it (slot ≤ 8 s, entry ≤ 14 s + one probe ≤ 8 s).
-    static let entryBudget: TimeInterval = 14
 
     private init() {}
 
@@ -161,22 +154,40 @@ final class LXHostCoordinator {
     /// custom sources then fail as themselves (Coda semantics —
     /// there is no second LX layer behind them).
     func customResolve(query: AudioSourceQuery, goal: QualityRace.Goal,
-                       within deadline: QualityRace.Deadline?) async throws -> AudioSourceStream? {
-        let key = "\(query.playbackKey)|\(goal.wanted.rawValue)|\(goal.strict)|\(goal.spatial)"
+                       within deadline: QualityRace.Deadline?,
+                       priority: CodaChainCustomSourcePriority = .user) async throws -> AudioSourceStream? {
+        let key = "\(query.playbackKey)|\(goal.wanted.rawValue)|\(goal.strict)|\(goal.spatial)|\(priority.rawValue)"
         if let inFlight = inFlightResolves[key] {
             return try await inFlight.value
         }
         let task = Task { @MainActor [weak self] in
             guard let self else { throw LXHostCoordinatorError.notReady }
-            return try await self.performCustomResolve(query: query, goal: goal, within: deadline)
+            return try await self.performCustomResolve(
+                query: query, goal: goal, within: deadline, priority: priority)
         }
         inFlightResolves[key] = task
         defer { inFlightResolves[key] = nil }
         return try await task.value
     }
 
+    /// One script on one platform, walking its tokens down the
+    /// rounds (Coda `EntryState`).
+    private final class EntryState: @unchecked Sendable {
+        let entry: Entry
+        var firstError: String?
+        var unchecked: AudioSourceStream?
+        var done = false
+
+        init(entry: Entry) { self.entry = entry }
+
+        var reason: String {
+            firstError ?? "「\(entry.sourceName)」\(CustomSourcePin.platformName(entry.platform)) 没有返回可播放地址"
+        }
+    }
+
     private func performCustomResolve(query: AudioSourceQuery, goal: QualityRace.Goal,
-                                      within deadline: QualityRace.Deadline?) async throws -> AudioSourceStream? {
+                                      within deadline: QualityRace.Deadline?,
+                                      priority: CodaChainCustomSourcePriority) async throws -> AudioSourceStream? {
         let started = Date()
         defer { recordSample(Date().timeIntervalSince(started)) }
         let budget = deadline.map { deadline -> TimeInterval in
@@ -198,8 +209,8 @@ final class LXHostCoordinator {
             throw LXHostCoordinatorError.notReady
         }
 
-        let entries = await buildEntries(query: query, goal: goal, hosts: ready)
-        guard !entries.isEmpty else {
+        let states = await prepare(query: query, goal: goal, hosts: ready)
+        guard !states.isEmpty else {
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "音源解析",
                 message: "LX 宿主无可问条目",
@@ -210,11 +221,11 @@ final class LXHostCoordinator {
         let results = CodaChainCustomSourceResults.shared
         // Known answers first: a fresh found stream meeting the
         // goal plays without asking anyone.
-        for entry in entries {
-            for token in entry.tokens {
+        for state in states {
+            for token in state.entry.tokens {
                 let pin = CustomSourcePin(
-                    sourceID: entry.sourceID, sourceName: entry.sourceName,
-                    platform: entry.platform, token: token)
+                    sourceID: state.entry.sourceID, sourceName: state.entry.sourceName,
+                    platform: state.entry.platform, token: token)
                 if let found = results.found(query, pin),
                    goal.meets(found.stream.quality) {
                     results.choose(query, pin)
@@ -223,30 +234,67 @@ final class LXHostCoordinator {
             }
         }
 
-        let raceEntries: [@Sendable () async -> QualityRace.Answer<AudioSourceStream>] =
-            entries.map { entry in
-                { [weak self] in
-                    guard let self else { return .failed("宿主已释放", nil) }
-                    return await self.ask(entry: entry, query: query, goal: goal)
+        // Rounds, highest first: each round races the entries
+        // whose tokens reach it, under the priority's staging.
+        let rounds = Array(Set(states.flatMap { $0.entry.tokens.map(Self.round) }))
+            .sorted(by: >)
+        var bestBelow: AudioSourceStream?
+        for round in rounds {
+            if Task.isCancelled { throw CancellationError() }
+            let contenders = states.filter { state in
+                !state.done && state.entry.tokens.contains { Self.round(of: $0) == round }
+            }
+            guard !contenders.isEmpty else { continue }
+            let roundWindow = round >= 100
+                ? min(QualityRace.window, QualityRace.spatialWindow)
+                : QualityRace.window
+            let roundDeadline = QualityRace.Deadline(after: roundWindow, within: deadline)
+            let staging = priority.staging
+            let raceEntries: [@Sendable () async -> QualityRace.Answer<AudioSourceStream>] =
+                contenders.map { state in
+                    { [weak self] in
+                        guard let self else { return .failed("宿主已释放", nil) }
+                        return await self.answer(state: state, round: round, query: query, goal: goal)
+                    }
+                }
+            let (winner, answers) = await QualityRace.run(
+                raceEntries, goal: goal, deadline: roundDeadline,
+                initial: staging.initial, hedge: staging.hedge)
+            if let winner, case .found(let stream, _)? = answers[winner] {
+                if goal.meets(stream.quality) {
+                    if let pin = stream.pin { results.choose(query, pin) }
+                    return stream
+                }
+                if bestBelow == nil
+                    || AudioSourceTiers.rank(stream.quality ?? .standard)
+                        > AudioSourceTiers.rank(bestBelow?.quality ?? .standard) {
+                    bestBelow = stream
+                }
+                // A lower round cannot beat the best in hand.
+                let bestRank = AudioSourceTiers.rank(stream.quality ?? .standard) * 10
+                if let next = rounds.first(where: { $0 < round }), next < bestRank {
+                    break
                 }
             }
-        let (winner, answers) = await QualityRace.run(
-            raceEntries, goal: goal, deadline: deadline,
-            initial: min(3, raceEntries.count), hedge: 2.0)
-        if let winner, case .found(let stream, _)? = answers[winner] {
-            if let pin = stream.pin { results.choose(query, pin) }
-            return stream
+            if let deadline, ContinuousClock.now >= deadline.instant { break }
         }
-        // Nothing met the goal: the best answer below it still plays
-        // (QualityRace already picked it as winner when present).
-        var reasons: [String] = []
-        for answer in answers {
-            if case .failed(let reason, _)? = answer { reasons.append(reason) }
+        if let bestBelow {
+            if let pin = bestBelow.pin { results.choose(query, pin) }
+            return bestBelow
         }
+        // The last round's unchecked answers (addresses that
+        // could not be probed) still play.
+        for state in states {
+            if let unchecked = state.unchecked {
+                if let pin = unchecked.pin { results.choose(query, pin) }
+                return unchecked
+            }
+        }
+        let reasons = Self.failureReasons(states.map(\.reason))
         DiagnosticLogStore.shared.append(
             level: .warning, category: "音源解析",
             message: "自定义源解析失败",
-            detail: "《\(query.track.name)》条目 \(entries.count) 个，耗时 \(String(format: "%.1f", Date().timeIntervalSince(started)))s：\(reasons.prefix(3).joined(separator: "；"))")
+            detail: "《\(query.track.name)》条目 \(states.count) 个，耗时 \(String(format: "%.1f", Date().timeIntervalSince(started)))s：\(reasons.prefix(3).joined(separator: "；"))")
         throw CodaChainResolveError.allSourcesFailed([
             .init(source: .custom, kind: .noStream,
                   reason: reasons.prefix(3).joined(separator: "；").isEmpty
@@ -255,9 +303,18 @@ final class LXHostCoordinator {
         ])
     }
 
-    private func buildEntries(query: AudioSourceQuery, goal: QualityRace.Goal,
-                              hosts: [HostEntry]) async -> [Entry] {
-        // Matched tracks per platform, searched once and cached.
+    /// Failure aggregation (Coda): 「不支持」 noise is dropped
+    /// unless it is all there is.
+    private static func failureReasons(_ reasons: [String]) -> [String] {
+        let meaningful = reasons.filter { !$0.contains("不支持") }
+        return meaningful.isEmpty ? reasons : meaningful
+    }
+
+    /// Builds the entry states: matched tracks per platform,
+    /// declared tokens per host, scored so the likely answer is
+    /// asked first (Coda `entries`).
+    private func prepare(query: AudioSourceQuery, goal: QualityRace.Goal,
+                         hosts: [HostEntry]) async -> [EntryState] {
         var tracksByPlatform: [String: Track] = [query.originCode: query.track]
         for platform in LXQualityToken.searchablePlatforms where platform != query.originCode {
             if let matched = await AudioSourceTrackMatcher.matchedTrack(query, on: platform) {
@@ -265,8 +322,9 @@ final class LXHostCoordinator {
             }
         }
         let results = CodaChainCustomSourceResults.shared
+        let stats = CodaChainCustomSourceStats.shared
         let last = results.lastChosen(query)
-        var scored: [(entry: Entry, score: Double, order: Int)] = []
+        var scored: [(state: EntryState, score: Double, order: Int)] = []
         var order = 0
         for host in hosts {
             for platform in Self.platformOrder(origin: query.originCode) {
@@ -275,26 +333,34 @@ final class LXHostCoordinator {
                 guard !declared.isEmpty else { continue }
                 let tokens = Self.askTokens(declared: declared, goal: goal)
                 guard !tokens.isEmpty else { continue }
-                var score = 0.0
+                var score = stats.successRate(host.sourceID, platform: platform) * 10
                 if platform == query.originCode { score += 20 }
                 if last?.sourceID == host.sourceID, last?.platform == platform { score += 50 }
-                let known = tokens.contains { token in
+                var knownMeets = false
+                var knownAny = false
+                for token in tokens {
                     let pin = CustomSourcePin(
                         sourceID: host.sourceID, sourceName: host.sourceName,
                         platform: platform, token: token)
-                    return results.found(query, pin) != nil
+                    guard let found = results.found(query, pin) else { continue }
+                    knownAny = true
+                    if goal.meetsTier(found.stream.quality),
+                       !CodaChainEncryptedAudio.isEncrypted(found.stream.url) {
+                        knownMeets = true
+                    }
                 }
-                if known { score += 30 }
+                if knownMeets { score += 100 } else if knownAny { score += 30 }
                 scored.append((
-                    Entry(sourceID: host.sourceID, sourceName: host.sourceName,
-                          platform: platform, tokens: tokens, track: track),
+                    EntryState(entry: Entry(
+                        sourceID: host.sourceID, sourceName: host.sourceName,
+                        platform: platform, tokens: tokens, track: track)),
                     score, order))
                 order += 1
             }
         }
         return scored
             .sorted { $0.score != $1.score ? $0.score > $1.score : $0.order < $1.order }
-            .map(\.entry)
+            .map(\.state)
     }
 
     /// The track's own platform first, then the searchable rest.
@@ -303,342 +369,306 @@ final class LXHostCoordinator {
     }
 
     /// Tokens one entry is asked at, best first (Coda
-    /// `CustomAudioSource.tokens`): spatial mixes when wanted,
-    /// the effect tier when wanted, then the ladder from the
-    /// wanted tier itself down — the master tier asks `master`
-    /// (or the script's `jymaster` word), never a basic-tier
-    /// ceiling. Script words are used (`spoken`), never
-    /// canonical names the script did not declare.
+    /// `CustomAudioSource.tokens`).
     private static func askTokens(declared: [String], goal: QualityRace.Goal) -> [String] {
         LXQualityToken.tokens(for: goal.wanted, declared: declared,
                               spatial: goal.spatial)
     }
 
-    /// Asks one entry down its tokens; the first playable answer
-    /// wins for that entry. Every answer is recorded.
-    private func ask(entry: Entry, query: AudioSourceQuery,
-                     goal: QualityRace.Goal) async -> QualityRace.Answer<AudioSourceStream> {
-        // The store reloads on demand, so confirm the script is
-        // still enabled: a mid-race disable must not resurrect it.
-        guard CodaChainCustomSourceStore.shared.enabledSources.contains(where: { $0.id == entry.sourceID }),
-              let (runtime, _) = try? await CodaChainCustomSourceStore.shared.runtime(for: entry.sourceID) else {
-            return .failed("「\(entry.sourceName)」宿主未就绪", nil)
-        }
-        let results = CodaChainCustomSourceResults.shared
-        var lastReason = "没有返回可播放地址"
-        let entryStart = Date()
-        for token in entry.tokens {
+    /// One entry's answer in one round (Coda `answer`): walk
+    /// the round's tokens, record every real verdict, and stop
+    /// the entry on a no-match or a script timeout.
+    private func answer(state: EntryState, round: Int, query: AudioSourceQuery,
+                        goal: QualityRace.Goal) async -> QualityRace.Answer<AudioSourceStream> {
+        let entry = state.entry
+        for token in entry.tokens where Self.round(of: token) == round {
             if Task.isCancelled { return .failed("请求被取消", nil) }
-            if Date().timeIntervalSince(entryStart) >= Self.entryBudget {
-                lastReason = "查找超时"
-                break
-            }
             let pin = CustomSourcePin(
                 sourceID: entry.sourceID, sourceName: entry.sourceName,
                 platform: entry.platform, token: token)
-            if results.hasFailedPlaying(query, pin) { continue }
-            if let found = results.found(query, pin) {
-                return .found(found.stream, found.stream.quality)
-            }
-            if case .failed(let reason)? = results.outcome(query, pin) {
-                lastReason = reason
-                continue
-            }
-            let askStart = Date()
-            let slot = min(Self.slotBudget,
-                           max(2.5, Self.entryBudget - Date().timeIntervalSince(entryStart)))
-            do {
-                let address = try await AudioSourceResolver.withTimeout(slot) {
-                    try await runtime.musicURL(
-                        platform: entry.platform, quality: token,
-                        musicInfo: Self.musicInfo(for: entry.track, platform: entry.platform))
+            switch await askPin(query: query, pin: pin, track: entry.track) {
+            case .found(let found):
+                if found.stream.quality != nil {
+                    return .found(found.stream, found.stream.quality)
                 }
-                let checked = await Self.checkedStream(
-                    from: address, pin: pin, token: token,
-                    durationMS: query.durationMS)
-                if Task.isCancelled { return .failed("请求被取消", nil) }
-                switch checked {
-                case .stream(let stream, let reached):
-                    results.record(query, pin, .found(.init(
-                        stream: stream, reached: reached,
-                        elapsed: Date().timeIntervalSince(askStart))))
-                    CodaChainCustomSourceStats.shared.note(
-                        entry.sourceID, platform: entry.platform, token: token, found: true)
-                    return .found(stream, stream.quality)
-                case .rejected(let reason):
-                    results.record(query, pin, .failed(reason))
-                    CodaChainCustomSourceStats.shared.note(
-                        entry.sourceID, platform: entry.platform, token: token, found: false)
-                    lastReason = reason
-                    continue
-                }
-            } catch is CancellationError {
-                // A cancelled ask gave no verdict: recording it
-                // would block this pin for the failure lifetime
-                // and make later resolves fail with 请求被取消
-                // without asking anyone.
+                state.unchecked = found.stream
+            case .failed(let reason, let stopsEntry):
+                state.firstError = state.firstError ?? reason
+                if stopsEntry { state.done = true; return .failed(state.reason, nil) }
+            case .cancelled:
                 return .failed("请求被取消", nil)
-            } catch is AudioSourceResolver.TimeoutError {
-                // The slot expired with no answer: not a verdict
-                // either, so the pin stays askable; the stats
-                // still count the miss.
-                CodaChainCustomSourceStats.shared.note(
-                    entry.sourceID, platform: entry.platform, token: token, found: false)
-                lastReason = "查找超时"
-            } catch {
-                let reason = PlaybackFailure.describe(error)
-                results.record(query, pin, .failed(reason))
-                CodaChainCustomSourceStats.shared.note(
-                    entry.sourceID, platform: entry.platform, token: token, found: false)
-                lastReason = reason
             }
         }
-        return .failed("「\(entry.sourceName)」\(lastReason)", nil)
+        return .failed(state.reason, nil)
+    }
+
+    enum PinAskResult {
+        case found(CodaChainCustomSourceResults.Found)
+        case failed(String, stopsEntry: Bool)
+        case cancelled
+    }
+
+    /// Asks one pin (Coda `ask`): the script call runs detached,
+    /// so a cancelled race never records a verdict the script
+    /// did not give — only real answers land in the results and
+    /// the stats.
+    func askPin(query: AudioSourceQuery, pin: CustomSourcePin,
+                track: Track) async -> PinAskResult {
+        let results = CodaChainCustomSourceResults.shared
+        if results.hasFailedPlaying(query, pin) {
+            return .failed("「\(pin.sourceName)」\(pin.platformName) 该音质刚才无法播放", stopsEntry: false)
+        }
+        if let found = results.found(query, pin) { return .found(found) }
+        if case .failed(let reason)? = results.outcome(query, pin) {
+            return .failed(reason, stopsEntry: false)
+        }
+        let stats = CodaChainCustomSourceStats.shared
+        let isLastToken = LXQualityToken.named(pin.token)?.tier == .standard
+        if stats.neverServes(pin.sourceID, platform: pin.platform, token: pin.token),
+           !isLastToken {
+            return .failed(
+                "「\(pin.sourceName)」\(pin.platformName) 该音质从未返回过", stopsEntry: false)
+        }
+        guard CodaChainCustomSourceStore.shared.enabledSources
+                .contains(where: { $0.id == pin.sourceID }),
+              let (runtime, _) = try? await CodaChainCustomSourceStore.shared
+                .runtime(for: pin.sourceID) else {
+            return .failed("「\(pin.sourceName)」宿主未就绪", stopsEntry: true)
+        }
+        let askStart = Date()
+        let outcome = await Self.detachedAsk(
+            runtime: runtime, pin: pin, track: track, durationMS: query.durationMS)
+        switch outcome {
+        case .cancelled:
+            return .cancelled
+        case .stream(let stream, let reached, let byteCount):
+            let found = CodaChainCustomSourceResults.Found(
+                stream: stream, byteCount: byteCount, reached: reached,
+                elapsed: Date().timeIntervalSince(askStart))
+            results.record(query, pin, .found(found))
+            stats.note(pin.sourceID, platform: pin.platform, token: pin.token,
+                       found: stream.quality == nil ? nil : true)
+            return .found(found)
+        case .rejected(let reason):
+            results.record(query, pin, .failed(reason))
+            stats.note(pin.sourceID, platform: pin.platform, token: pin.token, found: false)
+            return .failed("「\(pin.sourceName)」\(pin.platformName) \(reason)", stopsEntry: false)
+        case .scriptError(let error):
+            let reason = PlaybackFailure.describe(error)
+            let stops = Self.stopsEntry(error)
+            if !stops {
+                results.record(query, pin, .failed(reason))
+            }
+            stats.note(pin.sourceID, platform: pin.platform, token: pin.token, found: false)
+            return .failed("「\(pin.sourceName)」\(pin.platformName) \(reason)", stopsEntry: stops)
+        }
+    }
+
+    private static func stopsEntry(_ error: Error) -> Bool {
+        if let miss = error as? AudioSourceMiss, case .noMatch = miss { return true }
+        if let runtimeError = error as? LXScriptRuntime.RuntimeError,
+           case .requestTimedOut = runtimeError { return true }
+        return false
+    }
+
+    private enum DetachedOutcome {
+        case stream(AudioSourceStream, reached: Bool, byteCount: Int64?)
+        case rejected(String)
+        case scriptError(Error)
+        case cancelled
+    }
+
+    /// Runs the script call detached and waits without letting
+    /// outer cancellation reach it (Coda `waitDetached`): a
+    /// cancelled waiter abandons the answer, the script's own
+    /// verdict is simply never recorded.
+    private static func detachedAsk(runtime: LXScriptRuntime, pin: CustomSourcePin,
+                                    track: Track, durationMS: Int) async -> DetachedOutcome {
+        let gate = AskGate()
+        let work = Task.detached {
+            do {
+                let address = try await runtime.musicURL(
+                    platform: pin.platform, quality: pin.token,
+                    musicInfo: musicInfo(for: track, platform: pin.platform))
+                switch await checkedStream(
+                    from: address, pin: pin, token: pin.token, durationMS: durationMS) {
+                case .stream(let stream, let reached, let byteCount):
+                    gate.finish(.stream(stream, reached: reached, byteCount: byteCount))
+                case .rejected(let reason):
+                    gate.finish(.rejected(reason))
+                }
+            } catch {
+                gate.finish(.scriptError(error))
+            }
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.wait(continuation)
+            }
+        } onCancel: {
+            work.cancel()
+            gate.finish(.cancelled)
+        }
+    }
+
+    private final class AskGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<DetachedOutcome, Never>?
+        private var result: DetachedOutcome?
+
+        func wait(_ continuation: CheckedContinuation<DetachedOutcome, Never>) {
+            lock.lock()
+            if let result {
+                lock.unlock()
+                continuation.resume(returning: result)
+                return
+            }
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        func finish(_ value: DetachedOutcome) {
+            lock.lock()
+            guard result == nil else { lock.unlock(); return }
+            result = value
+            let waiting = continuation
+            continuation = nil
+            lock.unlock()
+            waiting?.resume(returning: value)
+        }
+    }
+
+    /// Resolves one named pin (the picker's custom-row pick,
+    /// Coda `CustomAudioSource.resolve(track:pin:)`).
+    func resolvePin(query: AudioSourceQuery, pin: CustomSourcePin) async throws -> AudioSourceStream {
+        let store = CodaChainCustomSourceStore.shared
+        guard store.sources.contains(where: { $0.id == pin.sourceID }) else {
+            throw AudioSourceMiss.noStream("音源「\(pin.sourceName)」已被删除")
+        }
+        let results = CodaChainCustomSourceResults.shared
+        if let found = results.found(query, pin), found.reached {
+            results.choose(query, pin)
+            return found.stream
+        }
+        guard let track = await AudioSourceTrackMatcher.matchedTrack(
+            query, on: pin.platform) else {
+            results.record(query, pin, .failed("未在该平台找到这首歌"))
+            throw AudioSourceMiss.noMatch
+        }
+        switch await askPin(query: query, pin: pin, track: track) {
+        case .found(let found):
+            results.choose(query, pin)
+            return found.stream
+        case .failed(let reason, _):
+            throw AudioSourceMiss.noStream(reason)
+        case .cancelled:
+            throw CancellationError()
+        }
+    }
+
+    /// The matched track for one platform (the search object's
+    /// per-platform ask), or nil when the platform has no copy.
+    func matchedTrack(query: AudioSourceQuery, platform: String) async -> Track? {
+        await AudioSourceTrackMatcher.matchedTrack(query, on: platform)
+    }
+
+    /// Loads one script's runtime for the search object.
+    func loadRuntime(sourceID: String) async throws
+        -> (LXScriptRuntime, LXScriptRuntime.Capabilities) {
+        try await CodaChainCustomSourceStore.shared.runtime(for: sourceID)
     }
 
     private enum CheckedStream {
-        case stream(AudioSourceStream, reached: Bool)
+        case stream(AudioSourceStream, reached: Bool, byteCount: Int64?)
         case rejected(String)
     }
 
     /// Builds a stream from a script's answer, checked against
     /// the file itself (Coda `CustomAudioSource.checked`): the
-    /// first 42 bytes name the real tier, so a master ask served
-    /// at high resolution is labelled master and a 16-bit file
-    /// is never inflated. Encrypted answers (a `#cyanic-ekey=` /
-    /// `#cyanic-spade=` fragment from the host preload) are
-    /// rejected: Cyanic has no QMC/Qishui decryption, so the pin
-    /// is recorded failed and the race moves on. A probe that
-    /// cannot connect returns the stream unchecked at the asked
-    /// tier — it does not veto the answer.
+    /// key is found first, the probe reads decrypted bytes, and
+    /// the title carries the estimated bitrate （约）.
     private static func checkedStream(from address: String, pin: CustomSourcePin,
                                       token: String, durationMS: Int) async -> CheckedStream {
-        if address.contains("#cyanic-ekey=") || address.contains("#cyanic-spade=") {
-            DiagnosticLogStore.shared.append(
-                level: .warning, category: "音源解析",
-                message: "加密流已跳过，换候选",
-                detail: "「\(pin.sourceName)」\(pin.platform) \(token) 带解密密钥标记，当前链路无法解密")
-            return .rejected("返回的是加密文件，当前链路无法解密播放")
+        if address.contains("#\(CodaChainEncryptedAudio.qishuiFragmentName)=")
+            || address.contains("#cyanic-spade=") {
+            return .rejected("返回的是汽水加密流，当前链路不支持")
         }
         guard let url = LXScriptRuntime.url(address), url.host != nil else {
             return .rejected("返回的播放地址无效")
         }
         do {
+            let keyed = try await CodaChainEncryptedAudio.keyed(url)
             let found = try await CodaChainAudioQualityCheck.checked(
-                url: url, durationMS: durationMS, token: token)
-            // An encrypted QQ container (mgg/mflac/qmc…) whose
-            // header the probe cannot recognize is not playable
-            // here: reject it now so the race moves to the next
-            // candidate instead of failing at the player. A
-            // recognized header under such an extension (a
-            // backend serving decrypted bytes) still plays.
-            let encryptedExtensions: Set<String> = [
-                "mgg", "mflac", "qmc0", "qmc3", "qmcflac", "qmcogg", "tkm",
-            ]
+                url: keyed?.url ?? url, durationMS: durationMS, token: token,
+                decryptor: keyed?.decryptor)
+            let encryptedExtensions = CodaChainEncryptedAudio.encryptedExtensions
             if found.reached, found.format == nil,
                encryptedExtensions.contains(url.pathExtension.lowercased()) {
-                DiagnosticLogStore.shared.append(
-                    level: .warning, category: "音源解析",
-                    message: "加密流已跳过，换候选",
-                    detail: "「\(pin.sourceName)」\(pin.platform) \(token) 返回 .\(url.pathExtension.lowercased()) 加密文件，探针未识别出可播容器")
-                return .rejected("返回的是加密文件（\(url.pathExtension.lowercased())），当前链路无法解密播放")
+                return .rejected("返回的是加密文件（\(url.pathExtension.lowercased())），未能取得解密密钥")
             }
             let tier = found.quality ?? CustomSourcePin.quality(token: token)
             let stream = AudioSourceStream(
-                url: url, quality: tier, qualityToken: token,
+                url: keyed?.url ?? url, quality: tier, qualityToken: token,
                 bitrate: found.bitrate,
-                title: SourceQualityOption.unifiedTitle(quality: tier, bitrate: found.bitrate),
+                title: SourceQualityOption.unifiedTitle(
+                    quality: tier, provider: pin.platform,
+                    bitrate: found.bitrate, estimated: true),
                 format: found.format
                     ?? (url.pathExtension.isEmpty ? nil : url.pathExtension),
-                expiresAt: CodaChainCustomSourceResults.expiry(of: url),
+                expiresAt: CodaChainCustomSourceResults.expiry(
+                    of: CodaChainEncryptedAudio.remote(url)),
                 pin: pin)
-            return .stream(stream, reached: found.reached)
+            return .stream(stream, reached: found.reached, byteCount: found.byteCount)
         } catch {
             return .rejected(PlaybackFailure.describe(error))
         }
     }
 
-    /// The LX `musicInfo` for one platform's track. Core fields are
-    /// always present; the track's native metadata rides along so
-    /// scripts reading platform-specific keys keep working.
+    /// The LX `musicInfo` for one platform's track (Coda's
+    /// explicit fields): core fields always present, platform
+    /// handles by catalogue code, the track's native metadata
+    /// underneath so scripts reading their own keys keep working.
     nonisolated static func musicInfo(for track: Track, platform: String) -> [String: Any] {
         var info: [String: Any] = [:]
         for (key, value) in track.sourceMetadata { info[key] = value }
         info["name"] = track.name
-        info["singer"] = track.artistNames
+        info["singer"] = track.artists.map(\.name).joined(separator: "、")
         info["albumName"] = track.album.name
-        info["duration"] = Int(track.duration.rounded())
-        info["songmid"] = track.sourceMetadata["songmid"] ?? String(track.id)
+        let seconds = max(0, Int(track.duration.rounded()))
+        info["interval"] = String(format: "%02d:%02d", seconds / 60, seconds % 60)
         info["source"] = platform
-        if let img = track.album.picUrl { info["img"] = img }
-        if let hash = track.sourceMetadata["hash"] { info["hash"] = hash }
+        info["img"] = ""
+        info["albumId"] = ""
+        info["types"] = [Any]()
+        info["_types"] = [String: Any]()
+        info["typeUrl"] = [String: Any]()
+        switch platform {
+        case "wy":
+            info["songmid"] = track.id > 0 ? String(track.id)
+                : (track.sourceMetadata["songmid"] ?? "")
+        case "tx":
+            info["songmid"] = track.sourceMetadata["songmid"] ?? String(track.id)
+            if let media = track.sourceMetadata["strMediaMid"], !media.isEmpty {
+                info["strMediaMid"] = media
+            }
+            info["songId"] = track.sourceMetadata["songId"] ?? String(track.id)
+        case "kg":
+            let hash = (track.sourceMetadata["hash"] ?? "").uppercased()
+            info["hash"] = hash
+            info["songmid"] = track.sourceMetadata["albumAudioID"] ?? hash
+            if let albumAudioID = track.sourceMetadata["albumAudioID"] {
+                info["albumAudioID"] = albumAudioID
+            }
+        case "kw":
+            info["songmid"] = track.sourceMetadata["songmid"]
+                ?? track.sourceMetadata["copyrightId"] ?? String(track.id)
+        default:
+            info["songmid"] = track.sourceMetadata["songmid"] ?? String(track.id)
+        }
         if let copyright = track.sourceMetadata["copyrightId"] {
             info["copyrightId"] = copyright
         }
         return info
-    }
-
-    // MARK: - Lyrics (LX `lyric` action)
-
-    /// One script's lyric answer, normalized by the host preload.
-    struct CodaChainResolvedLyrics {
-        let lyric: String
-        let tlyric: String?
-        let rlyric: String?
-        let lxlyric: String?
-        let yrc: String?
-    }
-
-    /// Lyrics from the custom sources: every ready host that
-    /// declared the LX `lyric` action is asked, the track's own
-    /// platform first, then the searchable rest through matched
-    /// tracks — the same walk the retired LX layer made. Scripts
-    /// without a lyric declaration are skipped, so a lyric-less
-    /// script set simply yields nil, as before.
-    func resolveLyrics(for track: Track) async -> CodaChainResolvedLyrics? {
-        // Lyric hosts are gathered from the store directly, not
-        // through `readyHosts`: a script declaring only `lyric`
-        // has no musicUrl capabilities, so the store marks it
-        // failed for playback while its runtime can still answer
-        // lyric calls.
-        let store = CodaChainCustomSourceStore.shared
-        await store.loadEnabled()
-        var hosts: [(runtime: LXScriptRuntime, declared: Set<String>)] = []
-        for source in store.enabledSources {
-            guard let (runtime, _) = try? await store.runtime(for: source.id) else { continue }
-            let declared = runtime.lyricPlatformsSnapshot()
-            if !declared.isEmpty { hosts.append((runtime, declared)) }
-        }
-        guard !hosts.isEmpty else { return nil }
-        let query = AudioSourceQuery(track: track)
-        let primary = AudioSourceID(platformCode: query.originCode)?.platformCode ?? "wy"
-        let platforms = [primary] + LXQualityToken.searchablePlatforms.filter { $0 != primary }
-        for host in hosts {
-            let declared = host.declared
-            for platform in platforms where declared.contains(platform) {
-                let requestTrack: Track
-                if platform == primary {
-                    requestTrack = track
-                } else {
-                    guard let matched = await AudioSourceTrackMatcher.matchedTrack(query, on: platform) else {
-                        continue
-                    }
-                    requestTrack = matched
-                }
-                for attempt in 0..<2 {
-                    if Task.isCancelled { return nil }
-                    if let payload = try? await host.runtime.lyric(
-                        platform: platform,
-                        musicInfo: Self.musicInfo(for: requestTrack, platform: platform)),
-                       let lyrics = await Self.lyricPayload(from: payload) {
-                        return lyrics
-                    }
-                    if attempt == 0 { try? await Task.sleep(for: .milliseconds(350)) }
-                }
-            }
-        }
-        return nil
-    }
-
-    /// Turns the preload's normalized lyric fields into a result,
-    /// fetching a pointed-to LRC file when the script gave a URL
-    /// instead of text. The lyric itself (or its verbatim form)
-    /// must be non-empty.
-    private static func lyricPayload(from payload: [String: String]) async -> CodaChainResolvedLyrics? {
-        func text(_ key: String) -> String? {
-            guard let value = payload[key],
-                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            return value
-        }
-        var lyric = text("lyric")
-        let yrc = text("yrc")
-        if lyric == nil, let urlString = text("url"), let url = URL(string: urlString),
-           let (data, response) = try? await URLSession.shared.data(from: url),
-           (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true {
-            lyric = String(data: data, encoding: .utf8)
-        }
-        guard let lyric = lyric ?? yrc,
-              !lyric.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        return CodaChainResolvedLyrics(
-            lyric: lyric, tlyric: text("tlyric"), rlyric: text("rlyric"),
-            lxlyric: text("lxlyric"), yrc: yrc)
-    }
-
-    // MARK: - Picker probing
-
-    /// Per-song tiers for the source picker: known answers first,
-    /// then a bounded probe of the own platform's declared tokens.
-    func probeOptions(query: AudioSourceQuery) async throws -> [SourceQualityOption] {
-        var options: [SourceQualityOption] = []
-        var seen = Set<String>()
-        func add(_ option: SourceQualityOption) {
-            if seen.insert(option.id).inserted { options.append(option) }
-        }
-        for (pin, found) in CodaChainCustomSourceResults.shared.foundStreams(query) {
-            guard let tier = found.stream.quality else { continue }
-            add(SourceQualityOption(
-                quality: tier, token: pin.token,
-                title: SourceQualityOption.unifiedTitle(quality: tier, bitrate: found.stream.bitrate),
-                sourceID: .custom, bitrate: found.stream.bitrate,
-                format: found.stream.format, detail: pin.sourceName))
-        }
-        let ready = await readyHosts(budget: 3)
-        guard let host = ready.first,
-              let declared = host.capabilities[query.originCode], !declared.isEmpty else {
-            return options
-        }
-        // Probe the top declared tokens with real asks (bounded):
-        // declared is not served, and the picker must not advertise
-        // tiers this song does not have.
-        let tokens = Array(LXQualityToken.effective(declared).reversed().prefix(5))
-        let entry = Entry(
-            sourceID: host.sourceID, sourceName: host.sourceName,
-            platform: query.originCode, tokens: tokens, track: query.track)
-        for token in tokens {
-            if Task.isCancelled { break }
-            let pin = CustomSourcePin(
-                sourceID: host.sourceID, sourceName: host.sourceName,
-                platform: query.originCode, token: token)
-            if let found = CodaChainCustomSourceResults.shared.found(query, pin),
-               let tier = found.stream.quality {
-                add(SourceQualityOption(
-                    quality: tier, token: token,
-                    title: SourceQualityOption.unifiedTitle(quality: tier, bitrate: found.stream.bitrate),
-                    sourceID: .custom, bitrate: found.stream.bitrate,
-                    format: found.stream.format, detail: host.sourceName))
-                continue
-            }
-            let single = Entry(
-                sourceID: entry.sourceID, sourceName: entry.sourceName,
-                platform: entry.platform, tokens: [token], track: entry.track)
-            let askedAt = Date()
-            let answer = await ask(entry: single, query: query, goal: QualityRace.Goal(wanted: .standard))
-            let responseMS = Int(Date().timeIntervalSince(askedAt) * 1000)
-            switch answer {
-            case .found(let stream, _):
-                if let tier = stream.quality {
-                    add(SourceQualityOption(
-                        quality: tier, token: token,
-                        title: SourceQualityOption.unifiedTitle(quality: tier, bitrate: stream.bitrate),
-                        sourceID: .custom, bitrate: stream.bitrate,
-                        format: stream.format, responseTimeMS: responseMS,
-                        detail: host.sourceName))
-                }
-            case .failed(let reason, _):
-                let classified = CodaChainResolveError.classify(
-                    AudioSourceMiss.noStream(reason), source: .custom)
-                add(SourceQualityOption(
-                    quality: CustomSourcePin.quality(token: token), token: token,
-                    title: SourceQualityOption.unifiedTitle(quality: CustomSourcePin.quality(token: token)),
-                    sourceID: .custom, available: false,
-                    unavailableKind: classified.kind,
-                    unavailableReason: reason,
-                    responseTimeMS: responseMS, detail: host.sourceName))
-            }
-        }
-        return options.sorted {
-            AudioSourceTiers.rank($0.quality) > AudioSourceTiers.rank($1.quality)
-        }
     }
 
     // MARK: - Readiness gate & pre-resolve lead (build-145 budget)
@@ -671,8 +701,11 @@ final class LXHostCoordinator {
         let key = preResolveKey(track: next, quality: quality)
         guard preResolveTasks[key] == nil, preResolved[key] == nil else { return }
         preResolveTasks[key] = Task { @MainActor [weak self] in
-            let resolved = try? await CodaChainSourceResolver.shared.resolve(
-                track: next, quality: quality, purpose: .prefetch)
+            let resolved = try? await CodaChainCustomSourcePriority.$current
+                .withValue(.prefetch) {
+                    try await CodaChainSourceResolver.shared.resolve(
+                        track: next, quality: quality, purpose: .prefetch)
+                }
             guard let self else { return resolved }
             if let resolved { self.preResolved[key] = resolved }
             self.preResolveTasks[key] = nil

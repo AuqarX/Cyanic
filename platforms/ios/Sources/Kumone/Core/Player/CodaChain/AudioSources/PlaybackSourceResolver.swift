@@ -139,8 +139,24 @@ enum PlaybackSourceResolver {
         var resolution = Resolution()
         resolution.failure.platform = query.origin?.displayName
 
-        // 1) Local copies first: download, then cache. A cached copy
-        // at or above the best-offer floor plays without a race.
+        // Offline: a local copy at any tier, else the network
+        // reason — no race is started without a network.
+        if SettingsManager.shared.isOffline, purpose != .qualityProbe {
+            if let local = await anyLocalAnswer(track: track, quality: quality) {
+                resolution.source = local.source
+                resolution.attemptedSources = [local.source.sourceID]
+                logEnd(track: track, chosen: "\(local.source.sourceID.rawValue) local",
+                       start: start, resolution: resolution)
+                return resolution
+            }
+            resolution.failure.reason = "没有网络连接"
+            resolution.error = .networkFailure(reason: "没有网络连接")
+            logEnd(track: track, chosen: "none", start: start, resolution: resolution)
+            return resolution
+        }
+
+        // 1) Local copies first: a copy meeting the goal (or the
+        // best-offer floor) plays without a race.
         if purpose != .qualityProbe,
            let local = await localAnswer(track: track, quality: quality, goal: wanted, mode: mode) {
             resolution.source = local.source
@@ -174,28 +190,65 @@ enum PlaybackSourceResolver {
             return resolution
         }
 
-        let raced = await resolveRace(
-            track: track, query: query, goal: wanted,
-            excluding: raceExcluded, purpose: purpose)
-        resolution = raced
-
-        // 3) An encrypted winner Cyanic cannot play is set aside and
-        // the race runs again without it (custom: without that pin).
-        if let winner = resolution.source, Self.isEncryptedContainer(winner) {
-            let reason = "返回的是加密文件（\(winner.format ?? winner.url.pathExtension)），当前链路无法解密播放"
-            resolution.failure.sources.append(.init(
-                source: winner.sourceID, kind: .decryptFailed, reason: reason))
-            if let pin = winner.pin {
-                await CodaChainCustomSourceResults.shared.markUnplayable(query, pin)
-            }
-            var retryExcluded = raceExcluded
-            if winner.sourceID != .custom { retryExcluded.insert(winner.sourceID) }
-            let retry = await resolveRace(
+        // The race, with decrypt-failure retries: a winner
+        // whose file cannot be made playable is set aside (its
+        // pin, or its whole source) and the race runs again,
+        // three times at most.
+        var retryExcluded = raceExcluded
+        for _ in 0...AudioSourceResolver.decryptRetryLimit {
+            let raced = await resolveRace(
                 track: track, query: query, goal: wanted,
                 excluding: retryExcluded, purpose: purpose)
-            resolution.failure.sources += retry.failure.sources
-            resolution.attemptedSources.formUnion(retry.attemptedSources)
-            resolution.source = retry.source
+            resolution.failure.sources += raced.failure.sources
+            resolution.failure.official = resolution.failure.official ?? raced.failure.official
+            resolution.attemptedSources.formUnion(raced.attemptedSources)
+            guard let winner = raced.source else { break }
+            do {
+                let playable = try await ResolvedAudioSource(
+                    id: winner.sourceID,
+                    stream: AudioSourceStream(
+                        url: winner.url, quality: winner.quality,
+                        qualityToken: winner.qualityToken, bitrate: winner.bitrate,
+                        title: nil, format: winner.format, headers: winner.headers,
+                        expiresAt: winner.expiresAt, isTrial: winner.isTrial,
+                        pin: winner.pin)).playable()
+                if playable.url != winner.url {
+                    resolution.source = await CodaChainCacheBridge.shared.resolvedSource(
+                        from: playable, track: track, requestedQuality: wanted.wanted)
+                } else {
+                    resolution.source = winner
+                }
+                break
+            } catch {
+                let classified = CodaChainResolveError.classify(error, source: winner.sourceID)
+                resolution.failure.sources.append(.init(
+                    source: winner.sourceID, kind: .decryptFailed,
+                    reason: classified.errorDescription ?? "加密文件无法播放"))
+                if let pin = winner.pin {
+                    await CodaChainCustomSourceResults.shared.markUnplayable(query, pin)
+                } else {
+                    retryExcluded.insert(winner.sourceID)
+                }
+                if Task.isCancelled { break }
+            }
+        }
+
+        // A local copy better than the race's best plays
+        // instead (the race may have settled below it).
+        if purpose != .qualityProbe,
+           let better = await betterLocalCopy(
+            track: track, quality: quality, than: resolution.source) {
+            resolution.source = better
+        }
+
+        // A fresh full resolution records the best offer, so a
+        // local copy that good need not race next time. Only an
+        // unexcluded, full-length playback resolution counts.
+        if purpose == .playback, excluded.isEmpty,
+           let source = resolution.source, !source.isTrial {
+            await BestOfferMemory.shared.record(
+                playbackKey: track.playbackKey, goal: wanted,
+                best: source.qualityToken ?? source.quality?.lxType)
         }
 
         finish(&resolution, track: track, start: start)
@@ -212,39 +265,61 @@ enum PlaybackSourceResolver {
                                     goal: QualityRace.Goal,
                                     mode: PlaybackSourceMode) async -> LocalAnswer? {
         let bridge = CodaChainCacheBridge.shared
-        // Downloads always win: the user asked for the file.
-        if let downloaded = await bridge.downloadedSource(for: track) {
-            return LocalAnswer(source: await bridge.resolvedSource(
-                from: ResolvedAudioSource(id: .local, stream: downloaded),
-                track: track, requestedQuality: quality))
-        }
-        guard let cached = await bridge.cachedEntry(for: track, requestedQuality: quality) else {
-            return nil
-        }
-        // 账号模式只命中官方来源的缓存，不静默播三方源缓存文件
-        // （沿用 PlayerService 现行规则）。
-        if mode == .official, !(cached.sourceLabel?.contains("官方") ?? false) {
-            return nil
-        }
-        let cachedRank = AudioSourceTiers.rank(token: cached.servedQuality)
-            ?? AudioQuality(rawValue: cached.quality).map(AudioSourceTiers.rank)
-            ?? 0
-        // Best-offer floor: a local copy at least as good as anything
-        // the sources had plays without asking again. Without a
-        // recent offer, a copy meeting the goal also plays at once;
-        // a short copy still races (the sources may have better now).
+        let copies = await bridge.localCopies(for: track)
+        guard let copy = copies.first(where: {
+            Self.localPlays(copy: $0, goal: goal, floor: nil)
+        }) ?? copies.first else { return nil }
         let floor = await BestOfferMemory.shared.floor(
             playbackKey: track.playbackKey, goal: goal)
-        let meetsGoal = goal.meetsTier(
-            AudioQuality(lxType: cached.servedQuality ?? "")
-                ?? AudioQuality(rawValue: cached.quality))
-        guard floor.map({ cachedRank >= $0 }) ?? meetsGoal else { return nil }
-        guard let stream = await bridge.cachedSource(for: track, requestedQuality: quality) else {
+        guard Self.localPlays(copy: copy, goal: goal, floor: floor) else { return nil }
+        let sourceID: AudioSourceID = copy.isDownload ? .local : .cache
+        return LocalAnswer(source: await bridge.resolvedSource(
+            from: ResolvedAudioSource(id: sourceID, stream: copy.stream),
+            track: track, requestedQuality: quality))
+    }
+
+    /// A local copy plays without a race when it meets the
+    /// goal, or reaches the best-offer floor (Coda's local
+    /// gate; the floor is nil when nothing recent is known).
+    private static func localPlays(copy: CodaChainCacheBridge.LocalCopy,
+                                   goal: QualityRace.Goal, floor: Int?) -> Bool {
+        let tier = copy.stream.quality
+        if let floor {
+            return AudioSourceTiers.rank(tier ?? .standard) >= floor
+        }
+        return goal.meetsTier(tier)
+    }
+
+    /// Any local copy at all (the offline answer).
+    private static func anyLocalAnswer(track: Track,
+                                       quality: AudioQuality) async -> LocalAnswer? {
+        let bridge = CodaChainCacheBridge.shared
+        guard let copy = await bridge.localCopies(for: track).first else { return nil }
+        let sourceID: AudioSourceID = copy.isDownload ? .local : .cache
+        return LocalAnswer(source: await bridge.resolvedSource(
+            from: ResolvedAudioSource(id: sourceID, stream: copy.stream),
+            track: track, requestedQuality: quality))
+    }
+
+    /// The best local copy when it outranks the race's answer
+    /// (or the race found nothing).
+    private static func betterLocalCopy(track: Track, quality: AudioQuality,
+                                        than winner: ResolvedSource?) async -> ResolvedSource? {
+        let bridge = CodaChainCacheBridge.shared
+        let copies = await bridge.localCopies(for: track)
+        guard let copy = copies.max(by: {
+            AudioSourceTiers.rank($0.stream.quality ?? .standard)
+                < AudioSourceTiers.rank($1.stream.quality ?? .standard)
+        }) else { return nil }
+        let localRank = AudioSourceTiers.rank(copy.stream.quality ?? .standard)
+        if let winner,
+           localRank <= AudioSourceTiers.rank(winner.quality ?? .standard) {
             return nil
         }
-        return LocalAnswer(source: await bridge.resolvedSource(
-            from: ResolvedAudioSource(id: .cache, stream: stream),
-            track: track, requestedQuality: quality))
+        let sourceID: AudioSourceID = copy.isDownload ? .local : .cache
+        return await bridge.resolvedSource(
+            from: ResolvedAudioSource(id: sourceID, stream: copy.stream),
+            track: track, requestedQuality: quality)
     }
 
     // MARK: - Race
@@ -257,10 +332,12 @@ enum PlaybackSourceResolver {
         /// custom race has already waited for a quick one.
         var isSlow: Bool {
             switch self {
-            case .platform(_, let stream):
-                return PlaybackSourceResolver.isEncryptedContainer(stream)
-            case .custom:
-                return false
+            case .platform(_, let stream), .custom(let stream):
+                // An encrypted file plays only once decrypted
+                // whole (Cyanic has no streaming decrypt hook),
+                // custom answers included.
+                return CodaChainEncryptedAudio.isEncrypted(stream.url)
+                    || PlaybackSourceResolver.isEncryptedContainer(stream)
             }
         }
 
@@ -388,11 +465,6 @@ enum PlaybackSourceResolver {
             resolution.source = await CodaChainCacheBridge.shared.resolvedSource(
                 from: (try? await resolved.playable()) ?? resolved,
                 track: track, requestedQuality: wanted)
-            // A full resolution records the best offer, so a local
-            // copy that good need not race next time.
-            await BestOfferMemory.shared.record(
-                playbackKey: track.playbackKey, goal: goal,
-                best: stream.qualityToken ?? stream.quality?.lxType)
             return resolution
         }
 
@@ -428,77 +500,74 @@ enum PlaybackSourceResolver {
 
     // MARK: - Quality options (source picker)
 
-    /// Every tier the sources serve for this song: the own
-    /// platform's official tiers first (per-song), then the other
-    /// platforms', then the local files. A source that refuses
-    /// contributes greyed rows with the reason instead of vanishing.
-    ///
-    /// Custom (LX script) sources are *not* probed here: script
-    /// probes are slow and can hang, so the picker asks for them
-    /// separately (`customQualities`) only when the user taps
-    /// 「查询其余」.
-    ///
-    /// `forPicker` is the 音源优选 panel's scope (user,
-    /// 2026-12-18): the panel shows no 酷狗/酷我 sections, so it
-    /// neither lists nor probes them. The playback race builds
-    /// its candidates separately (`platformCandidates` with the
-    /// mode's exclusion set) and is untouched by this flag.
-    static func availableQualities(track: Track, forPicker: Bool = false) async -> [SourceQualityOption] {
-        let query = AudioSourceQuery(track: track)
-        let panelExcluded: Set<AudioSourceID> = forPicker ? [.kugou, .kuwo] : []
+    /// One source's picker section: its rows, or the refusal
+    /// that restricts the whole section.
+    struct SectionResult {
         var options: [SourceQualityOption] = []
-        var seen = Set<String>()
-        func add(_ new: [SourceQualityOption]) {
-            for option in new where seen.insert(option.id).inserted {
-                options.append(option)
-            }
-        }
-        if let own = AudioSourceResolver.ownPlatformSource(query),
-           !panelExcluded.contains(own.id) {
-            add(await optionsOrGreyed(source: own, query: query))
-        }
-        for source in await AudioSourceResolver.platformCandidates(query, excluding: panelExcluded) {
-            add(await optionsOrGreyed(source: source, query: query))
-        }
-        add((try? await LocalAudioSource().qualityOptions(query)) ?? [])
-        return sortedOptions(options, origin: query.origin)
+        var failure: String?
+        var isRestricted = false
     }
 
-    /// The custom (LX script) sources' tiers for this song,
-    /// probed on demand. Empty when no custom source is enabled.
-    static func customQualities(track: Track) async -> [SourceQualityOption] {
+    /// The track's own platform's official tiers (per-song).
+    static func officialQualities(track: Track) async -> SectionResult {
         let query = AudioSourceQuery(track: track)
-        guard await LXCustomAudioSource().isAvailable() else { return [] }
-        return await optionsOrGreyed(source: LXCustomAudioSource(), query: query)
+        guard let own = AudioSourceResolver.ownPlatformSource(query) else {
+            return SectionResult(failure: "没有官方音源")
+        }
+        return await sectionResult(source: own, query: query)
     }
 
-    private static func sortedOptions(_ options: [SourceQualityOption],
-                                      origin: AudioSourceID?) -> [SourceQualityOption] {
-        options.sorted {
-            let left = $0.sourceID == origin ? 0 : 1
-            let right = $1.sourceID == origin ? 0 : 1
-            if left != right { return left < right }
-            return AudioSourceTiers.rank($0.quality) > AudioSourceTiers.rank($1.quality)
+    /// One other account platform's tiers.
+    static func platformQualities(track: Track, source id: AudioSourceID) async -> SectionResult {
+        let query = AudioSourceQuery(track: track)
+        guard let source = AudioSourceResolver.platformSource(id) else {
+            return SectionResult(failure: "没有找到这首歌或暂无可播放音质")
+        }
+        return await sectionResult(source: source, query: query)
+    }
+
+    /// The local copies' rows.
+    static func localQualities(track: Track) async -> [SourceQualityOption] {
+        let query = AudioSourceQuery(track: track)
+        return (try? await LocalAudioSource().qualityOptions(query)) ?? []
+    }
+
+    /// Marks platform rows whose tier is already in the music
+    /// cache (Coda's 已缓存 mark on platform rows).
+    static func markingCached(_ options: [SourceQualityOption],
+                              track: Track) async -> [SourceQualityOption] {
+        let copies = await CodaChainCacheBridge.shared.localCopies(for: track)
+        guard let cached = copies.first(where: { !$0.isDownload }) else { return options }
+        return options.map { option in
+            var copy = option
+            if option.effectiveQuality == cached.cachedQuality {
+                copy.cachedFrom = cached.cachedFrom
+                copy.cachedQuality = cached.cachedQuality
+            }
+            return copy
         }
     }
 
-    private static func optionsOrGreyed(source: any AudioSource,
-                                        query: AudioSourceQuery) async -> [SourceQualityOption] {
+    private static func sectionResult(source: any AudioSource,
+                                      query: AudioSourceQuery) async -> SectionResult {
         do {
-            return try await source.qualityOptions(query)
-        } catch let error as CodaChainResolveError {
-            // The platform refuses this account: grey the tiers the
-            // song's resource table says exist, with the reason.
-            return AudioQuality.tiersLowToHigh.reversed().map { tier in
-                SourceQualityOption(
-                    quality: tier, token: tier.lxType,
-                    title: SourceQualityOption.unifiedTitle(quality: tier),
-                    sourceID: source.id, available: false,
-                    unavailableKind: error.kind,
-                    unavailableReason: error.errorDescription)
+            let options = try await source.qualityOptions(query)
+            if options.isEmpty {
+                return SectionResult(failure: "没有找到这首歌或暂无可播放音质")
             }
+            let restricted = !options.contains(where: \.available)
+            return SectionResult(
+                options: await markingCached(
+                    SourceQualityOption.unified(options), track: query.track),
+                failure: restricted
+                    ? (options.first?.restriction ?? options.first?.unavailableReason)
+                    : nil,
+                isRestricted: restricted)
+        } catch let error as CodaChainResolveError where error.kind == .noPermission {
+            return SectionResult(
+                failure: error.errorDescription, isRestricted: true)
         } catch {
-            return []
+            return SectionResult(failure: PlaybackFailure.describe(error))
         }
     }
 

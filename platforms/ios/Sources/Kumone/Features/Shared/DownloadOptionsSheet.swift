@@ -1,6 +1,11 @@
 #if os(iOS)
 import SwiftUI
 
+/// The download source picker (Coda `DownloadSourcePicker`):
+/// automatic first (the preferred tier, or a named tier),
+/// then one section per custom script with the same rows as
+/// 音源优选. Downloads come only from the custom sources.
+/// A batch shows only the automatic section.
 struct DownloadOptionsSheet: View {
     let tracks: [Track]
     /// 作用范围说明（#137 C16）：批量下载只覆盖
@@ -8,21 +13,16 @@ struct DownloadOptionsSheet: View {
     var scopeNote: String? = nil
 
     @Environment(\.dismiss) private var dismiss
-    @State private var selectedQuality: AudioQuality
-    @State private var available: [AudioQuality] = []
-    @State private var isLoading = true
+    @State private var search: CodaChainCustomSourceSearch?
 
-    init(tracks: [Track], scopeNote: String? = nil) {
-        self.tracks = tracks
-        self.scopeNote = scopeNote
-        _selectedQuality = State(initialValue: SettingsManager.shared.audioQuality)
-    }
+    private var isSingle: Bool { tracks.count == 1 }
 
     var body: some View {
         NavigationStack {
-            List {
-                Section("下载内容") {
+            Form {
+                Section {
                     Text(tracks.count == 1 ? tracks[0].name : "共 \(tracks.count) 首歌曲")
+                        .font(AppFont.font(.headline))
                         .lineLimit(2)
                     if tracks.count == 1 {
                         Text(tracks[0].artistNames)
@@ -35,63 +35,76 @@ struct DownloadOptionsSheet: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-
-                Section("下载音质") {
-                    ForEach(available.isEmpty ? [.standard] : available) { quality in
-                        Button {
-                            selectedQuality = quality
-                        } label: {
-                            HStack {
-                                Text(quality.sourceDisplayName)
-                                Spacer()
-                                if selectedQuality == quality {
-                                    Image(systemName: "checkmark")
-                                        .foregroundStyle(Theme.accent)
-                                }
-                            }
-                        }
-                        .foregroundStyle(.primary)
-                        .frame(minHeight: 44)
-                    }
-                    Text(isLoading
-                         ? "正在读取当前音源支持的音质…"
-                         : "不支持的音质会自动降级，并显示实际下载音质")
-                        .font(AppFont.font(.footnote))
-                        .foregroundStyle(.secondary)
-                }
-
-                Section {
-                    Button {
-                        DownloadManager.shared.downloadBatch(tracks, quality: selectedQuality)
-                        dismiss()
-                    } label: {
-                        Label(tracks.count > 1 ? "开始批量下载" : "开始下载",
-                              systemImage: "arrow.down.circle.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
+                automaticSection
+                if isSingle, let search {
+                    CustomSourceSections(
+                        search: search, current: QualityPickerCurrentState(),
+                        switchingID: nil, failedRows: [:],
+                        choose: { pin in
+                            dismiss()
+                            DownloadManager.shared.download(tracks[0], pin: pin)
+                        })
                 }
             }
-            .navigationTitle("下载设置")
+            .navigationTitle("下载")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
+                if isSingle, let search {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button { search.start() } label: {
+                            Label("查询其余", systemImage: "magnifyingglass")
+                        }
+                        .disabled(search.isSearching || !search.hasUnasked)
+                    }
+                }
             }
         }
         .task {
-            guard let first = tracks.first else {
-                isLoading = false
-                return
-            }
-            available = await DownloadManager.shared.availableQualities(for: first)
-            if !available.contains(selectedQuality), let first = available.first {
-                selectedQuality = first
-            }
-            isLoading = false
+            if isSingle { search = CodaChainCustomSourceSearch(track: tracks[0]) }
         }
+        .onDisappear { search?.cancel() }
         .presentationDetents([.medium, .large])
+    }
+
+    private var automaticSection: some View {
+        Section {
+            Button {
+                dismiss()
+                if isSingle {
+                    DownloadManager.shared.download(
+                        tracks[0], quality: DownloadManager.shared.preferredDownloadQuality)
+                } else {
+                    DownloadManager.shared.downloadBatch(
+                        tracks, quality: DownloadManager.shared.preferredDownloadQuality)
+                }
+            } label: {
+                SourceOptionLabel(
+                    title: "自动选择音源",
+                    detail: "期望音质 \(DownloadManager.shared.preferredDownloadQuality.unifiedName)",
+                    isAvailable: true)
+            }
+            .buttonStyle(.plain)
+            Menu {
+                ForEach(AudioQuality.tiersLowToHigh.reversed(), id: \.self) { quality in
+                    Button(quality.unifiedName) {
+                        dismiss()
+                        if isSingle {
+                            DownloadManager.shared.download(tracks[0], quality: quality)
+                        } else {
+                            DownloadManager.shared.downloadBatch(tracks, quality: quality)
+                        }
+                    }
+                }
+            } label: {
+                SourceOptionLabel(
+                    title: "按指定音质自动选择", detail: "", isAvailable: true)
+            }
+        } footer: {
+            Text("按音源列表顺序查找，与直接下载相同。")
+        }
     }
 }
 #endif

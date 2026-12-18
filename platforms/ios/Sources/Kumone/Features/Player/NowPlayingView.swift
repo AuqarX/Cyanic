@@ -416,7 +416,7 @@ struct NowPlayingView: View {
             case .qualityPicker:
                 #if os(iOS)
                 if let track = player.currentTrack {
-                    PlaybackSourcePicker(track: track)
+                    PlaybackSourcePicker(track: track, dataSource: CodaChainQualityPickerDataSource(player: PlayerService.shared))
                 } else {
                     EmptyView()
                 }

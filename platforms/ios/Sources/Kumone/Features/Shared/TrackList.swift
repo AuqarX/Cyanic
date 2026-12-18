@@ -1177,7 +1177,7 @@ struct TrackListView: View {
         hasher.combine(visibleTracks.count)
         hasher.combine(registersAlbumZoomSources)
         hasher.combine(flags.lxSelected)
-        hasher.combine(flags.unblock)
+        hasher.combine(flags.modeUsesCustom)
         hasher.combine(flags.isLoggedIn)
         hasher.combine(flags.vipType)
         for track in visibleTracks {
@@ -1658,7 +1658,7 @@ struct TrackListView: View {
     /// 不再每曲重复扫描。
     private struct PlayabilityFlags {
         var lxSelected = false
-        var unblock = false
+        var modeUsesCustom = false
         var isLoggedIn = false
         var vipType = 0
     }
@@ -1668,7 +1668,7 @@ struct TrackListView: View {
         #if os(iOS)
         flags.lxSelected = CodaChainCustomSourceStore.shared.hasEnabledSources
         #endif
-        flags.unblock = SettingsManager.shared.enableUnblock
+        flags.modeUsesCustom = SettingsManager.shared.playbackSourceMode.usesCustom
         flags.isLoggedIn = account.isLoggedIn
         flags.vipType = account.vipType
         return flags
@@ -1676,10 +1676,10 @@ struct TrackListView: View {
 
     private func playability(of track: Track, flags: PlayabilityFlags) -> TrackPlayability {
         // NetEase catalogue metadata can mark a track as VIP-only even when
-        // the selected LX source can resolve its public playback URL.
-        if flags.lxSelected { return .playable }
-        // With unblock enabled, gray tracks resolve from third-party sources.
-        if flags.unblock { return .playable }
+        // a custom source can resolve its public playback URL — but
+        // only when the source mode actually asks the custom
+        // sources (Coda's mode-aware playability).
+        if flags.lxSelected, flags.modeUsesCustom { return .playable }
         return track.playability(
             privilege: privileges[track.id],
             isLoggedIn: flags.isLoggedIn,

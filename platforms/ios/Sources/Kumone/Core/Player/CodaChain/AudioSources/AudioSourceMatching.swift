@@ -16,20 +16,18 @@ enum AudioSourceTiers {
         }
     }
 
-    /// Comparable rank of a tier, higher is better. Mirrors
-    /// `AudioQuality.resolvedRank` so race judging and the quality
-    /// capsule agree; token-only tiers (192k) rank by their bitrate.
+    /// Comparable rank of a tier, higher is better (Coda's 0-5
+    /// bands): the spatial mixes and the master tier share the
+    /// top band, so a race judges them by the goal's spatial
+    /// rule, not by an invented order among them.
     static func rank(_ quality: AudioQuality) -> Int {
         switch quality {
-        case .master: return 900
-        case .atmos: return 850
-        case .dolby: return 840
-        case .surround: return 830
-        case .hires: return 800
-        case .lossless: return 700
-        case .exhigh: return 320
-        case .higher: return 192
-        case .standard: return 128
+        case .standard: return 0
+        case .higher: return 1
+        case .exhigh: return 2
+        case .lossless: return 3
+        case .hires: return 4
+        case .master, .atmos, .dolby, .surround: return 5
         }
     }
 
@@ -37,10 +35,12 @@ enum AudioSourceTiers {
     static func rank(token: String?) -> Int? {
         guard let token, !token.isEmpty else { return nil }
         if let named = LXQualityToken.named(token.lowercased()) {
-            if named.token == "192k" { return 192 }
+            if named.token == "192k" { return 1 }
             return rank(named.tier)
         }
-        return AudioQuality.resolvedRank(token)
+        if let quality = AudioQuality(lxType: token) { return rank(quality) }
+        if let quality = AudioQuality(neteaseLevel: token) { return rank(quality) }
+        return nil
     }
 
     /// The tier a measured bitrate actually serves, for checking a
@@ -74,17 +74,21 @@ enum AudioSourceTiers {
             } catch {
                 continue
             }
-            guard let stream, let served = stream.quality, !stream.isTrial,
-                  !options.contains(where: { $0.quality == served }) else { continue }
-            // A tier named by the server is checked against its bitrate as well.
-            options.append(SourceQualityOption(
+            guard let stream, let served = stream.quality, !stream.isTrial else { continue }
+            // A tier named by the server is checked against its
+            // bitrate as well; distinct served tiers only.
+            let option = SourceQualityOption(
                 quality: served, token: stream.qualityToken ?? served.lxType,
                 title: SourceQualityOption.unifiedTitle(
-                    quality: served, bitrate: stream.bitrate),
+                    quality: served, provider: source.id.platformCode,
+                    bitrate: stream.bitrate),
                 sourceID: source.id, bitrate: stream.bitrate,
                 format: stream.format,
                 responseTimeMS: Int(Date().timeIntervalSince(askedAt) * 1000)
-            ).checked(bitrate: stream.bitrate))
+            ).checked(bitrate: stream.bitrate)
+            guard !options.contains(where: { $0.effectiveQuality == option.effectiveQuality })
+            else { continue }
+            options.append(option)
         }
         // Nothing plays and the platform said why: no permission, not "not found".
         if options.isEmpty, let refusal {

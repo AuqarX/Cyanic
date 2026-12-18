@@ -6,9 +6,9 @@ import os.log
 // AGPL-3.0; see COPYING in the Coda repository), with the CodaChain
 // prefix. It replaces the retired LX performance store:
 // `LXHostCoordinator` records every real ask's outcome here. The
-// race's entry ordering is unchanged in this batch (step 1 froze
-// the ask logic); `successRate` / `neverServes` are recorded and
-// available for ordering, not yet wired into it.
+// The race's entry ordering reads `successRate` / `neverServes`
+// (Coda's ask logic), and `CodaChainCustomSourcePriority` stages
+// how many entries a resolve starts at once.
 
 /// Per script and platform, how often a lookup worked (to try the likely one
 /// first) and which tiers never come back (to stop asking for them).
@@ -103,3 +103,26 @@ final class CodaChainCustomSourceStats {
     }
 }
 #endif
+
+/// How eagerly a resolve starts its entries (Coda
+/// `CustomSourcePriority`): a user tap starts every entry at
+/// once, a prefetch starts one and hedges after two seconds, a
+/// background resolve starts one and only starts another on
+/// failure. The current priority rides a task-local so nested
+/// resolves inherit the caller's eagerness.
+enum CodaChainCustomSourcePriority: Int, Sendable {
+    case background = 0
+    case prefetch = 1
+    case user = 2
+
+    @TaskLocal static var current: CodaChainCustomSourcePriority = .user
+
+    /// (entries started at once, hedge seconds) for `QualityRace`.
+    var staging: (initial: Int, hedge: TimeInterval?) {
+        switch self {
+        case .user: return (Int.max, nil)
+        case .prefetch: return (1, 2)
+        case .background: return (1, nil)
+        }
+    }
+}

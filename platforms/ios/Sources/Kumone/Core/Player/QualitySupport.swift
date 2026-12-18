@@ -6,14 +6,6 @@ import Foundation
 enum QualitySupport {
     private static let preferredKey = "moumusic.audioQuality.preferred"
 
-    static func allowedTiers(for mode: PlaybackSourceMode, track: Track? = nil) -> Set<String> {
-        Set(AudioQuality.allCases.map(\.lxType))
-    }
-
-    static func audioQualities(for mode: PlaybackSourceMode) -> [AudioQuality] {
-        AudioQuality.allCases
-    }
-
     static func rememberChoice(_ quality: AudioQuality) {
         UserDefaults.standard.set(quality.rawValue, forKey: preferredKey)
     }
