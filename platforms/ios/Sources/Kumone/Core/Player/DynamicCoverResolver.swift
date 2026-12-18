@@ -44,12 +44,29 @@ enum DynamicCoverResolver {
     /// every launch/track change for this long, so a failure can
     /// never turn into a retry loop. Transient materialize failures
     /// (probe, export, copy) cool down only briefly
-    /// (`transientFailTTL`), a cancelled attempt never cools down
-    /// at all — being skipped mid-export by a track change is not
-    /// a source defect — and transport failures never set either.
-    /// Independent of the 7-day "no cover" negative cache.
+    /// (`materializeTransientTTL`), a cancelled attempt never cools
+    /// down at all — being skipped mid-export by a track change is
+    /// not a source defect — and transport failures never set
+    /// either. Independent of the 7-day "no cover" negative cache.
     private static let materializeFailTTL: TimeInterval = 60 * 60
-    private static let transientFailTTL: TimeInterval = 10 * 60
+    /// Short materialize cooldown. Sized against the same-play
+    /// recovery chain (F3 retry at 5 s, bounded upgrade attempts
+    /// at ~25/95/245 s): the old 10-minute value outlived every
+    /// retry, so one transient export failure parked the track
+    /// on the fallback cover for the whole play (2026-12-18
+    /// 《天外来物》 QQ-priority miss). 60 s still prevents a
+    /// burst of duplicate exports inside one resolve.
+    private static let materializeTransientTTL: TimeInterval = 60
+    /// Cooldown for inconclusive QQ lookups (catalogue search
+    /// failure, song-detail failure with the album level still
+    /// unchecked). These guard one-request endpoints against
+    /// duplicate fires inside a single resolve burst, so 15 s
+    /// is enough — and it expires before the bounded upgrade's
+    /// first attempt (~25 s), which is what replaces a NetEase
+    /// shape with the QQ shape on the lock screen. The old
+    /// 10-minute value defeated both same-play retries (F3 at
+    /// 5 s, upgrade at 25 s) after a single transient failure.
+    private static let qqLookupRetryCooldown: TimeInterval = 15
     /// How long a resolved real-cover source descriptor (NetEase
     /// path hash, QQ VIDs) is trusted for the zero-network cache
     /// fast path. Matches the negative-cache horizon: providers
@@ -564,11 +581,12 @@ enum DynamicCoverResolver {
         isTimestampCached(qqMatchNegativeKey(for: track), ttl: qqMatchNegativeTTL)
     }
 
-    /// A failed QQ search cools down briefly (the same
-    /// 10-minute inconclusive horizon as the QQ cover
-    /// lookup): without it, one play could fire the search
-    /// three times — first resolve, F3 retry, background
-    /// upgrade — into a failing endpoint (P2-4).
+    /// A failed QQ search cools down briefly
+    /// (`qqLookupRetryCooldown`): without it, one play could
+    /// fire the search three times — first resolve, F3 retry,
+    /// background upgrade — into a failing endpoint (P2-4).
+    /// The cooldown stays shorter than the upgrade's first
+    /// attempt so the same play still recovers.
     private static func qqMatchFailKey(for track: Track) -> String {
         "dynamicCover.qqmatch.fail.v1.\(qqMatchCacheKey(for: track))"
     }
@@ -594,7 +612,7 @@ enum DynamicCoverResolver {
             logger.info("QQ text match negative-cached track=\(track.name, privacy: .public)")
             return nil
         }
-        if isTimestampCached(qqMatchFailKey(for: track), ttl: transientFailTTL) {
+        if isTimestampCached(qqMatchFailKey(for: track), ttl: qqLookupRetryCooldown) {
             logger.info("QQ text match search cooled down track=\(track.name, privacy: .public)")
             return nil
         }
@@ -607,7 +625,7 @@ enum DynamicCoverResolver {
             return nil
         } catch {
             setTimestampCache(qqMatchFailKey(for: track))
-            logDiag("QQ 跨平台匹配查询失败", detail: "歌曲：\(track.name)\nQQ 目录搜索失败：\(error.localizedDescription)\n已记 10 分钟失败冷却，下次播放重试，锁屏暂走回退链路", warning: true)
+            logDiag("QQ 跨平台匹配查询失败", detail: "歌曲：\(track.name)\nQQ 目录搜索失败：\(error.localizedDescription)\n已记 15 秒失败冷却，本次播放的补跑重试会重新搜索，锁屏暂走回退链路", warning: true)
             return nil
         }
         guard !Task.isCancelled else { return nil }
@@ -622,11 +640,25 @@ enum DynamicCoverResolver {
             }
         }
         guard !passing.isEmpty else {
-            setTimestampCache(qqMatchNegativeKey(for: track))
             let tally = rejectionCounts.isEmpty
                 ? "QQ 目录无同名候选"
                 : rejectionCounts.sorted { $0.value > $1.value }
                     .map { "\($0.key) \($0.value) 首" }.joined(separator: "、")
+            // Every candidate rejected for a missing songmid is
+            // a metadata-shape failure, not a confident
+            // same-recording verdict: the catalogue answered,
+            // but no candidate carried the key a match could
+            // attach to. A 24-hour negative would hide a match
+            // the next healthy response would find, so this
+            // takes the short fail cooldown instead.
+            if !candidates.isEmpty,
+               rejectionCounts.count == 1,
+               rejectionCounts[qqMissingSongMidReason] != nil {
+                setTimestampCache(qqMatchFailKey(for: track))
+                logDiag("QQ 跨平台匹配未确证", detail: "歌曲：\(track.name)\nQQ 候选 \(candidates.count) 首全部缺 songmid（\(tally)），无法判定同一录音\n只记 15 秒失败冷却、不写 24 小时负缓存，本次播放补跑时重试", warning: true)
+                return nil
+            }
+            setTimestampCache(qqMatchNegativeKey(for: track))
             logDiag("QQ 跨平台匹配未命中", detail: "歌曲：\(track.name)\nQQ 候选 \(candidates.count) 首全部未通过严格匹配（\(tally)）\n已记 24 小时负缓存，锁屏走回退链路（网易云真封面→合成）")
             return nil
         }
@@ -676,6 +708,13 @@ enum DynamicCoverResolver {
         case rejected(reason: String)
     }
 
+    /// Rejection reason for a candidate carrying no QQ
+    /// songmid. Shared between the gate that emits it and
+    /// the verdict handling that downgrades an
+    /// all-missing-songmid search to the short fail
+    /// cooldown, so a rename cannot silently split them.
+    private static let qqMissingSongMidReason = "候选缺 songmid"
+
     /// The strict same-recording test. Every gate must pass:
     /// title core equal (aliases count), version class equal
     /// (Live/翻唱/伴奏/纯音乐/remix never cross-match the
@@ -688,7 +727,7 @@ enum DynamicCoverResolver {
     private static func evaluateQQCandidate(_ candidate: Track, for track: Track) -> QQMatchVerdict {
         let candidateMid = candidate.sourceMetadata["songmid"]?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !candidateMid.isEmpty else { return .rejected(reason: "候选缺 songmid") }
+        guard !candidateMid.isEmpty else { return .rejected(reason: qqMissingSongMidReason) }
         let sourceCores = titleCoreSet(for: track)
         guard sourceCores.contains(coreTitleKey(candidate.name)) else {
             return .rejected(reason: "歌名核心不一致")
@@ -1038,7 +1077,14 @@ enum DynamicCoverResolver {
         if cachedFloor.count == specs.count, floorAllQQ || !hasQQIdentity {
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             let note = floorNotes.isEmpty ? "" : "，\(floorNotes.joined(separator: "；"))"
-            return (cachedFloor, "解析缓存命中（跳过网络查询）\(note)，缓存交付 \(ms)ms")
+            // A full NetEase floor with no QQ identity yet is
+            // only settled when the QQ text match is ruled
+            // out; while a match is still possible the QQ
+            // shape is owed by the bounded upgrade, and the
+            // timing text says so instead of reading as a
+            // final cache hit.
+            let qqOwed = !floorAllQQ && qqRealCoverPossible(for: track)
+            return (cachedFloor, "解析缓存命中（跳过网络查询）\(note)\(qqOwed ? "，QQ 真封面待补跑替换" : "")，缓存交付 \(ms)ms")
         }
         // Background cache-only mode stops here: live resolution
         // (provider queries + downloads + exports) is deferred
@@ -1049,7 +1095,12 @@ enum DynamicCoverResolver {
         if cacheOnly {
             if !cachedFloor.isEmpty {
                 let ms = Int(Date().timeIntervalSince(started) * 1000)
-                let qqOwed = hasQQIdentity && !floorAllQQ
+                // QQ is owed whenever a QQ shape could still
+                // be produced — including a track whose text
+                // match has not run yet (background deliveries
+                // skip it), not only when a QQ identity
+                // already exists.
+                let qqOwed = !floorAllQQ && qqRealCoverPossible(for: track)
                 return (cachedFloor, "解析缓存\(cachedFloor.count == specs.count ? "命中" : "部分命中（\(cachedFloor.count)/\(specs.count)）")，\(qqOwed ? "QQ 真封面待补跑替换" : "缺失变体由合成兜底待补跑")，缓存交付 \(ms)ms")
             }
             return ([], "后台仅缓存模式未命中真封面，合成兜底接管待补跑")
@@ -1421,8 +1472,8 @@ enum DynamicCoverResolver {
         // briefly instead of negative-caching: the album may still
         // carry the cover.
         let inconclusiveKey = "dynamicCover.inconclusive.qq.song.\(songMid)"
-        if isTimestampCached(inconclusiveKey, ttl: transientFailTTL) {
-            logDiag("QQ 真动态封面暂缓查询", detail: "歌曲：\(track.name)\n此前查询未能核对专辑级封面，10 分钟冷却中，锁屏用合成动态封面，稍后播放重试")
+        if isTimestampCached(inconclusiveKey, ttl: qqLookupRetryCooldown) {
+            logDiag("QQ 真动态封面暂缓查询", detail: "歌曲：\(track.name)\n此前查询未能核对专辑级封面，15 秒冷却中，锁屏暂用回退封面，本次播放补跑时重试")
             return []
         }
         // The album negative cache only skips the album request; a song
@@ -1491,7 +1542,7 @@ enum DynamicCoverResolver {
                 logDiag("QQ 无真动态封面", detail: "歌曲：\(track.name)\n歌曲级 vs 共 \(vids.songVSCount) 条（非空下标 \(vids.vsNonEmptyIndices)），专辑级已查（专辑定位：\(vids.albumMidSource)），均无动态封面视频\n已记 \(slotMiss ? "24 小时负缓存（vs 非空但 25/10 槽位为空，F6）" : "7 天负缓存")，锁屏改用合成动态封面")
             } else {
                 setTimestampCache(inconclusiveKey)
-                logDiag("QQ 真动态封面未确证", detail: "歌曲：\(track.name)\n歌曲级 vs 共 \(vids.songVSCount) 条（非空下标 \(vids.vsNonEmptyIndices)），歌曲级\(vids.songChecked ? "已查" : "未查（详情失败，F4）")、专辑级\(vids.albumChecked ? "已查" : "未查")，不能确证无封面\n只记 10 分钟冷却、不写负缓存，锁屏暂用合成动态封面，稍后播放重试", warning: true)
+                logDiag("QQ 真动态封面未确证", detail: "歌曲：\(track.name)\n歌曲级 vs 共 \(vids.songVSCount) 条（非空下标 \(vids.vsNonEmptyIndices)），歌曲级\(vids.songChecked ? "已查" : "未查（详情失败，F4）")、专辑级\(vids.albumChecked ? "已查" : "未查")，不能确证无封面\n只记 15 秒冷却、不写负缓存，锁屏暂用回退封面，本次播放补跑时重试", warning: true)
             }
             return []
         }
@@ -1768,10 +1819,10 @@ enum DynamicCoverResolver {
                     // export-side defect, not a bad source:
                     // transient cooldown only (F6).
                     setFailureCooldown(attempt.cacheKey, long: false)
-                    works[index].lastFailure = "视频已下载但导出校验未通过，已冷却 10 分钟"
+                    works[index].lastFailure = "视频已下载但导出校验未通过，已冷却 1 分钟"
                 case .probeFailed, .exportFailed, .copyFailed:
                     setFailureCooldown(attempt.cacheKey, long: false)
-                    works[index].lastFailure = "视频已下载但转码未通过，已冷却 10 分钟"
+                    works[index].lastFailure = "视频已下载但转码未通过，已冷却 1 分钟"
                 case nil:
                     works[index].lastFailure = "视频处理失败"
                 }
@@ -3393,8 +3444,8 @@ enum DynamicCoverResolver {
             return Int(materializeFailTTL - (now - longStamp))
         }
         if let shortStamp = timestampValue(transientCooldownKey(cacheKey)),
-           now - shortStamp < transientFailTTL {
-            return Int(transientFailTTL - (now - shortStamp))
+           now - shortStamp < materializeTransientTTL {
+            return Int(materializeTransientTTL - (now - shortStamp))
         }
         return nil
     }

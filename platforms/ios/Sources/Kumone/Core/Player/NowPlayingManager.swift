@@ -567,30 +567,53 @@ final class NowPlayingManager {
             artworkTask = Task { [weak self] in
                 await self?.applyAnimatedArtwork(image: image, track: track, generation: generation)
             }
+        } else if foregroundNow, realIncomplete,
+                  !DynamicCoverResolver.realCoverConfirmedAbsent(for: track) {
+            // Foreground-started resolve: the F3 retry above
+            // already ran, but a transient QQ failure can
+            // still be sitting inside its short lookup
+            // cooldown at that point. Schedule the bounded
+            // upgrade chain so the QQ shape replaces the
+            // delivered fallback later in the same play
+            // instead of waiting for the next one
+            // (2026-12-18 《天外来物》 QQ-priority miss: the
+            // foreground path scheduled nothing after F3).
+            scheduleBackgroundRealCoverUpgrade(track: track, image: image,
+                                               generation: generation,
+                                               deliveredRealNames: resolved.realVariantNames,
+                                               deliveredQQRealNames: resolved.qqRealVariantNames)
         }
         scheduleNextTrackPrefetch()
     }
 
-    /// Bounded background real-cover upgrade (F1/F2). The
-    /// background delivery above is cache-only for the real
-    /// path, so a lock-screen listener heard whole tracks on
-    /// synthetic fill even when a real cover exists. After
-    /// ~25 s of stable playback this runs one full
-    /// utility-priority re-resolve (provider query + download
-    /// + export, partial-cache 3x4 included via the same
-    /// resolver path) and swaps the lock-screen keys
-    /// atomically only when the result carries strictly more
-    /// real variants. Skipped when the absence is
-    /// negative-cache confirmed (F6) or playback is paused;
-    /// cancelled by any track/generation change.
+    /// Bounded real-cover upgrade chain (F1/F2 + QQ-first
+    /// replacement). The background delivery above is
+    /// cache-only for the real path, so a lock-screen
+    /// listener heard whole tracks on synthetic fill even
+    /// when a real cover exists; a foreground delivery can
+    /// likewise land on the NetEase shape while a transient
+    /// QQ failure is still inside its short lookup cooldown.
+    /// Up to three utility-priority re-resolves run during
+    /// stable playback (~25 s, ~95 s, ~245 s into the play —
+    /// spaced past the resolver's 15 s lookup and 60 s
+    /// materialize-transient cooldowns), each swapping the
+    /// lock-screen keys atomically only when the result
+    /// carries strictly more real variants or a shape newly
+    /// supplied by QQ. The chain stops early once every
+    /// shape is QQ-supplied, and is skipped when the absence
+    /// is negative-cache confirmed (F6) or playback is
+    /// paused; cancelled by any track/generation change.
     private func scheduleBackgroundRealCoverUpgrade(track: Track, image: UIImage,
                                                     generation: UUID,
                                                     deliveredRealNames: Set<String>,
-                                                    deliveredQQRealNames: Set<String>) {
+                                                    deliveredQQRealNames: Set<String>,
+                                                    attempt: Int = 1) {
         guard #available(iOS 26.0, *) else { return }
         guard DynamicCoverResolver.hasRealCoverIdentity(for: track) else { return }
         backgroundUpgradeTask?.cancel()
-        let failureTag = deliveredRealNames.isEmpty ? "F1 后台未命中" : "F2 部分命中"
+        let failureTag = deliveredRealNames.isEmpty
+            ? "F1 后台未命中"
+            : (deliveredQQRealNames.isEmpty ? "QQ 替换待补跑" : "F2 部分命中")
         if DynamicCoverResolver.realCoverConfirmedAbsent(for: track) {
             // Confirmed absent: the foreground resume would
             // only re-run into the same negative cache.
@@ -603,12 +626,14 @@ final class NowPlayingManager {
                 detail: "歌曲：\(track.name)\n负缓存确证无真动态封面，不补跑")
             return
         }
+        let delays: [Double] = [25, 70, 150]
+        let delay = delays[min(max(attempt, 1), delays.count) - 1]
         DiagnosticLogStore.shared.append(
             level: .info, category: "动态封面",
-            message: "后台真封面补跑已排程（\(failureTag)）",
-            detail: "歌曲：\(track.name)\n已交付真变体：\(deliveredRealNames.isEmpty ? "无" : deliveredRealNames.sorted().joined(separator: "、"))（其中 QQ：\(deliveredQQRealNames.isEmpty ? "无" : deliveredQQRealNames.sorted().joined(separator: "、"))），25 秒后播放稳定时补跑真解析（含 QQ 跨平台匹配）")
+            message: "后台真封面补跑已排程（\(failureTag)，第 \(attempt)/3 次）",
+            detail: "歌曲：\(track.name)\n已交付真变体：\(deliveredRealNames.isEmpty ? "无" : deliveredRealNames.sorted().joined(separator: "、"))（其中 QQ：\(deliveredQQRealNames.isEmpty ? "无" : deliveredQQRealNames.sorted().joined(separator: "、"))），\(Int(delay)) 秒后播放稳定时补跑真解析（含 QQ 跨平台匹配）")
         backgroundUpgradeTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(25))
+            try? await Task.sleep(for: .seconds(delay))
             guard let self, !Task.isCancelled,
                   self.artworkGeneration == generation,
                   self.currentTrack?.playbackKey == track.playbackKey,
@@ -618,6 +643,17 @@ final class NowPlayingManager {
                     level: .info, category: "动态封面",
                     message: "后台真封面补跑跳过（播放未稳定）",
                     detail: "歌曲：\(track.name)\n补跑时点未在播放，留待前台恢复生成")
+                // A pause at the fire moment must not kill
+                // the chain: hand over to the next attempt
+                // so a resume later in the same play still
+                // gets its QQ replacement.
+                if attempt < 3 {
+                    self.scheduleBackgroundRealCoverUpgrade(track: track, image: image,
+                                                            generation: generation,
+                                                            deliveredRealNames: deliveredRealNames,
+                                                            deliveredQQRealNames: deliveredQQRealNames,
+                                                            attempt: attempt + 1)
+                }
                 return
             }
             guard !DynamicCoverResolver.realCoverConfirmedAbsent(for: track) else {
@@ -650,6 +686,8 @@ final class NowPlayingManager {
             // QQ shape is an upgrade even at equal counts.
             let improved = !upgraded.realVariantNames.subtracting(deliveredRealNames).isEmpty
                 || !upgraded.qqRealVariantNames.subtracting(deliveredQQRealNames).isEmpty
+            var currentRealNames = deliveredRealNames
+            var currentQQRealNames = deliveredQQRealNames
             if improved, !upgraded.artworks.isEmpty {
                 // Atomic swap: write every produced key in the
                 // same publish; keys the upgrade could not
@@ -662,9 +700,8 @@ final class NowPlayingManager {
                 }
                 self.deliveredArtworkSignature = self.artworkSignature(for: track)
                 self.publishNowPlayingInfo()
-                if self.pendingDynamicArtwork?.generation == generation {
-                    self.pendingDynamicArtwork = nil
-                }
+                currentRealNames = upgraded.realVariantNames
+                currentQQRealNames = upgraded.qqRealVariantNames
                 DiagnosticLogStore.shared.append(
                     level: .info, category: "动态封面",
                     message: "后台真封面补跑成功，已替换锁屏封面（\(failureTag) 已修复）",
@@ -674,9 +711,36 @@ final class NowPlayingManager {
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "动态封面",
                     message: confirmed ? "后台真封面补跑确证无真封面（F6）" : "后台真封面补跑仍无真变体",
-                    detail: "歌曲：\(track.name)\n补跑后真变体：\(upgraded.realVariantNames.isEmpty ? "无" : upgraded.realVariantNames.sorted().joined(separator: "、"))，\(confirmed ? "负缓存已确证，保留合成交付" : "瞬时失败，保留合成交付，下次播放重试")\n阶段耗时：\(upgraded.timingText)")
+                    detail: "歌曲：\(track.name)\n补跑后真变体：\(upgraded.realVariantNames.isEmpty ? "无" : upgraded.realVariantNames.sorted().joined(separator: "、"))，\(confirmed ? "负缓存已确证，保留合成交付" : "瞬时失败，保留合成交付，补跑链后续 attempt 或下次播放重试")\n阶段耗时：\(upgraded.timingText)")
             }
             self.scheduleNextTrackPrefetch()
+            // Bounded chain: while a QQ shape is still owed
+            // (or a real shape is still missing) and the
+            // absence is not confirmed, run the next attempt
+            // later in the same play. A single one-shot
+            // attempt used to lose to any transient failure
+            // whose cooldown outlived it.
+            let qqStillOwed = currentQQRealNames.count < keys.count
+                && DynamicCoverResolver.qqRealCoverPossible(for: track)
+                && !DynamicCoverResolver.qqRealCoverConfirmedAbsent(for: track)
+            let realStillMissing = currentRealNames.count < keys.count
+                && !DynamicCoverResolver.realCoverConfirmedAbsent(for: track)
+            if attempt < 3, qqStillOwed || realStillMissing {
+                self.scheduleBackgroundRealCoverUpgrade(track: track, image: image,
+                                                        generation: generation,
+                                                        deliveredRealNames: currentRealNames,
+                                                        deliveredQQRealNames: currentQQRealNames,
+                                                        attempt: attempt + 1)
+            } else if !qqStillOwed, !realStillMissing,
+                      self.pendingDynamicArtwork?.generation == generation {
+                // Chain settled with every owed shape
+                // delivered (or the absence confirmed): the
+                // foreground return no longer owes a
+                // re-apply. An exhausted chain keeps the
+                // pending entry so the return still retries
+                // with long-expired cooldowns.
+                self.pendingDynamicArtwork = nil
+            }
         }
     }
 
