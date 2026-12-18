@@ -2167,7 +2167,7 @@ final class PlayerService {
         #if os(iOS)
         do {
             let mixOptions: AVAudioSession.CategoryOptions = UserDefaults.standard.bool(forKey: "moumusic.mixWithOthers") ? [.mixWithOthers] : []
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: mixOptions)
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: Self.audioSessionMode, options: mixOptions)
             try AVAudioSession.sharedInstance().setActive(true)
         } catch {
             print("Failed to activate audio session: \(error)")
@@ -4489,6 +4489,16 @@ final class PlayerService {
         endHandoffBackgroundTask(reason: "下一首已出声")
     }
 
+    /// 会话策略单一事实源（Coda 借鉴 #1）：.playback +
+    /// .longFormAudio——系统对长音频的保活与锁屏呈现
+    /// 优待；与现有语义不冲突：类别仍 .playback（后台
+    /// 播放/锁屏控件不变）、mixWithOthers 选项照旧、
+    /// AVAudioEngine 自解码链不受 mode 影响。全部
+    /// setCategory 站点统一走本策略，避免 mode 漂移。
+#if os(iOS)
+    static var audioSessionMode: AVAudioSession.Mode { .longFormAudio }
+#endif
+
     /// Re-asserts the playback audio session. The category is set at
     /// runtime start, but interruptions, media-service resets and
     /// settings toggles can deactivate or reconfigure it; every
@@ -4498,7 +4508,7 @@ final class PlayerService {
 #if os(iOS)
         do {
             let mixOptions: AVAudioSession.CategoryOptions = UserDefaults.standard.bool(forKey: "moumusic.mixWithOthers") ? [.mixWithOthers] : []
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: mixOptions)
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: Self.audioSessionMode, options: mixOptions)
             try AVAudioSession.sharedInstance().setActive(true)
         } catch {
             DiagnosticLogStore.shared.append(
