@@ -4,7 +4,9 @@ import Foundation
 import Observation
 
 /// AVAudioEngine decode-and-play chain used whenever realtime processing
-/// (ten-band EQ, channel balance, vocal separation) is active.
+/// (ten-band EQ, channel balance, vocal separation) is active, and for
+/// every track while AutoMix is on (the transition needs two decks on
+/// one render clock).
 ///
 /// The AVPlayer + MTAudioProcessingTap chain cannot carry lossless,
 /// hi-res or multichannel streams, which used to cap those tracks to
@@ -12,17 +14,30 @@ import Observation
 /// itself (`AVAssetReader` → `AVAudioConverter` → `AVAudioPlayerNode`),
 /// so processing applies at whatever quality the source served:
 ///
-///     playerNode → AVAudioUnitEQ → AVAudioUnitTimePitch → mainMixer → out
+///     deckA: player → EQ → TimePitch → deckMixer ─┐
+///                                                   ├→ mainMixer → out
+///     deckB: player → EQ → TimePitch → deckMixer ─┘
+///
+/// Two decks share the one engine graph and render clock. The primary
+/// deck carries the audible track; the secondary deck pre-decodes the
+/// incoming track into held buffers and starts sample-accurately at a
+/// host-time aligned to the outgoing track's entry downbeat, so an
+/// AutoMix overlap never switches sources mid-song (the old
+/// two-player handoff could repeat or skip up to a few hundred
+/// milliseconds at the seam). After the overlap the secondary deck is
+/// adopted as primary by flipping a role index — no reload, no seek.
 ///
 /// Vocal separation and balance gains run as buffer-level DSP before
 /// scheduling (see `MoumusicEqualizer.applyEngineDSP`); the EQ itself is
-/// the `AVAudioUnitEQ` node, kept in sync with `MoumusicEqualizer` via
-/// observation tracking. The spectrum meter taps the main mixer.
+/// the per-deck `AVAudioUnitEQ` node, kept in sync with
+/// `MoumusicEqualizer` via observation tracking. The spectrum meter
+/// taps the main mixer (the audible sum of both decks).
 ///
 /// Concurrency: the class is main-actor isolated for graph/state work;
-/// the decode pump runs on a serial queue and owns `PumpContext`
-/// exclusively (every field is touched only on that queue). Schedule
-/// completions hop back to the pump queue; events hop to the main actor.
+/// each deck's decode pump runs on its own serial queue and owns its
+/// `PumpContext` exclusively (every field is touched only on that
+/// queue). Schedule completions hop back to the pump queue; events hop
+/// to the main actor.
 @MainActor
 final class EngineAudioPlayer {
     enum Event {
@@ -34,55 +49,100 @@ final class EngineAudioPlayer {
         /// Scheduled-ahead audio dropped below the starvation threshold
         /// (or recovered).
         case buffering(Bool)
-        /// First buffer of a load/seek was scheduled (audio is
-        /// imminent). The anchor is the media time of frame zero after
-        /// first-sample trimming (the requested start, or the first
-        /// sample's timestamp when the stream begins later).
+        /// First buffer of a load/seek was scheduled (primary deck) or
+        /// held ready for a timed start (secondary deck). The anchor
+        /// is the media time of frame zero after first-sample
+        /// trimming (the requested start, or the first sample's
+        /// timestamp when the stream begins later).
         case firstAudio(anchor: TimeInterval)
     }
 
+    /// Events from the primary deck (the audible track).
     var onEvent: ((Event) -> Void)?
+    /// Events from the secondary deck (AutoMix incoming deck).
+    var onSecondaryEvent: ((Event) -> Void)?
 
     /// Only the main engine player feeds the spectrum analyzer.
-    /// Crossfade tail players must not: their tap feed would replace
-    /// the analyzer's store and the bars would meter the outgoing
-    /// track (and stay frozen after the fade, since the main feed
-    /// writes to the superseded store).
     var feedsSpectrum = true
     private var spectrumTapInstalled = false
     private var spectrumStateObserver: NSObjectProtocol?
 
+    /// One deck: a full player→EQ→TimePitch→mixer chain plus its
+    /// decode pump state. Two decks exist for the life of the player;
+    /// `primaryIndex` decides which one is the audible track.
+    /// `@unchecked Sendable`: deck state is main-actor confined;
+    /// only the audio nodes (thread-safe AVFoundation objects)
+    /// are touched from the ramp/pump queues.
+    private final class Deck: @unchecked Sendable {
+        let node = AVAudioPlayerNode()
+        let eq = AVAudioUnitEQ(numberOfBands: MoumusicEqualizer.bandFrequencies.count)
+        let timePitch = AVAudioUnitTimePitch()
+        let mixer = AVAudioMixerNode()
+        let queue: DispatchQueue
+        let context = PumpContext()
+
+        var asset: AVURLAsset?
+        var track: AVAssetTrack?
+        var duration: TimeInterval = 0
+        var sourceRate: Double = 0
+        var sourceChannels = 0
+        var activeReader: AVAssetReader?
+        var hasLoaded = false
+        var isPlaying = false
+        var generation = 0
+        var anchor: TimeInterval = 0
+        var timelineAnchored = false
+        /// User playback rate (0.5...2) and the AutoMix tempo bend
+        /// on top of it; the node rate is their product.
+        var userRate: Float = 1
+        var tempoFactor: Float = 1
+        /// Keeps TimePitch unbypassed through a transition so the
+        /// bypass latency step never lands on the entry point.
+        var keepTimePitchActive = false
+        /// Low-band sweep offset (dB, ≤ 0) applied over the user EQ
+        /// during an AutoMix overlap (B-tier bass handover).
+        var sweepLowDB: Float = 0
+        var logLabel = ""
+
+        init(label: String) {
+            queue = DispatchQueue(label: "kumone.engine-audio-pump.\(label)", qos: .userInitiated)
+            context.queue = queue
+            context.node = node
+            // Band shape is static; gains/globalGain/bypass sync live.
+            // AVAudioUnitEQ bands default to bypassed — turn them on here.
+            // Bandwidth 1.4 octaves matches the tap path's Q=1 peaking
+            // biquads (1/Q = 2·sinh(ln2/2 · BW) → BW ≈ 1.39 for Q = 1).
+            for (index, band) in eq.bands.enumerated() {
+                band.filterType = .parametric
+                band.frequency = Float(MoumusicEqualizer.bandFrequencies[index])
+                band.bandwidth = 1.4
+                band.gain = 0
+                band.bypass = false
+            }
+            timePitch.pitch = 0
+        }
+    }
+
     private let engine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
-    private let eqNode = AVAudioUnitEQ(numberOfBands: MoumusicEqualizer.bandFrequencies.count)
-    private let timePitchNode = AVAudioUnitTimePitch()
-    private let pumpQueue = DispatchQueue(label: "kumone.engine-audio-pump", qos: .userInitiated)
-    private let context = PumpContext()
+    private let decks: [Deck]
+    private var primaryIndex = 0
+    private var primary: Deck { decks[primaryIndex] }
+    private var secondary: Deck { decks[1 - primaryIndex] }
 
     private var graphConfigured = false
     private var graphSampleRate: Double = 0
     private var processingFormat: AVAudioFormat?
     private var configurationObserver: NSObjectProtocol?
 
-    private(set) var isPlaying = false
-    private(set) var hasLoadedTrack = false
-    private(set) var duration: TimeInterval = 0
-    /// Fade gain applied at the mixer (1 = unity; the system owns the
-    /// actual output volume on iOS, exactly like the AVPlayer path).
+    /// Master fade gain at the main mixer (1 = unity; the system owns
+    /// the actual output volume on iOS, exactly like the AVPlayer
+    /// path). Deck gains live on the per-deck mixers.
     private(set) var gain: Float = 1
 
-    private var asset: AVURLAsset?
-    private var audioTrack: AVAssetTrack?
-    private var sourceSampleRate: Double = 0
-    private var sourceChannels: Int = 0
-    private var activeReader: AVAssetReader?
-
     /// Next track's asset metadata and pre-created reader, prepared
-    /// during the current track's last seconds so the handoff switch
-    /// only reconfigures the graph and starts the pump. The reader
-    /// is already reading (network warm); it is independent of the
-    /// playing pump and never touches the graph, so preparing can
-    /// not disturb the audible track.
+    /// during the current track's last seconds so a plain handoff
+    /// switch only starts the pump. The reader is not started until
+    /// the switch (an idle network connection would be dropped).
     private struct PreparedSource {
         let url: URL
         let asset: AVURLAsset
@@ -99,31 +159,19 @@ final class EngineAudioPlayer {
     private var prepareGeneration = 0
 
     var isEngineRunning: Bool { engine.isRunning }
-    private var loadGeneration = 0
-    /// Media time at the current pump generation's frame zero.
-    private var positionAnchor: TimeInterval = 0
-    /// True once the player timeline belongs to the current generation
-    /// (set on first scheduled audio); before that `currentTime` reports
-    /// the anchor so a stale pre-seek timeline is never read.
-    private var timelineAnchored = false
-    private var currentRate: Float = 1
-    private var logLabel = ""
+    var isPlaying: Bool { primary.isPlaying }
+    var hasLoadedTrack: Bool { primary.hasLoaded }
+    var duration: TimeInterval { primary.duration }
+
+    // Transition ramp state (5 ms timer on a dedicated queue).
+    private let rampQueue = DispatchQueue(label: "kumone.engine-deck-ramp", qos: .userInitiated)
+
+    private var rampTimer: DispatchSourceTimer?
+    private var rampGeneration = 0
+    private var tempoRestoreTimer: DispatchSourceTimer?
 
     init() {
-        context.queue = pumpQueue
-        context.node = playerNode
-        // Band shape is static; gains/globalGain/bypass sync live.
-        // AVAudioUnitEQ bands default to bypassed — turn them on here.
-        // Bandwidth 1.4 octaves matches the tap path's Q=1 peaking
-        // biquads (1/Q = 2·sinh(ln2/2 · BW) → BW ≈ 1.39 for Q = 1).
-        for (index, band) in eqNode.bands.enumerated() {
-            band.filterType = .parametric
-            band.frequency = Float(MoumusicEqualizer.bandFrequencies[index])
-            band.bandwidth = 1.4
-            band.gain = 0
-            band.bypass = false
-        }
-        timePitchNode.pitch = 0
+        decks = [Deck(label: "a"), Deck(label: "b")]
         applyEQ()
         observeEqualizer()
         // The ObjC name is used verbatim so the raw value cannot drift
@@ -148,29 +196,54 @@ final class EngineAudioPlayer {
 
     // MARK: - Position
 
-    /// Media position of the audible output: pump anchor plus the player
-    /// timeline. `playerTime(forNodeTime:)` counts source frames, so the
-    /// downstream time-pitch node does not skew it.
-    var currentTime: TimeInterval {
-        guard timelineAnchored,
-              let nodeTime = playerNode.lastRenderTime,
-              let playerTime = playerNode.playerTime(forNodeTime: nodeTime),
-              playerTime.sampleTime >= 0,
-              let rate = processingFormat?.sampleRate, rate > 0 else {
-            return positionAnchor
-        }
-        return positionAnchor + Double(playerTime.sampleTime) / rate
+    /// Media position of the primary deck's audible output: pump
+    /// anchor plus the player timeline. `playerTime(forNodeTime:)`
+    /// counts source frames, so the downstream time-pitch node does
+    /// not skew it.
+    var currentTime: TimeInterval { deckTime(primary) }
+
+    /// Media position of the secondary (incoming) deck; its anchor
+    /// (the baked-in start offset) until its timed start renders.
+    var secondaryCurrentTime: TimeInterval { deckTime(secondary) }
+
+    var secondaryHasLoaded: Bool { secondary.hasLoaded }
+    var secondaryDuration: TimeInterval { secondary.duration }
+
+    /// True once the secondary deck's timed start has rendered
+    /// audio (its timeline is advancing past the anchor).
+    var secondaryIsAudible: Bool {
+        secondary.timelineAnchored && deckTime(secondary) > secondary.anchor + 0.01
     }
 
-    // MARK: - Load / transport
+    private func deckTime(_ deck: Deck) -> TimeInterval {
+        guard deck.timelineAnchored,
+              let nodeTime = deck.node.lastRenderTime,
+              let playerTime = deck.node.playerTime(forNodeTime: nodeTime),
+              playerTime.sampleTime >= 0,
+              let rate = processingFormat?.sampleRate, rate > 0 else {
+            return deck.anchor
+        }
+        return deck.anchor + Double(playerTime.sampleTime) / rate
+    }
 
-    /// Loads `url` and starts the decode pump at `startAt`. Failures are
-    /// reported through `onEvent(.failed)`; this method itself only
-    /// returns once the first audio is scheduled (or the load failed).
-    /// Prepares `url` for a handoff switch: loads the asset metadata
-    /// and pre-creates a reader that starts downloading immediately.
-    /// Failures are silent — `load` redoes the work and reports
-    /// through the normal failure path.
+    // MARK: - Load / transport (primary deck)
+
+    /// Loads `url` on the primary deck and starts its decode pump at
+    /// `startAt`. Failures are reported through `onEvent(.failed)`;
+    /// this method itself only returns once the first audio is
+    /// scheduled (or the load failed).
+    func load(url: URL, logLabel: String, startAt: TimeInterval,
+              rate: Float, autoplay: Bool) async {
+        stopSecondary()
+        await loadDeck(primary, url: url, logLabel: logLabel,
+                       startAt: startAt, rate: rate, autoplay: autoplay,
+                       configureGraphForSource: true)
+    }
+
+    /// Prepares `url` for a plain handoff switch: loads the asset
+    /// metadata and pre-creates a reader that starts downloading at
+    /// the switch. Failures are silent — `load` redoes the work and
+    /// reports through the normal failure path.
     func prepare(url: URL, logLabel: String) async {
         if preparedSource?.url == url { return }
         discardPrepared()
@@ -200,7 +273,7 @@ final class EngineAudioPlayer {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "后台衔接",
                 message: "引擎链已预备下一首：《\(logLabel)》",
-                detail: "元数据已加载，解码器已预创建，曲末切换只剩图重构与起泵。")
+                detail: "元数据已加载，解码器已预创建，曲末切换只剩起泵。")
         } catch {
             // Silent: load() retries fully and surfaces real failures.
         }
@@ -212,46 +285,62 @@ final class EngineAudioPlayer {
         preparedSource = nil
     }
 
-    func load(url: URL, logLabel: String, startAt: TimeInterval,
-              rate: Float, autoplay: Bool) async {
-        stopInternal()
-        loadGeneration += 1
-        let generation = loadGeneration
-        self.logLabel = logLabel
-        currentRate = rate
-        emit(.buffering(true))
+    /// Shared deck load. The primary deck may (re)configure the
+    /// graph for its source rate; the secondary deck never does —
+    /// reconfiguring would stop the engine and flush the audible
+    /// deck. Its converter resamples to the graph format instead.
+    /// Loads a deck; returns the load generation so callers
+    /// resuming from the awaits can tell whether a newer
+    /// load superseded this one.
+    @discardableResult
+    private func loadDeck(_ deck: Deck, url: URL, logLabel: String,
+                          startAt: TimeInterval, rate: Float,
+                          autoplay: Bool, configureGraphForSource: Bool) async -> Int {
+        stopDeck(deck)
+        deck.generation += 1
+        let generation = deck.generation
+        if deck === primary { deck.mixer.outputVolume = 1 }
+        deck.logLabel = logLabel
+        deck.userRate = rate
+        deck.tempoFactor = 1
+        // A fresh load never inherits a transition's TimePitch
+        // hold or bass sweep; loadSecondary re-arms the hold
+        // after its load lands.
+        deck.keepTimePitchActive = false
+        deck.sweepLowDB = 0
+        emit(deck, .buffering(true))
 
-        // Handoff fast path: this URL was prepared during the
-        // previous track's last seconds. Reuse its metadata and
-        // (for a from-zero start) its already-reading decoder.
-        if let prepared = preparedSource {
+        // Handoff fast path (primary only): this URL was prepared
+        // during the previous track's last seconds. Reuse its
+        // metadata and (for a from-zero start) its reader.
+        if deck === primary, let prepared = preparedSource {
             preparedSource = nil
             if prepared.url == url {
                 do {
-                    asset = prepared.asset
-                    audioTrack = prepared.track
-                    duration = prepared.duration
-                    sourceSampleRate = prepared.sampleRate
-                    sourceChannels = prepared.channels
-                    let graphRate = min(max(sourceSampleRate, 8_000), 48_000)
+                    deck.asset = prepared.asset
+                    deck.track = prepared.track
+                    deck.duration = prepared.duration
+                    deck.sourceRate = prepared.sampleRate
+                    deck.sourceChannels = prepared.channels
+                    let graphRate = min(max(deck.sourceRate, 8_000), 48_000)
                     try configureGraph(sampleRate: graphRate)
-                    guard generation == loadGeneration else { return }
+                    guard generation == deck.generation else { return generation }
                     installSpectrumTap()
-                    applyRate()
+                    applyDeckRate(deck)
                     engine.mainMixerNode.outputVolume = gain
-                    logLoad(formatID: prepared.formatID, graphRate: graphRate)
-                    hasLoadedTrack = true
-                    positionAnchor = startAt
-                    timelineAnchored = false
-                    isPlaying = autoplay
+                    logLoad(deck, formatID: prepared.formatID, graphRate: graphRate)
+                    deck.hasLoaded = true
+                    deck.anchor = startAt
+                    deck.timelineAnchored = false
+                    deck.isPlaying = autoplay
                     let bundle = startAt == 0 ? prepared.readerBundle : nil
                     if bundle == nil { prepared.readerBundle?.reader.cancelReading() }
-                    guard startPump(generation: generation, startAt: startAt,
-                                    preparedBundle: bundle) else { return }
-                    return
+                    guard startPump(deck, generation: generation, startAt: startAt,
+                                    preparedBundle: bundle) else { return generation }
+                    return generation
                 } catch {
-                    fail(generation, error.localizedDescription)
-                    return
+                    fail(deck, generation, error.localizedDescription)
+                    return generation
                 }
             }
             prepared.readerBundle?.reader.cancelReading()
@@ -260,59 +349,76 @@ final class EngineAudioPlayer {
         let asset = AVURLAsset(url: url)
         do {
             let tracks = try await asset.loadTracks(withMediaType: .audio)
-            guard generation == loadGeneration else { return }
+            guard generation == deck.generation else { return generation }
             guard let track = tracks.first else {
-                fail(generation, "音源没有音频轨道")
-                return
+                fail(deck, generation, "音源没有音频轨道")
+                return generation
             }
             let assetDuration = try await asset.load(.duration).seconds
             let descriptions = try await track.load(.formatDescriptions)
-            guard generation == loadGeneration else { return }
+            guard generation == deck.generation else { return generation }
             guard let description = descriptions.first,
                   let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
                   basic.mSampleRate > 0 else {
-                fail(generation, "无法读取音频格式")
-                return
+                fail(deck, generation, "无法读取音频格式")
+                return generation
             }
-            self.asset = asset
-            audioTrack = track
-            duration = assetDuration.isFinite ? max(assetDuration, 0) : 0
-            sourceSampleRate = basic.mSampleRate
-            sourceChannels = max(Int(basic.mChannelsPerFrame), 1)
+            deck.asset = asset
+            deck.track = track
+            deck.duration = assetDuration.isFinite ? max(assetDuration, 0) : 0
+            deck.sourceRate = basic.mSampleRate
+            deck.sourceChannels = max(Int(basic.mChannelsPerFrame), 1)
             // The graph runs at the source rate capped at 48 kHz:
             // the output hardware resamples to its own rate anyway,
             // and EQ/balance/vocal processing is inaudibly different
             // in the 48 kHz domain, while a 192 kHz graph renders
             // four times the frames for the whole track. The
             // converter resamples anything above the cap and
-            // downmixes multichannel sources to stereo.
-            let graphRate = min(max(sourceSampleRate, 8_000), 48_000)
-            try configureGraph(sampleRate: graphRate)
-            guard generation == loadGeneration else { return }
+            // downmixes multichannel sources to stereo. Only the
+            // primary deck may move the graph rate; the secondary
+            // converts into whatever format the graph already runs.
+            let graphRate: Double
+            if configureGraphForSource {
+                graphRate = min(max(deck.sourceRate, 8_000), 48_000)
+                try configureGraph(sampleRate: graphRate)
+            } else {
+                guard graphConfigured, let format = processingFormat else {
+                    fail(deck, generation, "引擎图未就绪")
+                    return generation
+                }
+                graphRate = format.sampleRate
+                ensureEngineRunning()
+            }
+            guard generation == deck.generation else { return generation }
             installSpectrumTap()
-            applyRate()
+            applyDeckRate(deck)
             engine.mainMixerNode.outputVolume = gain
-            logLoad(formatID: basic.mFormatID, graphRate: graphRate)
-            hasLoadedTrack = true
-            positionAnchor = startAt
-            timelineAnchored = false
-            isPlaying = autoplay
-            guard startPump(generation: generation, startAt: startAt) else { return }
+            logLoad(deck, formatID: basic.mFormatID, graphRate: graphRate)
+            deck.hasLoaded = true
+            deck.anchor = startAt
+            deck.timelineAnchored = false
+            deck.isPlaying = autoplay
+            guard startPump(deck, generation: generation, startAt: startAt) else { return generation }
         } catch {
-            fail(generation, error.localizedDescription)
+            fail(deck, generation, error.localizedDescription)
         }
+        return generation
     }
 
     func play() {
-        guard hasLoadedTrack else { return }
+        playDeck(primary)
+    }
+
+    private func playDeck(_ deck: Deck) {
+        guard deck.hasLoaded else { return }
         engineStopTask?.cancel()
         engineStopTask = nil
-        isPlaying = true
+        deck.isPlaying = true
         ensureEngineRunning()
-        playerNode.play()
-        let generation = loadGeneration
-        let node = playerNode
-        pumpQueue.async { [context] in
+        deck.node.play()
+        let generation = deck.generation
+        let node = deck.node
+        deck.queue.async { [context = deck.context] in
             context.wantsPlayback = true
             Self.pump(context: context, generation: generation)
             // Queue-ordered re-play: a seek block enqueued before this
@@ -330,10 +436,19 @@ final class EngineAudioPlayer {
     private var engineStopTask: Task<Void, Never>?
 
     func pause() {
-        isPlaying = false
-        playerNode.pause()
-        let node = playerNode
-        pumpQueue.async { [context] in
+        pauseDeck(primary)
+        // A scheduled secondary start cannot survive a pause (its
+        // host-time target passes while frozen); PlayerService
+        // cancels the transition on pause, this just freezes the
+        // node so nothing renders in the meantime.
+        if secondary.hasLoaded { secondary.node.pause() }
+    }
+
+    private func pauseDeck(_ deck: Deck) {
+        deck.isPlaying = false
+        deck.node.pause()
+        let node = deck.node
+        deck.queue.async { [context = deck.context] in
             context.wantsPlayback = false
             // Queue-ordered pause: a seek block enqueued before this
             // one replays the node, so the pause must land after it.
@@ -342,50 +457,59 @@ final class EngineAudioPlayer {
         engineStopTask?.cancel()
         engineStopTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled, let self, !self.isPlaying else { return }
+            guard !Task.isCancelled, let self, !self.primary.isPlaying else { return }
             if self.engine.isRunning { self.engine.stop() }
         }
     }
 
-    /// Stops playback and releases the reader. The graph stays
+    /// Stops playback and releases the readers. The graph stays
     /// configured (and the engine stopped) for the next load.
     func stop() {
-        stopInternal()
+        stopDeck(primary)
+        stopDeck(secondary)
+        cancelDeckRamp()
+        cancelTempoRestore()
         if engine.isRunning { engine.stop() }
     }
 
-    /// Restarts the pump at `seconds`: stop the node (flushes scheduled
-    /// buffers and resets the player timeline), rebuild the reader with
-    /// a new time range, and resume if playing. The completion runs on
-    /// the main actor once the new position is anchored.
+    /// Restarts the primary pump at `seconds`: stop the node (flushes
+    /// scheduled buffers and resets the player timeline), rebuild
+    /// the reader with a new time range, and resume if playing. The
+    /// completion runs on the main actor once the new position is
+    /// anchored.
     /// - Parameter autoplay: the caller's play intent. Passed
     ///   explicitly because end-of-track handling seeks while this
     ///   player's own `isPlaying` has already flipped to false.
     func seek(to seconds: TimeInterval, autoplay: Bool,
               completion: @escaping @MainActor () -> Void) {
-        guard hasLoadedTrack else {
+        seekDeck(primary, to: seconds, autoplay: autoplay, completion: completion)
+    }
+
+    private func seekDeck(_ deck: Deck, to seconds: TimeInterval, autoplay: Bool,
+                          completion: @escaping @MainActor () -> Void) {
+        guard deck.hasLoaded else {
             completion()
             return
         }
-        loadGeneration += 1
-        let generation = loadGeneration
-        positionAnchor = seconds
-        timelineAnchored = false
-        isPlaying = autoplay
-        activeReader?.cancelReading()
+        deck.generation += 1
+        let generation = deck.generation
+        deck.anchor = seconds
+        deck.timelineAnchored = false
+        deck.isPlaying = autoplay
+        deck.activeReader?.cancelReading()
         let shouldPlay = autoplay
-        let reader = makeReader(startAt: seconds)
+        let reader = makeReader(deck, startAt: seconds)
         guard let reader else {
-            fail(generation, "seek 后无法重建解码器")
+            fail(deck, generation, "seek 后无法重建解码器")
             completion()
             return
         }
-        activeReader = reader.reader
+        deck.activeReader = reader.reader
         let output = reader.output
         let format = processingFormat
-        let node = playerNode
-        let events = makeEventSink(generation: generation)
-        pumpQueue.async { [context] in
+        let node = deck.node
+        let events = makeEventSink(deck, generation: generation)
+        deck.queue.async { [context = deck.context] in
             context.generation = generation
             context.teardownReader()
             node.stop()
@@ -404,13 +528,291 @@ final class EngineAudioPlayer {
     }
 
     func setRate(_ rate: Float) {
-        currentRate = rate
-        applyRate()
+        cancelTempoRestore()
+        // Cancelling a tempo restore mid-ramp must not strand
+        // the bend: outside an active deck ramp, a rate change
+        // lands the primary deck back at unity bend. During
+        // the ramp the ramp task keeps writing the bend
+        // absolutely, so it stays the owner.
+        if rampTimer == nil {
+            primary.tempoFactor = 1
+            primary.keepTimePitchActive = false
+        }
+        primary.userRate = rate
+        applyDeckRate(primary)
+        // The secondary deck shares the user rate so a rate
+        // change mid-overlap keeps both decks' beat grids
+        // aligned (the tempo bend rides on top per deck).
+        secondary.userRate = rate
+        applyDeckRate(secondary)
     }
 
     func setGain(_ value: Float) {
         gain = min(max(value, 0), 1)
         engine.mainMixerNode.outputVolume = gain
+    }
+
+    /// Per-deck mixer gain (transition ramp owns these during an
+    /// overlap; the primary deck returns to its home gain after).
+    func setPrimaryDeckGain(_ value: Float) {
+        primary.mixer.outputVolume = min(max(value, 0), 1)
+    }
+
+    func setSecondaryDeckGain(_ value: Float) {
+        secondary.mixer.outputVolume = min(max(value, 0), 1)
+    }
+
+    var primaryDeckGain: Float { primary.mixer.outputVolume }
+
+    /// Clears any bass-sweep offset left on the primary deck
+    /// (transition finish/settle after adoption: the sweep
+    /// that was opening the incoming lows must not stay
+    /// parked on the now-primary deck).
+    func clearPrimarySweep() {
+        guard primary.sweepLowDB != 0 else { return }
+        primary.sweepLowDB = 0
+        applyDeckEQ(primary)
+    }
+
+    /// Primary deck's asset/track for quality probing after a
+    /// deck adoption (the probe reads the same asset the pump
+    /// decodes; loading tracks on it is read-only).
+    var primaryAsset: AVURLAsset? { primary.asset }
+    var primaryAudioTrack: AVAssetTrack? { primary.track }
+
+    // MARK: - Secondary deck (AutoMix incoming)
+
+    /// Loads the incoming track on the secondary deck and pre-decodes
+    /// it into held buffers at `startAt` (the baked-in entry offset).
+    /// Nothing is scheduled yet; `scheduleSecondary` flushes the held
+    /// buffers at a sample-accurate host time. The deck mixer stays
+    /// at 0 until the transition ramp drives it. TimePitch starts
+    /// unbypassed at unity so the tempo ramp-in has no bypass step.
+    func loadSecondary(url: URL, logLabel: String, startAt: TimeInterval, rate: Float) async {
+        let deck = secondary
+        secondaryHeldReady = false
+        deck.mixer.outputVolume = 0
+        deck.tempoFactor = 1
+        let generation = await loadDeck(deck, url: url, logLabel: logLabel,
+                       startAt: startAt, rate: rate, autoplay: false,
+                       configureGraphForSource: false)
+        // A superseded load must not touch the deck again:
+        // it may have been reloaded or adopted meanwhile.
+        guard deck.generation == generation, deck === secondary else { return }
+        // loadDeck's startPump runs the pump in hold mode for the
+        // secondary deck (see startPump): buffers accumulate held
+        // instead of scheduling. The TimePitch hold is armed
+        // here, after the load's reset, so the tempo ramp-in
+        // has no bypass step at the entry.
+        deck.keepTimePitchActive = true
+        deck.mixer.outputVolume = 0
+        applyDeckRate(deck)
+    }
+
+    /// Set on the main actor when the secondary deck's pump reports
+    /// its first held buffer (pump-queue state is never read
+    /// cross-queue).
+    private var secondaryHeldReady = false
+
+    /// True when the secondary deck holds decoded audio ready to
+    /// flush at a timed start.
+    var secondaryIsReady: Bool {
+        secondary.hasLoaded && secondaryHeldReady
+    }
+
+    /// Schedules the secondary deck's held buffers to start exactly
+    /// when the primary deck's media position reaches `entry`
+    /// (an outgoing downbeat), on the shared render clock. Returns
+    /// false when the entry is too close (or already past) to land
+    /// the start cleanly.
+    func scheduleSecondary(atPrimaryMediaTime entry: TimeInterval) -> Bool {
+        let deck = secondary
+        guard deck.hasLoaded, secondaryHeldReady,
+              let renderTime = primary.node.lastRenderTime,
+              let playerTime = primary.node.playerTime(forNodeTime: renderTime),
+              playerTime.sampleTime >= 0,
+              let format = processingFormat, format.sampleRate > 0 else { return false }
+        let mediaAtRender = primary.anchor + Double(playerTime.sampleTime) / format.sampleRate
+        let primaryRate = max(Double(primary.userRate * primary.tempoFactor), 0.1)
+        let deltaWall = (entry - mediaAtRender) / primaryRate
+        guard deltaWall >= 0.2 else { return false }
+        // The secondary deck's TimePitch runs unbypassed (the
+        // primary's is bypassed at unity), so its algorithmic
+        // latency would land the audible entry after the
+        // downbeat; advance the timed start by the latency
+        // difference so frame zero is heard on the grid.
+        let secondaryLatency = deck.timePitch.bypass ? 0 : deck.timePitch.auAudioUnit.latency
+        let primaryLatency = primary.timePitch.bypass ? 0 : primary.timePitch.auAudioUnit.latency
+        let compensation = min(max(secondaryLatency - primaryLatency, 0), 0.5)
+        // The compensated start must stay in the future; a
+        // negative host-time offset would land the entry in
+        // the past. Refusing lets the caller retry on the
+        // next downbeat instead.
+        guard deltaWall - compensation >= 0.05 else { return false }
+        let targetHost = renderTime.hostTime
+            + AVAudioTime.hostTime(forSeconds: deltaWall - compensation)
+        let generation = deck.generation
+        deck.timelineAnchored = true
+        deck.isPlaying = true
+        ensureEngineRunning()
+        deck.queue.async { [context = deck.context] in
+            guard context.generation == generation else { return }
+            Self.flushHeld(context: context, generation: generation, atHostTime: targetHost)
+        }
+        return true
+    }
+
+    /// Promotes the secondary deck to primary (role flip only; both
+    /// decks keep rendering). The old primary becomes the secondary
+    /// and is stopped by `finishDeckRamp`/`stopSecondary` once its
+    /// gain reaches zero.
+    func adoptSecondary() {
+        primaryIndex = 1 - primaryIndex
+        primary.isPlaying = true
+    }
+
+    /// Tears the secondary deck down (transition cancel / ramp end).
+    func stopSecondary() {
+        secondaryHeldReady = false
+        stopDeck(secondary)
+        secondary.mixer.outputVolume = 0
+        secondary.keepTimePitchActive = false
+        secondary.tempoFactor = 1
+        secondary.sweepLowDB = 0
+    }
+
+    /// Continuous deck-gain ramp for the overlap: outgoing deck
+    /// 1→0 (×`outgoingGainFactor`), incoming deck 0→`incomingGain`,
+    /// under the selected curve, stepped every 5 ms on a dedicated
+    /// queue (the old 24-step ramp audibly stair-stepped). The
+    /// incoming tempo bends from unity to `tempoMultiplier` over
+    /// `tempoRampInSeconds`, and the low-band sweep (B tier) hands
+    /// the bass over across the middle of the ramp. Completion runs
+    /// on the main actor.
+    func startDeckRamp(duration: TimeInterval,
+                       curve: AutoMixSettingsStore.FadeCurve,
+                       incomingGain: Float,
+                       outgoingGainFactor: Float,
+                       tempoMultiplier: Double,
+                       tempoRampInSeconds: TimeInterval,
+                       sweepDepth: Float,
+                       onComplete: @escaping @MainActor () -> Void) {
+        cancelDeckRamp()
+        rampGeneration += 1
+        let generation = rampGeneration
+        let outgoing = primary
+        let incoming = secondary
+        // The incoming deck has been rendering since the entry
+        // downbeat; adoption lags it by the poll + IO latency.
+        // Start the ramp clock that far in so the entry
+        // downbeat's attack is not swallowed by gain 0 and
+        // the outgoing tail finishes fading on time.
+        let preElapsed = max(deckTime(incoming) - incoming.anchor, 0)
+            / max(Double(incoming.userRate), 0.1)
+        let clock = ContinuousClock()
+        let context = DeckRampContext(
+            outgoingMixer: outgoing.mixer,
+            incomingMixer: incoming.mixer,
+            start: clock.now - .seconds(preElapsed))
+        let timer = DispatchSource.makeTimerSource(queue: rampQueue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(5))
+        rampTimer = timer
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let elapsed = context.elapsedSeconds
+            let fraction = duration > 0 ? min(elapsed / duration, 1) : 1
+            let gains = TransitionPlanner.gains(fraction: fraction, curve: curve)
+            context.outgoingMixer.outputVolume = gains.outgoing * outgoingGainFactor
+            context.incomingMixer.outputVolume = gains.incoming * incomingGain
+            // Tempo/EQ updates hop to the main actor at 20 ms
+            // cadence; gains stay on the 5 ms timer.
+            let slowIndex = Int(elapsed / 0.02)
+            let slowTick = slowIndex != context.lastSlowIndex || fraction >= 1
+            context.lastSlowIndex = slowIndex
+            if tempoMultiplier != 1, slowTick {
+                let tempoFraction = tempoRampInSeconds > 0
+                    ? min(elapsed / tempoRampInSeconds, 1) : 1
+                let factor = 1 + (tempoMultiplier - 1) * tempoFraction
+                Task { @MainActor in
+                    guard generation == self.rampGeneration else { return }
+                    incoming.tempoFactor = Float(factor)
+                    self.applyDeckRate(incoming)
+                }
+            }
+            if sweepDepth > 0, slowTick {
+                // Bass handover: outgoing lows cut across the
+                // first 60%, incoming lows open across the last
+                // 60%, so two bass lines never stack at full.
+                let outCut = Float(min(fraction / 0.6, 1)) * -10 * sweepDepth
+                let inCut = Float(1 - min(max((fraction - 0.4) / 0.6, 0), 1)) * -10 * sweepDepth
+                Task { @MainActor in
+                    guard generation == self.rampGeneration else { return }
+                    outgoing.sweepLowDB = outCut
+                    incoming.sweepLowDB = inCut
+                    self.applyDeckEQ(outgoing)
+                    self.applyDeckEQ(incoming)
+                }
+            }
+            if fraction >= 1 {
+                timer.cancel()
+                Task { @MainActor in
+                    guard generation == self.rampGeneration else { return }
+                    self.rampTimer = nil
+                    onComplete()
+                }
+            }
+        }
+        timer.resume()
+    }
+
+    func cancelDeckRamp() {
+        rampGeneration += 1
+        rampTimer?.cancel()
+        rampTimer = nil
+    }
+
+    /// Ramps the primary deck's tempo bend back to unity over
+    /// `duration` (post-transition), then re-bypasses TimePitch if
+    /// the user rate is unity. A user rate change cancels it.
+    func startTempoRestore(duration: TimeInterval) {
+        cancelTempoRestore()
+        let deck = primary
+        guard deck.tempoFactor != 1 else {
+            deck.keepTimePitchActive = false
+            applyDeckRate(deck)
+            return
+        }
+        let from = Double(deck.tempoFactor)
+        let started = ContinuousClock().now
+        let timer = DispatchSource.makeTimerSource(queue: rampQueue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(25))
+        tempoRestoreTimer = timer
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let elapsedDuration = started.duration(to: ContinuousClock().now)
+            let elapsed = TimeInterval(elapsedDuration.components.seconds)
+                + TimeInterval(elapsedDuration.components.attoseconds) / 1e18
+            let fraction = duration > 0
+                ? min(elapsed / duration, 1) : 1
+            let factor = from + (1 - from) * fraction
+            Task { @MainActor in
+                deck.tempoFactor = Float(factor)
+                if fraction >= 1 {
+                    deck.tempoFactor = 1
+                    deck.keepTimePitchActive = false
+                    self.tempoRestoreTimer?.cancel()
+                    self.tempoRestoreTimer = nil
+                }
+                self.applyDeckRate(deck)
+            }
+            if fraction >= 1 { timer.cancel() }
+        }
+        timer.resume()
+    }
+
+    func cancelTempoRestore() {
+        tempoRestoreTimer?.cancel()
+        tempoRestoreTimer = nil
     }
 
     // MARK: - Graph
@@ -427,20 +829,30 @@ final class EngineAudioPlayer {
             return
         }
         if engine.isRunning { engine.stop() }
-        playerNode.stop()
+        for deck in decks { deck.node.stop() }
         if graphConfigured {
-            engine.disconnectNodeOutput(playerNode)
-            engine.disconnectNodeOutput(eqNode)
-            engine.disconnectNodeOutput(timePitchNode)
+            for deck in decks {
+                engine.disconnectNodeOutput(deck.node)
+                engine.disconnectNodeOutput(deck.eq)
+                engine.disconnectNodeOutput(deck.timePitch)
+                engine.disconnectNodeOutput(deck.mixer)
+            }
             engine.disconnectNodeOutput(engine.mainMixerNode)
         } else {
-            engine.attach(playerNode)
-            engine.attach(eqNode)
-            engine.attach(timePitchNode)
+            for deck in decks {
+                engine.attach(deck.node)
+                engine.attach(deck.eq)
+                engine.attach(deck.timePitch)
+                engine.attach(deck.mixer)
+            }
         }
-        engine.connect(playerNode, to: eqNode, format: format)
-        engine.connect(eqNode, to: timePitchNode, format: format)
-        engine.connect(timePitchNode, to: engine.mainMixerNode, format: format)
+        for (index, deck) in decks.enumerated() {
+            engine.connect(deck.node, to: deck.eq, format: format)
+            engine.connect(deck.eq, to: deck.timePitch, format: format)
+            engine.connect(deck.timePitch, to: deck.mixer, format: format)
+            engine.connect(deck.mixer, to: engine.mainMixerNode,
+                           fromBus: 0, toBus: index, format: format)
+        }
         engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
         graphConfigured = true
         graphSampleRate = sampleRate
@@ -512,21 +924,31 @@ final class EngineAudioPlayer {
     }
 
     private func applyEQ() {
+        for deck in decks { applyDeckEQ(deck) }
+    }
+
+    private func applyDeckEQ(_ deck: Deck) {
         let equalizer = MoumusicEqualizer.shared
         // Flat curve = identity filter: bypass the node outright
         // instead of running ten biquads per sample for nothing.
-        eqNode.bypass = !equalizer.isEnabled || equalizer.isFlat
-        eqNode.globalGain = Float(equalizer.preampGain)
-        for (index, band) in eqNode.bands.enumerated() where index < equalizer.bandGains.count {
-            band.gain = Float(equalizer.bandGains[index])
+        // A live bass sweep keeps the node active.
+        deck.eq.bypass = (!equalizer.isEnabled || equalizer.isFlat) && deck.sweepLowDB == 0
+        deck.eq.globalGain = Float(equalizer.preampGain)
+        for (index, band) in deck.eq.bands.enumerated() where index < equalizer.bandGains.count {
+            var gain = Float(equalizer.bandGains[index])
+            if index < 2 { gain += deck.sweepLowDB }
+            band.gain = gain
         }
     }
 
-    private func applyRate() {
+    private func applyDeckRate(_ deck: Deck) {
         // AVAudioUnitTimePitch rate range is 1/32…32; PlayerService
-        // already clamps to 0.5…2.0. Bypass at unity avoids its latency.
-        timePitchNode.rate = currentRate
-        timePitchNode.bypass = currentRate == 1
+        // already clamps the user rate to 0.5…2.0. Bypass at unity
+        // avoids its latency, except while a transition keeps the
+        // node warm so the bypass step never lands mid-overlap.
+        let rate = deck.userRate * deck.tempoFactor
+        deck.timePitch.rate = rate
+        deck.timePitch.bypass = rate == 1 && !deck.keepTimePitchActive
     }
 
     private func ensureEngineRunning() {
@@ -534,7 +956,7 @@ final class EngineAudioPlayer {
         do {
             try engine.start()
         } catch {
-            fail(loadGeneration, "音频引擎启动失败：\(error.localizedDescription)")
+            fail(primary, primary.generation, "音频引擎启动失败：\(error.localizedDescription)")
         }
     }
 
@@ -550,7 +972,7 @@ final class EngineAudioPlayer {
     /// the queue believes it is playing. Called from the position
     /// ticker; a running engine makes this a no-op.
     func recoverIfStopped() {
-        guard hasLoadedTrack, isPlaying, graphConfigured, !engine.isRunning else { return }
+        guard primary.hasLoaded, primary.isPlaying, graphConfigured, !engine.isRunning else { return }
         rebuildGraphAndResume(reason: "引擎被系统停掉")
     }
 
@@ -559,8 +981,8 @@ final class EngineAudioPlayer {
     /// the pump at the frozen position instead of pressing play on
     /// a dead graph.
     func resumeAfterInterruption() {
-        guard hasLoadedTrack else { return }
-        isPlaying = true
+        guard primary.hasLoaded else { return }
+        primary.isPlaying = true
         if engine.isRunning {
             play()
         } else {
@@ -571,53 +993,69 @@ final class EngineAudioPlayer {
     /// Media services were reset: the graph's hardware side is
     /// invalid even if `isRunning` still claims otherwise.
     func recoverAfterMediaReset() {
-        guard hasLoadedTrack else { return }
+        guard primary.hasLoaded else { return }
         rebuildGraphAndResume(reason: "媒体服务重置")
     }
 
     private func rebuildGraphAndResume(reason: String) {
-        guard hasLoadedTrack, graphConfigured else { return }
-        let position = currentTime
-        let wasPlaying = isPlaying
-        loadGeneration += 1
-        let generation = loadGeneration
+        let deck = primary
+        guard deck.hasLoaded, graphConfigured else { return }
+        // A graph rebuild flushes both decks' scheduled buffers;
+        // any in-flight transition is void. Only a loaded
+        // secondary deck reports the failure — an idle deck
+        // must not poison the caller's preparation state.
+        cancelDeckRamp()
+        cancelTempoRestore()
+        let secondaryWasLoaded = secondary.hasLoaded
+        stopSecondary()
+        if secondaryWasLoaded {
+            onSecondaryEvent?(.failed("引擎重建：\(reason)"))
+        }
+        let position = deckTime(deck)
+        let wasPlaying = deck.isPlaying
+        deck.generation += 1
+        let generation = deck.generation
         graphSampleRate = 0  // force a full reconnect below
-        activeReader?.cancelReading()
+        deck.activeReader?.cancelReading()
         do {
-            try configureGraph(sampleRate: min(max(sourceSampleRate, 8_000), 48_000))
+            try configureGraph(sampleRate: min(max(deck.sourceRate, 8_000), 48_000))
         } catch {
-            fail(generation, "引擎重建失败（\(reason)）：\(error.localizedDescription)")
+            fail(deck, generation, "引擎重建失败（\(reason)）：\(error.localizedDescription)")
             return
         }
         installSpectrumTap()
-        applyRate()
+        applyDeckRate(deck)
         engine.mainMixerNode.outputVolume = gain
-        positionAnchor = position
-        timelineAnchored = false
-        guard startPump(generation: generation, startAt: position) else { return }
-        isPlaying = wasPlaying
-        if wasPlaying { playerNode.play() }
+        deck.anchor = position
+        deck.timelineAnchored = false
+        guard startPump(deck, generation: generation, startAt: position) else { return }
+        deck.isPlaying = wasPlaying
+        if wasPlaying { deck.node.play() }
         DiagnosticLogStore.shared.append(
             level: .info, category: "播放链",
-            message: "引擎链已恢复：《\(logLabel)》",
+            message: "引擎链已恢复：《\(deck.logLabel)》",
             detail: String(format: "原因：%@，恢复位置 %.1f 秒，%@播放", reason, position, wasPlaying ? "继续" : "保持暂停"))
     }
 
     // MARK: - Pump plumbing (main-actor side)
 
-    private func stopInternal() {
-        loadGeneration += 1
-        let generation = loadGeneration
-        isPlaying = false
-        hasLoadedTrack = false
-        timelineAnchored = false
-        activeReader?.cancelReading()
-        activeReader = nil
-        let node = playerNode
-        pumpQueue.async { [context] in
+    private func stopDeck(_ deck: Deck) {
+        deck.generation += 1
+        let generation = deck.generation
+        deck.isPlaying = false
+        deck.hasLoaded = false
+        deck.timelineAnchored = false
+        deck.activeReader?.cancelReading()
+        deck.activeReader = nil
+        let node = deck.node
+        deck.queue.async { [context = deck.context] in
             context.generation = generation
             context.teardownReader()
             context.wantsPlayback = false
+            context.holdForTimedStart = false
+            context.timedStartHostTime = nil
+            context.heldBuffers = []
+            context.heldFrames = 0
             node.stop()
         }
     }
@@ -627,10 +1065,10 @@ final class EngineAudioPlayer {
         let output: AVAssetReaderTrackOutput
     }
 
-    private func makeReader(startAt: TimeInterval) -> ReaderBundle? {
-        guard let asset, let audioTrack else { return nil }
-        return makeReader(asset: asset, track: audioTrack, startAt: startAt,
-                          channels: sourceChannels, sampleRate: sourceSampleRate)
+    private func makeReader(_ deck: Deck, startAt: TimeInterval) -> ReaderBundle? {
+        guard let asset = deck.asset, let track = deck.track else { return nil }
+        return makeReader(asset: asset, track: track, startAt: startAt,
+                          channels: deck.sourceChannels, sampleRate: deck.sourceRate)
     }
 
     private func makeReader(asset: AVURLAsset, track: AVAssetTrack,
@@ -668,7 +1106,7 @@ final class EngineAudioPlayer {
     }
 
     @discardableResult
-    private func startPump(generation: Int, startAt: TimeInterval,
+    private func startPump(_ deck: Deck, generation: Int, startAt: TimeInterval,
                            preparedBundle: ReaderBundle? = nil) -> Bool {
         var bundle = preparedBundle
         if let prepared = bundle, prepared.reader.status == .unknown,
@@ -677,18 +1115,20 @@ final class EngineAudioPlayer {
             // instead of failing the track over a stale preparation.
             bundle = nil
         }
-        guard let bundle = bundle ?? makeReader(startAt: startAt) else {
-            fail(generation, "无法创建解码器")
+        guard let bundle = bundle ?? makeReader(deck, startAt: startAt) else {
+            fail(deck, generation, "无法创建解码器")
             return false
         }
-        activeReader = bundle.reader
+        deck.activeReader = bundle.reader
         let format = processingFormat
-        let wantsPlayback = isPlaying
-        let events = makeEventSink(generation: generation)
-        pumpQueue.async { [context] in
+        let wantsPlayback = deck.isPlaying
+        let holdForTimedStart = deck === secondary
+        let events = makeEventSink(deck, generation: generation)
+        deck.queue.async { [context = deck.context] in
             context.generation = generation
             context.teardownReader()
             context.resetForStart(at: startAt, format: format)
+            context.holdForTimedStart = holdForTimedStart
             context.reader = bundle.reader
             context.output = bundle.output
             context.events = events
@@ -698,51 +1138,66 @@ final class EngineAudioPlayer {
         return true
     }
 
-    /// Bridges pump-queue events to the main actor. The generation check
-    /// happens here so a superseded pump can never speak for a new load.
-    private func makeEventSink(generation: Int) -> @Sendable (Event) -> Void {
-        { [weak self] event in
+    /// Bridges pump-queue events to the main actor. The generation
+    /// check happens here so a superseded pump can never speak for a
+    /// new load; routing follows the deck's current role, so after
+    /// adoption the promoted deck's events drive playback and the
+    /// fading deck's stay on the secondary channel.
+    private func makeEventSink(_ deck: Deck, generation: Int) -> @Sendable (Event) -> Void {
+        { [weak self, weak deck] event in
             Task { @MainActor in
-                guard let self, generation == self.loadGeneration else { return }
+                guard let self, let deck, generation == deck.generation else { return }
                 switch event {
                 case .firstAudio(let anchor):
-                    self.positionAnchor = anchor
-                    self.timelineAnchored = true
-                    if self.isPlaying { self.playerNode.play() }
+                    deck.anchor = anchor
+                    if deck === self.primary {
+                        deck.timelineAnchored = true
+                        if deck.isPlaying { deck.node.play() }
+                    } else {
+                        self.secondaryHeldReady = true
+                    }
                 case .ended:
-                    self.isPlaying = false
+                    deck.isPlaying = false
                 case .failed:
-                    self.isPlaying = false
-                    self.hasLoadedTrack = false
-                    self.playerNode.stop()
+                    deck.isPlaying = false
+                    deck.hasLoaded = false
+                    deck.node.stop()
                 case .buffering:
                     break
                 }
-                self.onEvent?(event)
+                if deck === self.primary {
+                    self.onEvent?(event)
+                } else {
+                    self.onSecondaryEvent?(event)
+                }
             }
         }
     }
 
-    private func emit(_ event: Event) {
-        onEvent?(event)
+    private func emit(_ deck: Deck, _ event: Event) {
+        if deck === primary {
+            onEvent?(event)
+        } else {
+            onSecondaryEvent?(event)
+        }
     }
 
-    private func fail(_ generation: Int, _ reason: String) {
-        guard generation == loadGeneration else { return }
-        isPlaying = false
-        hasLoadedTrack = false
-        activeReader?.cancelReading()
-        activeReader = nil
-        let node = playerNode
-        pumpQueue.async { [context] in
+    private func fail(_ deck: Deck, _ generation: Int, _ reason: String) {
+        guard generation == deck.generation else { return }
+        deck.isPlaying = false
+        deck.hasLoaded = false
+        deck.activeReader?.cancelReading()
+        deck.activeReader = nil
+        let node = deck.node
+        deck.queue.async { [context = deck.context] in
             context.teardownReader()
             context.wantsPlayback = false
             node.stop()
         }
-        emit(.failed(reason))
+        emit(deck, .failed(reason))
     }
 
-    private func logLoad(formatID: AudioFormatID, graphRate: Double) {
+    private func logLoad(_ deck: Deck, formatID: AudioFormatID, graphRate: Double) {
         func fourCC(_ value: UInt32) -> String {
             let bytes = [24, 16, 8, 0].map { UInt8((value >> UInt32($0)) & 0xFF) }
             let text = String(bytes: bytes, encoding: .ascii) ?? ""
@@ -751,23 +1206,23 @@ final class EngineAudioPlayer {
         let equalizer = MoumusicEqualizer.shared
         let gains = equalizer.bandGains.map { String(format: "%+.1f", $0) }.joined(separator: "/")
         var lines = [
-            "歌曲：\(logLabel)",
+            "歌曲：\(deck.logLabel)",
             "播放链：engine（AVAudioEngine 解码链）",
-            "源格式：\(fourCC(formatID)) · \(Int(sourceSampleRate)) Hz · \(sourceChannels) 声道",
+            "源格式：\(fourCC(formatID)) · \(Int(deck.sourceRate)) Hz · \(deck.sourceChannels) 声道",
             "处理格式：Float32 立体声 · \(Int(graphRate)) Hz",
         ]
-        if sourceChannels > 2 {
-            lines.append("下混：\(sourceChannels) 声道→立体声")
-        } else if sourceChannels == 1 {
+        if deck.sourceChannels > 2 {
+            lines.append("下混：\(deck.sourceChannels) 声道→立体声")
+        } else if deck.sourceChannels == 1 {
             lines.append("单声道→立体声")
         }
-        if graphRate != sourceSampleRate {
-            lines.append("重采样：\(Int(sourceSampleRate)) Hz→\(Int(graphRate)) Hz")
+        if graphRate != deck.sourceRate {
+            lines.append("重采样：\(Int(deck.sourceRate)) Hz→\(Int(graphRate)) Hz")
         }
         lines.append("处理节点：EQ \(equalizer.isEnabled ? "开" : "关")（\(gains) dB，前级 \(String(format: "%+.1f", equalizer.preampGain)) dB）· 声道平衡 \(String(format: "%+.2f", equalizer.balance)) · 人声分离 \(equalizer.vocalSteps) 档")
         DiagnosticLogStore.shared.append(
             level: .info, category: "播放链",
-            message: "引擎链加载：《\(logLabel)》",
+            message: "引擎链加载：《\(deck.logLabel)》",
             detail: lines.joined(separator: "\n"))
     }
 
@@ -775,8 +1230,31 @@ final class EngineAudioPlayer {
         case graphFormat
     }
 }
+/// Ramp state touched only on the serial ramp queue. File
+/// scope (like PumpContext) so the timer's @Sendable handler
+/// never touches MainActor-isolated deck state: it writes
+/// the two mixer gains directly and hops to the main actor
+/// for tempo/EQ. Timing is a monotonic ContinuousClock so
+/// wall-clock adjustments cannot jump the fraction.
+private final class DeckRampContext: @unchecked Sendable {
+    let outgoingMixer: AVAudioMixerNode
+    let incomingMixer: AVAudioMixerNode
+    let start: ContinuousClock.Instant
+    var lastSlowIndex = -1
 
-// MARK: - Decode pump (pump-queue only)
+    init(outgoingMixer: AVAudioMixerNode, incomingMixer: AVAudioMixerNode,
+         start: ContinuousClock.Instant) {
+        self.outgoingMixer = outgoingMixer
+        self.incomingMixer = incomingMixer
+        self.start = start
+    }
+
+    var elapsedSeconds: TimeInterval {
+        let duration = start.duration(to: ContinuousClock().now)
+        return TimeInterval(duration.components.seconds)
+            + TimeInterval(duration.components.attoseconds) / 1e18
+    }
+}
 
 /// Pump state. Every field is touched only on the pump queue (schedule
 /// completions hop back onto it), so no locking is needed; the class is
@@ -805,6 +1283,14 @@ private final class PumpContext: @unchecked Sendable {
     var zeroProgressSteps = 0
     var pending: AVAudioPCMBuffer?
     var pendingFrames = 0
+    /// Timed-start hold (secondary deck): decoded buffers accumulate
+    /// here instead of scheduling until the coordinator flushes
+    /// them at a host-time entry point.
+    var holdForTimedStart = false
+    var heldBuffers: [AVAudioPCMBuffer] = []
+    var heldFrames = 0
+    var timedStartHostTime: UInt64?
+    var totalScheduledFrames = 0
     var hpState: Float = 0
     var hpPrevious: Float = 0
     var sampleRate: Double = 48_000
@@ -818,6 +1304,9 @@ private final class PumpContext: @unchecked Sendable {
         output = nil
         converter = nil
         queuedSource = nil
+        heldBuffers = []
+        heldFrames = 0
+        timedStartHostTime = nil
     }
 
     func resetForStart(at seconds: TimeInterval, format: AVAudioFormat?) {
@@ -837,6 +1326,16 @@ private final class PumpContext: @unchecked Sendable {
         zeroProgressSteps = 0
         pending = nil
         pendingFrames = 0
+        // A fresh start is never a timed-start hold: an
+        // adopted deck seeking with the hold still set would
+        // park every buffer forever (timedStartHostTime is
+        // nil again here) and go silent. startPump re-arms
+        // the hold explicitly for the secondary deck.
+        holdForTimedStart = false
+        heldBuffers = []
+        heldFrames = 0
+        timedStartHostTime = nil
+        totalScheduledFrames = 0
         hpState = 0
         hpPrevious = 0
     }
@@ -860,12 +1359,12 @@ extension EngineAudioPlayer {
         guard context.generation == generation, !context.failed else { return }
         updateBuffering(context: context)
         let targetAhead = Int(context.sampleRate * 3)
-        while context.aheadFrames < targetAhead, !context.eofReached {
+        while context.aheadFrames + context.heldFrames < targetAhead, !context.eofReached {
             guard context.generation == generation else { return }
             guard fillChunk(context: context, generation: generation) else { break }
         }
         updateBuffering(context: context)
-        if context.eofReached, context.aheadFrames == 0,
+        if context.eofReached, context.aheadFrames == 0, context.heldFrames == 0,
            context.pendingFrames == 0, !context.endEventSent {
             context.endEventSent = true
             context.events?(.ended)
@@ -1141,18 +1640,66 @@ extension EngineAudioPlayer {
     }
 
     private nonisolated static func schedulePending(context: PumpContext, generation: Int) {
-        guard let buffer = context.pending, let node = context.node else { return }
+        guard let buffer = context.pending, context.node != nil else { return }
         buffer.frameLength = AVAudioFrameCount(context.pendingFrames)
         applyDSP(context: context, buffer: buffer)
         let frames = context.pendingFrames
         let isFinal = context.eofReached
-        context.aheadFrames += frames
         context.pending = nil
         context.pendingFrames = 0
-        node.scheduleBuffer(
-            buffer,
-            completionCallbackType: isFinal ? .dataPlayedBack : .dataConsumed
-        ) { [context] _ in
+        if context.holdForTimedStart, context.timedStartHostTime == nil {
+            // Secondary deck pre-decode: hold the buffer until the
+            // coordinator flushes it at the entry host time. The
+            // first held buffer still reports firstAudio so the
+            // coordinator knows the deck is ready to schedule.
+            context.heldBuffers.append(buffer)
+            context.heldFrames += frames
+            if !context.firstAudioSent {
+                context.firstAudioSent = true
+                context.events?(.firstAudio(anchor: context.anchorSeconds))
+            }
+            updateBuffering(context: context)
+            return
+        }
+        scheduleBuffer(context: context, buffer: buffer, frames: frames,
+                       isFinal: isFinal, atHostTime: nil, generation: generation)
+    }
+
+    /// Flushes held buffers at a sample-accurate host time: the
+    /// first buffer is scheduled `at:` the entry time and the node
+    /// starts `play(at:)` the same instant, so the deck's frame
+    /// zero lands exactly on the outgoing entry downbeat. Later
+    /// buffers queue sequentially behind it.
+    private nonisolated static func flushHeld(context: PumpContext, generation: Int, atHostTime: UInt64) {
+        guard context.generation == generation, let node = context.node else { return }
+        context.timedStartHostTime = atHostTime
+        // From the timed start on this deck is a playing deck:
+        // buffering events must fire for it like the primary's.
+        context.wantsPlayback = true
+        let startTime = AVAudioTime(hostTime: atHostTime)
+        node.play(at: startTime)
+        let held = context.heldBuffers
+        context.heldBuffers = []
+        context.heldFrames = 0
+        for (index, buffer) in held.enumerated() {
+            let frames = Int(buffer.frameLength)
+            let isFinal = context.eofReached && index == held.count - 1
+            scheduleBuffer(context: context, buffer: buffer, frames: frames,
+                           isFinal: isFinal,
+                           atHostTime: index == 0 ? startTime : nil,
+                           generation: generation)
+        }
+        pump(context: context, generation: generation)
+    }
+
+    private nonisolated static func scheduleBuffer(context: PumpContext, buffer: AVAudioPCMBuffer,
+                                                   frames: Int, isFinal: Bool,
+                                                   atHostTime: AVAudioTime?,
+                                                   generation: Int) {
+        guard let node = context.node else { return }
+        context.aheadFrames += frames
+        context.totalScheduledFrames += frames
+        let completion: AVAudioPlayerNodeCompletionHandler = { [context] _ in
             context.queue.async {
                 guard context.generation == generation else { return }
                 context.aheadFrames = max(context.aheadFrames - frames, 0)
@@ -1165,6 +1712,15 @@ extension EngineAudioPlayer {
                     pump(context: context, generation: generation)
                 }
             }
+        }
+        if let atHostTime {
+            node.scheduleBuffer(buffer, at: atHostTime, options: [],
+                                completionCallbackType: isFinal ? .dataPlayedBack : .dataConsumed,
+                                completionHandler: completion)
+        } else {
+            node.scheduleBuffer(buffer,
+                                completionCallbackType: isFinal ? .dataPlayedBack : .dataConsumed,
+                                completionHandler: completion)
         }
         if !context.firstAudioSent {
             context.firstAudioSent = true
@@ -1192,7 +1748,7 @@ extension EngineAudioPlayer {
     }
 
     private nonisolated static func updateBuffering(context: PumpContext) {
-        let aheadSeconds = Double(context.aheadFrames) / context.sampleRate
+        let aheadSeconds = Double(context.aheadFrames + context.heldFrames) / context.sampleRate
         let buffering = context.wantsPlayback && !context.eofReached && aheadSeconds < 0.35
         if buffering != context.buffering {
             context.buffering = buffering

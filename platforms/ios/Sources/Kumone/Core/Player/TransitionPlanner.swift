@@ -27,9 +27,14 @@ nonisolated enum TransitionPlanner {
         let kind: Kind
         /// Overlap length once both decks are audible.
         let overlapSeconds: TimeInterval
-        /// Begin the transition when this much of the
-        /// outgoing track remains.
+        /// Begin scheduling the transition when this much of
+        /// the outgoing track remains (entry point plus the
+        /// one-bar preparation lead).
         let triggerRemainingSeconds: TimeInterval
+        /// Outgoing media time at which the incoming deck
+        /// starts: the outgoing downbeat nearest the nominal
+        /// trigger point (beat-phase alignment).
+        let entryMediaTime: TimeInterval
         /// Where the incoming track starts playing.
         let incomingStartOffset: TimeInterval
         /// Incoming rate multiplier during the overlap
@@ -41,6 +46,12 @@ nonisolated enum TransitionPlanner {
         let curve: AutoMixSettingsStore.FadeCurve
         let detail: String
     }
+
+    /// Tempo residual ceiling for smart mixing: after the
+    /// rate cap, a remaining beat mismatch above this
+    /// degrades to a plain fade (Apple's "tempo
+    /// incompatible" fallback).
+    static let maxTempoResidual: Double = 0.02
 
     /// Internal fixed overlap for the analysis fallback
     /// (not a user setting; the old 1–12 s crossfade
@@ -61,6 +72,7 @@ nonisolated enum TransitionPlanner {
                 kind: .singleDeckFade,
                 overlapSeconds: singleDeckFadeSeconds,
                 triggerRemainingSeconds: singleDeckFadeSeconds,
+                entryMediaTime: max(outgoingDuration - singleDeckFadeSeconds, 0),
                 incomingStartOffset: 0,
                 tempoMultiplier: 1,
                 incomingGain: 1,
@@ -76,15 +88,19 @@ nonisolated enum TransitionPlanner {
             let overlap = clampOverlap(
                 Double(settings.transitionBars) * outgoingBar,
                 outgoingDuration: outgoingDuration)
+            let entry = entryPoint(
+                outgoing: outgoing, outgoingDuration: outgoingDuration,
+                nominalOverlap: overlap, earlyEnd: earlyEnd, bar: outgoingBar)
             return Plan(
                 kind: .fixed,
-                overlapSeconds: overlap,
-                triggerRemainingSeconds: min(overlap + earlyEnd, max(outgoingDuration / 2, overlap)),
+                overlapSeconds: entry.overlap,
+                triggerRemainingSeconds: entry.triggerRemaining,
+                entryMediaTime: entry.mediaTime,
                 incomingStartOffset: 0,
                 tempoMultiplier: 1,
                 incomingGain: 1,
                 curve: settings.fadeCurve,
-                detail: String(format: "固定淡化：%d 小节重叠 %.1f 秒", settings.transitionBars, overlap)
+                detail: String(format: "固定淡化：%d 小节重叠 %.1f 秒", settings.transitionBars, entry.overlap)
             )
         }
 
@@ -100,6 +116,7 @@ nonisolated enum TransitionPlanner {
                     kind: .hardCut,
                     overlapSeconds: 0,
                     triggerRemainingSeconds: 0,
+                    entryMediaTime: outgoingDuration,
                     incomingStartOffset: 0,
                     tempoMultiplier: 1,
                     incomingGain: 1,
@@ -111,49 +128,94 @@ nonisolated enum TransitionPlanner {
                     outgoing == nil ? fallbackOverlapSeconds
                         : Double(settings.transitionBars) * outgoingBar,
                     outgoingDuration: outgoingDuration)
+                let entry = entryPoint(
+                    outgoing: outgoing, outgoingDuration: outgoingDuration,
+                    nominalOverlap: overlap, earlyEnd: earlyEnd, bar: outgoingBar)
                 return Plan(
                     kind: .fixed,
-                    overlapSeconds: overlap,
-                    triggerRemainingSeconds: min(overlap + earlyEnd, max(outgoingDuration / 2, overlap)),
+                    overlapSeconds: entry.overlap,
+                    triggerRemainingSeconds: entry.triggerRemaining,
+                    entryMediaTime: entry.mediaTime,
                     incomingStartOffset: 0,
                     tempoMultiplier: 1,
                     incomingGain: 1,
                     curve: settings.fadeCurve,
-                    detail: String(format: "分析不可用：固定交叉淡化 %.1f 秒", overlap)
+                    detail: String(format: "分析不可用：固定交叉淡化 %.1f 秒", entry.overlap)
                 )
             }
         }
 
-        let overlap = clampOverlap(
+        let nominalOverlap = clampOverlap(
             Double(settings.transitionBars) * outgoingBar,
             outgoingDuration: outgoingDuration)
-        let trigger = min(overlap + earlyEnd, max(outgoingDuration / 2, overlap))
+        let entry = entryPoint(
+            outgoing: outgoing, outgoingDuration: outgoingDuration,
+            nominalOverlap: nominalOverlap, earlyEnd: earlyEnd, bar: outgoingBar)
+        let overlap = entry.overlap
         let offset = settings.skipQuietIntro
             ? quietIntroSkipOffset(analysis: incoming, duration: incomingDuration)
             : 0
         let tempo: Double
+        var residual: Double = 0
         if settings.tempoMatch, incoming.bpm > 0 {
+            // Half/double-time matching: 120 vs 60 BPM mixes
+            // cleanly at tempo 1 (every other beat aligns),
+            // so try the ratio and its octave folds and keep
+            // the candidate with the smallest post-cap
+            // residual.
+            let ratio = outgoing.bpm / incoming.bpm
             let cap = settings.maxTempoAdjustPercent / 100
-            tempo = min(max(outgoing.bpm / incoming.bpm, 1 - cap), 1 + cap)
+            var bestTempo = min(max(ratio, 1 - cap), 1 + cap)
+            var bestResidual = abs(ratio / bestTempo - 1)
+            for candidate in [ratio * 2, ratio / 2] {
+                let applied = min(max(candidate, 1 - cap), 1 + cap)
+                let candidateResidual = abs(candidate / applied - 1)
+                if candidateResidual < bestResidual {
+                    bestResidual = candidateResidual
+                    bestTempo = applied
+                }
+            }
+            tempo = bestTempo
+            residual = bestResidual
         } else {
             tempo = 1
+            residual = incoming.bpm > 0 ? abs(outgoing.bpm / incoming.bpm - 1) : 0
         }
         let gain = loudnessCompensation(
             outgoing: outgoing, incoming: incoming,
-            outgoingWindowStart: max(outgoingDuration - trigger, 0),
+            outgoingWindowStart: entry.mediaTime,
             incomingWindowStart: offset,
             windowSeconds: overlap)
+        // Compatibility gate: a beat mismatch the cap cannot
+        // close degrades to a plain dual-deck fade at the same
+        // entry point (no tempo bend fighting the grid).
+        if residual > maxTempoResidual {
+            return Plan(
+                kind: .fixed,
+                overlapSeconds: overlap,
+                triggerRemainingSeconds: entry.triggerRemaining,
+                entryMediaTime: entry.mediaTime,
+                incomingStartOffset: offset,
+                tempoMultiplier: 1,
+                incomingGain: gain,
+                curve: settings.fadeCurve,
+                detail: String(
+                    format: "速度残差 %.1f%% 超限，降级淡化：重叠 %.1f 秒，入场 %.1f 秒",
+                    residual * 100, overlap, offset)
+            )
+        }
         return Plan(
             kind: .smart,
             overlapSeconds: overlap,
-            triggerRemainingSeconds: trigger,
+            triggerRemainingSeconds: entry.triggerRemaining,
+            entryMediaTime: entry.mediaTime,
             incomingStartOffset: offset,
             tempoMultiplier: tempo,
             incomingGain: gain,
             curve: settings.fadeCurve,
             detail: String(
-                format: "智能混音：重叠 %.1f 秒（%d 小节），入场 %.1f 秒，速度 ×%.3f，响度补偿 %.2f",
-                overlap, settings.transitionBars, offset, tempo, Double(gain))
+                format: "智能混音：重叠 %.1f 秒（%d 小节），入场点 %.1f 秒，入场 %.1f 秒，速度 ×%.3f，响度补偿 %.2f",
+                overlap, settings.transitionBars, entry.mediaTime, offset, tempo, Double(gain))
         )
     }
 
@@ -183,6 +245,38 @@ nonisolated enum TransitionPlanner {
         guard !spacings.isEmpty else { return 4 }
         let sorted = spacings.sorted()
         return sorted[sorted.count / 2]
+    }
+
+    /// Beat-phase-aligned entry point: the outgoing downbeat
+    /// nearest the nominal trigger point (effective end minus
+    /// early-end minus overlap), searched within one bar on
+    /// either side of it and never closer than 2 s to the
+    /// end. The scheduling trigger adds a one-bar preparation
+    /// lead so the incoming deck can be flushed
+    /// sample-accurately at the entry. Without downbeats the
+    /// nominal point stands.
+    static func entryPoint(
+        outgoing: AutoMixTrackAnalysis?,
+        outgoingDuration: TimeInterval,
+        nominalOverlap: TimeInterval,
+        earlyEnd: TimeInterval,
+        bar: TimeInterval
+    ) -> (mediaTime: TimeInterval, overlap: TimeInterval, triggerRemaining: TimeInterval) {
+        let nominal = max(outgoingDuration - earlyEnd - nominalOverlap, 0)
+        var entry = nominal
+        if let outgoing {
+            let candidates = outgoing.downbeats.filter {
+                $0 >= nominal - bar && $0 <= nominal + bar
+                    && $0 <= outgoingDuration - 2
+            }
+            if let nearest = candidates.min(by: { abs($0 - nominal) < abs($1 - nominal) }) {
+                entry = nearest
+            }
+        }
+        entry = min(max(entry, 0), max(outgoingDuration - 2, 0))
+        let overlap = min(nominalOverlap, max(outgoingDuration - entry, 0))
+        let triggerRemaining = (outgoingDuration - entry) + bar
+        return (entry, overlap, triggerRemaining)
     }
 
     private static func clampOverlap(
@@ -220,10 +314,15 @@ nonisolated enum TransitionPlanner {
             }
         }
         guard let loudAt, loudAt > 1 else { return 0 }
-        let downbeats = analysis.downbeats.sorted()
-        if let downbeat = downbeats.first(where: { $0 >= loudAt - 0.5 }),
-           downbeat <= loudAt + 2 * barSeconds(analysis: analysis) {
-            return max(downbeat, 0)
+        // Snap to the nearest downbeat around the loud
+        // point so the entry lands on the incoming grid,
+        // not on a 50 fps frame boundary.
+        let bar = barSeconds(analysis: analysis)
+        let candidates = analysis.downbeats.filter {
+            $0 >= loudAt - bar && $0 <= loudAt + 2 * bar
+        }
+        if let nearest = candidates.min(by: { abs($0 - loudAt) < abs($1 - loudAt) }) {
+            return max(nearest, 0)
         }
         return loudAt
     }
@@ -350,8 +449,10 @@ nonisolated enum TransitionPlanner {
         check(smart.kind == .smart)
         // 120 BPM, 4 beats/bar -> 2 s/bar; 8 bars = 16 s.
         check(abs(smart.overlapSeconds - 16) < 0.01)
-        // Trigger = overlap + 4 early-end bars (8 s) = 24 s.
-        check(abs(smart.triggerRemainingSeconds - 24) < 0.01)
+        // Nominal entry = 240 - 8 (early end) - 16 = 216, itself
+        // a downbeat; trigger adds the one-bar lead: 24 + 2 = 26.
+        check(abs(smart.entryMediaTime - 216) < 0.01)
+        check(abs(smart.triggerRemainingSeconds - 26) < 0.01)
         // Tempo: 120/126 = 0.952, inside the 5% cap.
         check(abs(smart.tempoMultiplier - 120.0 / 126.0) < 0.001)
         // Incoming 6 dB louder -> gain ~0.5 (floor).
@@ -361,11 +462,42 @@ nonisolated enum TransitionPlanner {
         // first downbeat >= 5.5 is 5.714.
         check(smart.incomingStartOffset > 5.5 && smart.incomingStartOffset < 8)
 
+        // Entry snap: a grid shifted by 0.7 s puts downbeats at
+        // 214.7/216.7 around the nominal 216; the nearer (216.7
+        // is 0.7 away, 214.7 is 1.3 away) wins.
+        let shifted = synthetic(bpm: 120, confidence: 0.9, loudness: -12, quietSeconds: 0)
+        let shiftedOutgoing = AutoMixTrackAnalysis(
+            bpm: shifted.bpm, confidence: shifted.confidence,
+            beats: shifted.beats.map { $0 + 0.7 },
+            downbeats: shifted.downbeats.map { $0 + 0.7 },
+            regionStart: shifted.regionStart,
+            normalizedEnergy: shifted.normalizedEnergy,
+            loudnessDecibels: shifted.loudnessDecibels,
+            lowFrequencyRatios: [], midFrequencyRatios: [], highFrequencyRatios: [],
+            spectralNovelty: [], modelBeatActivations: [], modelDownbeatActivations: [],
+            featureStatistics: BeatNetFeatureStatistics(values: []),
+            finalAllZeroSegmentCount: 0, analyzedSegmentCount: 1)
+        let snapped = plan(outgoing: shiftedOutgoing, incoming: incoming,
+                           outgoingDuration: 240, incomingDuration: 240,
+                           settings: settings, energyConstrained: false)
+        check(abs(snapped.entryMediaTime - 216.7) < 0.01)
+
+        // Residual gate: 120 vs 160 BPM needs 0.75, the 5% cap
+        // applies 0.95, residual ~21% > 2% -> plain fade.
         let capped = plan(outgoing: outgoing,
                           incoming: synthetic(bpm: 160, confidence: 0.9, loudness: -12, quietSeconds: 0),
                           outgoingDuration: 240, incomingDuration: 240,
                           settings: settings, energyConstrained: false)
-        check(abs(capped.tempoMultiplier - 0.95) < 0.001)
+        check(capped.kind == .fixed)
+        check(capped.tempoMultiplier == 1)
+
+        // Inside the cap with residual <= 2%: 120 vs 124 BPM
+        // (ratio 0.968) stays smart.
+        let nearTempo = plan(outgoing: outgoing,
+                             incoming: synthetic(bpm: 124, confidence: 0.9, loudness: -12, quietSeconds: 0),
+                             outgoingDuration: 240, incomingDuration: 240,
+                             settings: settings, energyConstrained: false)
+        check(nearTempo.kind == .smart)
 
         let lowConfidence = plan(
             outgoing: outgoing,
@@ -400,6 +532,73 @@ nonisolated enum TransitionPlanner {
         check(beatsPerBar(analysis: outgoing) == 4)
         check(abs(barSeconds(analysis: outgoing) - 2) < 0.01)
         check(barSeconds(analysis: nil) == 2)
+
+        // Half-time matching: 120 vs 60 BPM folds to tempo 1
+        // with zero residual and stays smart.
+        let halfTime = plan(
+            outgoing: outgoing,
+            incoming: synthetic(bpm: 60, confidence: 0.9, loudness: -12, quietSeconds: 0),
+            outgoingDuration: 240, incomingDuration: 240,
+            settings: settings, energyConstrained: false)
+        check(halfTime.kind == .smart)
+        check(abs(halfTime.tempoMultiplier - 1) < 0.001)
+
+        // Residual boundary: 120 vs 127.4 BPM needs 0.942,
+        // cap applies 0.95, residual ~0.85% <= 2% stays
+        // smart; 120 vs 130 needs 0.923, residual ~2.9%
+        // degrades.
+        let insideGate = plan(
+            outgoing: outgoing,
+            incoming: synthetic(bpm: 127.4, confidence: 0.9, loudness: -12, quietSeconds: 0),
+            outgoingDuration: 240, incomingDuration: 240,
+            settings: settings, energyConstrained: false)
+        check(insideGate.kind == .smart)
+        let outsideGate = plan(
+            outgoing: outgoing,
+            incoming: synthetic(bpm: 130, confidence: 0.9, loudness: -12, quietSeconds: 0),
+            outgoingDuration: 240, incomingDuration: 240,
+            settings: settings, energyConstrained: false)
+        check(outsideGate.kind == .fixed)
+
+        // No downbeats: the nominal entry stands (216) and
+        // the plan still computes.
+        let noDownbeats = AutoMixTrackAnalysis(
+            bpm: outgoing.bpm, confidence: outgoing.confidence,
+            beats: outgoing.beats, downbeats: [],
+            regionStart: 0,
+            normalizedEnergy: outgoing.normalizedEnergy,
+            loudnessDecibels: outgoing.loudnessDecibels,
+            lowFrequencyRatios: [], midFrequencyRatios: [], highFrequencyRatios: [],
+            spectralNovelty: [], modelBeatActivations: [], modelDownbeatActivations: [],
+            featureStatistics: BeatNetFeatureStatistics(values: []),
+            finalAllZeroSegmentCount: 0, analyzedSegmentCount: 1)
+        let nominalEntry = plan(
+            outgoing: noDownbeats, incoming: incoming,
+            outgoingDuration: 240, incomingDuration: 240,
+            settings: settings, energyConstrained: false)
+        check(abs(nominalEntry.entryMediaTime - 216) < 0.01)
+
+        // earlyEndBars = 0: entry = 240 - 16 = 224.
+        let noEarlyEndSettings = AutoMixSettingsStore.Values(
+            enabled: true, mode: .smart, transitionBars: 8, earlyEndBars: 0,
+            tempoMatch: true, maxTempoAdjustPercent: 5, skipQuietIntro: true,
+            analyzeOnline: true, minConfidencePercent: 42,
+            fallback: .fixedCrossfade, fadeCurve: .equalPower,
+            prepareLeadSeconds: 90)
+        let noEarlyEnd = plan(
+            outgoing: outgoing, incoming: incoming,
+            outgoingDuration: 240, incomingDuration: 240,
+            settings: noEarlyEndSettings, energyConstrained: false)
+        check(abs(noEarlyEnd.entryMediaTime - 224) < 0.01)
+
+        // Short outgoing (20 s): overlap clamps to half the
+        // track and the entry stays inside it.
+        let shortTrack = plan(
+            outgoing: outgoing, incoming: incoming,
+            outgoingDuration: 20, incomingDuration: 240,
+            settings: settings, energyConstrained: false)
+        check(shortTrack.entryMediaTime >= 0 && shortTrack.entryMediaTime <= 18)
+        check(shortTrack.overlapSeconds <= 10.01)
 
         return (passed, total)
     }

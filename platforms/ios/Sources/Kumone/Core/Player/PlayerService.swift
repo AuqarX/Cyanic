@@ -343,6 +343,13 @@ final class PlayerService {
     func setAutoMixEnabled(_ enabled: Bool) {
         AutoMixSettingsStore.shared.enabled = enabled
         if !enabled { cancelTransition() }
+        // AutoMix needs the dual-deck engine chain; switching
+        // it on mid-track moves the current song onto that
+        // chain at the live position, switching it off moves
+        // back when no processing keeps the engine chain.
+#if os(iOS)
+        reconcileProcessingBackend()
+#endif
     }
 
     var autoMixEnabled: Bool {
@@ -902,12 +909,15 @@ final class PlayerService {
     @ObservationIgnored private var engineStallBuffering = false
 
     /// The chain a track should play on right now: engine whenever
-    /// processing would audibly change the samples, AVPlayer otherwise
-    /// (including per-track compat fallback after an engine failure).
+    /// processing would audibly change the samples or AutoMix is
+    /// on (its overlap needs two decks on one render clock),
+    /// AVPlayer otherwise (including per-track compat fallback
+    /// after an engine failure).
     private func desiredBackend(for track: Track) -> PlaybackBackend {
-        guard MoumusicEqualizer.shared.isAudiblyProcessing else { return .avPlayer }
         if engineFallbackTrackKeys.contains(track.playbackKey) { return .avPlayer }
-        return .engine
+        if MoumusicEqualizer.shared.isAudiblyProcessing { return .engine }
+        if AutoMixSettingsStore.shared.enabled { return .engine }
+        return .avPlayer
     }
 
     /// Entry point kept for the processing controls (EQ toggle, balance
@@ -935,6 +945,10 @@ final class PlayerService {
     /// two never overlap; the position error is the new chain's start
     /// anchor (exact for the engine reader, seek-landed for AVPlayer).
     private func switchBackend(to backend: PlaybackBackend, track: Track, url: URL) {
+        // A chain switch stops the engine player (both decks);
+        // settle any deck transition first so the switch lands
+        // on the audible track at unity deck gain.
+        if engineTransitionActive { settleEngineTransition(cancelled: true) }
         let position = livePlaybackTime
         let wasPlaying = isPlaying
         let generation = resolveGeneration
@@ -1132,6 +1146,21 @@ final class PlayerService {
                 self.lyricSeekRevision &+= 1
                 self.updateSystemLyric()
                 self.handoffFirstAudioReached()
+            }
+        }
+        player.onSecondaryEvent = { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .ended:
+                // The outgoing deck finished during the overlap:
+                // the ramp has nothing left to fade, settle now.
+                if self.engineTransitionAdopted {
+                    self.finishEngineTransition()
+                }
+            case .failed(let reason):
+                self.handleSecondaryDeckFailure(reason: reason)
+            case .buffering, .firstAudio:
+                break
             }
         }
         return player
@@ -2235,7 +2264,7 @@ final class PlayerService {
             level: plannerCheck.passed == plannerCheck.total ? .info : .warning,
             category: "AutoMix 计划自检",
             message: "AutoMix 计划自检 \(plannerCheck.passed)/\(plannerCheck.total) 通过",
-            detail: "智能计划、速度封顶、置信度回退、普通切歌、单 deck 淡化、淡化曲线、小节推导")
+            detail: "智能计划、入场重拍对齐、速度残差门、置信度回退、普通切歌、单 deck 淡化、淡化曲线、小节推导")
         let queueCheck = PlaybackQueuePlan.runSelfChecks()
         DiagnosticLogStore.shared.append(
             level: queueCheck.passed == queueCheck.total ? .info : .warning,
@@ -2681,6 +2710,14 @@ final class PlayerService {
                 // The engine chain also pauses its node explicitly so
                 // its timeline freezes instead of drifting.
                 if activeBackend == .engine { enginePlayer?.pause() }
+                // A timed deck start cannot survive the freeze
+                // (its host-time target passes while silenced),
+                // and the adopt poll must not adopt into the
+                // silence: settle now so the transition re-arms
+                // cleanly after the resume.
+                if engineTransitionScheduled, !engineTransitionAdopted {
+                    settleEngineTransition(cancelled: true)
+                }
                 isPlaying = false
                 NowPlayingManager.shared.updateElapsed(nowPlayingAnchorElapsed, rate: nowPlayingAnchorRate)
             }
@@ -2691,6 +2728,13 @@ final class PlayerService {
             wasPlayingBeforeInterruption = false
             activateAudioSession()
             if activeBackend == .engine {
+                // A timed deck start cannot survive an
+                // interruption (its host-time target passes
+                // while frozen); settle it so the transition
+                // re-arms cleanly after the resume.
+                if engineTransitionScheduled, !engineTransitionAdopted {
+                    settleEngineTransition(cancelled: true)
+                }
                 // The system may have stopped the engine and flushed
                 // its scheduled buffers while we were interrupted;
                 // resumeAfterInterruption rebuilds the pump at the
@@ -3737,7 +3781,9 @@ final class PlayerService {
     private func handleItemEnded() {
         // 单曲循环过渡已重启同一条目：旧 playthrough 的
         // 曲末事件在 seek 落地前到达时忽略，避免二次重启。
-        if tailActivated, repeatMode == .one, !isFMMode {
+        // 双 deck 采纳后主 deck 是新一圈的入场曲，其曲末
+        // 是真实事件，不在此忽略。
+        if tailActivated, repeatMode == .one, !isFMMode, !engineTransitionAdopted {
             transitionLog("忽略旧曲末事件", detail: "单曲循环过渡重启中，旧 playthrough 曲末事件作废")
             return
         }
@@ -3854,6 +3900,43 @@ final class PlayerService {
     /// cancelTransition can settle it (review P1-2).
     @ObservationIgnored private var singleDeckFadeGeneration = -1
 
+    // Dual-deck engine transition state (A tier): the incoming
+    // track pre-decodes on the engine's secondary deck, starts
+    // sample-accurately at the outgoing entry downbeat, is
+    // adopted as primary by role flip, and the old primary
+    // fades out on its own deck mixer. The primary deck is
+    // never stopped, seeked or reloaded at the seam.
+    @ObservationIgnored private var deckBPreparedGeneration = -1
+    @ObservationIgnored private var deckBFailedGeneration = -1
+    @ObservationIgnored private var deckBTrackKey: String?
+    @ObservationIgnored private var deckBURL: URL?
+    @ObservationIgnored private var deckBOffset: TimeInterval = 0
+    @ObservationIgnored private var deckBRequestedQuality: AudioQuality?
+    @ObservationIgnored private var deckBQualityCapped = false
+    @ObservationIgnored private var deckBProviderQuality: String?
+    @ObservationIgnored private var deckBProviderLabel: String?
+    @ObservationIgnored private var deckBMeasuredTier: String?
+    @ObservationIgnored private var deckBSourceLabel: String?
+    @ObservationIgnored private var deckBServedPlatform: String?
+    @ObservationIgnored private var deckBNotices: [String] = []
+    @ObservationIgnored private var deckBLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var engineTransitionScheduled = false
+    @ObservationIgnored private var engineTransitionAdopted = false
+    @ObservationIgnored private var engineTransitionPlan: TransitionPlanner.Plan?
+    @ObservationIgnored private var engineTransitionEntry: TimeInterval = 0
+    @ObservationIgnored private var engineTransitionOverlap: TimeInterval = 0
+    @ObservationIgnored private var engineAdoptPollTask: Task<Void, Never>?
+    @ObservationIgnored private var engineGainTask: Task<Void, Never>?
+    /// Primary deck gain outside a transition (unity in the
+    /// A tier; the B tier's resident loudness gain replaces it).
+    @ObservationIgnored private var primaryDeckHomeGain: Float = 1
+
+    private var engineTransitionActive: Bool {
+        engineTransitionScheduled || engineTransitionAdopted
+            || deckBPreparedGeneration == resolveGeneration
+            || deckBLoadTask != nil
+    }
+
     private var autoMixEnergyConstrained: Bool {
         ProcessInfo.processInfo.isLowPowerModeEnabled
             || ProcessInfo.processInfo.thermalState == .serious
@@ -3892,7 +3975,7 @@ final class PlayerService {
     private func computeTransitionPlanIfNeeded() {
 #if os(iOS)
         let settings = AutoMixSettingsStore.shared.values
-        guard settings.enabled, settings.mode == .smart,
+        guard settings.enabled, settings.mode == .smart, !isFMMode,
               transitionPlanGeneration != resolveGeneration,
               transitionPlanTask == nil,
               let outgoingTrack = currentTrack,
@@ -4023,6 +4106,7 @@ final class PlayerService {
         if sleepTimer.consumeEndOfCurrentTrack() {
             sleepStopAtTrackEnd = true
             transitionBeganGeneration = resolveGeneration
+            settleDeckBPreparation()
             return
         }
         switch plan.kind {
@@ -4033,66 +4117,885 @@ final class PlayerService {
             transitionLog("过渡跳过", detail: plan.detail)
             return
         case .singleDeckFade:
-            // Energy state may have flipped mid-sync: stop
-            // the muted tail so it does not decode silently
-            // through the single-deck fade.
-            tailSyncTask?.cancel()
-            tailSyncTask = nil
-            tailMutedSyncing = false
-            tailSyncRendering = false
-            tailSeekAnchored = false
-            outgoingTailPlayer?.pause()
-            outgoingTailPlayer?.replaceCurrentItem(with: nil)
-            outgoingTailPlayer = nil
-#if os(iOS)
-            outgoingTailEngine?.stop()
-            outgoingTailEngine = nil
-#endif
-            tailPreparedGeneration = -1
-            transitionBeganGeneration = resolveGeneration
-            singleDeckFadeGeneration = resolveGeneration
-            let generation = resolveGeneration
-            transitionLog("过渡开始", detail: plan.detail)
-            fadeVolume(to: 0, duration: TransitionPlanner.singleDeckFadeSeconds) { [weak self] in
-                guard let self, self.isPlaying,
-                      generation == self.resolveGeneration,
-                      self.endHandledGeneration != generation,
-                      self.singleDeckFadeGeneration == generation else { return }
-                self.singleDeckFadeGeneration = -1
-                if self.repeatMode == .one, !self.isFMMode {
-                    self.scrobbleIfNeeded(completed: true)
-                    self.resetListeningSession()
-                    if let track = self.currentTrack { self.beginListeningStart(track: track) }
-                    self.seek(to: 0)
-                    self.backendPlay()
-                    self.isPlaying = true
-                    self.endHandledGeneration = -1
-                    self.transitionBeganGeneration = -1
-                } else {
-                    self.advanceToNext(userInitiated: false)
-                }
-            }
+            startSingleDeckFade(plan: plan)
             return
         case .smart, .fixed:
             break
         }
-        let overlap = min(plan.overlapSeconds, remaining)
-        guard overlap > 0.2 else { return }
+#if os(iOS)
+        if activeBackend == .engine {
+            beginEngineDeckTransition(plan: plan)
+            return
+        }
+#endif
+        // The AVPlayer chain only remains for tracks whose
+        // engine chain failed this session; a plain fade is
+        // the honest degradation there (no second clock to
+        // align against).
+        startSingleDeckFade(plan: plan)
+    }
+
+    /// Single-deck fade-out then advance: the energy-
+    /// constrained path and the fallback whenever the
+    /// dual-deck overlap cannot run. Stops any pre-loaded
+    /// tail/deck preparation so nothing decodes silently
+    /// through the fade.
+    private func startSingleDeckFade(plan: TransitionPlanner.Plan) {
+        tailSyncTask?.cancel()
+        tailSyncTask = nil
+        tailMutedSyncing = false
+        tailSyncRendering = false
+        tailSeekAnchored = false
+        outgoingTailPlayer?.pause()
+        outgoingTailPlayer?.replaceCurrentItem(with: nil)
+        outgoingTailPlayer = nil
+#if os(iOS)
+        outgoingTailEngine?.stop()
+        outgoingTailEngine = nil
+#endif
+        settleDeckBPreparation()
+        tailPreparedGeneration = -1
         transitionBeganGeneration = resolveGeneration
-        // Seamless handoff (2026-12-18): the main chain must
-        // not leave the outgoing song before the tail is
-        // audibly carrying it. A muted-synced tail commits
-        // instantly; otherwise the handoff waits for tail
-        // readiness while the main chain keeps playing.
-        if tailReadyNow() {
-            commitTransitionStart(plan: plan, handoffWait: 0, drift: tailSyncDrift)
+        singleDeckFadeGeneration = resolveGeneration
+        let generation = resolveGeneration
+        transitionLog("过渡开始", detail: plan.detail)
+        fadeVolume(to: 0, duration: TransitionPlanner.singleDeckFadeSeconds) { [weak self] in
+            guard let self, self.isPlaying,
+                  generation == self.resolveGeneration,
+                  self.endHandledGeneration != generation,
+                  self.singleDeckFadeGeneration == generation else { return }
+            self.singleDeckFadeGeneration = -1
+            if self.repeatMode == .one, !self.isFMMode {
+                self.scrobbleIfNeeded(completed: true)
+                self.resetListeningSession()
+                if let track = self.currentTrack { self.beginListeningStart(track: track) }
+                self.seek(to: 0)
+                self.backendPlay()
+                self.isPlaying = true
+                self.endHandledGeneration = -1
+                self.transitionBeganGeneration = -1
+            } else {
+                self.advanceToNext(userInitiated: false)
+            }
+        }
+    }
+
+    // MARK: - Dual-deck engine transition (A tier)
+
+    /// Stops any deck-B preparation (load task + secondary
+    /// deck) and clears its bookkeeping. The primary deck is
+    /// untouched.
+    private func settleDeckBPreparation() {
+        deckBLoadTask?.cancel()
+        deckBLoadTask = nil
+#if os(iOS)
+        enginePlayer?.stopSecondary()
+#endif
+        deckBPreparedGeneration = -1
+        deckBTrackKey = nil
+        deckBURL = nil
+        deckBOffset = 0
+        deckBRequestedQuality = nil
+        deckBNotices = []
+    }
+
+    /// Pre-decodes the incoming track on the engine's
+    /// secondary deck inside the prepare window, held at the
+    /// plan's entry offset. Analysis runs in the same window
+    /// (computeTransitionPlanIfNeeded), never at the trigger.
+    private func prepareDeckBIfNeeded() {
+#if os(iOS)
+        guard autoMixEnabled, isPlaying, activeBackend == .engine, backendHasItem,
+              let enginePlayer, currentTrack != nil, !isFMMode,
+              !engineTransitionScheduled, !engineTransitionAdopted,
+              deckBFailedGeneration != resolveGeneration,
+              transitionBeganGeneration != resolveGeneration else { return }
+        let plan = currentTransitionPlan()
+        guard plan.kind == .smart || plan.kind == .fixed else { return }
+        let remaining = max(duration - livePlaybackTime, 0)
+        guard let incoming = peekNextTrack()?.normalizedForLXPlayback() else { return }
+        if deckBPreparedGeneration == resolveGeneration {
+            let keyMismatch = deckBTrackKey != incoming.playbackKey
+            let offsetMismatch = abs(plan.incomingStartOffset - deckBOffset) > 0.05
+            if keyMismatch || (offsetMismatch && remaining > plan.triggerRemainingSeconds + 10) {
+                deckBLoadTask?.cancel()
+                deckBLoadTask = nil
+                enginePlayer.stopSecondary()
+                deckBPreparedGeneration = -1
+                deckBTrackKey = nil
+                deckBURL = nil
+            } else {
+                return
+            }
+        }
+        // Smart mode needs both analyses for the entry offset;
+        // wait for them unless the entry is already near. The
+        // gate keys on the mode, not the plan kind: before the
+        // analyses land the recomputed plan is the fixed
+        // fallback, which would otherwise pre-decode at
+        // offset 0 and only reload if time remained.
+        if AutoMixSettingsStore.shared.mode == .smart,
+           transitionPlanGeneration != resolveGeneration,
+           remaining > plan.triggerRemainingSeconds + 15 { return }
+        // Start the pre-decode late: once ~3 s are held the
+        // pump stops pulling, and an AVAssetReader left idle
+        // for most of the 65–90 s prepare window risks a CDN
+        // idle-timeout killing the connection before the
+        // entry. Twenty seconds of lead still covers slow
+        // stream starts.
+        if remaining > plan.triggerRemainingSeconds + 20 { return }
+        let url: URL
+        let stream: ResolvedStream?
+        if repeatMode == .one {
+            guard let current = currentResolvedURL else { return }
+            url = current
+            stream = nil
+        } else {
+            guard let prepared = preparedNext,
+                  prepared.trackKey == incoming.playbackKey,
+                  prepared.isFresh else { return }
+            url = prepared.stream.url
+            stream = prepared.stream
+        }
+        deckBPreparedGeneration = resolveGeneration
+        deckBTrackKey = incoming.playbackKey
+        deckBURL = url
+        deckBOffset = plan.incomingStartOffset
+        // Snapshot the request tier the stream was resolved
+        // under, so adoption does not re-derive it from a
+        // quality setting changed mid-track.
+        let deckBRequest = resolveRequest(
+            for: incoming, selectionTier: currentQuality)
+        deckBRequestedQuality = deckBRequest.requested
+        deckBQualityCapped = deckBRequest.cappedForProcessing
+        deckBProviderQuality = stream?.servedQuality ?? servedQualityProviderLabel ?? servedQuality
+        deckBProviderLabel = stream?.providerLabel ?? servedQualityProviderLabel
+        deckBMeasuredTier = stream?.measuredTier ?? servedQualityMeasuredTier
+        deckBSourceLabel = stream?.sourceLabel ?? servedSourceLabel
+        deckBServedPlatform = stream?.platform
+        deckBNotices = stream?.notices ?? []
+        let generation = resolveGeneration
+        let offset = plan.incomingStartOffset
+        let rate = playbackRate
+        transitionLog("deckB 预备", detail: String(
+            format: "下一首《%@》，入场偏移 %.1f 秒，剩余 %.1f 秒",
+            incoming.name, offset, remaining))
+        deckBLoadTask = Task { [weak self] in
+            await enginePlayer.loadSecondary(
+                url: url, logLabel: incoming.name, startAt: offset, rate: rate)
+            guard let self, generation == self.resolveGeneration else { return }
+            self.deckBLoadTask = nil
+            if enginePlayer.secondaryIsReady {
+                self.transitionLog("deckB 就绪", detail: "《\(incoming.name)》已预解码，等待入场点")
+            }
+        }
+#endif
+    }
+
+    /// Schedules the secondary deck's timed start at the
+    /// plan's entry downbeat. The primary deck keeps playing
+    /// untouched; adoption happens when the incoming deck is
+    /// actually rendering.
+    private func beginEngineDeckTransition(plan: TransitionPlanner.Plan) {
+#if os(iOS)
+        guard let enginePlayer else {
+            startSingleDeckFade(plan: plan)
             return
         }
-        guard ensureTailExists() else {
-            transitionLog("过渡放弃", detail: "尾巴不可用，自然曲末衔接")
+        let position = livePlaybackTime
+        let remaining = max(duration - position, 0)
+        var entry = plan.entryMediaTime
+        if position >= entry - 0.2 {
+            // Entry missed or too close to land: take the next
+            // downbeat so the incoming still enters on the grid.
+            if let next = transitionOutgoingAnalysis?.downbeats.first(
+                where: { $0 > position + 0.25 && $0 <= duration - 2 }) {
+                entry = next
+            } else if remaining > 3 {
+                // Media-time lead scaled by rate so the
+                // wall-clock lead still clears the engine's
+                // scheduling floor at 2x.
+                entry = position + max(0.3, 0.45 * Double(playbackRate))
+            } else {
+                transitionBeganGeneration = resolveGeneration
+                settleDeckBPreparation()
+                transitionLog("过渡放弃", detail: "入场点已过且剩余不足，自然曲末衔接")
+                return
+            }
+        }
+        let incomingKey = peekNextTrack()?.normalizedForLXPlayback().playbackKey
+        let deckReady = deckBPreparedGeneration == resolveGeneration
+            && deckBTrackKey == incomingKey
+            && enginePlayer.secondaryIsReady
+        guard deckReady else {
+            if position < entry - 0.2 { return }
+            transitionBeganGeneration = resolveGeneration
+            if remaining > TransitionPlanner.singleDeckFadeSeconds + 0.5 {
+                transitionLog("过渡降级", detail: "deckB 未就绪，单 deck 淡化")
+                startSingleDeckFade(plan: plan)
+            } else {
+                settleDeckBPreparation()
+                transitionLog("过渡放弃", detail: "deckB 未就绪且剩余不足，自然曲末衔接")
+            }
             return
         }
-        startTailHandoff(plan: plan, generation: resolveGeneration)
+        let overlap = min(plan.overlapSeconds, max(duration - entry, 0))
+        guard overlap > 0.5 else {
+            transitionBeganGeneration = resolveGeneration
+            settleDeckBPreparation()
+            transitionLog("过渡放弃", detail: "可用重叠不足，自然曲末衔接")
+            return
+        }
+        guard enginePlayer.scheduleSecondary(atPrimaryMediaTime: entry) else { return }
+        transitionBeganGeneration = resolveGeneration
+        engineTransitionScheduled = true
+        engineTransitionPlan = plan
+        engineTransitionEntry = entry
+        engineTransitionOverlap = overlap
+        outgoingDuration = duration
+        transitionLog("过渡调度", detail: String(
+            format: "入场点 %.1f 秒（当前位置 %.1f），重叠 %.1f 秒，下一首《%@》；%@",
+            entry, position, overlap, peekNextTrack()?.name ?? "-", plan.detail))
+        startEngineAdoptPoll(generation: resolveGeneration)
+#endif
+    }
+
+    /// Waits for the secondary deck's timed start to render,
+    /// then adopts it. A deck that never sounds abandons to
+    /// a fade or the natural end; the primary is untouched
+    /// either way.
+    private func startEngineAdoptPoll(generation: Int) {
+#if os(iOS)
+        engineAdoptPollTask?.cancel()
+        engineAdoptPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, generation == self.resolveGeneration,
+                      self.engineTransitionScheduled,
+                      !self.engineTransitionAdopted else { return }
+                // Adoption only while actually playing: an
+                // interruption that began after the entry
+                // point froze the decks with the secondary
+                // timeline past its anchor, and adopting into
+                // the silence would flip isPlaying back on.
+                if self.isPlaying,
+                   self.enginePlayer?.secondaryIsAudible == true {
+                    self.adoptEngineTransition()
+                    return
+                }
+                if self.isPlaying,
+                   self.livePlaybackTime > self.engineTransitionEntry + 2.5 {
+                    self.abandonEngineTransition(reason: "deckB 未按时出声")
+                    return
+                }
+                try? await Task.sleep(
+                    nanoseconds: self.isPlaying ? 15_000_000 : 250_000_000)
+            }
+        }
+#endif
+    }
+
+    private func abandonEngineTransition(reason: String) {
+        let plan = engineTransitionPlan
+        engineAdoptPollTask?.cancel()
+        engineAdoptPollTask = nil
+        engineTransitionScheduled = false
+        engineTransitionPlan = nil
+        settleDeckBPreparation()
+        let remaining = max(duration - livePlaybackTime, 0)
+        if isPlaying, remaining > TransitionPlanner.singleDeckFadeSeconds + 0.5,
+           let plan {
+            transitionLog("过渡降级", detail: "\(reason)，单 deck 淡化")
+            startSingleDeckFade(plan: plan)
+        } else {
+            transitionLog("过渡放弃", detail: "\(reason)，自然曲末衔接")
+        }
+    }
+
+    private func abortEngineAdopt(reason: String) {
+        engineTransitionScheduled = false
+        engineTransitionPlan = nil
+        settleDeckBPreparation()
+        // Re-arm like settle does: a queue edit inside the
+        // scheduling window should not lose the transition
+        // for the rest of this track.
+        if !sleepStopAtTrackEnd,
+           transitionBeganGeneration == resolveGeneration {
+            transitionBeganGeneration = -1
+        }
+        transitionLog("过渡放弃", detail: "\(reason)，自然曲末衔接")
+    }
+
+    /// The incoming deck is rendering: settle the outgoing
+    /// listening session, flip deck roles, run the adopted
+    /// track's bookkeeping (no reload, no seek), and start
+    /// the continuous gain/tempo ramp.
+    private func adoptEngineTransition() {
+#if os(iOS)
+        guard engineTransitionScheduled, !engineTransitionAdopted,
+              let enginePlayer, let plan = engineTransitionPlan,
+              let deckURL = deckBURL else { return }
+        engineAdoptPollTask?.cancel()
+        engineAdoptPollTask = nil
+        guard let peeked = peekNextTrack() else {
+            abortEngineAdopt(reason: "队列已无下一首")
+            return
+        }
+        guard peeked.normalizedForLXPlayback().playbackKey == deckBTrackKey else {
+            abortEngineAdopt(reason: "队列已变化")
+            return
+        }
+        if repeatMode != .one {
+            switch PlaybackQueuePlan.nextDecision(
+                orderCount: effectiveOrder.count, currentIndex: currentIndex,
+                repeatMode: repeatMode, shuffleEnabled: shuffleEnabled) {
+            case .start(let position):
+                currentIndex = position
+            case .wrap(let reshuffle):
+                if reshuffle { effectiveOrder = consumeCycleOrder() }
+                currentIndex = 0
+            case .none, .endOfQueue:
+                abortEngineAdopt(reason: "队列已无下一首")
+                return
+            }
+            if !playNextIndices.isEmpty {
+                playNextIndices = PlaybackQueuePlan.prunedBlock(
+                    order: effectiveOrder, block: playNextIndices,
+                    startedPosition: currentIndex)
+            }
+        }
+        // Settle the outgoing session while the primary deck
+        // is still the outgoing track (its duration caps the
+        // reported seconds).
+        scrobbleIfNeeded(completed: true)
+        listeningAnchor = nil
+        engineTransitionScheduled = false
+        engineTransitionAdopted = true
+        // Start the ramp before flipping roles: the ramp
+        // captures the outgoing/incoming decks by reference,
+        // and a post-flip capture would invert the gains.
+        enginePlayer.startDeckRamp(
+            duration: engineTransitionOverlap,
+            curve: plan.curve,
+            incomingGain: plan.incomingGain,
+            outgoingGainFactor: 1,
+            tempoMultiplier: plan.tempoMultiplier,
+            tempoRampInSeconds: min(engineTransitionOverlap * 0.6, 6),
+            sweepDepth: 0) { [weak self] in
+            self?.finishEngineTransition()
+        }
+        enginePlayer.adoptSecondary()
+        tailActivated = true
+        transitionMainGain = 1
+        startPlayingAdopted(peeked, deckURL: deckURL, plan: plan)
+        transitionLog("过渡开始", detail: String(
+            format: "双 deck 入场 %.1f 秒，重叠 %.1f 秒，下一首《%@》；%@",
+            engineTransitionEntry, engineTransitionOverlap, peeked.name, plan.detail))
+#endif
+    }
+
+    /// Track-change bookkeeping for a deck-adopted start:
+    /// everything `startPlaying` does except stopping the
+    /// backend and resolving/loading audio — the adopted
+    /// deck is already rendering the incoming track.
+    private func startPlayingAdopted(_ track: Track, deckURL: URL,
+                                     plan: TransitionPlanner.Plan) {
+        resolveTask?.cancel()
+        lyricsTask?.cancel()
+        trackChangeSliceTask?.cancel()
+        trackChangeSliceTask = nil
+        transitionPlanTask?.cancel()
+        transitionPlanTask = nil
+        transitionPlan = nil
+        transitionPlanGeneration = -1
+        transitionOutgoingAnalysis = nil
+        transitionIncomingAnalysis = nil
+        singleDeckFadeGeneration = -1
+        let track = track.normalizedForLXPlayback()
+        trackQualityOverride = nil
+        currentStartWasAutoAdvance = true
+        handoffAwaitingFirstAudio = true
+        endWatchdogTask?.cancel()
+        endWatchdogTask = nil
+        dropPreparedNext()
+        preResolveTask?.cancel()
+        preResolveTask = nil
+        preResolveTargetKey = nil
+        activateAudioSession()
+        beginHandoffBackgroundTask(reason: "曲末衔接")
+        let selectionTier = currentQuality
+        let requestedQuality: AudioQuality
+        let cappedForProcessing: Bool
+        if let deckBRequestedQuality {
+            requestedQuality = deckBRequestedQuality
+            cappedForProcessing = deckBQualityCapped
+        } else {
+            let request = resolveRequest(
+                for: track, selectionTier: selectionTier)
+            requestedQuality = request.requested
+            cappedForProcessing = request.cappedForProcessing
+        }
+        // An adopted start is a successful auto-advance:
+        // clear the failure budgets like the resolve path
+        // does, so earlier failures do not stop the queue
+        // or eat this track's retry.
+        consecutiveFailures = 0
+        autoAdvanceRetriesUsed = 0
+#if os(iOS)
+        currentResolvedURL = deckURL
+#endif
+        currentTrack = track
+        recordRecentTrack(track)
+#if os(iOS)
+        progress = enginePlayer?.currentTime ?? plan.incomingStartOffset
+#else
+        progress = plan.incomingStartOffset
+#endif
+        pendingSeek = nil
+        isRestoringSeek = false
+        duration = track.duration
+        persistPosition(progress)
+#if os(iOS)
+        if isInBackground {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "能耗计数",
+                message: "后台切歌能耗计数（上一曲区间）",
+                detail: EnergyDiagnostics.shared.snapshotAndReset())
+        }
+#endif
+        lyricSeekTarget = nil
+        lyricsRequestID = UUID()
+        queuedSeekTarget = nil
+        let staleSeekCompletions = queuedSeekCompletions
+        queuedSeekCompletions = []
+        staleSeekCompletions.forEach { $0() }
+        seekGeneration &+= 1
+        seekRetryCount = 0
+        seekInFlight = false
+        isScrubbing = false
+        qualitySelectionTier = selectionTier
+        requestedQualityTier = requestedQuality
+        qualityCappedForProcessing = cappedForProcessing
+        clearServedQuality(for: track)
+        unblockSource = nil
+        isTrial = false
+        highlightedLyricID = nil
+        lastSystemLyricText = nil
+        resolvedNeteaseLyricID = nil
+        resetListeningSession()
+        isPlaying = true
+        lyricSeekRevision &+= 1
+#if os(iOS)
+        NowPlayingManager.shared.updateCurrentLyric(nil)
+        lyricsLiveActivityController.stop()
+        lyricsNotificationController.stop()
+#endif
+        resolveGeneration += 1
+        let generation = resolveGeneration
+        isBuffering = false
+#if os(iOS)
+        enginePlaybackEnded = false
+        LXUserAPIService.shared.prioritizeForeground(trackKey: track.playbackKey)
+#endif
+        NowPlayingManager.shared.updateMetadata(for: track, duration: track.duration)
+        persistState()
+        for notice in deckBNotices {
+            FeedbackCenter.shared.show(notice, kind: .info)
+        }
+#if os(iOS)
+        let interimDisplay = deckBMeasuredTier != nil
+            ? deckBProviderQuality
+            : verifiedServedQuality(providerQuality: deckBProviderQuality, audioTrack: nil)
+        if deckBProviderQuality?.lowercased() == "preview" {
+            isTrial = true
+            FeedbackCenter.shared.show(
+                String(localized: "未找到完整音源，当前为 30 秒试听片段"), kind: .info)
+        }
+        publishServedQuality(
+            displayRaw: interimDisplay,
+            providerLabel: deckBProviderLabel ?? deckBProviderQuality,
+            measuredTier: deckBMeasuredTier,
+            basis: deckBMeasuredTier != nil
+                ? "解析时文件头实测"
+                : (Self.canonicalQualityType(interimDisplay) == nil && deckBProviderQuality != nil
+                    ? "音源返回语义档位或不明标签，待文件实测确认，先显示检测中"
+                    : "音源返回标签（待文件实测）"),
+            for: track)
+        servedSourceLabel = deckBSourceLabel
+        if !deckURL.isFileURL, deckBProviderQuality?.lowercased() != "preview" {
+            let cacheTrack = track
+            let cacheURL = deckURL
+            let cacheRequestedQuality = requestedQuality
+            let cacheServedQuality = deckBProviderQuality
+            let cacheProviderLabel = deckBProviderLabel
+            let cacheSourceLabel = deckBSourceLabel
+            let cachePlatform = deckBServedPlatform
+            Task(priority: .utility) { [weak self] in
+                try? await Task.sleep(for: TrackChangeSlice.musicCache)
+                guard !Task.isCancelled, let self,
+                      generation == self.resolveGeneration else { return }
+                await MusicCacheManager.shared.cacheStream(
+                    track: cacheTrack,
+                    requestedQuality: cacheRequestedQuality,
+                    streamURL: cacheURL,
+                    servedQuality: cacheServedQuality,
+                    providerLabel: cacheProviderLabel,
+                    sourceLabel: cacheSourceLabel,
+                    platform: cachePlatform)
+            }
+        }
+        probeAdoptedTrack(track: track, url: deckURL, generation: generation,
+                          requestedQuality: requestedQuality)
+#endif
+#if os(iOS)
+        startEngineTicker(generation: generation)
+        observeEngineFailure(track: track, url: deckURL, generation: generation,
+                             startPosition: progress)
+#endif
+        beginListeningStart(track: track)
+#if os(iOS)
+        scheduleTrackChangePreResolves(generation: generation)
+#endif
+        lyricsTask = Task { [weak self] in
+            guard let self else { return }
+            await self.loadLyrics(for: track, generation: generation)
+            for delay in [2_500_000_000, 6_000_000_000] as [UInt64] {
+                guard !Task.isCancelled, generation == self.resolveGeneration,
+                      self.lyricsStore.lyrics.isEmpty,
+                      self.lyricsStore.plainText == nil else { return }
+                try? await Task.sleep(nanoseconds: delay)
+                guard !Task.isCancelled, generation == self.resolveGeneration else { return }
+                await self.loadLyrics(for: track, generation: generation)
+            }
+        }
+        // No natural end preceded this start; do not let the
+        // handoff log measure a gap from an older track end.
+        lastTrackEndedAt = nil
+        handoffFirstAudioReached()
+    }
+
+    /// Quality probe for a deck-adopted start: the same
+    /// measurement the resolve path runs, against the asset
+    /// the adopted deck is already decoding.
+    private func probeAdoptedTrack(track: Track, url: URL, generation: Int,
+                                   requestedQuality: AudioQuality) {
+#if os(iOS)
+        let providerQualitySnapshot = deckBProviderLabel ?? deckBProviderQuality
+        let resolveMeasuredSnapshot = deckBMeasuredTier
+        let sourceLabelSnapshot = deckBSourceLabel
+        let servedPlatformSnapshot = deckBServedPlatform
+        let urlHost = url.host ?? "-"
+        let urlExtension = url.pathExtension.isEmpty ? "-" : url.pathExtension.lowercased()
+        let asset = enginePlayer?.primaryAsset
+        Task { [weak self] in
+            guard let self else { return }
+            let probed: AVAssetTrack?
+            if let asset {
+                probed = await self.loadAudioTrack(from: asset, timeout: 6)
+            } else {
+                probed = nil
+            }
+            guard generation == self.resolveGeneration,
+                  self.currentTrack?.playbackKey == track.playbackKey else { return }
+            let measured = await Self.measuredQuality(
+                claimed: providerQualitySnapshot, track: probed)
+            let fileTier: String?
+            let fileUnreachable: Bool
+            if measured == nil {
+                switch await RemoteAudioInspector.measure(of: url, duration: track.duration) {
+                case .tier(let tier):
+                    fileTier = tier
+                    fileUnreachable = false
+                case .unreachable:
+                    fileTier = nil
+                    fileUnreachable = true
+                case .inconclusive:
+                    fileTier = resolveMeasuredSnapshot
+                    fileUnreachable = false
+                }
+            } else {
+                fileTier = nil
+                fileUnreachable = false
+            }
+            let providerUnknown = providerQualitySnapshot == nil
+                || AudioQuality.isUnknownResolvedQuality(providerQualitySnapshot ?? "")
+            let urlTier = providerUnknown ? Self.tierFromURL(url) : nil
+            let shown = measured ?? fileTier ?? urlTier ?? providerQualitySnapshot
+            guard generation == self.resolveGeneration,
+                  self.currentTrack?.playbackKey == track.playbackKey else { return }
+            let shownBasis: String = {
+                if measured != nil { return "音频轨道实测" }
+                if fileTier != nil { return "文件头实测" }
+                if fileUnreachable { return "文件头实测确认地址不可达（显示沿用地址推断/音源标签）" }
+                if urlTier != nil { return "地址文件名推断（音源未返回标签）" }
+                if providerQualitySnapshot != nil { return "音源返回标签（文件未测出码率，不按 128k 处理）" }
+                return "无可用证据"
+            }()
+            self.publishServedQuality(
+                displayRaw: shown,
+                providerLabel: providerQualitySnapshot,
+                measuredTier: measured ?? fileTier,
+                basis: shownBasis,
+                for: track)
+            let canonicalShown = Self.canonicalQualityType(shown)
+            let facts: StreamFacts? = await {
+                guard let probed else { return nil }
+                return await Self.streamFacts(of: probed)
+            }()
+            func fourCC(_ value: UInt32) -> String {
+                let bytes = [24, 16, 8, 0].map { UInt8((value >> UInt32($0)) & 0xFF) }
+                let text = String(bytes: bytes, encoding: .ascii) ?? ""
+                return text.trimmingCharacters(in: .whitespaces).isEmpty ? String(value) : text
+            }
+            let factsLine = facts.map {
+                let rateLine = $0.bitrate > 0 ? "\(Int($0.bitrate / 1000)) kbps" : "码率未读到"
+                return "\(fourCC($0.format)) · \(Int($0.sampleRate)) Hz · \($0.bits > 0 ? "\($0.bits) bit · " : "")\($0.channels) 声道 · \(rateLine)"
+            } ?? "无法读取（沿用音源标签）"
+            let requestedLabel = requestedQuality.platformLabel(track.source)
+            let usedLabel = canonicalShown.flatMap(AudioQuality.init(lxType:))?.platformLabel(track.source) ?? "未知"
+            let wasDowngraded: Bool = {
+                guard let wantedRank = Self.qualityRank(requestedQuality.lxType),
+                      let gotRank = Self.qualityRank(canonicalShown) else { return false }
+                return gotRank > wantedRank
+            }()
+            let selectionTierSnapshot = self.qualitySelectionTier ?? requestedQuality
+            let cappedDowngrade: Bool = {
+                guard self.qualityCappedForProcessing,
+                      let selectionRank = Self.qualityRank(selectionTierSnapshot.lxType),
+                      let gotRank = Self.qualityRank(canonicalShown) else { return false }
+                return gotRank > selectionRank
+            }()
+            let audioSeconds: TimeInterval
+            if let asset {
+                audioSeconds = (try? await asset.load(.duration))?.seconds ?? 0
+            } else {
+                audioSeconds = 0
+            }
+            let audioLengthLine: String = {
+                guard audioSeconds.isFinite, audioSeconds > 0 else { return "时长：音频未读到" }
+                let catalogue = track.duration
+                let gap = catalogue > 0 ? audioSeconds - catalogue : 0
+                let note = abs(gap) > 2.5 ? "（相差 \(String(format: "%+.1f", gap)) 秒：可能是另一个版本，歌词可能对不上）" : ""
+                return String(format: "时长：音频 %.1f 秒 / 歌曲信息 %.1f 秒", audioSeconds, catalogue) + note
+            }()
+            let ownPlatform = (track.source ?? track.sourceMetadata["source"] ?? "wy").lowercased()
+            if providerQualitySnapshot?.lowercased() != "preview",
+               audioSeconds.isFinite, audioSeconds > 0, audioSeconds <= 35,
+               track.duration >= 60,
+               (self.previewRejects[track.playbackKey]?.count ?? 0) < 3 {
+                self.previewRejects[track.playbackKey, default: []].insert(url.absoluteString)
+                if url.isFileURL {
+                    Task { await MusicCacheManager.shared.removeEntry(forFileURL: url) }
+                }
+                DiagnosticLogStore.shared.append(
+                    level: .warning, category: "播放音源",
+                    message: "检测到试听片段，准备换源",
+                    detail: [
+                        "歌曲：\(track.name) · \(track.artistNames)",
+                        String(format: "音频实际时长：%.1f 秒", audioSeconds),
+                        "曲库时长：\(Int(track.duration)) 秒",
+                        "来源：\(sourceLabelSnapshot ?? "-")",
+                        "地址：\(urlHost) · .\(urlExtension)",
+                    ].joined(separator: "\n"))
+                FeedbackCenter.shared.show("音源返回的是试听片段，正在换源重试", kind: .info)
+                self.startPlaying(track, indexUnchanged: true, resumeAt: nil,
+                                  preserveTrackQualityOverride: true,
+                                  autoAdvance: self.currentStartWasAutoAdvance)
+                return
+            }
+            if let served = servedPlatformSnapshot, served != ownPlatform,
+               audioSeconds.isFinite, audioSeconds > 0,
+               abs(audioSeconds - track.duration) > 0.25 {
+                Task { [weak self] in
+                    await self?.realignLyrics(for: track, servedPlatform: served,
+                                              generation: generation)
+                }
+            }
+            let platformNote: String = {
+                guard let served = servedPlatformSnapshot, served != ownPlatform else { return "" }
+                return "（这首歌在\(ownPlatform)没有该音质，音频取自 \(served) 平台的同一首歌）"
+            }()
+            guard generation == self.resolveGeneration,
+                  self.currentTrack?.playbackKey == track.playbackKey else { return }
+            DiagnosticLogStore.shared.append(
+                level: (wasDowngraded || cappedDowngrade) ? .warning : .info,
+                category: "播放音质",
+                message: "\(track.name) → \(usedLabel)\(wasDowngraded ? "（已降级）" : (cappedDowngrade ? "（兼容模式封顶）" : ""))",
+                detail: [
+                    "歌曲：\(track.name) · \(track.artistNames)",
+                    "平台：\(track.source ?? "wy")　来源：\(sourceLabelSnapshot ?? "-")" + platformNote,
+                    "播放模式：\(SettingsManager.shared.playbackSourceMode.rawValue)",
+                    "所选音质：\(selectionTierSnapshot.displayName)（\(selectionTierSnapshot.lxType)）",
+                    "请求档：\(requestedLabel)（\(requestedQuality.lxType)）\(self.qualityCappedForProcessing ? "（兼容模式封顶）" : "")",
+                    "解析档（音源返回标签）：\(providerQualitySnapshot ?? "无")",
+                    "实测档：\(self.servedQualityMeasuredTier ?? "未测出")",
+                    "文件实测：\(factsLine)",
+                    "播放链：engine（双 deck 过渡采纳）",
+                    "文件头实测：\(fileTier ?? "无")",
+                    "判定依据：\(shownBasis)",
+                    "显示档（实际使用）：\(usedLabel)\(canonicalShown.map { "（\($0)）" } ?? "")",
+                    "地址：\(urlHost) · .\(urlExtension)",
+                    "解析耗时：预解析（双 deck 采纳，无重新解析）",
+                    audioLengthLine,
+                ].joined(separator: "\n"))
+            let qualityNoticeEnabled = UserDefaults.standard.object(
+                forKey: "moumusic.qualityDowngradeNotice") as? Bool ?? true
+            if wasDowngraded, qualityNoticeEnabled {
+                FeedbackCenter.shared.show(
+                    "这首歌没有「\(requestedQuality.displayName)」音源（需歌曲本身提供且账号有对应会员），已按 \(usedLabel) 播放",
+                    kind: .info)
+            }
+            if generation == self.resolveGeneration {
+                self.reconcileProcessingBackend()
+            }
+        }
+#endif
+    }
+
+    /// Ramp completed (or the outgoing deck ended first):
+    /// stop the old deck, ease the adopted deck to its home
+    /// gain, and bend its tempo back to unity.
+    private func finishEngineTransition() {
+        guard engineTransitionAdopted else { return }
+        engineTransitionAdopted = false
+        let plan = engineTransitionPlan
+        engineTransitionPlan = nil
+#if os(iOS)
+        enginePlayer?.cancelDeckRamp()
+        enginePlayer?.stopSecondary()
+        enginePlayer?.clearPrimarySweep()
+#endif
+        tailActivated = false
+        transitionMainGain = 1
+        deckBPreparedGeneration = -1
+        deckBTrackKey = nil
+        deckBURL = nil
+        deckBOffset = 0
+        deckBRequestedQuality = nil
+        deckBNotices = []
+#if os(iOS)
+        if plan != nil {
+            // Unconditional: startTempoRestore no-ops at
+            // unity bend (and re-bypasses TimePitch), so a
+            // residual bend from an earlier cancelled
+            // restore cannot ride into this track.
+            enginePlayer?.startTempoRestore(
+                duration: isPlaying ? max(1.5, min(engineTransitionOverlap, 4)) : 0.5)
+        }
+#endif
+        if isPlaying {
+            easePrimaryDeckGainHome()
+        } else {
+            // Finished while interrupted/paused: land the deck
+            // gain home directly so the resume is not stuck at
+            // the ramp's compensation level.
+#if os(iOS)
+            enginePlayer?.setPrimaryDeckGain(primaryDeckHomeGain)
+#endif
+        }
+        transitionLog("过渡结束", detail: "双 deck 斜坡完成，旧 deck 已停，增益回主场")
+    }
+
+    private func easePrimaryDeckGainHome() {
+#if os(iOS)
+        engineGainTask?.cancel()
+        guard let enginePlayer else { return }
+        let start = enginePlayer.primaryDeckGain
+        let target = primaryDeckHomeGain
+        guard abs(start - target) > 0.01 else {
+            enginePlayer.setPrimaryDeckGain(target)
+            return
+        }
+        engineGainTask = Task { @MainActor [weak self] in
+            let steps = 16
+            for step in 1...steps {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(0.8 / Double(steps) * 1_000_000_000))
+                guard let self, !Task.isCancelled else { return }
+                self.enginePlayer?.setPrimaryDeckGain(
+                    start + (target - start) * Float(step) / Float(steps))
+            }
+            self?.engineGainTask = nil
+        }
+#endif
+    }
+
+    /// Settles any dual-deck transition state (pause, seek,
+    /// manual skip, chain switch, AutoMix off): before
+    /// adoption the outgoing track simply continues; after
+    /// adoption the incoming track continues at home gain.
+    private func settleEngineTransition(cancelled: Bool) {
+        let wasAdopted = engineTransitionAdopted
+        let wasScheduled = engineTransitionScheduled
+        let wasPrepared = deckBPreparedGeneration == resolveGeneration
+            || deckBLoadTask != nil
+        guard wasAdopted || wasScheduled || wasPrepared
+                || engineGainTask != nil else { return }
+        engineAdoptPollTask?.cancel()
+        engineAdoptPollTask = nil
+        engineGainTask?.cancel()
+        engineGainTask = nil
+        let tempoBent = (engineTransitionPlan?.tempoMultiplier ?? 1) != 1
+        engineTransitionAdopted = false
+        engineTransitionScheduled = false
+        engineTransitionPlan = nil
+        settleDeckBPreparation()
+#if os(iOS)
+        enginePlayer?.cancelDeckRamp()
+        enginePlayer?.clearPrimarySweep()
+        if wasAdopted, isPlaying {
+            // Mid-ramp cancel while audible: ease home
+            // instead of jumping from the ramp's level.
+            easePrimaryDeckGainHome()
+        } else {
+            enginePlayer?.setPrimaryDeckGain(primaryDeckHomeGain)
+        }
+        if wasAdopted, tempoBent {
+            enginePlayer?.startTempoRestore(duration: 0.5)
+        }
+#endif
+        tailActivated = false
+        transitionMainGain = 1
+        if !wasAdopted, !sleepStopAtTrackEnd,
+           transitionBeganGeneration == resolveGeneration {
+            transitionBeganGeneration = -1
+        }
+        if cancelled {
+            transitionLog("过渡取消", detail: wasAdopted
+                ? "斜坡中取消，落到入场曲全音量"
+                : "入场前取消，出场曲继续")
+        }
+    }
+
+    /// Secondary-deck failure: after adoption it is the
+    /// outgoing deck dying mid-ramp (finish the transition);
+    /// before adoption the deck-B load failed (mark this
+    /// generation so preparation does not loop, degrade).
+    private func handleSecondaryDeckFailure(reason: String) {
+        transitionLog("deckB 失败", detail: reason, failed: true)
+        if engineTransitionAdopted {
+            finishEngineTransition()
+            return
+        }
+        let plan = engineTransitionPlan
+        let wasScheduled = engineTransitionScheduled
+        engineAdoptPollTask?.cancel()
+        engineAdoptPollTask = nil
+        engineTransitionScheduled = false
+        engineTransitionPlan = nil
+        // A graph rebuild is not a deck failure: leave the
+        // generation unmarked so preparation re-runs and the
+        // transition can still arm after the rebuild.
+        if !reason.hasPrefix("引擎重建") {
+            deckBFailedGeneration = resolveGeneration
+        }
+        settleDeckBPreparation()
+        if wasScheduled, isPlaying, let plan {
+            transitionBeganGeneration = resolveGeneration
+            let remaining = max(duration - livePlaybackTime, 0)
+            if remaining > TransitionPlanner.singleDeckFadeSeconds + 0.5 {
+                startSingleDeckFade(plan: plan)
+            }
+        }
     }
 
     /// Commits the overlap once the tail is rendering the
@@ -4573,6 +5476,7 @@ final class PlayerService {
             fadeTask?.cancel()
             if isPlaying { backendGain = 1 }
         }
+        settleEngineTransition(cancelled: true)
         guard transitionActive || transitionRampTask != nil
                 || transitionHandoffPending || tailMutedSyncing else { return }
         // A handoff cancelled before commit (seek back,
@@ -4806,8 +5710,7 @@ final class PlayerService {
             schedulePreResolveIfNeeded(remaining: remaining)
             if autoMixEnabled {
                 computeTransitionPlanIfNeeded()
-                preCaptureOutgoingTail()
-                startMutedTailSyncIfNeeded()
+                prepareDeckBIfNeeded()
             }
         }
         if remaining <= 3 {
