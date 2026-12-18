@@ -88,6 +88,14 @@ final class EngineAudioPlayer {
         let context = PumpContext()
 
         var asset: AVURLAsset?
+        /// The URL this deck was loaded from. A reader
+        /// failure discards the asset and retries once
+        /// from a fresh `AVURLAsset` built on this URL —
+        /// the old asset's loader state is exactly what
+        /// failed (build144: prepared reader refused to
+        /// start, and a second reader on the same asset
+        /// failed identically).
+        var url: URL?
         var track: AVAssetTrack?
         var duration: TimeInterval = 0
         var sourceRate: Double = 0
@@ -106,6 +114,15 @@ final class EngineAudioPlayer {
         var userRate: Float = 1
         var tempoFactor: Float = 1
         var logLabel = ""
+        /// Last automation EQ global gain written to this
+        /// deck (the frame's own value), and the part of
+        /// the deck gain that overflowed the mixer's 0…1
+        /// range into the EQ as positive dB. Deck gains
+        /// above unity (loudness boost half, ride) are
+        /// split mixer ≤1 + EQ excess so they stay
+        /// audible instead of clamping at the mixer.
+        var automixEQGlobalBase: Float = 0
+        var gainExcessDB: Float = 0
 
         init(label: String) {
             queue = DispatchQueue(label: "kumone.engine-audio-pump.\(label)", qos: .userInitiated)
@@ -135,6 +152,15 @@ final class EngineAudioPlayer {
 
     private var graphConfigured = false
     private var graphSampleRate: Double = 0
+    /// Hardware output format captured when the graph
+    /// was (re)connected: a route change moves the
+    /// output rate/channels while the internal graph
+    /// rate stays, so the pending-rebuild re-evaluation
+    /// compares against this baseline instead of the
+    /// graph rate (which legitimately differs from the
+    /// hardware rate — the master chain resamples).
+    private var graphOutputSampleRate: Double = 0
+    private var graphOutputChannelCount: AVAudioChannelCount = 0
     private var processingFormat: AVAudioFormat?
     private var configurationObserver: NSObjectProtocol?
 
@@ -186,6 +212,21 @@ final class EngineAudioPlayer {
     /// `DeckChain.format`; the mixer converts into the graph rate.
     private let segmentNode = AVAudioPlayerNode()
     private let segmentMixer = AVAudioMixerNode()
+
+    /// Master path (Coda's shipped limiter regime):
+    /// mainMixer → peak limiter → masterMixer → output.
+    /// The limiter sees the deck sum at unity
+    /// (`mainMixerNode.outputVolume` pinned at 1); the
+    /// user/fade gain and the ceiling's −1 dB half live
+    /// on `masterMixer`, behind it. Decks reserve +3 dB
+    /// of loudness headroom (PlayerService home gains);
+    /// `masterMakeupDB` folds that 3 dB back into the
+    /// limiter's PreGain so bodies keep their level
+    /// while the −1 dBFS ceiling holds for deck sums
+    /// and time-pitch overshoot alike.
+    private let masterLimiter = DeckChain.makeMasterLimiter()
+    private let masterMixer = AVAudioMixerNode()
+    private(set) var masterMakeupDB: Float = 0
 
     init() {
         decks = [Deck(label: "a"), Deck(label: "b")]
@@ -275,24 +316,39 @@ final class EngineAudioPlayer {
             guard generation == prepareGeneration,
                   let description = descriptions.first,
                   let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
-                  basic.mSampleRate > 0 else { return }
+                  basic.mSampleRate > 0 else {
+                DiagnosticLogStore.shared.append(
+                    level: .warning, category: "后台衔接",
+                    message: "引擎链预备未完成：《\(logLabel)》",
+                    detail: "格式描述不可用（descriptions \(descriptions.count) 条），曲末切换时将现读现解。")
+                return
+            }
             let channels = max(Int(basic.mChannelsPerFrame), 1)
             var prepared = PreparedSource(
                 url: url, asset: asset, track: track,
                 duration: assetDuration.isFinite ? max(assetDuration, 0) : 0,
                 sampleRate: basic.mSampleRate, channels: channels,
                 formatID: basic.mFormatID, readerBundle: nil)
-            prepared.readerBundle = makeReader(
+            let readerAttempt = makeReader(
                 asset: asset, track: track, startAt: 0,
                 channels: channels, sampleRate: basic.mSampleRate,
                 startReading: false)
+            prepared.readerBundle = readerAttempt.bundle
             preparedSource = prepared
             DiagnosticLogStore.shared.append(
                 level: .info, category: "后台衔接",
                 message: "引擎链已预备下一首：《\(logLabel)》",
-                detail: "元数据已加载，解码器已预创建，曲末切换只剩起泵。")
+                detail: readerAttempt.bundle != nil
+                    ? "元数据已加载，解码器已预创建，曲末切换只剩起泵。"
+                    : "元数据已加载，解码器预创建失败（\(readerAttempt.detail)），曲末切换时新建资产重试。")
         } catch {
-            // Silent: load() retries fully and surfaces real failures.
+            // load() retries fully and surfaces real
+            // failures; the journal still records why the
+            // fast path will not be there.
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "后台衔接",
+                message: "引擎链预备失败：《\(logLabel)》",
+                detail: "预备加载失败：\(error.localizedDescription)，曲末切换时现读现解。")
         }
     }
 
@@ -314,9 +370,10 @@ final class EngineAudioPlayer {
                           startAt: TimeInterval, rate: Float,
                           autoplay: Bool, configureGraphForSource: Bool) async -> Int {
         stopDeck(deck)
+        deck.url = url
         deck.generation += 1
         let generation = deck.generation
-        if deck === primary { deck.mixer.outputVolume = primaryHomeGain }
+        if deck === primary { writeDeckGain(deck, primaryHomeGain) }
         deck.logLabel = logLabel
         deck.userRate = rate
         deck.tempoFactor = 1
@@ -342,7 +399,7 @@ final class EngineAudioPlayer {
                     guard generation == deck.generation else { return generation }
                     installSpectrumTap()
                     applyDeckRate(deck)
-                    engine.mainMixerNode.outputVolume = gain
+                    applyMasterVolume()
                     logLoad(deck, formatID: prepared.formatID, graphRate: graphRate)
                     deck.hasLoaded = true
                     deck.anchor = startAt
@@ -350,8 +407,8 @@ final class EngineAudioPlayer {
                     deck.isPlaying = autoplay
                     let bundle = startAt == 0 ? prepared.readerBundle : nil
                     if bundle == nil { prepared.readerBundle?.reader.cancelReading() }
-                    guard startPump(deck, generation: generation, startAt: startAt,
-                                    preparedBundle: bundle) else { return generation }
+                    guard await startPump(deck, generation: generation, startAt: startAt,
+                                          preparedBundle: bundle) else { return generation }
                     return generation
                 } catch {
                     fail(deck, generation, error.localizedDescription)
@@ -375,7 +432,10 @@ final class EngineAudioPlayer {
             guard let description = descriptions.first,
                   let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
                   basic.mSampleRate > 0 else {
-                fail(deck, generation, "无法读取音频格式")
+                let probe = descriptions.first.flatMap {
+                    CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee
+                }
+                fail(deck, generation, "无法读取音频格式（descriptions \(descriptions.count) 条，ASBD 采样率 \(probe.map { Int($0.mSampleRate) } ?? -1)，声道 \(probe.map { Int($0.mChannelsPerFrame) } ?? -1)）")
                 return generation
             }
             deck.asset = asset
@@ -407,13 +467,13 @@ final class EngineAudioPlayer {
             guard generation == deck.generation else { return generation }
             installSpectrumTap()
             applyDeckRate(deck)
-            engine.mainMixerNode.outputVolume = gain
+            applyMasterVolume()
             logLoad(deck, formatID: basic.mFormatID, graphRate: graphRate)
             deck.hasLoaded = true
             deck.anchor = startAt
             deck.timelineAnchored = false
             deck.isPlaying = autoplay
-            guard startPump(deck, generation: generation, startAt: startAt) else { return generation }
+            guard await startPump(deck, generation: generation, startAt: startAt) else { return generation }
         } catch {
             fail(deck, generation, error.localizedDescription)
         }
@@ -513,32 +573,47 @@ final class EngineAudioPlayer {
         deck.isPlaying = autoplay
         deck.activeReader?.cancelReading()
         let shouldPlay = autoplay
-        let reader = makeReader(deck, startAt: seconds)
-        guard let reader else {
-            fail(deck, generation, "seek 后无法重建解码器")
-            completion()
-            return
-        }
-        deck.activeReader = reader.reader
-        let output = reader.output
-        let format = processingFormat
-        let node = deck.node
-        let events = makeEventSink(deck, generation: generation)
-        deck.queue.async { [context = deck.context] in
-            context.generation = generation
-            context.teardownReader()
-            node.stop()
-            context.resetForStart(at: seconds, format: format)
-            context.reader = reader.reader
-            context.output = output
-            context.events = events
-            context.wantsPlayback = shouldPlay
-            // Anchor is set: report completion before the pump's
-            // first fill, which can block on a stalled network and
-            // would otherwise leave seekInFlight stuck true.
-            Task { @MainActor in completion() }
-            Self.pump(context: context, generation: generation)
-            if shouldPlay { node.play() }
+        // Reader rebuild may need the fresh-asset retry
+        // (async track reload); the completion fires on
+        // every path so the caller's seek bookkeeping
+        // can never wedge on a superseded seek.
+        Task { [weak self] in
+            guard let self else {
+                completion()
+                return
+            }
+            let attempt = await self.makeReaderWithRetry(
+                deck, startAt: seconds, preparedBundle: nil)
+            guard generation == deck.generation else {
+                completion()
+                return
+            }
+            guard let reader = attempt.bundle else {
+                self.fail(deck, generation, "seek 后无法重建解码器：\(attempt.detail)")
+                completion()
+                return
+            }
+            deck.activeReader = reader.reader
+            let output = reader.output
+            let format = self.processingFormat
+            let node = deck.node
+            let events = self.makeEventSink(deck, generation: generation)
+            deck.queue.async { [context = deck.context] in
+                context.generation = generation
+                context.teardownReader()
+                node.stop()
+                context.resetForStart(at: seconds, format: format)
+                context.reader = reader.reader
+                context.output = output
+                context.events = events
+                context.wantsPlayback = shouldPlay
+                // Anchor is set: report completion before the pump's
+                // first fill, which can block on a stalled network and
+                // would otherwise leave seekInFlight stuck true.
+                Task { @MainActor in completion() }
+                Self.pump(context: context, generation: generation)
+                if shouldPlay { node.play() }
+            }
         }
     }
 
@@ -568,7 +643,45 @@ final class EngineAudioPlayer {
 
     func setGain(_ value: Float) {
         gain = min(max(value, 0), 1)
-        engine.mainMixerNode.outputVolume = gain
+        applyMasterVolume()
+    }
+
+    /// The user/fade gain behind the limiter, with the
+    /// ceiling's −1 dB half folded in. The main mixer
+    /// stays at unity so limiting is a property of the
+    /// mix, not of the listening level.
+    private func applyMasterVolume() {
+        engine.mainMixerNode.outputVolume = 1
+        masterMixer.outputVolume = min(max(gain, 0), 1)
+            * DeckChain.masterCeilingTrimGain
+    }
+
+    /// Loudness headroom make-up: decks sit 3 dB down
+    /// (reserved headroom); this returns the 3 dB at the
+    /// limiter input so bodies play at their trimmed
+    /// level and only peaks above the ceiling are taken.
+    func setMasterMakeupDB(_ db: Float) {
+        masterMakeupDB = min(max(db, 0), 6)
+        DeckChain.setMasterLimiterPreGain(
+            masterLimiter,
+            db: Float(-DeckChain.masterCeilingDBFS) + masterMakeupDB)
+    }
+
+    /// Writes a deck gain, splitting any part above
+    /// unity into the automation EQ's global gain (the
+    /// mixer clamps at 1; the EQ does not), so the
+    /// loudness boost half and the transition ride stay
+    /// audible. The frame's own EQ global gain is kept
+    /// as the base the excess stacks on.
+    private func writeDeckGain(_ deck: Deck, _ value: Float) {
+        deck.mixer.outputVolume = min(max(value, 0), 1)
+        deck.gainExcessDB = value > 1
+            ? Float(20 * log10(Double(value))) : 0
+        deck.automixEQ.globalGain = deck.automixEQGlobalBase + deck.gainExcessDB
+        engineTrace.record(.fader, traceDeck(of: deck),
+                           activeAutoMixContext != nil ? .overlapAutomation : .homeGain,
+                           Double(value), Double(deck.mixer.outputVolume),
+                           Double(deck.gainExcessDB))
     }
 
     /// Primary deck home gain (resident loudness gain,
@@ -579,14 +692,20 @@ final class EngineAudioPlayer {
     /// Per-deck mixer gain (transition ramp owns these during an
     /// overlap; the primary deck returns to its home gain after).
     func setPrimaryDeckGain(_ value: Float) {
-        primary.mixer.outputVolume = min(max(value, 0), 1)
+        engineTrace.isEnabled = AutoMixSettingsStore.shared.values.engineTraceEnabled
+        writeDeckGain(primary, value)
     }
 
     func setSecondaryDeckGain(_ value: Float) {
-        secondary.mixer.outputVolume = min(max(value, 0), 1)
+        writeDeckGain(secondary, value)
     }
 
-    var primaryDeckGain: Float { primary.mixer.outputVolume }
+    /// Effective primary deck gain, including any part
+    /// living in the EQ excess.
+    var primaryDeckGain: Float {
+        primary.mixer.outputVolume
+            * Float(pow(10.0, Double(primary.gainExcessDB) / 20.0))
+    }
 
     /// Returns a deck's Coda automation chain to its transparent
     /// pose (neutral EQ, delay dry, unity bend). Called on fresh
@@ -618,7 +737,7 @@ final class EngineAudioPlayer {
     func loadSecondary(url: URL, logLabel: String, startAt: TimeInterval, rate: Float) async {
         let deck = secondary
         secondaryHeldReady = false
-        deck.mixer.outputVolume = 0
+        writeDeckGain(deck, 0)
         deck.tempoFactor = 1
         let generation = await loadDeck(deck, url: url, logLabel: logLabel,
                        startAt: startAt, rate: rate, autoplay: false,
@@ -631,7 +750,7 @@ final class EngineAudioPlayer {
         // instead of scheduling. The automation driver engages
         // the deck's bend before the entry, so no bypass step
         // lands on the entry downbeat.
-        deck.mixer.outputVolume = 0
+        writeDeckGain(deck, 0)
         applyDeckRate(deck)
     }
 
@@ -639,6 +758,135 @@ final class EngineAudioPlayer {
     /// its first held buffer (pump-queue state is never read
     /// cross-queue).
     private var secondaryHeldReady = false
+    /// Host time the secondary deck was last scheduled
+    /// to start at (seam tail measurement anchor).
+    private var secondaryStartHostTime: UInt64?
+    /// Seam measurement capture and the nodes its taps
+    /// sit on (removed by identity — deck roles flip at
+    /// adoption, the nodes do not).
+    private var seamCapture: SeamCapture?
+    private var seamTapNodes: [AVAudioNode] = []
+    /// The capture whose tail measurement is sleeping
+    /// off its delay: automation cancellation (the
+    /// settle does this right after completion) must
+    /// not tear its taps down before it reads.
+    private var seamTailPendingCapture: SeamCapture?
+    /// Knob-write flight recorder (Coda `EngineTrace`):
+    /// off unless the 高级 trace switch is on.
+    private let engineTrace = EngineTraceRing()
+    /// Single-flight gate for graph rebuilds: route and
+    /// configuration changes arrive in bursts, and a
+    /// rebuild triggered by our own graph work must not
+    /// rebuild again (Coda's own-change suppression
+    /// window, as a pure time-window rule).
+    private var rebuildGate = RebuildGate()
+    /// Delayed re-evaluation for a request refused
+    /// inside the suppression window: fires once the
+    /// window has passed and rebuilds only if the
+    /// graph is no longer valid (see `graphNeedsRebuild`).
+    private var pendingRebuildTask: Task<Void, Never>?
+
+    /// Pure rebuild-admission rule: a rebuild is
+    /// admitted when none is in flight and the last one
+    /// started at least `suppressionWindow` ago (or the
+    /// engine is stopped, when waiting would leave
+    /// silence). A refused request — in flight or
+    /// inside the suppression window — is remembered
+    /// as pending and re-evaluated (flight landing, or
+    /// the window expiring) against the graph's
+    /// current validity instead of being dropped: the
+    /// echo of our own rebuild re-evaluates to a valid
+    /// graph and costs nothing, while a real route or
+    /// rate change that landed inside the window still
+    /// gets its rebuild.
+    struct RebuildGate: Equatable {
+        static let suppressionWindow: TimeInterval = 1.5
+        var inFlight = false
+        var pending = false
+        var lastStartedAt: TimeInterval = -.infinity
+
+        mutating func request(now: TimeInterval, engineRunning: Bool) -> Bool {
+            if inFlight {
+                pending = true
+                return false
+            }
+            // Own-change suppression: inside the window
+            // with the engine running, a rebuild request
+            // is usually the echo of the rebuild we just
+            // did — but a route change can also land
+            // here with the engine still running on a
+            // stale graph, so remember it as pending and
+            // let the post-window re-evaluation decide
+            // from the graph's validity. A route change
+            // that actually stops the engine re-enters
+            // through the stopped-engine path, which
+            // bypasses the window.
+            if engineRunning, now - lastStartedAt < Self.suppressionWindow {
+                pending = true
+                return false
+            }
+            inFlight = true
+            pending = false
+            lastStartedAt = now
+            return true
+        }
+
+        /// The flight landed; returns whether a pending
+        /// request should be re-evaluated now.
+        mutating func finish() -> Bool {
+            inFlight = false
+            let again = pending
+            pending = false
+            return again
+        }
+
+        /// The suppression window expired with no flight
+        /// to land: consume the pending request for
+        /// re-evaluation. Returns false while a flight
+        /// is in progress — its landing owns the
+        /// pending request then.
+        mutating func consumePendingForReevaluation() -> Bool {
+            guard !inFlight else { return false }
+            let again = pending
+            pending = false
+            return again
+        }
+
+        /// Seconds until the suppression window passes
+        /// (0 once it has), for scheduling the pending
+        /// re-evaluation.
+        func suppressionRemaining(now: TimeInterval) -> TimeInterval {
+            max(Self.suppressionWindow - (now - lastStartedAt), 0)
+        }
+    }
+
+    /// Spells the trace ring out to a seamtraces file
+    /// (no-op while the trace switch is off) and
+    /// journals the file name. Only the snapshot (a
+    /// bounded copy of Sendable entries) happens on
+    /// the main actor; rendering, writing and pruning
+    /// run detached so a dump can never stall the
+    /// actor the watchdog watches — the journal line
+    /// lands when the file does.
+    func dumpEngineTrace(reason: String) {
+        engineTrace.isEnabled = AutoMixSettingsStore.shared.values.engineTraceEnabled
+        guard engineTrace.isEnabled else { return }
+        let entries = engineTrace.snapshot()
+        let total = engineTrace.total
+        Task.detached(priority: .utility) {
+            guard let file = EngineTrace.write(entries, reason: reason, total: total) else { return }
+            await MainActor.run {
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "自动过渡",
+                    message: "引擎轨迹已落盘",
+                    detail: "seamtraces/\(file)（\(reason)）")
+            }
+        }
+    }
+
+    private func traceDeck(of deck: Deck) -> TraceDeck {
+        deck === primary ? .primary : .secondary
+    }
 
     /// True when the secondary deck holds decoded audio ready to
     /// flush at a timed start.
@@ -728,6 +976,7 @@ final class EngineAudioPlayer {
         guard deltaWall - compensation >= 0.05 else { return false }
         let targetHost = renderTime.hostTime
             + AVAudioTime.hostTime(forSeconds: deltaWall - compensation)
+        secondaryStartHostTime = targetHost
         let generation = deck.generation
         deck.timelineAnchored = true
         deck.isPlaying = true
@@ -751,8 +1000,9 @@ final class EngineAudioPlayer {
     /// Tears the secondary deck down (transition cancel / seam end).
     func stopSecondary() {
         secondaryHeldReady = false
+        secondaryStartHostTime = nil
         stopDeck(secondary)
-        secondary.mixer.outputVolume = 0
+        writeDeckGain(secondary, 0)
         secondary.tempoFactor = 1
         resetAutoMixChain(secondary)
     }
@@ -765,15 +1015,19 @@ final class EngineAudioPlayer {
     /// every write so deck state stays single-owner.
     private func applyAutoMixParameters(_ params: TransitionAutomation.DeckParameters,
                                 to deck: Deck, homeGain: Float?) {
+        deck.automixEQGlobalBase = params.eqGlobalGain
         if let homeGain {
-            deck.mixer.outputVolume = min(max(params.fader * homeGain, 0), 1)
+            writeDeckGain(deck, params.fader * homeGain)
+        } else {
+            deck.automixEQ.globalGain = params.eqGlobalGain + deck.gainExcessDB
         }
         if deck.tempoFactor != params.rate {
+            engineTrace.record(.rate, traceDeck(of: deck), .overlapAutomation,
+                               Double(deck.tempoFactor), Double(params.rate), 0)
             deck.tempoFactor = params.rate
             applyDeckRate(deck)
         }
         let eq = deck.automixEQ
-        eq.globalGain = params.eqGlobalGain
         eq.bands[DeckChain.Band.low.rawValue].gain = params.lowGain
         eq.bands[DeckChain.Band.mid.rawValue].gain = params.midGain
         eq.bands[DeckChain.Band.high.rawValue].gain = params.highGain
@@ -807,6 +1061,8 @@ final class EngineAudioPlayer {
                                 outgoingHomeGain: Float,
                                 incomingHomeGain: Float,
                                 fadeCurve: AutoMixSettingsStore.FadeCurve,
+                                seamOutgoingFileURL: URL? = nil,
+                                seamIncomingFileURL: URL? = nil,
                                 onMidpoint: @escaping @MainActor () -> Void,
                                 onComplete: @escaping @MainActor () -> Void) {
         cancelAutoMixAutomation()
@@ -814,6 +1070,8 @@ final class EngineAudioPlayer {
         let generation = automationGeneration
         let outgoing = primary
         let incoming = secondary
+        let settings = AutoMixSettingsStore.shared.values
+        engineTrace.isEnabled = settings.engineTraceEnabled
         let context = AutoMixDriverContext(
             planned: planned,
             segment: segment,
@@ -824,10 +1082,42 @@ final class EngineAudioPlayer {
             outgoingNode: outgoing.node,
             outgoingAnchor: outgoing.anchor,
             outgoingUserRate: outgoing.userRate)
+        context.headLatencyPinMS = settings.headLatencyPinMS
+        engineTrace.record(.play, .primary, .overlapAutomation,
+                           context.entryMediaTime, Double(generation), 0)
         if segment != nil {
+            engineTrace.record(.scheduleSegment, .segment, .spliceHead,
+                               segment?.spliceStart ?? 0, 0, 0)
             context.segmentNode = segmentNode
             segmentMixer.outputVolume = 0
             segmentNode.stop()
+            // Seam latency learning: tap each source at
+            // its mixer so the head/tail offsets can be
+            // measured against the source files after the
+            // splice plays (Coda's output-tap measurement,
+            // per-source lanes).
+            let capture = SeamCapture()
+            context.seamCapture = capture
+            context.seamOutgoingFileURL = seamOutgoingFileURL
+            context.seamIncomingFileURL = seamIncomingFileURL
+            context.incomingStartHostTime = secondaryStartHostTime
+            seamCapture = capture
+            seamTapNodes = [outgoing.mixer, segmentMixer, incoming.mixer]
+            installSeamTap(on: outgoing.mixer, lane: 0, capture: capture)
+            installSeamTap(on: segmentMixer, lane: 1, capture: capture)
+            installSeamTap(on: incoming.mixer, lane: 2, capture: capture)
+        } else if engineTrace.isEnabled {
+            // Live path with the trace on: capture both
+            // decks so the seam's level line (RMS/peak per
+            // side) can be journalled at completion. The
+            // taps come down with the automation, exactly
+            // like the segment capture's.
+            let capture = SeamCapture()
+            context.seamCapture = capture
+            seamCapture = capture
+            seamTapNodes = [outgoing.mixer, incoming.mixer]
+            installSeamTap(on: outgoing.mixer, lane: 0, capture: capture)
+            installSeamTap(on: incoming.mixer, lane: 2, capture: capture)
         }
         activeAutoMixContext = context
         // The incoming deck's bend is engaged before its entry so
@@ -837,14 +1127,49 @@ final class EngineAudioPlayer {
         let timer = DispatchSource.makeTimerSource(queue: rampQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(5))
         automationTimer = timer
+        // Completion first journals the seam's captured
+        // levels and dumps the trace ring, then hands
+        // over to the caller's settle (which tears the
+        // capture down).
+        let wrappedComplete: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            self.journalSeamLevels(context: context)
+            self.dumpEngineTrace(reason: context.segment != nil ? "segment-seam" : "live-seam")
+            onComplete()
+        }
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             self.stepAutoMixAutomation(context: context, generation: generation,
                                        outgoing: outgoing, incoming: incoming,
                                        timer: timer,
-                                       onMidpoint: onMidpoint, onComplete: onComplete)
+                                       onMidpoint: onMidpoint, onComplete: wrappedComplete)
         }
         timer.resume()
+    }
+
+    /// Journals the seam capture's per-lane levels
+    /// (RMS/peak) at completion — the line that answers
+    /// "how loud was each side of that seam" without
+    /// guesswork. Segment seams read three lanes
+    /// (outgoing / segment / incoming), live seams two.
+    private func journalSeamLevels(context: AutoMixDriverContext) {
+        guard let capture = context.seamCapture else { return }
+        var parts: [String] = []
+        let lanes: [(Int, String, TraceDeck)] = context.segment != nil
+            ? [(0, "出场", .primary), (1, "片段", .segment), (2, "入场", .secondary)]
+            : [(0, "出场", .primary), (2, "入场", .secondary)]
+        for (lane, name, deck) in lanes {
+            guard let levels = capture.laneLevels(lane) else { continue }
+            engineTrace.record(.level, deck, .seamLevels, levels.rms, levels.peak, 0)
+            parts.append(String(
+                format: "%@ rms %.3f peak %.3f", name, levels.rms, levels.peak))
+        }
+        guard !parts.isEmpty else { return }
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "自动过渡",
+            message: "seam 电平",
+            detail: parts.joined(separator: "；")
+                + String(format: "；render 欠载累计 %d 次", engineTrace.underrunCount))
     }
 
     /// One driver tick (ramp queue). Reads the outgoing playhead,
@@ -857,6 +1182,22 @@ final class EngineAudioPlayer {
                                        timer: DispatchSourceTimer,
                                        onMidpoint: @escaping @MainActor () -> Void,
                                        onComplete: @escaping @MainActor () -> Void) {
+        // Render-underrun sentinel (iOS stand-in for
+        // Coda's macOS overload sentinel): the 5 ms
+        // driver arriving ≥25 ms late means the render
+        // cadence slipped under load.
+        if let hostTime = context.outgoingNode.lastRenderTime?.hostTime {
+            if let last = context.lastTickHostTime, hostTime > last {
+                let gapMS = SeamCapture.seconds(hostTime - last) * 1000
+                if gapMS >= 25 {
+                    Task { @MainActor in
+                        guard generation == self.automationGeneration else { return }
+                        self.engineTrace.noteRenderUnderrun(lateMilliseconds: gapMS)
+                    }
+                }
+            }
+            context.lastTickHostTime = hostTime
+        }
         guard let mediaTime = Self.deckMediaTime(context: context) else { return }
         let entry = context.entryMediaTime
         let elapsed = mediaTime - entry
@@ -991,7 +1332,7 @@ final class EngineAudioPlayer {
                 // so the rendered head lands on the deck's
                 // audible timeline, not its render timeline.
                 let compensation = SeamLatencyStore.shared
-                    .headCompensationSeconds(pin: nil)
+                    .headCompensationSeconds(pin: context.headLatencyPinMS)
                 // Coda's SeamRelease: the live deck's audio
                 // emerges `compensation` after its player
                 // clock, so the segment (no such delay) is
@@ -1011,7 +1352,18 @@ final class EngineAudioPlayer {
                         + AVAudioTime.hostTime(forSeconds: deltaWall))
                     : nil
                 SeamLatencyStore.shared.noteArmed(
-                    milliseconds: compensation * 1000, pinned: false)
+                    milliseconds: compensation * 1000,
+                    pinned: context.headLatencyPinMS != nil)
+                // Measurement anchors: when the segment
+                // actually starts, when the deck's clock
+                // crosses the splice (no compensation —
+                // the compensation is what the measurement
+                // judges), and what was applied.
+                context.segmentStartHostTime = startTime?.hostTime ?? renderTime.hostTime
+                context.deckSpliceHostTime = renderTime.hostTime
+                    + AVAudioTime.hostTime(
+                        forSeconds: max(segment.spliceStart - mediaTime, 0) / rate)
+                context.appliedCompensationMS = compensation * 1000
             }
             // Schedule on this queue (player-node scheduling
             // is thread-safe): the main-actor hop could
@@ -1049,12 +1401,54 @@ final class EngineAudioPlayer {
         if fireMidpoint { context.midpointFired = true }
         let complete = segmentOffset >= segment.duration && !context.completedFired
         if complete { context.completedFired = true }
+        // Seam latency learning triggers. Head: once the
+        // segment has played solo past the head window.
+        // Tail: at completion, measured after a short
+        // delay so the incoming deck's solo window past
+        // the tail is captured too.
+        if !context.headMeasured, segmentOffset >= segment.handoffIn + 0.9 {
+            context.headMeasured = true
+            let capture = context.seamCapture
+            let segmentStart = context.segmentStartHostTime
+            let deckSplice = context.deckSpliceHostTime
+            let applied = context.appliedCompensationMS
+            let outgoingFile = context.seamOutgoingFileURL
+            let deckRate = Double(context.outgoingUserRate)
+                * Double(context.tempoRamp?.rate(at: segment.spliceStart) ?? 1)
+            Task { @MainActor in
+                self.measureSeamHead(
+                    segment: segment, capture: capture,
+                    segmentStartHostTime: segmentStart,
+                    deckSpliceHostTime: deckSplice,
+                    appliedCompensationMS: applied,
+                    outgoingFile: outgoingFile, deckRate: deckRate)
+            }
+        }
+        if complete, !context.tailMeasured {
+            context.tailMeasured = true
+            let capture = context.seamCapture
+            let segmentStart = context.segmentStartHostTime
+            let incomingStart = context.incomingStartHostTime
+            let incomingFile = context.seamIncomingFileURL
+            let incomingDeckRate = Double(context.outgoingUserRate)
+                * Double(context.incomingBentRate)
+            Task { @MainActor in
+                self.seamTailPendingCapture = capture
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                self.measureSeamTail(
+                    segment: segment, capture: capture,
+                    segmentStartHostTime: segmentStart,
+                    incomingStartHostTime: incomingStart,
+                    incomingFile: incomingFile,
+                    incomingDeckRate: incomingDeckRate)
+            }
+        }
         Task { @MainActor in
             guard generation == self.automationGeneration else { return }
-            outgoing.mixer.outputVolume = Float(1 - headProgress) * context.outgoingHomeGain
+            self.writeDeckGain(outgoing, Float(1 - headProgress) * context.outgoingHomeGain)
             self.segmentMixer.outputVolume = Float(headProgress) * Float(1 - tailProgress)
             if tailProgress > 0 {
-                incoming.mixer.outputVolume = Float(tailProgress) * context.incomingHomeGain
+                self.writeDeckGain(incoming, Float(tailProgress) * context.incomingHomeGain)
             }
             if fireMidpoint { onMidpoint() }
             if complete {
@@ -1106,7 +1500,7 @@ final class EngineAudioPlayer {
                     deck.tempoFactor = settle.incomingRate
                     self.applyDeckRate(deck)
                 }
-                deck.mixer.outputVolume = min(max(homeGain * rideGain, 0), 1)
+                self.writeDeckGain(deck, homeGain * rideGain)
                 if echoRinging {
                     // Post-adoption the outgoing deck is the
                     // secondary; its delay tail rings out here.
@@ -1119,7 +1513,7 @@ final class EngineAudioPlayer {
                     self.automationTimer = nil
                     deck.tempoFactor = 1
                     self.applyDeckRate(deck)
-                    deck.mixer.outputVolume = homeGain
+                    self.writeDeckGain(deck, homeGain)
                     onDone()
                 }
             }
@@ -1140,6 +1534,10 @@ final class EngineAudioPlayer {
         automationTimer?.cancel()
         automationTimer = nil
         activeAutoMixContext = nil
+        if seamTailPendingCapture == nil
+            || seamTailPendingCapture !== seamCapture {
+            endSeamCapture()
+        }
     }
 
     /// True while an automation or settle run owns deck
@@ -1151,6 +1549,299 @@ final class EngineAudioPlayer {
     func stopSegment() {
         segmentNode.stop()
         segmentMixer.outputVolume = 0
+    }
+
+    // MARK: - Seam latency measurement
+
+    private func installSeamTap(on node: AVAudioNode, lane: Int,
+                                capture: SeamCapture) {
+        node.removeTap(onBus: 0)
+        node.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, when in
+            capture.append(lane: lane, buffer: buffer, when: when)
+        }
+    }
+
+    private func endSeamCapture() {
+        guard seamCapture != nil else { return }
+        seamCapture = nil
+        for node in seamTapNodes { node.removeTap(onBus: 0) }
+        seamTapNodes = []
+    }
+
+    private func noteSeamUnmeasured(head: Bool, reason: String) {
+        let current = SeamLatencyStore.shared.current.calibration.headMilliseconds
+        if head {
+            SeamLatencyStore.shared.noteHead("unmeasured(\(reason))")
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "自动过渡",
+                message: "seam 延迟未学习",
+                detail: String(
+                    format: "头部测量不可用（%@），保留当前补偿 %.1fms", reason, current))
+        } else {
+            SeamLatencyStore.shared.noteTail("unmeasured(\(reason))")
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "自动过渡",
+                message: "seam 尾部测量不可用",
+                detail: "尾部测量不可用（\(reason)），仅观察项无影响")
+        }
+    }
+
+    /// Head measurement (Coda's `headWindows`): the
+    /// outgoing deck solo before the splice vs the
+    /// segment solo after the head window, both matched
+    /// against the outgoing file. The offset difference
+    /// folds into the learned compensation.
+    private func measureSeamHead(segment: TransitionSegment,
+                                 capture: SeamCapture?,
+                                 segmentStartHostTime: UInt64?,
+                                 deckSpliceHostTime: UInt64?,
+                                 appliedCompensationMS: Double,
+                                 outgoingFile: URL?,
+                                 deckRate: Double) {
+        guard let capture, let segmentStartHostTime, let deckSpliceHostTime else {
+            noteSeamUnmeasured(head: true, reason: "capture")
+            return
+        }
+        guard let outgoingFile else {
+            noteSeamUnmeasured(head: true, reason: "stream")
+            return
+        }
+        guard let deckOrigin = capture.laneOrigin(0) else {
+            noteSeamUnmeasured(head: true, reason: "capture")
+            return
+        }
+        // Before: deck solo ending 20 ms before the splice.
+        let beforeEnd = deckSpliceHostTime - AVAudioTime.hostTime(forSeconds: 0.02)
+        let earliest = deckOrigin + AVAudioTime.hostTime(forSeconds: 0.01)
+        guard beforeEnd > earliest else {
+            noteSeamUnmeasured(head: true, reason: "short")
+            return
+        }
+        let beforeDuration = min(0.30, SeamCapture.seconds(beforeEnd - earliest))
+        guard beforeDuration >= SeamOffsetMeter.minimumWindow else {
+            noteSeamUnmeasured(head: true, reason: "short")
+            return
+        }
+        let beforeStart = beforeEnd - AVAudioTime.hostTime(forSeconds: beforeDuration)
+        let beforeExpected = segment.spliceStart - deckRate * (0.02 + beforeDuration)
+        guard beforeExpected > 1,
+              let beforeProbe = capture.window(
+                lane: 0, fromHostTime: beforeStart, duration: beforeDuration)
+        else {
+            noteSeamUnmeasured(head: true, reason: "edge")
+            return
+        }
+        // After: segment solo from handoffIn + 0.30.
+        let afterOffset = segment.handoffIn + 0.30
+        let afterStart = segmentStartHostTime + AVAudioTime.hostTime(forSeconds: afterOffset)
+        let afterExpected = segment.outgoingTime(at: afterOffset)
+        let afterRate = TransitionSegment.sourceRate(in: segment.outgoing, at: afterOffset)
+        guard afterExpected > 1, afterRate > 0,
+              let afterProbe = capture.window(
+                lane: 1, fromHostTime: afterStart, duration: 0.30)
+        else {
+            noteSeamUnmeasured(head: true, reason: "edge")
+            return
+        }
+        let captureRate = capture.laneRate(1)
+        Task.detached(priority: .utility) { [weak self] in
+            let measurement = Self.seamMeasurement(
+                beforeProbe: beforeProbe, beforeExpected: beforeExpected,
+                beforeRate: deckRate, beforeDuration: beforeDuration,
+                afterProbe: afterProbe, afterExpected: afterExpected,
+                afterRate: afterRate, afterDuration: 0.30,
+                captureRate: captureRate, source: outgoingFile)
+            await MainActor.run {
+                self?.applySeamMeasurement(
+                    measurement, head: true,
+                    appliedCompensationMS: appliedCompensationMS)
+            }
+        }
+    }
+
+    /// Tail measurement (Coda's `tailWindows`, observation
+    /// only): the segment solo before the tail window vs
+    /// the incoming deck solo after it, both matched
+    /// against the incoming file.
+    private func measureSeamTail(segment: TransitionSegment,
+                                 capture: SeamCapture?,
+                                 segmentStartHostTime: UInt64?,
+                                 incomingStartHostTime: UInt64?,
+                                 incomingFile: URL?,
+                                 incomingDeckRate: Double) {
+        defer {
+            if seamTailPendingCapture === capture {
+                seamTailPendingCapture = nil
+            }
+            if let capture, seamCapture === capture {
+                endSeamCapture()
+            }
+        }
+        guard let capture, let segmentStartHostTime else {
+            noteSeamUnmeasured(head: false, reason: "capture")
+            return
+        }
+        guard let incomingFile else {
+            noteSeamUnmeasured(head: false, reason: "stream")
+            return
+        }
+        // Before: segment solo ending 150 ms before the
+        // tail window opens.
+        let beforeEndOffset = segment.handoffOutStart - 0.15
+        let beforeDuration = min(0.30, beforeEndOffset - 0.01)
+        guard beforeDuration >= SeamOffsetMeter.minimumWindow else {
+            noteSeamUnmeasured(head: false, reason: "short")
+            return
+        }
+        let beforeStartOffset = beforeEndOffset - beforeDuration
+        let beforeStart = segmentStartHostTime
+            + AVAudioTime.hostTime(forSeconds: beforeStartOffset)
+        let beforeExpected = segment.incomingTime(at: beforeStartOffset)
+        let beforeRate = TransitionSegment.sourceRate(
+            in: segment.incoming, at: beforeStartOffset)
+        guard beforeExpected > 1, beforeRate > 0,
+              let beforeProbe = capture.window(
+                lane: 1, fromHostTime: beforeStart, duration: beforeDuration)
+        else {
+            noteSeamUnmeasured(head: false, reason: "edge")
+            return
+        }
+        // After: incoming deck solo from 200 ms past the
+        // tail window's close.
+        let tailHost = segmentStartHostTime
+            + AVAudioTime.hostTime(forSeconds: segment.handoffOutStart)
+        let afterStart = tailHost
+            + AVAudioTime.hostTime(forSeconds: segment.handoffOut + 0.20)
+        let deckStart = incomingStartHostTime ?? tailHost
+        guard afterStart > deckStart else {
+            noteSeamUnmeasured(head: false, reason: "capture")
+            return
+        }
+        let afterExpected = segment.incomingResume
+            + SeamCapture.seconds(afterStart - deckStart) * incomingDeckRate
+        guard afterExpected > 1,
+              let afterProbe = capture.window(
+                lane: 2, fromHostTime: afterStart, duration: 0.30)
+        else {
+            noteSeamUnmeasured(head: false, reason: "edge")
+            return
+        }
+        let captureRate = capture.laneRate(2)
+        Task.detached(priority: .utility) { [weak self] in
+            let measurement = Self.seamMeasurement(
+                beforeProbe: beforeProbe, beforeExpected: beforeExpected,
+                beforeRate: beforeRate, beforeDuration: beforeDuration,
+                afterProbe: afterProbe, afterExpected: afterExpected,
+                afterRate: incomingDeckRate, afterDuration: 0.30,
+                captureRate: captureRate, source: incomingFile)
+            await MainActor.run {
+                self?.applySeamMeasurement(
+                    measurement, head: false, appliedCompensationMS: 0)
+            }
+        }
+    }
+
+    /// Both windows against their source file; the offset
+    /// is the difference of the two residuals (Coda's
+    /// `SeamOffsetMeter.measure`, with the capture side
+    /// in memory instead of a tap file).
+    private nonisolated static func seamMeasurement(
+        beforeProbe: [Float], beforeExpected: TimeInterval,
+        beforeRate: Double, beforeDuration: TimeInterval,
+        afterProbe: [Float], afterExpected: TimeInterval,
+        afterRate: Double, afterDuration: TimeInterval,
+        captureRate: Double, source: URL
+    ) -> SeamOffsetMeasurement? {
+        guard let first = seamWindowMatch(
+                probe: beforeProbe, captureRate: captureRate, source: source,
+                expectedSource: beforeExpected, sourceRate: beforeRate,
+                duration: beforeDuration),
+              let second = seamWindowMatch(
+                probe: afterProbe, captureRate: captureRate, source: source,
+                expectedSource: afterExpected, sourceRate: afterRate,
+                duration: afterDuration)
+        else { return nil }
+        return SeamOffsetMeasurement(
+            offsetMilliseconds: (second.offsetSeconds - first.offsetSeconds) * 1000,
+            beforeCorrelation: first.correlation,
+            afterCorrelation: second.correlation)
+    }
+
+    private nonisolated static func seamWindowMatch(
+        probe: [Float], captureRate: Double, source: URL,
+        expectedSource: TimeInterval, sourceRate: Double,
+        duration: TimeInterval
+    ) -> SeamAlignment.Match? {
+        let radius = SeamOffsetMeter.searchRadius
+        guard duration >= SeamOffsetMeter.minimumWindow,
+              sourceRate > 0, captureRate > 0,
+              let sourceFile = try? AVAudioFile(forReading: source) else { return nil }
+        let sourceFileRate = sourceFile.processingFormat.sampleRate
+        guard sourceFileRate > 0 else { return nil }
+        let referenceStart = expectedSource - radius * sourceRate
+        let referenceSpan = duration * sourceRate + 2 * radius * sourceRate
+        guard referenceStart >= 0,
+              let referenceRaw = SeamOffsetMeter.mono(
+                of: sourceFile, from: referenceStart,
+                duration: referenceSpan + 2 / sourceFileRate)
+        else { return nil }
+        let referenceRate = captureRate / sourceRate
+        let reference = SeamAlignment.preEmphasised(
+            SeamAlignment.resampled(referenceRaw, from: sourceFileRate, to: referenceRate))
+        let probeEmphasised = SeamAlignment.preEmphasised(probe)
+        let actualStart = (referenceStart * sourceFileRate).rounded() / sourceFileRate
+        let expectedIndex = Int(((expectedSource - actualStart) * referenceRate).rounded())
+        return SeamAlignment.match(
+            probe: probeEmphasised, reference: reference,
+            expectedIndex: expectedIndex,
+            radiusSamples: Int((radius * captureRate).rounded()),
+            sampleRate: captureRate)
+    }
+
+    private func applySeamMeasurement(_ measurement: SeamOffsetMeasurement?,
+                                      head: Bool,
+                                      appliedCompensationMS: Double) {
+        guard let measurement else {
+            noteSeamUnmeasured(head: head, reason: "nomatch")
+            return
+        }
+        if head {
+            if measurement.isTrusted {
+                let implied = appliedCompensationMS + measurement.offsetMilliseconds
+                let calibration = SeamLatencyStore.shared.foldHead(
+                    impliedMilliseconds: implied)
+                SeamLatencyStore.shared.noteHead("measured \(measurement.summary)")
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "自动过渡",
+                    message: "seam 延迟学习",
+                    detail: String(
+                        format: "头部测量 %@，补偿更新为 %.1fms（第 %d 次学习）",
+                        measurement.summary, calibration.headMilliseconds,
+                        calibration.headCount))
+            } else {
+                SeamLatencyStore.shared.noteHead("untrusted \(measurement.summary)")
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "自动过渡",
+                    message: "seam 延迟未学习",
+                    detail: String(
+                        format: "头部测量置信度不足（%@），保留当前补偿 %.1fms",
+                        measurement.summary,
+                        SeamLatencyStore.shared.current.calibration.headMilliseconds))
+            }
+        } else {
+            if measurement.isTrusted {
+                SeamLatencyStore.shared.foldTail(
+                    impliedMilliseconds: measurement.offsetMilliseconds)
+                SeamLatencyStore.shared.noteTail("measured \(measurement.summary)")
+            } else {
+                SeamLatencyStore.shared.noteTail("untrusted \(measurement.summary)")
+            }
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "自动过渡",
+                message: "seam 尾部测量（仅观察）",
+                detail: measurement.summary
+                    + (measurement.isTrusted ? "" : "，置信度不足未记入"))
+        }
     }
 
     /// Outgoing deck media position on the render clock, or nil
@@ -1179,6 +1870,11 @@ final class EngineAudioPlayer {
         processingFormat = format
         if graphConfigured, graphSampleRate == sampleRate {
             if !engine.isRunning { try engine.start() }
+            // Baseline only when never captured: refreshing
+            // it on a same-rate load would mask a route
+            // change the pending-rebuild re-evaluation is
+            // supposed to catch.
+            if graphOutputSampleRate == 0 { captureGraphOutputFormat() }
             return
         }
         if engine.isRunning { engine.stop() }
@@ -1195,6 +1891,8 @@ final class EngineAudioPlayer {
             engine.disconnectNodeOutput(segmentNode)
             engine.disconnectNodeOutput(segmentMixer)
             engine.disconnectNodeOutput(engine.mainMixerNode)
+            engine.disconnectNodeOutput(masterLimiter)
+            engine.disconnectNodeOutput(masterMixer)
         } else {
             for deck in decks {
                 engine.attach(deck.node)
@@ -1206,6 +1904,8 @@ final class EngineAudioPlayer {
             }
             engine.attach(segmentNode)
             engine.attach(segmentMixer)
+            engine.attach(masterLimiter)
+            engine.attach(masterMixer)
         }
         for (index, deck) in decks.enumerated() {
             engine.connect(deck.node, to: deck.eq, format: format)
@@ -1223,11 +1923,40 @@ final class EngineAudioPlayer {
         engine.connect(segmentMixer, to: engine.mainMixerNode,
                        fromBus: 0, toBus: 2, format: DeckChain.format)
         segmentMixer.outputVolume = 0
-        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
+        // Master chain: the limiter sees the deck sum at
+        // unity; the fade gain and the ceiling's −1 dB
+        // half sit behind it on masterMixer. Connected
+        // with nil formats so the sum keeps rendering at
+        // the output device's format, as before.
+        engine.connect(engine.mainMixerNode, to: masterLimiter, format: nil)
+        engine.connect(masterLimiter, to: masterMixer, format: nil)
+        engine.connect(masterMixer, to: engine.outputNode, format: nil)
+        applyMasterVolume()
+        setMasterMakeupDB(masterMakeupDB)
         graphConfigured = true
         graphSampleRate = sampleRate
         engine.prepare()
         try engine.start()
+        captureGraphOutputFormat()
+        let readback = DeckChain.masterLimiterReadback(masterLimiter)
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "播放链",
+            message: "母带限幅已接入",
+            detail: String(
+                format: "峰值上限 %.0f dBFS，attack %.1fms，decay %.0fms，PreGain %+.1f dB（含响度余量补回 %+.1f dB），限幅延迟 %.2fms",
+                DeckChain.masterCeilingDBFS,
+                readback.attack * 1000, readback.decay * 1000,
+                readback.preGain, masterMakeupDB,
+                masterLimiter.auAudioUnit.latency * 1000))
+    }
+
+    /// Records the hardware output format the graph was
+    /// just connected against, as the baseline for
+    /// `graphNeedsRebuild`'s route check.
+    private func captureGraphOutputFormat() {
+        let format = engine.outputNode.outputFormat(forBus: 0)
+        graphOutputSampleRate = format.sampleRate
+        graphOutputChannelCount = format.channelCount
     }
 
     private func installSpectrumTap() {
@@ -1371,6 +2100,30 @@ final class EngineAudioPlayer {
     private func rebuildGraphAndResume(reason: String) {
         let deck = primary
         guard deck.hasLoaded, graphConfigured else { return }
+        // Single-flight: bursts of route/configuration
+        // notifications collapse into one rebuild; a
+        // request during the flight is remembered and
+        // re-evaluated when it lands.
+        guard rebuildGate.request(now: EngineTraceRing.now(),
+                                  engineRunning: engine.isRunning) else {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "播放链",
+                message: "引擎重建请求已合并",
+                detail: "原因：\(reason)；已有重建在途或处于自触发抑制窗内，已记为待复查")
+            // Refused inside the suppression window with
+            // no flight in progress: nothing would ever
+            // re-evaluate the pending request, so schedule
+            // the re-evaluation for when the window
+            // passes. (Refused during a flight is
+            // re-evaluated by `finishRebuildGate`.)
+            if rebuildGate.pending, !rebuildGate.inFlight {
+                schedulePendingRebuildReevaluation()
+            }
+            return
+        }
+        pendingRebuildTask?.cancel()
+        pendingRebuildTask = nil
+        engineTrace.record(.alarm, .output, .graphRebuild, 0, 0, 0)
         // A graph rebuild flushes both decks' scheduled buffers;
         // any in-flight transition is void. Only a loaded
         // secondary deck reports the failure — an idle deck
@@ -1391,21 +2144,103 @@ final class EngineAudioPlayer {
         do {
             try configureGraph(sampleRate: min(max(deck.sourceRate, 8_000), 48_000))
         } catch {
+            finishRebuildGate()
             fail(deck, generation, "引擎重建失败（\(reason)）：\(error.localizedDescription)")
             return
         }
         installSpectrumTap()
         applyDeckRate(deck)
-        engine.mainMixerNode.outputVolume = gain
+        applyMasterVolume()
         deck.anchor = position
         deck.timelineAnchored = false
-        guard startPump(deck, generation: generation, startAt: position) else { return }
-        deck.isPlaying = wasPlaying
-        if wasPlaying { deck.node.play() }
-        DiagnosticLogStore.shared.append(
-            level: .info, category: "播放链",
-            message: "引擎链已恢复：《\(deck.logLabel)》",
-            detail: String(format: "原因：%@，恢复位置 %.1f 秒，%@播放", reason, position, wasPlaying ? "继续" : "保持暂停"))
+        // The pump start may run the fresh-asset retry;
+        // resume bookkeeping lands when it does.
+        Task { [weak self] in
+            guard let self, generation == deck.generation else {
+                self?.finishRebuildGate()
+                return
+            }
+            guard await self.startPump(deck, generation: generation,
+                                       startAt: position) else {
+                self.finishRebuildGate()
+                return
+            }
+            guard generation == deck.generation else {
+                self.finishRebuildGate()
+                return
+            }
+            deck.isPlaying = wasPlaying
+            if wasPlaying { deck.node.play() }
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "播放链",
+                message: "引擎链已恢复：《\(deck.logLabel)》",
+                detail: String(format: "原因：%@，恢复位置 %.1f 秒，%@播放", reason, position, wasPlaying ? "继续" : "保持暂停"))
+            self.finishRebuildGate()
+        }
+    }
+
+    /// The rebuild flight landed: a request that arrived
+    /// during it is re-evaluated against the graph's
+    /// current validity — it rebuilds again only if the
+    /// graph no longer matches the engine's reality
+    /// (stopped, or the sample rate / route moved).
+    private func finishRebuildGate() {
+        guard rebuildGate.finish() else { return }
+        reevaluatePendingRebuild()
+    }
+
+    /// Re-evaluates a consumed pending rebuild request:
+    /// rebuilds only when the graph is actually stale.
+    /// The echo of our own rebuild finds a valid graph
+    /// and ends here; a route/rate change that arrived
+    /// during the flight or inside the suppression
+    /// window gets its rebuild now. A rebuild refused
+    /// again by the window re-enters through
+    /// `schedulePendingRebuildReevaluation`, so this
+    /// converges instead of looping.
+    private func reevaluatePendingRebuild() {
+        guard graphNeedsRebuild() else { return }
+        rebuildGraphAndResume(reason: "重建排队重试")
+    }
+
+    /// Schedules the post-suppression-window
+    /// re-evaluation of a pending rebuild request.
+    private func schedulePendingRebuildReevaluation() {
+        guard pendingRebuildTask == nil else { return }
+        let delay = rebuildGate.suppressionRemaining(now: EngineTraceRing.now()) + 0.05
+        pendingRebuildTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self else { return }
+            self.pendingRebuildTask = nil
+            guard self.rebuildGate.consumePendingForReevaluation() else { return }
+            self.reevaluatePendingRebuild()
+        }
+    }
+
+    /// Whether the configured graph still matches the
+    /// engine's reality: engine running, internal
+    /// format consistent with the configured rate, the
+    /// primary source's graph rate unchanged, and the
+    /// hardware output format (rate/channels) still the
+    /// one captured at connect time. The output check
+    /// compares against the captured baseline, never
+    /// the graph rate — the master chain legitimately
+    /// resamples between the two.
+    private func graphNeedsRebuild() -> Bool {
+        guard primary.hasLoaded, graphConfigured else { return false }
+        if !engine.isRunning { return true }
+        guard let format = processingFormat, format.sampleRate > 0,
+              format.sampleRate == graphSampleRate else { return true }
+        if primary.sourceRate > 0 {
+            let desiredRate = min(max(primary.sourceRate, 8_000), 48_000)
+            if desiredRate != graphSampleRate { return true }
+        }
+        let output = engine.outputNode.outputFormat(forBus: 0)
+        if output.sampleRate > 0, graphOutputSampleRate > 0,
+           output.sampleRate != graphOutputSampleRate { return true }
+        if output.channelCount > 0, graphOutputChannelCount > 0,
+           output.channelCount != graphOutputChannelCount { return true }
+        return false
     }
 
     // MARK: - Pump plumbing (main-actor side)
@@ -1413,6 +2248,7 @@ final class EngineAudioPlayer {
     private func stopDeck(_ deck: Deck) {
         deck.generation += 1
         let generation = deck.generation
+        deck.url = nil
         deck.isPlaying = false
         deck.hasLoaded = false
         deck.timelineAnchored = false
@@ -1436,16 +2272,41 @@ final class EngineAudioPlayer {
         let output: AVAssetReaderTrackOutput
     }
 
-    private func makeReader(_ deck: Deck, startAt: TimeInterval) -> ReaderBundle? {
-        guard let asset = deck.asset, let track = deck.track else { return nil }
-        return makeReader(asset: asset, track: track, startAt: startAt,
-                          channels: deck.sourceChannels, sampleRate: deck.sourceRate)
+    /// Diagnosable reader-failure text: the stage that
+    /// failed plus the reader's status and error, so a
+    /// field log says *why* the decoder died instead of
+    /// only that it did.
+    private static func readerFailureDetail(_ reader: AVAssetReader?,
+                                            stage: String) -> String {
+        guard let reader else { return "\(stage)：无 reader" }
+        let statusText: String
+        switch reader.status {
+        case .unknown: statusText = "unknown"
+        case .reading: statusText = "reading"
+        case .completed: statusText = "completed"
+        case .failed: statusText = "failed"
+        case .cancelled: statusText = "cancelled"
+        @unknown default: statusText = "status(\(reader.status.rawValue))"
+        }
+        return "\(stage)：status=\(statusText)，error=\(reader.error?.localizedDescription ?? "无")"
     }
 
     private func makeReader(asset: AVURLAsset, track: AVAssetTrack,
                             startAt: TimeInterval, channels: Int,
                             sampleRate: Double,
-                            startReading: Bool = true) -> ReaderBundle? {
+                            startReading: Bool = true) -> (bundle: ReaderBundle?, detail: String) {
+        // The output settings deliberately do NOT pin
+        // AVSampleRateKey / AVNumberOfChannelsKey: the
+        // reader then emits the source's native rate and
+        // channel count as float32 PCM, and the pump's
+        // converter aligns it to the deck format. Pinning
+        // the format description's rate/channels made
+        // canAdd the arbiter of whether those numbers
+        // were exact — for FLAC (and any source whose
+        // ASBD rounds or omits a field) a rejected pin
+        // killed the whole decode for a conversion the
+        // pump already performs.
+        let formatContext = "源 \(Int(sampleRate))Hz/\(channels)ch，startAt \(String(format: "%.1f", startAt))s"
         do {
             let reader = try AVAssetReader(asset: asset)
             let settings: [String: Any] = [
@@ -1453,12 +2314,13 @@ final class EngineAudioPlayer {
                 AVLinearPCMBitDepthKey: 32,
                 AVLinearPCMIsFloatKey: true,
                 AVLinearPCMIsNonInterleaved: true,
-                AVNumberOfChannelsKey: channels,
-                AVSampleRateKey: sampleRate,
             ]
             let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
             output.alwaysCopiesSampleData = false
-            guard reader.canAdd(output) else { return nil }
+            guard reader.canAdd(output) else {
+                return (nil, Self.readerFailureDetail(reader, stage: "reader canAdd 拒绝输出")
+                    + "（\(formatContext)）")
+            }
             reader.add(output)
             reader.timeRange = CMTimeRange(
                 start: CMTime(seconds: max(startAt, 0), preferredTimescale: 600),
@@ -1468,26 +2330,151 @@ final class EngineAudioPlayer {
             // connection for the rest of the current track, which
             // some servers drop before the switch.
             if startReading {
-                guard reader.startReading() else { return nil }
+                guard reader.startReading() else {
+                    return (nil, Self.readerFailureDetail(reader, stage: "startReading 失败")
+                        + "（\(formatContext)）")
+                }
             }
-            return ReaderBundle(reader: reader, output: output)
+            return (ReaderBundle(reader: reader, output: output), "")
         } catch {
-            return nil
+            return (nil, "AVAssetReader 初始化失败：\(error.localizedDescription)（\(formatContext)）")
+        }
+    }
+
+    /// Builds a reader for `deck`, retrying once from a
+    /// fresh `AVURLAsset` when the first attempt fails
+    /// (build144): a prepared bundle whose `startReading`
+    /// refuses marks its whole asset bad — the retry
+    /// never re-readers the same asset, it reloads
+    /// tracks and format descriptions from a new asset
+    /// on the deck's URL and rebuilds the reader there.
+    /// Only a second failure is reported, with both
+    /// attempts' details.
+    private func makeReaderWithRetry(_ deck: Deck, startAt: TimeInterval,
+                                     preparedBundle: ReaderBundle?) async -> (bundle: ReaderBundle?, detail: String) {
+        if let prepared = preparedBundle {
+            if prepared.reader.status == .reading {
+                return (prepared, "")
+            }
+            if prepared.reader.status == .unknown,
+               prepared.reader.startReading() {
+                return (prepared, "")
+            }
+            let detail = Self.readerFailureDetail(
+                prepared.reader, stage: "预备 reader startReading 失败")
+            prepared.reader.cancelReading()
+            let fresh = await freshAssetReader(deck, startAt: startAt, firstDetail: detail)
+            if fresh.bundle != nil || startAt <= 0 { return fresh }
+            return await seekFallbackReader(deck, startAt: startAt, detail: fresh.detail)
+        }
+        var firstDetail = "deck 无资产"
+        if let asset = deck.asset, let track = deck.track {
+            let attempt = makeReader(asset: asset, track: track, startAt: startAt,
+                                     channels: deck.sourceChannels,
+                                     sampleRate: deck.sourceRate)
+            if let bundle = attempt.bundle { return (bundle, "") }
+            firstDetail = attempt.detail
+        }
+        let fresh = await freshAssetReader(deck, startAt: startAt, firstDetail: firstDetail)
+        if fresh.bundle != nil || startAt <= 0 { return fresh }
+        return await seekFallbackReader(deck, startAt: startAt, detail: fresh.detail)
+    }
+
+    /// Seek fallback: a reader asked to start mid-file
+    /// can refuse on sources whose seek support is thin
+    /// (FLAC without a seek table is the field case).
+    /// Read from zero instead and let the pump's PTS
+    /// trim discard up to the target — frame zero is
+    /// still the seek target.
+    private func seekFallbackReader(_ deck: Deck, startAt: TimeInterval,
+                                    detail: String) async -> (bundle: ReaderBundle?, detail: String) {
+        let fromZero = await freshAssetReader(
+            deck, startAt: 0,
+            firstDetail: "\(detail)；改从 0 秒读取由泵按 PTS 裁剪")
+        if fromZero.bundle != nil {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "播放链",
+                message: "解码器 seek 回退成功：《\(deck.logLabel)》",
+                detail: "中途起读失败（\(detail)），已改从 0 秒读取，泵按 PTS 裁剪到目标位置。")
+        }
+        return fromZero
+    }
+
+    private func freshAssetReader(_ deck: Deck, startAt: TimeInterval,
+                                  firstDetail: String) async -> (bundle: ReaderBundle?, detail: String) {
+        guard let url = deck.url else {
+            return (nil, "\(firstDetail)；无 URL 可新建资产重试")
+        }
+        let generation = deck.generation
+        let asset = AVURLAsset(url: url)
+        do {
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
+            guard generation == deck.generation else {
+                return (nil, "已被新加载取代")
+            }
+            guard let track = tracks.first else {
+                return (nil, "\(firstDetail)；新建资产重试：无音频轨道")
+            }
+            let descriptions = try await track.load(.formatDescriptions)
+            guard generation == deck.generation else {
+                return (nil, "已被新加载取代")
+            }
+            guard let description = descriptions.first,
+                  let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
+                  basic.mSampleRate > 0 else {
+                let probe = descriptions.first.flatMap {
+                    CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee
+                }
+                return (nil, "\(firstDetail)；新建资产重试：无法读取音频格式（descriptions \(descriptions.count) 条，ASBD 采样率 \(probe.map { Int($0.mSampleRate) } ?? -1)，声道 \(probe.map { Int($0.mChannelsPerFrame) } ?? -1)）")
+            }
+            let assetDuration = try? await asset.load(.duration).seconds
+            guard generation == deck.generation else {
+                return (nil, "已被新加载取代")
+            }
+            deck.asset = asset
+            deck.track = track
+            deck.sourceRate = basic.mSampleRate
+            deck.sourceChannels = max(Int(basic.mChannelsPerFrame), 1)
+            if let assetDuration, assetDuration.isFinite {
+                deck.duration = max(assetDuration, 0)
+            }
+            // Same URL, same format in practice; if the
+            // fresh asset somehow reports another rate,
+            // move the graph before pumping into it.
+            if deck === primary {
+                let graphRate = min(max(deck.sourceRate, 8_000), 48_000)
+                if graphRate != graphSampleRate {
+                    do {
+                        try configureGraph(sampleRate: graphRate)
+                    } catch {
+                        return (nil, "\(firstDetail)；新建资产重试：图重配失败：\(error.localizedDescription)")
+                    }
+                }
+            }
+            let attempt = makeReader(asset: asset, track: track, startAt: startAt,
+                                     channels: deck.sourceChannels,
+                                     sampleRate: deck.sourceRate)
+            if let bundle = attempt.bundle {
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "播放链",
+                    message: "解码器新建资产重试成功：《\(deck.logLabel)》",
+                    detail: "首试失败：\(firstDetail)\n已丢弃旧资产，用同一 URL 新建 AVURLAsset 重载轨道与格式后重试成功。")
+                return (bundle, "")
+            }
+            return (nil, "\(firstDetail)；新建资产重试仍失败：\(attempt.detail)")
+        } catch {
+            return (nil, "\(firstDetail)；新建资产重试加载失败：\(error.localizedDescription)")
         }
     }
 
     @discardableResult
     private func startPump(_ deck: Deck, generation: Int, startAt: TimeInterval,
-                           preparedBundle: ReaderBundle? = nil) -> Bool {
-        var bundle = preparedBundle
-        if let prepared = bundle, prepared.reader.status == .unknown,
-           !prepared.reader.startReading() {
-            // The prepared reader refused to start; build a fresh one
-            // instead of failing the track over a stale preparation.
-            bundle = nil
-        }
-        guard let bundle = bundle ?? makeReader(deck, startAt: startAt) else {
-            fail(deck, generation, "无法创建解码器")
+                           preparedBundle: ReaderBundle? = nil) async -> Bool {
+        let attempt = await makeReaderWithRetry(deck, startAt: startAt,
+                                                preparedBundle: preparedBundle)
+        guard generation == deck.generation else { return false }
+        guard let bundle = attempt.bundle else {
+            fail(deck, generation, "无法创建解码器：\(attempt.detail)")
             return false
         }
         deck.activeReader = bundle.reader
@@ -1656,6 +2643,26 @@ private final class AutoMixDriverContext: @unchecked Sendable {
     /// Last render host time the segment accumulation
     /// consumed (ramp queue only).
     var segmentLastHostTime: UInt64?
+    /// Seam latency measurement inputs (ramp queue
+    /// writes, main actor reads at the trigger hops):
+    /// the three-lane capture, the source files the
+    /// segment was rendered from, and the host times the
+    /// windows are anchored to.
+    var seamCapture: SeamCapture?
+    var seamOutgoingFileURL: URL?
+    var seamIncomingFileURL: URL?
+    /// Manual head-latency pin captured at arm time
+    /// (debug override); nil = the learned estimate.
+    var headLatencyPinMS: Double?
+    /// Last driver tick's host time, for the render-
+    /// underrun sentinel (ramp queue only).
+    var lastTickHostTime: UInt64?
+    var segmentStartHostTime: UInt64?
+    var deckSpliceHostTime: UInt64?
+    var incomingStartHostTime: UInt64?
+    var appliedCompensationMS: Double = 0
+    var headMeasured = false
+    var tailMeasured = false
 
     init(planned: PlannedTransition, segment: TransitionSegment?,
          outgoingHomeGain: Float, incomingHomeGain: Float,
@@ -1687,6 +2694,106 @@ private final class AutoMixDriverContext: @unchecked Sendable {
             incomingBentRate = 1
             outgoingBentRate = 1
         }
+    }
+}
+
+/// In-memory equivalent of Coda's output-tap capture
+/// files for the seam latency measurement: three mono
+/// lanes (0 = outgoing deck, 1 = segment, 2 = incoming
+/// deck) tapped at each source's mixer, timestamped by
+/// the render host time of their first buffer. Coda
+/// taps the single output and separates the sides by
+/// time; Cyanic taps each source, which keeps the same
+/// differential measurement (each window is still
+/// matched against its source file, and the offset is
+/// the difference of the two residuals) without a file
+/// round-trip or a fight over the main mixer's tap.
+/// Tap callbacks run on the render thread; the lock is
+/// held only for the append.
+private final class SeamCapture: @unchecked Sendable {
+    struct Lane {
+        var samples: [Float] = []
+        var firstHostTime: UInt64?
+        var rate: Double = 0
+    }
+
+    private let lock = NSLock()
+    private var lanes: [Int: Lane] = [:]
+
+    func append(lane: Int, buffer: AVAudioPCMBuffer, when: AVAudioTime) {
+        guard let data = buffer.floatChannelData, buffer.frameLength > 0 else { return }
+        let frames = Int(buffer.frameLength)
+        let channels = Int(buffer.format.channelCount)
+        guard channels > 0 else { return }
+        var mono = [Float](repeating: 0, count: frames)
+        for channel in 0..<channels {
+            let source = data[channel]
+            for index in 0..<frames { mono[index] += source[index] }
+        }
+        if channels > 1 {
+            let scale = 1 / Float(channels)
+            for index in 0..<frames { mono[index] *= scale }
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        var state = lanes[lane] ?? Lane()
+        if state.firstHostTime == nil {
+            state.firstHostTime = when.hostTime
+            state.rate = buffer.format.sampleRate
+        }
+        state.samples.append(contentsOf: mono)
+        // Six seconds is more than any seam window needs;
+        // older audio drops off the front and the origin
+        // advances with it.
+        let maxFrames = Int(state.rate * 6)
+        if maxFrames > 0, state.samples.count > maxFrames {
+            let drop = state.samples.count - maxFrames
+            state.samples.removeFirst(drop)
+            if let first = state.firstHostTime {
+                state.firstHostTime = first
+                    + AVAudioTime.hostTime(forSeconds: Double(drop) / state.rate)
+            }
+        }
+        lanes[lane] = state
+    }
+
+    func laneOrigin(_ lane: Int) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lanes[lane]?.firstHostTime
+    }
+
+    func laneRate(_ lane: Int) -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return lanes[lane]?.rate ?? 0
+    }
+
+    /// Mono samples starting at a host time, or nil when
+    /// the lane does not cover the whole window yet.
+    func window(lane: Int, fromHostTime: UInt64, duration: TimeInterval) -> [Float]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let state = lanes[lane], let first = state.firstHostTime,
+              state.rate > 0, fromHostTime >= first else { return nil }
+        let start = Int((Self.seconds(fromHostTime - first) * state.rate).rounded())
+        let count = Int((duration * state.rate).rounded())
+        guard start >= 0, count > 0, start + count <= state.samples.count else { return nil }
+        return Array(state.samples[start..<(start + count)])
+    }
+
+    static func seconds(_ hostDelta: UInt64) -> TimeInterval {
+        Double(hostDelta) / Double(AVAudioTime.hostTime(forSeconds: 1))
+    }
+
+    /// RMS/peak over the lane's retained samples (the
+    /// last six seconds), for the seam level line. Nil
+    /// when the lane captured nothing.
+    func laneLevels(_ lane: Int) -> (rms: Double, peak: Double)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let state = lanes[lane], !state.samples.isEmpty else { return nil }
+        return EngineTrace.levels(of: state.samples)
     }
 }
 
@@ -1865,6 +2972,7 @@ extension EngineAudioPlayer {
         }
 
         var pullFailure: String?
+        var formatChangedBuffer: AVAudioPCMBuffer?
         var error: NSError?
         let status = converter.convert(to: out, error: &error) { _, inputStatus in
             if let queued = context.queuedSource {
@@ -1874,6 +2982,16 @@ extension EngineAudioPlayer {
             }
             switch pullSource(context: context) {
             case .buffer(let buffer):
+                // A source whose format changes mid-stream
+                // (spliced LX encodes, a re-resolved link
+                // landing on another encode) must rebuild
+                // the converter, not feed it buffers in a
+                // format it was not built for.
+                if buffer.format != converter.inputFormat {
+                    formatChangedBuffer = buffer
+                    inputStatus.pointee = .noDataNow
+                    return nil
+                }
                 inputStatus.pointee = .haveData
                 return buffer
             case .eof:
@@ -1890,7 +3008,6 @@ extension EngineAudioPlayer {
             failPump(context: context, generation: generation, reason: pullFailure)
             return false
         }
-
         let produced = Int(out.frameLength)
         if produced > 0, let dst = pending.floatChannelData, let src = out.floatChannelData {
             let channels = min(Int(format.channelCount), Int(out.format.channelCount))
@@ -1901,6 +3018,17 @@ extension EngineAudioPlayer {
             }
             context.pendingFrames += produced
             context.zeroProgressSteps = 0
+        }
+
+        if let changed = formatChangedBuffer {
+            guard let rebuilt = AVAudioConverter(from: changed.format, to: format) else {
+                failPump(context: context, generation: generation,
+                         reason: "不支持的音频格式转换")
+                return false
+            }
+            context.converter = rebuilt
+            context.queuedSource = changed
+            return true
         }
 
         switch status {

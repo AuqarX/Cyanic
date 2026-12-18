@@ -98,11 +98,12 @@ enum DynamicCoverResolver {
     /// One cache directory for real exports and synthetic loops, so
     /// one trim policy bounds both. The name predates this resolver;
     /// keeping it means previously cached files age out through the
-    /// same trim instead of orphaning on disk.
-    private static var cacheDirectory: URL {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("LockScreenArtwork", isDirectory: true)
-    }
+    /// same trim instead of orphaning on disk. Resolved once: the
+    /// computed form ran a FileManager lookup on every access,
+    /// including synchronous main-actor entry points.
+    private static let cacheDirectory: URL = FileManager.default
+        .urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("LockScreenArtwork", isDirectory: true)
 
     /// One lock-screen variant a cover must be produced for, keyed by
     /// the official Now Playing info constant it is published under.
@@ -194,6 +195,7 @@ enum DynamicCoverResolver {
     ///   cover until the app was reopened.
     static func artworks(for track: Track, fallbackImage: UIImage,
                          lowResolution: Bool, cacheOnly: Bool = false) async -> Resolution {
+        ensureStoresLoaded()
         let started = Date()
         let box = PreviewBox(image: fallbackImage)
         let prepared = await runAtUtilityPriority {
@@ -242,6 +244,7 @@ enum DynamicCoverResolver {
     /// — and a prefetch never publishes anything by itself.
     static func prefetch(for track: Track, fallbackImage: UIImage, lowResolution: Bool,
                          cacheOnly: Bool = false) {
+        ensureStoresLoaded()
         let key = "\(track.playbackKey)|\(lowResolution)"
         let box = PreviewBox(image: fallbackImage)
         Task {
@@ -1230,7 +1233,7 @@ enum DynamicCoverResolver {
         }
     }
 
-    // MARK: - Bounded defaults stores (build130)
+    // MARK: - Bounded defaults stores (build130, memory-fronted)
 
     /// Per-song descriptor/timestamp entries used to be
     /// one UserDefaults key per song, accumulating without
@@ -1238,18 +1241,147 @@ enum DynamicCoverResolver {
     /// backup snapshot materialised all of them). They now
     /// live in two bounded dictionary stores (500 entries,
     /// oldest evicted on write); legacy per-song keys are
-    /// migrated on first read and deleted.
+    /// migrated and deleted.
+    ///
+    /// The stores are memory-fronted (build144 watchdog
+    /// kill, 0x8BADF00D): the previous shape ran every
+    /// read and write as a UserDefaults round trip under
+    /// `storeLock`, so a background prepare holding the
+    /// lock across a cfprefsd wait stalled the main
+    /// thread's synchronous cover predicates past the
+    /// scene-update watchdog. Now the persisted stores
+    /// load once on a background serial queue into memory
+    /// dictionaries; every read is a memory lookup under
+    /// a short lock that never spans IO, and writes update
+    /// memory first and persist debounced on the queue.
+    /// A read that lands before the first load completes
+    /// is a miss (the caller re-resolves, exactly as on a
+    /// cold cache) — it never waits.
     private static let descriptorStoreKey = "dynamicCover.store.v2.descriptors"
     private static let timestampStoreKey = "dynamicCover.store.v2.timestamps"
     private static let boundedStoreCap = 500
     private static let storeLock = NSLock()
+    private static let storeQueue = DispatchQueue(
+        label: "kumone.dynamiccover.store", qos: .utility)
+    /// In-memory mirrors of the two persisted stores.
+    /// Guarded by `storeLock`; the lock is only ever held
+    /// for dictionary access, never across IO.
+    private static var descriptorMemory: [String: [String: Any]] = [:]
+    private static var timestampMemory: [String: Double] = [:]
+    private static var storesLoaded = false
+    private static var storeLoadStarted = false
+    /// Keys cleared before the first load landed: the load
+    /// merge must not resurrect them from disk.
+    private static var descriptorTombstones: Set<String> = []
+    private static var timestampTombstones: Set<String> = []
+    /// Legacy per-song keys to remove from defaults at the
+    /// next persist (migrated at load, or superseded by a
+    /// memory write).
+    private static var legacyKeysToDelete: Set<String> = []
+    private static var persistWorkItem: DispatchWorkItem?
 
-    private static func loadDescriptorStore() -> [String: [String: Any]] {
-        UserDefaults.standard.dictionary(forKey: descriptorStoreKey) as? [String: [String: Any]] ?? [:]
+    /// Kicks the one-time background store load. Safe from
+    /// any thread, including the main actor: it only
+    /// enqueues work.
+    static func prewarmStores() {
+        ensureStoresLoaded()
     }
 
-    private static func saveDescriptorStore(_ store: [String: [String: Any]]) {
-        UserDefaults.standard.set(store, forKey: descriptorStoreKey)
+    private static func ensureStoresLoaded() {
+        storeLock.lock()
+        let shouldStart = !storesLoaded && !storeLoadStarted
+        if shouldStart { storeLoadStarted = true }
+        storeLock.unlock()
+        guard shouldStart else { return }
+        storeQueue.async { loadStoresFromDefaults() }
+    }
+
+    /// One-time load on `storeQueue`: reads both persisted
+    /// stores, bulk-migrates legacy per-song keys (the
+    /// per-read migration the old shape did lazily, with
+    /// the same freshness rules), prunes, and merges into
+    /// memory. Memory entries written before the load win
+    /// over disk; tombstoned keys stay deleted.
+    private static func loadStoresFromDefaults() {
+        let defaults = UserDefaults.standard
+        var loadedDescriptors = defaults.dictionary(forKey: descriptorStoreKey)
+            as? [String: [String: Any]] ?? [:]
+        var loadedTimestamps = defaults.dictionary(forKey: timestampStoreKey)
+            as? [String: Double] ?? [:]
+        var deletions: Set<String> = []
+        let now = Date().timeIntervalSince1970
+        for (key, value) in defaults.dictionaryRepresentation() {
+            if key.hasPrefix("dynamicCover.source.")
+                || key.hasPrefix("dynamicCover.qqmatch.v1.") {
+                // Legacy descriptor key: migrate when still
+                // fresh, delete either way (the old read
+                // path deleted stale legacy keys too).
+                deletions.insert(key)
+                guard loadedDescriptors[key] == nil,
+                      let legacy = value as? [String: Any],
+                      let stamp = legacy["stamp"] as? Double,
+                      now - stamp < sourceCacheTTL else { continue }
+                loadedDescriptors[key] = legacy
+            } else if isLegacyTimestampKey(key),
+                      loadedTimestamps[key] == nil,
+                      let stamp = (value as? NSNumber)?.doubleValue,
+                      stamp > 0 {
+                loadedTimestamps[key] = stamp
+                deletions.insert(key)
+            }
+        }
+        pruneDescriptorStore(&loadedDescriptors)
+        pruneTimestampStore(&loadedTimestamps)
+        storeLock.lock()
+        for (key, fields) in loadedDescriptors
+        where descriptorMemory[key] == nil && !descriptorTombstones.contains(key) {
+            descriptorMemory[key] = fields
+        }
+        for (key, stamp) in loadedTimestamps
+        where timestampMemory[key] == nil && !timestampTombstones.contains(key) {
+            timestampMemory[key] = stamp
+        }
+        descriptorTombstones = []
+        timestampTombstones = []
+        legacyKeysToDelete.formUnion(deletions)
+        storesLoaded = true
+        let needsPersist = !legacyKeysToDelete.isEmpty
+        storeLock.unlock()
+        if needsPersist { persistStores() }
+    }
+
+    private static func isLegacyTimestampKey(_ key: String) -> Bool {
+        key.hasPrefix("dynamicCover.negative.")
+            || key.hasPrefix("dynamicCover.inconclusive.")
+            || key.hasPrefix("dynamicCover.qqmatch.negative.")
+            || key.hasPrefix("dynamicCover.qqmatch.fail.")
+            || key.hasPrefix("dynamicCover.fail.")
+            || key.hasPrefix("dynamicCover.failShort.")
+    }
+
+    /// Debounced persist; call with `storeLock` held. The
+    /// snapshot and the UserDefaults writes happen on
+    /// `storeQueue`, outside the lock.
+    private static func schedulePersistLocked() {
+        persistWorkItem?.cancel()
+        let item = DispatchWorkItem { persistStores() }
+        persistWorkItem = item
+        storeQueue.asyncAfter(deadline: .now() + 0.5, execute: item)
+    }
+
+    private static func persistStores() {
+        storeLock.lock()
+        let descriptors = descriptorMemory
+        let timestamps = timestampMemory
+        let deletions = legacyKeysToDelete
+        legacyKeysToDelete = []
+        storeLock.unlock()
+        let defaults = UserDefaults.standard
+        defaults.set(descriptors, forKey: descriptorStoreKey)
+        defaults.set(timestamps, forKey: timestampStoreKey)
+        for key in deletions {
+            defaults.removeObject(forKey: key)
+        }
     }
 
     private static func pruneDescriptorStore(_ store: inout [String: [String: Any]]) {
@@ -1269,53 +1401,40 @@ enum DynamicCoverResolver {
     }
 
     private static func sourceDescriptor(_ key: String) -> [String: Any]? {
+        ensureStoresLoaded()
         storeLock.lock()
         defer { storeLock.unlock() }
-        var store = loadDescriptorStore()
-        if let stored = store[key] {
-            guard let stamp = stored["stamp"] as? Double,
-                  Date().timeIntervalSince1970 - stamp < sourceCacheTTL else {
-                store[key] = nil
-                saveDescriptorStore(store)
-                return nil
-            }
-            return stored
-        }
-        // Legacy per-song key: migrate when still fresh.
-        guard let legacy = UserDefaults.standard.dictionary(forKey: key),
-              let stamp = legacy["stamp"] as? Double,
+        guard let stored = descriptorMemory[key] else { return nil }
+        guard let stamp = stored["stamp"] as? Double,
               Date().timeIntervalSince1970 - stamp < sourceCacheTTL else {
-            UserDefaults.standard.removeObject(forKey: key)
+            descriptorMemory[key] = nil
+            schedulePersistLocked()
             return nil
         }
-        store[key] = legacy
-        pruneDescriptorStore(&store)
-        saveDescriptorStore(store)
-        UserDefaults.standard.removeObject(forKey: key)
-        return legacy
+        return stored
     }
 
     private static func storeSourceDescriptor(_ key: String, fields: [String: Any]) {
+        ensureStoresLoaded()
         var stored = fields
         stored["stamp"] = Date().timeIntervalSince1970
         storeLock.lock()
-        defer { storeLock.unlock() }
-        var store = loadDescriptorStore()
-        store[key] = stored
-        pruneDescriptorStore(&store)
-        saveDescriptorStore(store)
-        UserDefaults.standard.removeObject(forKey: key)
+        descriptorMemory[key] = stored
+        descriptorTombstones.remove(key)
+        pruneDescriptorStore(&descriptorMemory)
+        legacyKeysToDelete.insert(key)
+        schedulePersistLocked()
+        storeLock.unlock()
     }
 
     private static func clearSourceDescriptor(_ key: String) {
+        ensureStoresLoaded()
         storeLock.lock()
-        defer { storeLock.unlock() }
-        var store = loadDescriptorStore()
-        if store[key] != nil {
-            store[key] = nil
-            saveDescriptorStore(store)
-        }
-        UserDefaults.standard.removeObject(forKey: key)
+        descriptorMemory[key] = nil
+        if !storesLoaded { descriptorTombstones.insert(key) }
+        legacyKeysToDelete.insert(key)
+        schedulePersistLocked()
+        storeLock.unlock()
     }
 
     /// Delivers variants purely from cache files named by a source
@@ -3354,31 +3473,15 @@ enum DynamicCoverResolver {
         return false
     }
 
-    /// Bounded timestamp store read (build130): checks the
-    /// consolidated store first, then a legacy per-song
-    /// key (migrated on hit). Returns nil when absent.
+    /// Bounded timestamp store read: a memory lookup
+    /// (legacy per-song keys were bulk-migrated at load).
+    /// Returns nil when absent — including before the
+    /// first load lands, where a miss simply re-resolves.
     private static func timestampValue(_ key: String) -> Double? {
+        ensureStoresLoaded()
         storeLock.lock()
         defer { storeLock.unlock() }
-        var store = loadTimestampStore()
-        if let stamp = store[key] {
-            return stamp
-        }
-        let legacy = UserDefaults.standard.double(forKey: key)
-        guard legacy > 0 else { return nil }
-        store[key] = legacy
-        pruneTimestampStore(&store)
-        saveTimestampStore(store)
-        UserDefaults.standard.removeObject(forKey: key)
-        return legacy
-    }
-
-    private static func loadTimestampStore() -> [String: Double] {
-        UserDefaults.standard.dictionary(forKey: timestampStoreKey) as? [String: Double] ?? [:]
-    }
-
-    private static func saveTimestampStore(_ store: [String: Double]) {
-        UserDefaults.standard.set(store, forKey: timestampStoreKey)
+        return timestampMemory[key]
     }
 
     private static func pruneTimestampStore(_ store: inout [String: Double]) {
@@ -3399,24 +3502,24 @@ enum DynamicCoverResolver {
     }
 
     private static func setTimestampCache(_ key: String) {
+        ensureStoresLoaded()
         storeLock.lock()
-        defer { storeLock.unlock() }
-        var store = loadTimestampStore()
-        store[key] = Date().timeIntervalSince1970
-        pruneTimestampStore(&store)
-        saveTimestampStore(store)
-        UserDefaults.standard.removeObject(forKey: key)
+        timestampMemory[key] = Date().timeIntervalSince1970
+        timestampTombstones.remove(key)
+        pruneTimestampStore(&timestampMemory)
+        legacyKeysToDelete.insert(key)
+        schedulePersistLocked()
+        storeLock.unlock()
     }
 
     private static func clearNegativeCache(_ key: String) {
+        ensureStoresLoaded()
         storeLock.lock()
-        defer { storeLock.unlock() }
-        var store = loadTimestampStore()
-        if store[key] != nil {
-            store[key] = nil
-            saveTimestampStore(store)
-        }
-        UserDefaults.standard.removeObject(forKey: key)
+        timestampMemory[key] = nil
+        if !storesLoaded { timestampTombstones.insert(key) }
+        legacyKeysToDelete.insert(key)
+        schedulePersistLocked()
+        storeLock.unlock()
     }
 
     // MARK: - Materialize-failure cooldown

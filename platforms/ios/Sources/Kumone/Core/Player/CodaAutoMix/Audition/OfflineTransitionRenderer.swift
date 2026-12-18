@@ -1058,8 +1058,20 @@ enum OfflineTransitionRenderer {
             if let data = buffer.floatChannelData {
                 for channel in 0..<Int(format.channelCount) {
                     let source = mix[min(channel, mix.count - 1)]
-                    source.withUnsafeBufferPointer {
-                        data[channel].update(from: $0.baseAddress! + offset, count: count)
+                    // A channel shorter than the first must
+                    // not read past its end; the unwritten
+                    // tail of the chunk stays silent.
+                    let available = max(source.count - offset, 0)
+                    if available > 0 {
+                        source.withUnsafeBufferPointer {
+                            guard let base = $0.baseAddress else { return }
+                            data[channel].update(
+                                from: base + offset, count: min(count, available))
+                        }
+                    }
+                    if available < count {
+                        data[channel].advanced(by: available)
+                            .update(repeating: 0, count: count - available)
                     }
                 }
             }

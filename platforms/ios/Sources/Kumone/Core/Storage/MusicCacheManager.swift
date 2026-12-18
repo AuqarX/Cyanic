@@ -415,6 +415,142 @@ actor MusicCacheManager {
         BackgroundDownloadService.shared.enqueueMusicCacheDownload(entryID: id, url: streamURL)
     }
 
+    // MARK: - Prefetch fill (QueuePrefetcher)
+
+    /// Byte count of a validated entry for the track at
+    /// the requested tier, without the asset probe
+    /// `entry(for:)` pays — the prefetcher's window
+    /// accounting only needs the size. Nil when no
+    /// entry (or a broken one) is on disk.
+    func prefetchCachedBytes(track: Track, requestedQuality: AudioQuality) -> Int64? {
+        ensureLoaded()
+        let id = Self.entryID(playbackKey: track.playbackKey, quality: requestedQuality)
+        guard let entry = entries[id] else { return nil }
+        let url = Self.cacheDirectory.appendingPathComponent(entry.fileName)
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        guard size > 0, Int64(size) == entry.byteCount else { return nil }
+        return entry.byteCount
+    }
+
+    /// Downloads one resolved stream into the cache for
+    /// the queue prefetcher and returns the stored byte
+    /// count. The bytes land in the same `.part` staging
+    /// file the background session uses and register
+    /// through the same `finalizeBackgroundDownload`
+    /// validation, so a prefetched file is
+    /// indistinguishable from a played one — analysis,
+    /// segment rendering and playback all read the one
+    /// copy. Returns nil when the fill is skipped
+    /// (already cached at another tier's key, merged
+    /// with an in-flight download/mirror for the same
+    /// key, energy gate, or validation refusal);
+    /// throws only on network failure, so the caller
+    /// can stop its window instead of retrying.
+    func prefetchDownload(track: Track,
+                          requestedQuality: AudioQuality,
+                          streamURL: URL,
+                          servedQuality: String?,
+                          providerLabel: String?,
+                          sourceLabel: String?,
+                          platform: String?) async throws -> Int64? {
+        ensureLoaded()
+        guard !streamURL.isFileURL else { return nil }
+        let limit = effectiveLimitBytes()
+        guard limit > 0 else { return nil }
+        let servedTier = servedQuality.flatMap { AudioQuality(lxType: $0) }
+        let keyTier = servedTier ?? requestedQuality
+        let id = Self.entryID(playbackKey: track.playbackKey, quality: keyTier)
+        if let existing = entries[id] {
+            return existing.byteCount
+        }
+        // Same-key merge: a play-driven download, a
+        // background fill or a byte mirror already owns
+        // this entry; prefetching must not double-fetch.
+        guard !inFlight.contains(id), pendingDownloads[id] == nil,
+              activeMirrors[id] == nil else { return nil }
+        startPathMonitorIfNeeded()
+        if ProcessInfo.processInfo.isLowPowerModeEnabled {
+            return nil
+        }
+        if pathIsExpensive || pathIsConstrained {
+            let inBackground = await MainActor.run {
+                UIApplication.shared.applicationState == .background
+            }
+            if inBackground { return nil }
+        }
+        inFlight.insert(id)
+        defer { inFlight.remove(id) }
+        let startGeneration = generation
+        pendingDownloads[id] = PendingCacheDownload(
+            id: id,
+            playbackKey: track.playbackKey,
+            title: track.name,
+            artist: track.artistNames,
+            quality: keyTier.menuTier.rawValue,
+            servedQuality: servedQuality,
+            providerLabel: providerLabel,
+            sourceLabel: sourceLabel,
+            platform: platform,
+            streamURLString: streamURL.absoluteString,
+            trackDuration: track.duration,
+            generation: startGeneration,
+            requestedAt: Date()
+        )
+        savePending()
+        var request = URLRequest(url: streamURL)
+        request.allowsExpensiveNetworkAccess = false
+        request.allowsConstrainedNetworkAccess = false
+        let temporary: URL
+        let response: URLResponse
+        do {
+            (temporary, response) = try await URLSession.shared.download(for: request)
+        } catch {
+            pendingDownloads[id] = nil
+            savePending()
+            throw error
+        }
+        defer { try? fileManager.removeItem(at: temporary) }
+        guard generation == startGeneration else {
+            pendingDownloads[id] = nil
+            savePending()
+            return nil
+        }
+        guard let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else {
+            pendingDownloads[id] = nil
+            savePending()
+            throw URLError(.badServerResponse)
+        }
+        // Atomic commit: the download lands in the `.part`
+        // staging file first; only the validated move in
+        // `finalizeBackgroundDownload` makes it a cache
+        // entry, so a reader never sees a partial file.
+        let staging = BackgroundDownloadService.stagingURL(entryID: id)
+        try? fileManager.createDirectory(
+            at: BackgroundDownloadService.stagingDirectory,
+            withIntermediateDirectories: true)
+        try? fileManager.removeItem(at: staging)
+        do {
+            try fileManager.moveItem(at: temporary, to: staging)
+        } catch {
+            pendingDownloads[id] = nil
+            savePending()
+            return nil
+        }
+        let sidecar: [String: String] = [
+            "statusCode": String(http.statusCode),
+            "mimeType": http.mimeType ?? "",
+            "url": streamURL.absoluteString
+        ]
+        if let data = try? JSONEncoder().encode(sidecar) {
+            try? data.write(
+                to: BackgroundDownloadService.stagingSidecarURL(entryID: id),
+                options: .atomic)
+        }
+        await finalizeBackgroundDownload(entryID: id)
+        return entries[id]?.byteCount
+    }
+
     // MARK: - Byte mirror (Coda borrow #8)
 
     struct MirrorSession: Sendable {

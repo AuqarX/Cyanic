@@ -95,6 +95,10 @@ final class NowPlayingManager {
 
     func attach(to player: PlayerService) {
         self.player = player
+        // Warm the dynamic-cover stores on their background
+        // queue now, so the synchronous cover predicates on
+        // the first track change read memory, not defaults.
+        DynamicCoverResolver.prewarmStores()
         let center = MPRemoteCommandCenter.shared()
 
         center.skipForwardCommand.isEnabled = false

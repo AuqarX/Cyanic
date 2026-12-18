@@ -19,6 +19,8 @@ struct AutoMixSettingsView: View {
                 analysisGroup
                 fallbackGroup
                 prepareGroup
+                auditionGroup
+                advancedGroup
                 resetGroup
             }
             .padding(.horizontal, Theme.Spacing.page)
@@ -83,6 +85,9 @@ struct AutoMixSettingsView: View {
                 set: { player.setAutoMixEnabled($0) }))
                 .settingFeedback(of: store.enabled, name: "AutoMix")
             caption("在歌曲之间平滑过渡，不再生硬切歌。播放页的自动过渡胶囊与此开关同步。")
+            Toggle("自动过渡", isOn: $store.transitionsEnabled)
+                .settingFeedback(of: store.transitionsEnabled, name: "自动过渡")
+            caption("关闭后只做智能顺序与响度均衡，歌曲之间无缝直切、不做重叠过渡。")
         }
     }
 
@@ -169,6 +174,12 @@ struct AutoMixSettingsView: View {
             Toggle("响度均衡", isOn: $store.loudnessCompensationEnabled)
                 .settingFeedback(of: store.loudnessCompensationEnabled, name: "响度均衡")
             caption("按每首歌的母带响度做恒定增益补偿，避免切歌时音量突变。")
+            Toggle("乐谱手势", isOn: $store.scoreEnabled)
+                .settingFeedback(of: store.scoreEnabled, name: "乐谱手势")
+            caption("条件合适时用预渲染片段做切点、静默蓄势等 DJ 手势；关闭后只做平滑重叠。")
+            Toggle("意图层", isOn: $store.intentEnabled)
+                .settingFeedback(of: store.intentEnabled, name: "意图层")
+            caption("按两首歌的素材性格选择过渡方式（克制、落点对齐等）；关闭后用基础规则。")
             VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 HStack {
                     Text("最低分析置信度")
@@ -238,7 +249,84 @@ struct AutoMixSettingsView: View {
                     .accessibilityValue("结束前 \(Int(store.prepareLeadSeconds.rounded())) 秒")
             }
             .frame(minHeight: 44)
-            caption("在上一首结束前多久开始分析并预备下一首；时间越长衔接越稳，耗电略高。")
+            caption("在上一首结束前多久开始分析并预备下一首；时间越长衔接越稳，耗电略高。短歌或出点较早时会自动留足预备时间，不会因调低而赶不上衔接。")
+        }
+    }
+
+    /// Coda's listening-test surface, minimal iOS form:
+    /// jump to just before the next seam so it can be
+    /// heard on demand, and mark the last executed seam
+    /// good/bad into the feedback corpus
+    /// (`AutoMixFeedbackLog`).
+    private var auditionGroup: some View {
+        groupCard("试听与反馈") {
+            Button("试听下一过渡") {
+                player.auditionNextSeam()
+            }
+            .frame(minHeight: 44)
+            caption("跳到下一过渡开始前，留足预备时间，方便当场听衔接效果。")
+            HStack(spacing: Theme.Spacing.lg) {
+                Button("上一过渡好") {
+                    player.markLastSeam(verdict: .good)
+                }
+                .frame(minHeight: 44)
+                Button("上一过渡不好") {
+                    player.markLastSeam(verdict: .bad)
+                }
+                .frame(minHeight: 44)
+            }
+            caption("把刚听到的过渡记入反馈语料，供后续校准复盘。")
+        }
+    }
+
+    /// Coda's debug-override data layer, minimal iOS
+    /// form: the four overrides that change what plays
+    /// (or what is recorded), all defaulting to the
+    /// shipped behaviour. The macOS panel window itself
+    /// is not ported.
+    private var advancedGroup: some View {
+        groupCard("高级") {
+            Toggle("强制节拍对齐", isOn: $store.forceBeatMatch)
+                .settingFeedback(of: store.forceBeatMatch, name: "强制节拍对齐")
+            caption("推开节拍对齐的准入门限，让更多曲对可以试听对齐效果；没有分析的曲对仍如实降级，不会编造节拍。")
+            Toggle("关闭主导 deck 混合", isOn: $store.disableDominantDeckBlend)
+                .settingFeedback(of: store.disableDominantDeckBlend, name: "关闭主导 deck 混合")
+            caption("过渡中段改回两首歌对称交叠，不再由一首歌主导。")
+            Toggle("关闭双时钟交换", isOn: $store.disableTwoClockExchange)
+                .settingFeedback(of: store.disableTwoClockExchange, name: "关闭双时钟交换")
+            caption("人声交接不再分开走两条时钟，改回整段混合的交接方式。")
+            Toggle("固定拼接延迟补偿", isOn: Binding(
+                get: { store.headLatencyPinMS != nil },
+                set: { store.headLatencyPinMS = $0 ? 19 : nil }))
+                .settingFeedback(of: store.headLatencyPinMS != nil, name: "固定拼接延迟补偿")
+            if let pin = store.headLatencyPinMS {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                    HStack {
+                        Text("补偿量")
+                        Spacer()
+                        Text("\(Int(pin.rounded())) ms")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Slider(value: Binding(
+                        get: { store.headLatencyPinMS ?? 19 },
+                        set: { store.headLatencyPinMS = $0 }),
+                           in: 0...80, step: 1,
+                           onEditingChanged: { editing in
+                               guard !editing else { return }
+                               FeedbackCenter.shared.show(
+                                   "拼接延迟补偿已固定为 \(Int((store.headLatencyPinMS ?? 19).rounded())) ms",
+                                   kind: .success)
+                           })
+                        .accessibilityLabel("拼接延迟补偿量")
+                        .accessibilityValue("\(Int(pin.rounded())) ms")
+                }
+                .frame(minHeight: 44)
+            }
+            caption("关闭时用引擎自己测量的补偿（自动）；开启后固定为所设毫秒数，不再学习。")
+            Toggle("记录引擎轨迹", isOn: $store.engineTraceEnabled)
+                .settingFeedback(of: store.engineTraceEnabled, name: "记录引擎轨迹")
+            caption("记录每次过渡的增益与速率写入并落盘，供排查衔接问题；默认关，不改变听感。")
         }
     }
 

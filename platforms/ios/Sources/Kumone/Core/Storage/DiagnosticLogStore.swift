@@ -218,21 +218,38 @@ final class DiagnosticLogStore {
         textFlushTask = nil
         pendingTextEntries.removeAll()
         entries.removeAll(keepingCapacity: false)
+        let jsonURL = fileURL
+        let directory = logsDirectory
         textLogQueue.sync {
-            try? fileManager.removeItem(at: fileURL)
-            try? fileManager.removeItem(at: logsDirectory)
+            let fileManager = FileManager.default
+            try? fileManager.removeItem(at: jsonURL)
+            // 只删目录内文件、不删目录本身：logsDirectory
+            // 只解析创建一次，目录被删后本会话后续文本
+            // 日志会因目录不存在而全部丢失。
+            if let contents = try? fileManager.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: nil) {
+                for url in contents {
+                    try? fileManager.removeItem(at: url)
+                }
+            }
+            try? fileManager.createDirectory(
+                at: directory, withIntermediateDirectories: true)
         }
     }
 
     /// 落盘目录：App 的 Documents/EchoLogs。Info.plist 已开启
     /// `UIFileSharingEnabled`，用户可以在 iPhone「文件」App →
     /// 我的 iPhone → Echo Music → EchoLogs 里直接拿到日志文件转发。
-    var logsDirectory: URL {
+    /// 目录只解析一次：旧实现每次取用都在主线程跑
+    /// createDirectory，主 actor 同步路径上不该有文件 IO。
+    @ObservationIgnored private lazy var cachedLogsDirectory: URL = {
         let base = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let directory = base.appendingPathComponent("EchoLogs", isDirectory: true)
         try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
-    }
+    }()
+
+    var logsDirectory: URL { cachedLogsDirectory }
 
     /// 日志文件名（build131）：Cyanic-年月日.log；
     /// 单文件超过 5MB 归档时加 8 位随机后缀区分
@@ -285,6 +302,10 @@ final class DiagnosticLogStore {
     /// 取文件前先把缓冲刷盘，保证分享到的不丢行。
     var currentLogFileURL: URL {
         flushTextLogSync()
+        // 写前确保目录存在：目录只在首次解析时创建，
+        // 清空日志或外部删除后不再重建会丢本会话日志。
+        try? fileManager.createDirectory(
+            at: logsDirectory, withIntermediateDirectories: true)
         let url = logsDirectory.appendingPathComponent(Self.logFileName(for: Date()))
         if !fileManager.fileExists(atPath: url.path) {
             try? Data().write(to: url, options: .atomic)
@@ -305,10 +326,13 @@ final class DiagnosticLogStore {
     /// 7 天（修剪随 JSON 合并落盘执行）。
     private func appendTextLog(_ entry: Entry) {
         pendingTextEntries.append(entry)
-        // error 行多在崩溃/故障前出现：立即同步刷盘，
-        // 不等 1 秒合并窗口（进程被杀时缓冲行会丢）。
+        // error 行多在崩溃/故障前出现：立即入队刷盘，
+        // 不等 1 秒合并窗口。入队是异步的：旧实现在此
+        // queue.sync 等后台写完，主线程被后台 IO 堵住
+        // 正是 build144 看门狗杀的同类隐患；异步入队
+        // 后写盘在毫秒级落地，进程被杀的丢行窗口可忽略。
         if entry.level == .error {
-            flushTextLogSync()
+            flushTextLog()
             return
         }
         guard textFlushTask == nil else { return }
@@ -345,6 +369,11 @@ final class DiagnosticLogStore {
 
     private nonisolated static func writeTextEntries(_ batch: [Entry], in directory: URL) {
         let fileManager = FileManager.default
+        // 写前确保目录存在（与 currentLogFileURL 同
+        // 口径）：目录缺失时 Data.write/FileHandle 都会
+        // 静默失败，本会话文本日志全丢。
+        try? fileManager.createDirectory(
+            at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent(logFileName(for: Date()))
         if !fileManager.fileExists(atPath: url.path) {
             try? Data().write(to: url, options: .atomic)
@@ -423,12 +452,14 @@ final class DiagnosticLogStore {
         }
     }
 
-    private var fileURL: URL {
+    @ObservationIgnored private lazy var cachedFileURL: URL = {
         let root = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("EchoMusic", isDirectory: true)
         try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
         return root.appendingPathComponent("diagnostic-logs.json")
-    }
+    }()
+
+    private var fileURL: URL { cachedFileURL }
 
     private func load() {
         guard let data = try? Data(contentsOf: fileURL) else { return }
@@ -445,6 +476,11 @@ final class DiagnosticLogStore {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             guard let data = try? encoder.encode(snapshot) else { return }
+            // fileURL 的父目录同样只在首次解析时创建，
+            // 写前确保存在，避免同类静默丢盘。
+            try? FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
             try? data.write(to: url, options: .atomic)
         }
     }

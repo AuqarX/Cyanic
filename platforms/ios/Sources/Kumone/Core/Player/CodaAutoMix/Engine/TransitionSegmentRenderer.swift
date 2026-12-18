@@ -267,8 +267,14 @@ enum TransitionSegmentRenderer {
         buffer.frameLength = AVAudioFrameCount(frames)
         for channel in 0..<Int(format.channelCount) {
             let source = mix.channels[min(channel, mix.channels.count - 1)]
+            // A channel shorter than the first (or empty)
+            // must not reach the pointer copy: baseAddress
+            // is nil for an empty array. The buffer is
+            // zero-filled past the copied span.
+            guard !source.isEmpty else { continue }
             source.withUnsafeBufferPointer {
-                data[channel].update(from: $0.baseAddress!, count: min(frames, source.count))
+                guard let base = $0.baseAddress else { return }
+                data[channel].update(from: base, count: min(frames, source.count))
             }
         }
         return buffer

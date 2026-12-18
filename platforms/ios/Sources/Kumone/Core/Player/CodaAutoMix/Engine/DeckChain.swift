@@ -334,6 +334,17 @@ enum DeckChain {
                                   Float(-masterCeilingDBFS))
     }
 
+    /// Write the limiter's PreGain alone. The ceiling pair
+    /// is `+1 dB` in / `masterCeilingTrimGain` out; the
+    /// host's loudness headroom make-up (Cyanic: decks
+    /// reserve +3 dB, the master makes it up here) folds
+    /// into this same pre-gain, so the enforced ceiling
+    /// at the output stays `masterCeilingDBFS` while
+    /// bodies return to their unreserved level.
+    static func setMasterLimiterPreGain(_ limiter: AVAudioUnitEffect, db: Float) {
+        setMasterLimiterParameter(limiter, kLimiterParam_PreGain, db)
+    }
+
     /// Best-effort by construction: an AU that refuses a parameter leaves its
     /// default in place (12 ms / 24 ms / 0 dB), which still limits — it just
     /// limits less exactly than asked. There is nothing useful a playback
