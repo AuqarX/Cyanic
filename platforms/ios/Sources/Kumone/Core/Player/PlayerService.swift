@@ -4951,11 +4951,12 @@ final class PlayerService {
             return
         }
         guard configuration.analyzesStreamingTracks else { return }
-        guard let resolvedSource = try? await CodaChainCustomSourcePriority.$current
+        let resolvedSource = try? await CodaChainCustomSourcePriority.$current
             .withValue(.prefetch) {
                 try await CodaChainSourceResolver.shared.resolve(
                     track: candidate, quality: quality, purpose: .prefetch)
-            } else { return }
+            }
+        guard let resolvedSource else { return }
         resolved = resolvedSource
         _ = await autoMixCoordinator.analysis(
             for: candidate,
