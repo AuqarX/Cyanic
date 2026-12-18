@@ -216,6 +216,23 @@ actor MusicCacheManager {
     private var loaded = false
     private var inFlight: Set<String> = []
     private var pendingDownloads: [String: PendingCacheDownload] = [:]
+    /// Byte-mirror sessions in progress (Coda borrow #8):
+    /// playback bytes land in a mirror file instead of a
+    /// second download. `slicePassed` records that playback
+    /// survived the cache slice, matching the point where
+    /// the old path would have started its download.
+    private struct ActiveMirror {
+        var pending: PendingCacheDownload
+        var slicePassed = false
+        /// Mirror reached full coverage before the cache
+        /// slice: registration waits for the slice so a
+        /// fast skip still leaves the track uncached,
+        /// matching the old download path (review P2-1).
+        var completedStatusCode: Int?
+        var completedMimeType: String?
+    }
+
+    private var activeMirrors: [String: ActiveMirror] = [:]
     /// Bumped by `clearAll` so a download that finishes after a
     /// clear cannot resurrect entries the user just deleted.
     private var generation = 0
@@ -232,6 +249,21 @@ actor MusicCacheManager {
 
     private static func entryID(playbackKey: String, quality: AudioQuality) -> String {
         "\(playbackKey)|\(quality.menuTier.rawValue)"
+    }
+
+    private nonisolated static var mirrorDirectory: URL {
+        cacheDirectory.deletingLastPathComponent()
+            .appendingPathComponent("music-mirror", isDirectory: true)
+    }
+
+    private static func mirrorFileURL(entryID: String) -> URL {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in entryID.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        return mirrorDirectory.appendingPathComponent(
+            "\(String(hash, radix: 16)).mirror")
     }
 
     // MARK: - Lookup
@@ -324,7 +356,8 @@ actor MusicCacheManager {
             markPlayed(existing)
             return
         }
-        guard !inFlight.contains(id), pendingDownloads[id] == nil else { return }
+        guard !inFlight.contains(id), pendingDownloads[id] == nil,
+              activeMirrors[id] == nil else { return }
         inFlight.insert(id)
         defer { inFlight.remove(id) }
         let startGeneration = generation
@@ -380,6 +413,171 @@ actor MusicCacheManager {
         )
         savePending()
         BackgroundDownloadService.shared.enqueueMusicCacheDownload(entryID: id, url: streamURL)
+    }
+
+    // MARK: - Byte mirror (Coda borrow #8)
+
+    struct MirrorSession: Sendable {
+        let entryID: String
+        let fileURL: URL
+    }
+
+    /// Begins a byte-mirror session for a track about to
+    /// stream. Returns nil when mirroring is not worthwhile
+    /// (cache off, already cached, download already in
+    /// flight); playback then streams directly and the
+    /// background download path remains the cache writer.
+    /// Mirroring itself costs no extra traffic — it records
+    /// bytes playback already fetched — so the low-power /
+    /// metered gate that guards the second download does
+    /// not apply here.
+    func beginMirror(track: Track,
+                     requestedQuality: AudioQuality,
+                     streamURL: URL,
+                     servedQuality: String?,
+                     providerLabel: String?,
+                     sourceLabel: String?,
+                     platform: String?) -> MirrorSession? {
+        ensureLoaded()
+        guard !streamURL.isFileURL else { return nil }
+        guard effectiveLimitBytes() > 0 else { return nil }
+        // Start path monitoring now so the abandon
+        // fallback's metered gate reads a settled path
+        // (review P2-2).
+        startPathMonitorIfNeeded()
+        let servedTier = servedQuality.flatMap { AudioQuality(lxType: $0) }
+        let keyTier = servedTier ?? requestedQuality
+        let id = Self.entryID(playbackKey: track.playbackKey, quality: keyTier)
+        if let existing = entries[id] {
+            markPlayed(existing)
+            return nil
+        }
+        guard !inFlight.contains(id), pendingDownloads[id] == nil,
+              activeMirrors[id] == nil else { return nil }
+        try? fileManager.createDirectory(at: Self.mirrorDirectory,
+                                         withIntermediateDirectories: true)
+        let fileURL = Self.mirrorFileURL(entryID: id)
+        try? fileManager.removeItem(at: fileURL)
+        activeMirrors[id] = ActiveMirror(pending: PendingCacheDownload(
+            id: id,
+            playbackKey: track.playbackKey,
+            title: track.name,
+            artist: track.artistNames,
+            quality: keyTier.menuTier.rawValue,
+            servedQuality: servedQuality,
+            providerLabel: providerLabel,
+            sourceLabel: sourceLabel,
+            platform: platform,
+            streamURLString: streamURL.absoluteString,
+            trackDuration: track.duration,
+            generation: generation,
+            requestedAt: Date()
+        ))
+        return MirrorSession(entryID: id, fileURL: fileURL)
+    }
+
+    /// Playback survived the cache slice with this mirror
+    /// active: from here an abandoned mirror falls back to
+    /// the background download, exactly where the old path
+    /// would have started one.
+    func mirrorSlicePassed(entryID: String) async {
+        guard activeMirrors[entryID] != nil else { return }
+        activeMirrors[entryID]?.slicePassed = true
+        if let statusCode = activeMirrors[entryID]?.completedStatusCode {
+            let mimeType = activeMirrors[entryID]?.completedMimeType
+            await registerCompletedMirror(entryID: entryID,
+                                          statusCode: statusCode,
+                                          mimeType: mimeType)
+        }
+    }
+
+    /// The mirror reached full coverage: hand the file to
+    /// the same staging validation the background download
+    /// uses, so registration rules stay identical.
+    func completeMirror(entryID: String, statusCode: Int, mimeType: String?) async {
+        ensureLoaded()
+        guard activeMirrors[entryID] != nil else { return }
+        guard activeMirrors[entryID]?.slicePassed == true else {
+            activeMirrors[entryID]?.completedStatusCode = statusCode
+            activeMirrors[entryID]?.completedMimeType = mimeType
+            return
+        }
+        await registerCompletedMirror(entryID: entryID,
+                                      statusCode: statusCode,
+                                      mimeType: mimeType)
+    }
+
+    private func registerCompletedMirror(entryID: String, statusCode: Int,
+                                         mimeType: String?) async {
+        guard let mirror = activeMirrors.removeValue(forKey: entryID) else { return }
+        let mirrorURL = Self.mirrorFileURL(entryID: entryID)
+        let staging = BackgroundDownloadService.stagingURL(entryID: entryID)
+        try? fileManager.createDirectory(
+            at: BackgroundDownloadService.stagingDirectory,
+            withIntermediateDirectories: true)
+        try? fileManager.removeItem(at: staging)
+        do {
+            try fileManager.moveItem(at: mirrorURL, to: staging)
+        } catch {
+            // Hand-off failed: fall back to the background
+            // download instead of losing the cache write
+            // (review P2-4).
+            await enqueueFallbackDownload(pending: mirror.pending)
+            return
+        }
+        let sidecar: [String: String] = [
+            "statusCode": String(statusCode),
+            "mimeType": mimeType ?? "",
+            "url": mirror.pending.streamURLString
+        ]
+        if let data = try? JSONEncoder().encode(sidecar) {
+            try? data.write(
+                to: BackgroundDownloadService.stagingSidecarURL(entryID: entryID),
+                options: .atomic)
+        }
+        pendingDownloads[entryID] = mirror.pending
+        savePending()
+        await finalizeBackgroundDownload(entryID: entryID)
+    }
+
+    /// Background-download fallback shared by abandon and
+    /// mirror hand-off failure, with the old second
+    /// download's energy gate.
+    private func enqueueFallbackDownload(pending: PendingCacheDownload) async {
+        guard pending.generation == generation,
+              effectiveLimitBytes() > 0, entries[pending.id] == nil,
+              pendingDownloads[pending.id] == nil else { return }
+        startPathMonitorIfNeeded()
+        if ProcessInfo.processInfo.isLowPowerModeEnabled {
+            EnergyDiagnostics.shared.noteCacheDownloadSkipped()
+            return
+        }
+        if pathIsExpensive || pathIsConstrained {
+            let inBackground = await MainActor.run {
+                UIApplication.shared.applicationState == .background
+            }
+            if inBackground {
+                EnergyDiagnostics.shared.noteCacheDownloadSkipped()
+                return
+            }
+        }
+        guard let url = URL(string: pending.streamURLString) else { return }
+        pendingDownloads[pending.id] = pending
+        savePending()
+        EnergyDiagnostics.shared.noteCacheDownloadStarted()
+        BackgroundDownloadService.shared.enqueueMusicCacheDownload(entryID: pending.id, url: url)
+    }
+
+    /// Playback ended before the mirror completed. The
+    /// partial file is discarded; if the cache slice had
+    /// passed, the background download takes over (with the
+    /// same energy gate as the old second download).
+    func abandonMirror(entryID: String) async {
+        ensureLoaded()
+        guard let mirror = activeMirrors.removeValue(forKey: entryID) else { return }
+        try? fileManager.removeItem(at: Self.mirrorFileURL(entryID: entryID))
+        guard mirror.slicePassed else { return }
+        await enqueueFallbackDownload(pending: mirror.pending)
     }
 
     /// 待入册对账（复核 P1-3）：暂存已到位的立即
@@ -581,6 +779,23 @@ actor MusicCacheManager {
         }
         pendingDownloads = [:]
         savePending()
+        // 镜像会话一并作废（Coda 借鉴 #8）：generation
+        // 已 bump，迟到完成会被入册守卫丢弃；此处清
+        // 记录与镜像文件，播放器侧 loader 随条目替换
+        // 自然失效。
+        for entryID in Array(activeMirrors.keys) {
+            if let protectedPlaybackKey,
+               activeMirrors[entryID]?.pending.playbackKey == protectedPlaybackKey {
+                // The playing track keeps its mirror (its
+                // cache entry is likewise protected); the
+                // pending generation follows the bump so
+                // completion can still register.
+                activeMirrors[entryID]?.pending.generation = generation
+                continue
+            }
+            try? fileManager.removeItem(at: Self.mirrorFileURL(entryID: entryID))
+            activeMirrors[entryID] = nil
+        }
         var kept: [String: Entry] = [:]
         var removedFiles = 0
         var removedBytes: Int64 = 0
@@ -653,6 +868,8 @@ actor MusicCacheManager {
                 pendingDownloads[id]?.generation = generation
             }
         }
+        // 镜像文件不跨进程存活：上个进程的残留直接清掉。
+        try? fileManager.removeItem(at: Self.mirrorDirectory)
         Task { await self.reconcilePendingDownloads() }
         // Orphan sweep: files no entry references (interrupted
         // writes from a previous process) do not count as cache.

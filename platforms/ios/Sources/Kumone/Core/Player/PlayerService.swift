@@ -2014,6 +2014,11 @@ final class PlayerService {
         /// time, never mounted on the main player.
         var avItem: AVPlayerItem?
         var avAsset: AVURLAsset?
+        /// Byte-mirror loader riding the prepared asset
+        /// (Coda borrow #8); retained here because the
+        /// resource-loader delegate is not retained.
+        var mirrorLoader: MirroringResourceLoader?
+        var mirrorEntryID: String?
 
         /// Signed source URLs expire; a preparation older than this
         /// is re-resolved instead of trusted.
@@ -2023,6 +2028,8 @@ final class PlayerService {
     private struct ConsumedPrepared {
         let stream: ResolvedStream
         let asset: AVURLAsset?
+        var mirrorLoader: MirroringResourceLoader? = nil
+        var mirrorEntryID: String? = nil
         /// Forward buffer the standby probe had accumulated when
         /// it was discarded (diagnostic; the fresh main item
         /// refills from the warmed asset).
@@ -2030,6 +2037,69 @@ final class PlayerService {
     }
 
     @ObservationIgnored private var preparedNext: PreparedNext?
+    /// Byte-mirror session riding the current AVPlayer item
+    /// (Coda borrow #8). The loader is retained here; the
+    /// entry ID routes slice/completion bookkeeping to
+    /// MusicCacheManager.
+    @ObservationIgnored private var activeMirrorLoader: MirroringResourceLoader?
+    @ObservationIgnored private var activeMirrorEntryID: String?
+
+    /// Ends the current mirror session: transfers stop and
+    /// an incomplete mirror falls back to the background
+    /// download when its cache slice had passed.
+    private func retireActiveMirror() {
+#if os(iOS)
+        activeMirrorLoader?.invalidate()
+        activeMirrorLoader = nil
+        if let entryID = activeMirrorEntryID {
+            activeMirrorEntryID = nil
+            Task { await MusicCacheManager.shared.abandonMirror(entryID: entryID) }
+        }
+#endif
+    }
+
+    /// Builds a mirrored asset for a resolved remote stream
+    /// when the music cache wants the file; nil means stream
+    /// directly (cache off, already cached, preview, file
+    /// URL, or engine chain).
+    private func makeMirroredAsset(track: Track, url: URL,
+                                   requestedQuality: AudioQuality,
+                                   stream: ResolvedStream) async
+        -> (asset: AVURLAsset, loader: MirroringResourceLoader, entryID: String)? {
+#if os(iOS)
+        guard !url.isFileURL,
+              url.pathExtension.lowercased() != "m3u8",
+              stream.servedQuality?.lowercased() != "preview",
+              let mirroredURL = MirroringResourceLoader.mirroredURL(for: url),
+              let session = await MusicCacheManager.shared.beginMirror(
+                  track: track,
+                  requestedQuality: requestedQuality,
+                  streamURL: url,
+                  servedQuality: stream.servedQuality,
+                  providerLabel: stream.providerLabel,
+                  sourceLabel: stream.sourceLabel,
+                  platform: stream.platform) else {
+            return nil
+        }
+        let entryID = session.entryID
+        let loader = MirroringResourceLoader(
+            originalURL: url,
+            mirrorFileURL: session.fileURL
+        ) { statusCode, mimeType in
+            Task {
+                await MusicCacheManager.shared.completeMirror(
+                    entryID: entryID, statusCode: statusCode, mimeType: mimeType)
+            }
+        }
+        let asset = Self.needsPreciseTiming(url)
+            ? AVURLAsset(url: mirroredURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+            : AVURLAsset(url: mirroredURL)
+        loader.attach(to: asset)
+        return (asset, loader, entryID)
+#else
+        return nil
+#endif
+    }
     /// 切歌分片错峰（#138 P8）：起播关键路径（解析→
     /// 出声）先行，非关键同窗任务延后到出声后分片
     /// 执行，切歌瞬间不与首帧/首声抢主线程与连接池。
@@ -4250,6 +4320,8 @@ final class PlayerService {
         case .resolved(let stream):
             var avItem: AVPlayerItem?
             var avAsset: AVURLAsset?
+            var avMirrorLoader: MirroringResourceLoader?
+            var avMirrorEntryID: String?
 #if os(iOS)
             if desiredBackend(for: next) == .engine {
                 // Engine chain: load the next asset's metadata and
@@ -4263,9 +4335,19 @@ final class PlayerService {
                 enginePlayer = player
                 await player.prepare(url: stream.url, logLabel: next.name)
             } else {
-                let asset = Self.needsPreciseTiming(stream.url)
+                // Byte mirror (Coda borrow #8): the standby
+                // probe's buffering already pulls the head of
+                // the file; mirroring records those bytes so
+                // the consumed start keeps filling the same
+                // mirror instead of downloading twice.
+                let mirrored = await makeMirroredAsset(
+                    track: next, url: stream.url,
+                    requestedQuality: requested, stream: stream)
+                let asset = mirrored?.asset ?? (Self.needsPreciseTiming(stream.url)
                     ? AVURLAsset(url: stream.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-                    : AVURLAsset(url: stream.url)
+                    : AVURLAsset(url: stream.url))
+                avMirrorLoader = mirrored?.loader
+                avMirrorEntryID = mirrored?.entryID
                 let item = AVPlayerItem(asset: asset)
                 item.preferredForwardBufferDuration = 30
                 avAsset = asset
@@ -4312,9 +4394,19 @@ final class PlayerService {
                 if let avItem, standbyPlayer?.currentItem === avItem {
                     standbyPlayer?.replaceCurrentItem(with: nil)
                 }
+                avMirrorLoader?.invalidate()
+#if os(iOS)
+                if let avMirrorEntryID {
+                    Task { await MusicCacheManager.shared.abandonMirror(entryID: avMirrorEntryID) }
+                }
+#endif
                 return
             }
             lastPrepareDuration = Date().timeIntervalSince(startedAt)
+            // Replacing a preparation must retire its mirror
+            // session, or the entry leaks and blocks caching
+            // for that track all process long (review P1-5).
+            dropPreparedNext()
             preparedNext = PreparedNext(
                 trackKey: key,
                 requestedQuality: requested,
@@ -4322,7 +4414,9 @@ final class PlayerService {
                 stream: stream,
                 preparedAt: Date(),
                 avItem: avItem,
-                avAsset: avAsset
+                avAsset: avAsset,
+                mirrorLoader: avMirrorLoader,
+                mirrorEntryID: avMirrorEntryID
             )
             DiagnosticLogStore.shared.append(
                 level: .info, category: "后台衔接",
@@ -4402,10 +4496,18 @@ final class PlayerService {
             detail: String(format: "直接使用曲末前备好的地址起播，不再联网等待。预缓冲 %.1f 秒（待命探针已摘除，主链以同一 asset 新建条目）。", buffered))
         return ConsumedPrepared(stream: prepared.stream,
                                 asset: prepared.avAsset,
+                                mirrorLoader: prepared.mirrorLoader,
+                                mirrorEntryID: prepared.mirrorEntryID,
                                 standbyBufferedSeconds: buffered)
     }
 
     private func dropPreparedNext() {
+#if os(iOS)
+        preparedNext?.mirrorLoader?.invalidate()
+        if let entryID = preparedNext?.mirrorEntryID {
+            Task { await MusicCacheManager.shared.abandonMirror(entryID: entryID) }
+        }
+#endif
         preparedNext = nil
         standbyPlayer?.replaceCurrentItem(with: nil)
 #if os(iOS)
@@ -4703,6 +4805,7 @@ final class PlayerService {
         listeningAnchor = nil
 #if os(iOS)
         stopActiveBackend()
+        retireActiveMirror()
 #else
         engine.pause()
         engine.replaceCurrentItem(with: nil)
@@ -5465,13 +5568,42 @@ final class PlayerService {
         // Precise timing only for MP3 (VBR seeks otherwise land on an estimated byte offset and the
         // lyrics drift); on other remote formats it makes AVPlayer scan the stream first, which froze
         // loading and fast scrubbing.
-        let asset: AVURLAsset = consumed?.asset ?? (Self.needsPreciseTiming(url)
-            ? AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-            : AVURLAsset(url: url))
+        let asset: AVURLAsset
+        if let consumedAsset = consumed?.asset {
+            asset = consumedAsset
+            if desiredBackend(for: track) == .avPlayer {
+                activeMirrorLoader = consumed?.mirrorLoader
+                activeMirrorEntryID = consumed?.mirrorEntryID
+            } else if let mirrorEntryID = consumed?.mirrorEntryID {
+                // Processing flipped to the engine chain after
+                // preparation: the engine reads the original
+                // URL, so the mirror would never fill. Retire
+                // it and let the slice fall back to the
+                // background download (review P2-5).
+                consumed?.mirrorLoader?.invalidate()
+                Task { await MusicCacheManager.shared.abandonMirror(entryID: mirrorEntryID) }
+            }
+        } else if desiredBackend(for: track) == .avPlayer,
+                  let mirrored = await makeMirroredAsset(
+                      track: track, url: url,
+                      requestedQuality: requestedQuality, stream: stream) {
+            asset = mirrored.asset
+            activeMirrorLoader = mirrored.loader
+            activeMirrorEntryID = mirrored.entryID
+        } else {
+            asset = Self.needsPreciseTiming(url)
+                ? AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+                : AVURLAsset(url: url)
+        }
         // Start streaming immediately: AVPlayer buffers while it plays. The audio track is
         // probed in the background afterwards (spectrum tap + verified quality) instead of
         // delaying the first sound.
-        guard generation == resolveGeneration else { return }
+        guard generation == resolveGeneration else {
+            // Superseded while the mirror session began: do
+            // not leave it downloading for a skipped track.
+            retireActiveMirror()
+            return
+        }
 
 #if os(iOS)
         // Interim badge: when resolution already measured the
@@ -5534,6 +5666,7 @@ final class PlayerService {
         // 片段不缓存；下载歌曲与缓存命中都是本地文件 URL，
         // 天然跳过。写入失败静默，下次重播重新解析。
         if !url.isFileURL, servedByLXQuality?.lowercased() != "preview" {
+            let mirrorEntryID = activeMirrorEntryID
             let cacheTrack = track
             let cacheURL = url
             let cacheRequestedQuality = requestedQuality
@@ -5549,6 +5682,13 @@ final class PlayerService {
                 try? await Task.sleep(for: TrackChangeSlice.musicCache)
                 guard !Task.isCancelled, let self,
                       generation == self.resolveGeneration else { return }
+                // Byte mirror active (Coda borrow #8): the
+                // stream's own bytes are the cache write, so
+                // the slice only marks the fallback point.
+                if let mirrorEntryID {
+                    await MusicCacheManager.shared.mirrorSlicePassed(entryID: mirrorEntryID)
+                    return
+                }
                 await MusicCacheManager.shared.cacheStream(
                     track: cacheTrack,
                     requestedQuality: cacheRequestedQuality,

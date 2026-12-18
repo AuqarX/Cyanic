@@ -105,7 +105,7 @@ final class BackgroundDownloadService: NSObject, URLSessionDownloadDelegate, @un
         return String(hash, radix: 16)
     }
 
-    private static var stagingDirectory: URL {
+    static var stagingDirectory: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("EchoMusic/bg-staging", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
