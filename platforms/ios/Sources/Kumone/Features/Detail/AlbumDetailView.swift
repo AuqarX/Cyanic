@@ -58,7 +58,7 @@ struct AlbumDetailView: View {
             // ignoresSafeArea）与滚动区帧（detailFullBleedScroll）
             // 延伸到屏幕边缘，顶栏与内容留在安全区内。
             ZStack(alignment: .top) {
-                ArtistFusedBackground(imageURL: album?.picUrl?.resizedImageURL(512), isLight: $immersiveIsLight)
+                ArtistFusedBackground(imageURL: album?.picUrl?.resizedImageURL(512), isLight: $immersiveIsLight, seamAnchored: true)
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {

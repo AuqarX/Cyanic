@@ -380,7 +380,7 @@ struct LikedSongsView: View {
     @ViewBuilder
     private var immersiveBackground: some View {
         if let heroCoverURL {
-            ArtistFusedBackground(imageURL: heroCoverURL, isLight: $immersiveIsLight)
+            ArtistFusedBackground(imageURL: heroCoverURL, isLight: $immersiveIsLight, seamAnchored: true)
         } else {
             LinearGradient(
                 stops: [
@@ -1012,7 +1012,7 @@ struct LocalPlaylistDetailView: View {
         if isMirroredLikedPlaylist {
             LikedPlaylistBackground(coverURL: backgroundCoverURL, isLight: $immersiveIsLight)
         } else {
-            ArtistFusedBackground(imageURL: backgroundCoverURL, isLight: $immersiveIsLight)
+            ArtistFusedBackground(imageURL: backgroundCoverURL, isLight: $immersiveIsLight, seamAnchored: true)
         }
     }
 

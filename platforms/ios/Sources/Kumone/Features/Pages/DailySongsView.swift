@@ -55,7 +55,8 @@ struct DailySongsView: View {
             ZStack(alignment: .top) {
                 ArtistFusedBackground(
                     imageURL: tracks.first?.album.picUrl?.resizedImageURL(512),
-                    isLight: $immersiveIsLight
+                    isLight: $immersiveIsLight,
+                    seamAnchored: true
                 )
 
                 ScrollView {
@@ -221,7 +222,8 @@ struct DailySongsView: View {
                 coverURL: tracks.first?.album.picUrl?.resizedImageURL(1024),
                 pageWidth: pageWidth,
                 title: "每日推荐",
-                metadataLine: metadataLine
+                metadataLine: metadataLine,
+                seamBelowHero: 96
             )
 
             // 三层联动第 3 层：分段条与操作行按位置

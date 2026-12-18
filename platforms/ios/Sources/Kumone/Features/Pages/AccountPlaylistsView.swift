@@ -255,7 +255,7 @@ struct AccountPlaylistTracksView: View {
         if isLikedList {
             LikedPlaylistBackground(coverURL: heroCoverURL, isLight: $immersiveIsLight)
         } else {
-            ArtistFusedBackground(imageURL: heroCoverURL, isLight: $immersiveIsLight)
+            ArtistFusedBackground(imageURL: heroCoverURL, isLight: $immersiveIsLight, seamAnchored: true)
         }
     }
 

@@ -400,30 +400,37 @@ private extension View {
     }
 }
 
-// MARK: - Detail artwork layer (three-layer linkage)
+// MARK: - Detail artwork layer (two-part seam linkage)
 
 extension View {
-    /// 详情页封面图层（三层联动第 2 层，Apple Music
-    /// 官方录屏量测 2026-12-19）：封面图是独立于常驻
-    /// 调色板背景层的上半屏图层——上滑时以内容 80%
-    /// 速度上移、轻微收缩（下限 0.82）、30% 图高起
-    /// 模糊、42% 起溶入背景层、68% 时完全溶掉；下拉
-    /// 过冲时以底边为锚连续放大（斜率 1.12/图高，
-    /// 封顶 1.35），顶边不露底。标题、按钮等控件在
-    /// 第 3 层独立运动，不参与本层变换。
-    /// 带模糊预烘焙的封面图层（#138 P3 沿用）：封面
-    /// 就绪后后台预渲染半径 22 的模糊变体并缓存，
-    /// 滚动帧只做清晰/模糊两层透明度交叉，不再逐帧
-    /// 模糊采样；缓存未命中（首帧、渲染中）回退降
-    /// 采样实时模糊。blurredContent 收到预烘焙位图后
-    /// 须复刻清晰层构图（同帧、同压罩、同融合
-    /// mask），两层只差清晰度。
+    /// 详情页封面图层（两段式交界模型，用户
+    /// 2026-12-19 06:29/06:51 定版）：背景上部是
+    /// 封面高清图、下部是封面取色渐变，分界在按钮
+    /// 行，交界处固定融合带渐隐模糊衔接（带掩码
+    /// 由调用方按交界几何构建）。本修饰符只管滚动
+    /// 联动：下拉过冲封面顶边钉定连续放大（静止时
+    /// 原大小）；上滑模糊由标题位置驱动——标题离开
+    /// 静止位上移后模糊渐重、标题贴近顶栏时全糊；
+    /// 封面底边升入顶栏区时溶入渐变，标题与封面
+    /// 都出视线后纯渐变主导。标题形变与按钮淡出
+    /// 在标题层独立运动，不参与本层变换。
+    /// 带模糊预烘焙（#138 P3 沿用）：封面就绪后后
+    /// 台预渲染半径 22 模糊变体并缓存，滚动帧只做
+    /// 清晰/模糊两层透明度交叉；blurredContent 收
+    /// 到预烘焙位图与当前模糊进度，须复刻清晰层构
+    /// 图（同帧、同压罩），并按进度构建融合带模糊
+    /// 掩码（带内先模糊再渐隐）。
     func detailArtworkLayer<BlurredContent: View>(
         coverURL: URL?,
-        @ViewBuilder blurredContent: @escaping (PlatformImage) -> BlurredContent
+        titleRestingTop: CGFloat?,
+        seamBandStart: CGFloat? = nil,
+        @ViewBuilder blurredContent: @escaping (PlatformImage, CGFloat) -> BlurredContent
     ) -> some View {
         modifier(DetailArtworkLayerModifier(
-            coverURL: coverURL, blurredContent: blurredContent))
+            coverURL: coverURL,
+            titleRestingTop: titleRestingTop,
+            seamBandStart: seamBandStart,
+            blurredContent: blurredContent))
     }
 }
 
@@ -545,23 +552,36 @@ extension UIImage.Orientation {
 }
 #endif
 
-/// 封面图层（三层联动第 2 层）：滚动进度只活在本
+/// 封面图层（两段式交界模型）：滚动进度只活在本
 /// 修饰符内部 @State（#120 性能口径），每帧只重算
 /// 封面子树（图层变换），页面 body 与曲目列表不随
 /// 滚动帧重算；背景层已 drawingGroup 栅格化，不重绘。
-/// 联动数值全部来自 Apple Music 官方录屏逐帧量测
-/// （2026-12-19，720×1564 录屏、30fps 抽帧模板
-/// 跟踪）：封面中心速度为内容的 80%；模糊在滚动
-/// 30%–46% 图高内完成；溶入在 42%–68% 内完成；
-/// 收缩下限 0.82；过冲放大斜率 1.12/图高、封顶
-/// 1.35（过冲 128pt 时量得 1.33）。
+/// 联动口径（用户定版 + Apple Music 官方录屏量测
+/// 2026-12-19）：下拉过冲顶边钉定连续放大（斜率
+/// 1.12/图高、封顶 1.35，静止时原大小）；上滑封
+/// 面以内容 80% 速度上移并随模糊进度轻微收缩
+/// （下限 0.82）；模糊由标题行程驱动，标题走完
+/// 静止位到顶栏行程约 39% 后起糊、约 60% 时全
+/// 糊（量测：滚动 175pt 时 Laplacian 比骤降、
+/// 266pt 时梯度比贴底）；封面底边升入顶栏区
+/// （390→270pt）时溶入渐变，标题与封面都出视线
+/// 后纯渐变主导。
 private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
     /// 预烘焙封面身份（#138 P3）：nil 时恒走降采样
     /// 实时模糊（无封面英雄区）。
     let coverURL: URL?
-    /// 预烘焙位图构图：调用方复刻清晰层帧、压罩
-    /// 与融合 mask，滚动帧只调本层透明度。
-    let blurredContent: ((PlatformImage) -> BlurredContent)?
+    /// 英雄标题静止顶边（屏幕坐标，形变修饰符实测
+    /// 上报）：模糊进度的驱动锚。未到位时以封面几
+    /// 何兜底（顶边 + 68% 图高）。
+    let titleRestingTop: CGFloat?
+    /// 融合带上沿比例（图层高占比）：预烘焙未就绪
+    /// 的降采样回退也按此构建带掩码，静止帧带内
+    /// 同样先模糊再渐隐，不等预烘焙。
+    let seamBandStart: CGFloat?
+    /// 预烘焙位图构图：调用方复刻清晰层帧与压罩，
+    /// 并按模糊进度构建融合带掩码（带内先模糊再
+    /// 渐隐，进度 0 时只在融合带内显形）。
+    let blurredContent: ((PlatformImage, CGFloat) -> BlurredContent)?
 
     // Reduce Motion（#138 G8）：开时封面只随内容直滚，
     // 视差位移、缩放与模糊交叉全部关停，仅保留溶入
@@ -571,9 +591,11 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
     @Environment(\.displayScale) private var displayScale
     /// 封面在滚动坐标系中的当前上沿与静止基线之差驱动
     /// 全部变换；基线在首帧量得（封面静止位置），与页面
-    /// 顶部 inset 补偿无关。
+    /// 顶部 inset 补偿无关。全局基线供底边屏幕位置与
+    /// 标题兜底锚计算。
     @State private var minY: CGFloat?
     @State private var baseline: CGFloat?
+    @State private var baselineGlobalMinY: CGFloat = 0
     @State private var height: CGFloat = 0
     @State private var width: CGFloat = 0
     /// 预烘焙模糊变体与其缓存键：键不匹配当前封面
@@ -585,6 +607,13 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
     /// URL 身份归一（正则解析），改在几何量测落定与
     /// 封面变化时算一次存状态，滚动帧只读。
     @State private var resolvedBlurKey: String?
+
+    private struct FrameSample: Equatable {
+        var scrollMinY: CGFloat
+        var globalMinY: CGFloat
+        var width: CGFloat
+        var height: CGFloat
+    }
 
     private var blurKey: String? { resolvedBlurKey }
 
@@ -611,64 +640,83 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
         return minY - baseline
     }
 
-    /// 滚动进度（图高比）：量测标定——封面顶边位移
-    /// 约为内容位移的 80%（滚动 292px 时封面顶边移
-    /// 240px）；模糊交叉在 30%–46% 图高内完成（滚动
-    /// 33% 时仍清晰、46% 时全糊）；溶入在 42%–68%
-    /// 内完成（62% 时残影、72% 时全溶）；收缩温和，
-    /// 50% 图高时量测约 0.85、代码下限取 0.82。
-    private var scrollFraction: CGFloat {
-        guard height > 0, delta < 0 else { return 0 }
-        return -delta / height
-    }
+    private var scrollDistance: CGFloat { max(-delta, 0) }
 
     private func smooth(_ t: CGFloat) -> CGFloat {
         let v = min(max(t, 0), 1)
         return v * v * (3 - 2 * v)
     }
 
-    /// 溶入背景层进度：42% 图高起、68% 时完成。
-    private var fadeProgress: CGFloat { smooth((scrollFraction - 0.42) / 0.26) }
+    /// 标题静止顶边锚：实测优先，未到位时以封面
+    /// 顶边 + 68% 图高兜底（封面页标题在封面下沿
+    /// 附近、歌手页大名在照片下部，首帧近似足够，
+    /// 实测到达后自动校正）。
+    private var titleRestAnchor: CGFloat {
+        titleRestingTop ?? (baselineGlobalMinY + height * 0.68)
+    }
 
-    /// 模糊交叉进度：30% 图高起、46% 时全糊。
-    private var blurProgress: CGFloat { reduceMotion ? 0 : smooth((scrollFraction - 0.30) / 0.16) }
+    /// 模糊进度（标题行程驱动）：标题自静止位向
+    /// 顶栏（58pt）行进，行程约 39% 时起糊、约
+    /// 60% 时全糊，smoothstep 缓入缓出。量测（官
+    /// 方录屏按 440pt 宽换算）：滚动 175pt 时
+    /// Laplacian 比由 1.03 骤降至 0.36、197pt 时
+    /// 梯度比降至 0.47、266pt 时梯度比贴底
+    /// 0.15；标题行程占比与此对齐（静止位
+    /// 442pt 时起糊滚动约 150pt、全糊约 230pt）。
+    private var blurProgress: CGFloat {
+        guard !reduceMotion else { return 0 }
+        let travel = titleRestAnchor - 58
+        guard travel > 1 else { return scrollDistance > 0 ? 1 : 0 }
+        return smooth((scrollDistance - travel * 0.39) / (travel * 0.21))
+    }
+
+    /// 封面底边屏幕位置：顶边屏幕位（全局基线 +
+    /// 滚动增量 + 视差补偿）加缩放后图高。溶入与
+    /// 它绑定：底边升到 390pt 起溶、270pt 时溶完
+    /// （量测：溶入在滚动约 180–320pt 内完成，与
+    /// 标题形变完成时点对齐），标题与封面都出视
+    /// 线后纯渐变。
+    private var bottomScreenY: CGFloat {
+        baselineGlobalMinY + delta + offsetY + height * scale
+    }
+
+    private var fadeProgress: CGFloat {
+        // 几何未落定（首帧）不溶入：底边位置无基线
+        // 时按静止处理，避免首帧封面闪没。
+        guard height > 0, baseline != nil else { return 0 }
+        return smooth((390 - bottomScreenY) / 120)
+    }
 
     private var scale: CGFloat {
         if reduceMotion { return 1 }
         if delta > 0 {
-            // 下拉过冲：底边锚定连续放大，斜率
-            // 1.12/图高（量测：过冲 82pt 时 1.21、
-            // 128pt 时 1.33），封顶 1.35。
-            return 1 + min(delta / max(height, 1), 0.31) * 1.12
+            // 下拉过冲：顶边钉定连续放大，斜率
+            // 1.07/图高（量测拟合：过冲 136pt 时
+            // 1.23，斜率约 0.00166/pt），封顶
+            // 1.35；静止时 delta = 0、原大小。
+            return 1 + min(delta / max(height, 1), 0.33) * 1.07
         }
-        // 上滑轻微收缩：50% 图高时到 0.82 下限后
-        // 保持，溶入接管（官方收缩温和，不做深缩）。
-        return 1 - 0.18 * smooth(scrollFraction / 0.5)
+        // 上滑收缩与模糊同步：量测中封面缩放比在
+        // 起糊点仍约 0.99、全糊时约 0.84，收缩随
+        // 模糊进度走，下限 0.82 后溶入接管。
+        guard height > 0 else { return 1 }
+        return 1 - 0.18 * blurProgress
     }
-
-    /// 缩放锚点：上滑以顶边为锚（顶边随视差上移、
-    /// 底边加速上升溶入）；过冲以底边为锚（放大
-    /// 向下生长、顶边被缩放推回屏幕顶不露底）。
-    /// delta = 0 时 scale = 1，两锚等价无跳变。
-    private var scaleAnchor: UnitPoint { delta > 0 ? .bottom : .top }
 
     private var offsetY: CGFloat {
         if delta > 0 {
-            // 过冲：底边锚缩放使顶边上移 (scale-1)·图高，
-            // 与布局下移 delta 相抵后顶边恒在静止位置
-            // 上方（斜率 1.12 > 1）；过冲超过约 0.347
-            // 图高（放大封顶 1.35 后顶边净位移回零点）
-            // 起顶边改由位移钉住，任何过冲量不露背景
-            // 底色。Reduce Motion 时 scale = 1，全程
-            // 位移钉顶。
-            if reduceMotion { return -delta }
-            return -max(delta - (scale - 1) * height, 0)
+            // 过冲顶边钉定：布局随滚动下移 delta，
+            // 位移 -delta 抵消，顶边恒在静止屏幕位，
+            // 放大只向下生长，任何过冲量不露背景底
+            // 色、封面始终在场。
+            return -delta
         }
         if reduceMotion { return 0 }
         // 视差补偿 0.20：封面以内容 80% 速度移动；
-        // 溶入完成（68% 图高）后补偿封顶，不再增长。
+        // 溶入完成（底边到 270pt）后补偿封顶，
+        // 不再增长。
         guard delta < 0 else { return 0 }
-        return min(-delta * 0.20, height * 0.136)
+        return min(scrollDistance * 0.20, height * 0.30)
     }
 
     /// 联动快照（perf fix 12）：一帧内全部联动量只
@@ -678,7 +726,6 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
         var blurProgress: CGFloat
         var scale: CGFloat
         var offsetY: CGFloat
-        var anchor: UnitPoint
     }
 
     private var linkage: Linkage {
@@ -686,8 +733,7 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
             fadeProgress: fadeProgress,
             blurProgress: blurProgress,
             scale: scale,
-            offsetY: offsetY,
-            anchor: scaleAnchor)
+            offsetY: offsetY)
     }
 
     @ViewBuilder
@@ -697,37 +743,51 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
             // 先量后变换：几何量测挂在变换之前，
             // 量得的恒为布局帧，不被自身缩放/偏移污染。
             content
-                .onGeometryChange(for: CGRect.self) { proxy in
-                    proxy.frame(in: .scrollView(axis: .vertical))
-                } action: { frame in
-                    if baseline == nil { baseline = frame.minY }
+                .onGeometryChange(for: FrameSample.self) { proxy in
+                    FrameSample(
+                        scrollMinY: proxy.frame(in: .scrollView(axis: .vertical)).minY,
+                        globalMinY: proxy.frame(in: .global).minY,
+                        width: proxy.size.width,
+                        height: proxy.size.height)
+                } action: { sample in
+                    if baseline == nil {
+                        baseline = sample.scrollMinY
+                        baselineGlobalMinY = sample.globalMinY
+                    } else if let baseline, abs(sample.scrollMinY - baseline) < 0.5 {
+                        // 静止位持续校准全局基线：zoom 转
+                        // 场中全局位置动画到落点，取静止
+                        // 期最后一次量测为真基线，底边屏
+                        // 幕位置与标题兜底锚不带转场偏移。
+                        baselineGlobalMinY = sample.globalMinY
+                    }
                     var sizeChanged = false
-                    if abs(height - frame.height) > 0.5 {
-                        height = frame.height
+                    if abs(height - sample.height) > 0.5 {
+                        height = sample.height
                         sizeChanged = true
                         // 布局落定（封面加载、旋转）时重采
                         // 基线：高度变化伴随的顶边位移不是
                         // 滚动位移，基线须跟随新布局，否则
                         // delta 带恒定偏移、过冲段被吃掉。
-                        baseline = frame.minY
-                        minY = frame.minY
+                        baseline = sample.scrollMinY
+                        baselineGlobalMinY = sample.globalMinY
+                        minY = sample.scrollMinY
                     }
-                    if abs(width - frame.width) > 0.5 {
-                        width = frame.width
+                    if abs(width - sample.width) > 0.5 {
+                        width = sample.width
                         sizeChanged = true
                     }
                     if sizeChanged { refreshBlurKey() }
                     // 写入饱和钳制（详情页滑动治理）：变换在
-                    // delta ≤ -0.75 图高时全部饱和（溶入
-                    // 0.68 完成、补偿封顶 0.68、缩放 0.5），
-                    // 过冲侧在 0.45 图高封顶（放大 1.35
-                    // 在 0.31 已封顶）；钳制后封面滚出
-                    // 屏幕的整段列表滚动不再逐帧写状态
+                    // 滚动 1.6 图高内全部饱和（模糊在标题
+                    // 行程内完成、溶入在底边到 270pt 时完
+                    // 成），过冲侧在 0.45 图高封顶（放大
+                    // 1.35 在 0.31 已封顶）；钳制后封面滚
+                    // 出屏幕的整段列表滚动不再逐帧写状态
                     // 失效本子树，视觉数值逐项不变。
-                    var storedMinY = frame.minY
+                    var storedMinY = sample.scrollMinY
                     if let baseline, height > 0 {
                         storedMinY = min(
-                            max(storedMinY, baseline - height * 0.75),
+                            max(storedMinY, baseline - height * 1.6),
                             baseline + height * 0.45)
                     }
                     if minY == nil || abs(minY! - storedMinY) > 0.5 {
@@ -739,24 +799,28 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
                 // 滚动帧只调两层不透明度（图层合成），
                 // 不逐帧模糊采样；缓存未命中回退降采样
                 // 实时模糊（半径 22 不变）。两层同乘
-                // (1 - fadeProgress) 溶入常驻背景层——
-                // 背景层是纯调色板色场（无可辨图像），
-                // 溶入不产生双影。静止时模糊进度为零，
-                // 模糊层不挂载，首帧无额外图层成本。
+                // (1 - fadeProgress) 溶入渐变背景。模糊
+                // 层静止时也挂载：融合带内先模糊再渐
+                // 隐由带掩码按进度构建，静止时只在带
+                // 内显形；预烘焙未就绪时降采样回退同
+                // 样带掩码，首帧静止观感与就绪后一致。
                 .opacity((1 - link.blurProgress) * (1 - link.fadeProgress))
                 .overlay {
                     // 溶入完成（fadeProgress = 1）后两层
                     // 不透明度恒 0，模糊层整层卸下，不再
                     // 参与后续滚动帧的图层合成。
-                    if link.blurProgress > 0.001, link.fadeProgress < 0.999 {
+                    if link.fadeProgress < 0.999,
+                       usablePrebaked != nil || seamBandStart != nil
+                        || link.blurProgress > 0.001 {
                         Group {
                             if let usablePrebaked, let blurredContent {
-                                blurredContent(usablePrebaked)
+                                blurredContent(usablePrebaked, link.blurProgress)
                             } else if width > 0, height > 0 {
                                 // 预烘焙未就绪的回退也降采样
                                 // （Coda 借鉴 #4）：1/3 分辨率
                                 // 渲染 + 半径/3 模糊栅格化再
-                                // 放大，滚动帧不全幅滤波。
+                                // 放大，滚动帧不全幅滤波；带
+                                // 掩码与预烘焙路径同构图。
                                 content
                                     .frame(width: width / 3, height: height / 3)
                                     .clipped()
@@ -764,11 +828,25 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
                                     .drawingGroup()
                                     .scaleEffect(3)
                                     .frame(width: width, height: height)
+                                    .mask {
+                                        if let seamBandStart {
+                                            DetailSeamMask.blurred(
+                                                bandStart: seamBandStart,
+                                                progress: link.blurProgress)
+                                        } else {
+                                            Color.black
+                                        }
+                                    }
                             } else {
                                 content.blur(radius: HeroBlurCache.blurRadius)
                             }
                         }
-                        .opacity(link.blurProgress * (1 - link.fadeProgress))
+                        // 带掩码路径（预烘焙与带掩码回退）
+                        // 的进度已进掩码，本层只乘溶入；
+                        // 无带掩码的纯回退进度在此乘入。
+                        .opacity((usablePrebaked != nil || seamBandStart != nil
+                            ? 1 : link.blurProgress)
+                            * (1 - link.fadeProgress))
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                     }
@@ -789,13 +867,77 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
                     prebaked = image
                     prebakedKey = blurKey
                 }
-                .scaleEffect(link.scale, anchor: link.anchor)
+                .scaleEffect(link.scale, anchor: .top)
                 .offset(y: link.offsetY)
                 .allowsHitTesting(link.fadeProgress < 0.5)
         } else {
             // 旧系统无滚动几何量测：封面保持原样随内容滚动。
             content
         }
+    }
+}
+
+/// 交界融合带掩码（两段式交界模型）：封面下边缘
+/// 与渐变的交界带内，清晰层按 smoothstep 渐隐、
+/// 模糊层先升后降——封面底部高对比图案在带内先
+/// 被模糊再渐隐，边缘不被切断；带宽取足、曲线平
+/// 滑，静止时看不出分界线与明暗台阶。bandStart
+/// 为融合带上沿占封面图高的比例，带下沿恒为封
+/// 面底边（比例 1）。
+enum DetailSeamMask {
+    private static func smooth(_ t: CGFloat) -> CGFloat {
+        let v = min(max(t, 0), 1)
+        return v * v * (3 - 2 * v)
+    }
+
+    /// 清晰层掩码：带上全显，带内 smoothstep 渐隐
+    /// 到封面底边全隐（五点采样逼近 smoothstep，
+    /// 线性插值段间无可见台阶）。
+    static func sharp(bandStart: CGFloat) -> LinearGradient {
+        let start = min(max(bandStart, 0), 0.98)
+        let width = 1 - start
+        return LinearGradient(
+            stops: [
+                .init(color: .black, location: 0),
+                .init(color: .black, location: start),
+                .init(color: .black.opacity(1 - smooth(0.25)),
+                      location: start + width * 0.25),
+                .init(color: .black.opacity(1 - smooth(0.5)),
+                      location: start + width * 0.5),
+                .init(color: .black.opacity(1 - smooth(0.75)),
+                      location: start + width * 0.75),
+                .init(color: .clear, location: 1)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    /// 模糊层掩码：带上 alpha = 进度；带内采样点
+    /// alpha = 1 - smoothstep(t)（t = 带内相对位
+    /// 置），带首采样点（t=0.4）前由进度线性升入
+    /// 带曲线。进度 0（静止）时只在融合带内显形，
+    /// 峰值在带首采样点约 0.65；进度 1 时整幅显
+    /// 形且带内随渐隐收尾。与清晰层合成后总
+    /// alpha 带内单调平滑（25%/50%/75% 处约
+    /// 0.91/0.75/0.31），无台阶、无双影。
+    static func blurred(bandStart: CGFloat, progress: CGFloat) -> LinearGradient {
+        let start = min(max(bandStart, 0), 0.98)
+        let width = 1 - start
+        let p = min(max(progress, 0), 1)
+        return LinearGradient(
+            stops: [
+                .init(color: .black.opacity(p), location: 0),
+                .init(color: .black.opacity(p), location: start),
+                .init(color: .black.opacity(1 - smooth(0.4)),
+                      location: start + width * 0.4),
+                .init(color: .black.opacity(1 - smooth(0.7)),
+                      location: start + width * 0.7),
+                .init(color: .clear, location: 1)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
     }
 }
 
@@ -1189,21 +1331,41 @@ struct ArtistFusedBackground: View {
     /// 背景明暗回报给页面：浅色封面为 true，
     /// 页面据此切 colorScheme 与 detailInk。
     @Binding var isLight: Bool
+    /// 交界锚定（详情页两段式背景）：渐变改用封面
+    /// 底部条带实际色、照片色场在交界带下方收尾，
+    /// 与封面图层底部同源衔接，静止时看不出分界。
+    /// 「我的」页等无交界页面保持 false（原口径）。
+    var seamAnchored: Bool = false
+    /// 交界锚定时照片色场的图层高（与封面图层同
+    /// 高，色场行与封面行对齐、交界无色阶）：歌手
+    /// 页传照片高 580/560；nil 时按封面页估算
+    /// （封面方形区 + 标题区 + 交界延伸）。
+    var seamFieldHeight: CGFloat? = nil
 
     @State private var colors: ArtworkColors = .fallback
 
-    init(imageURL: URL?, isLight: Binding<Bool> = .constant(false)) {
+    init(imageURL: URL?, isLight: Binding<Bool> = .constant(false),
+         seamAnchored: Bool = false, seamFieldHeight: CGFloat? = nil) {
         self.imageURL = imageURL
         self._isLight = isLight
+        self.seamAnchored = seamAnchored
+        self.seamFieldHeight = seamFieldHeight
     }
 
     /// 全页一条连续渐变：顶部封面色浓、向下渐淡融入，
     /// 但全页保持封面色调，不切回纯黑/纯灰，也没有色阶断层。
+    /// 交界锚定时色相/饱和/亮度取封面底部条带实际色：
+    /// 交界处渐变与封面下边缘同源，融合带内同色过渡。
     private var gradientStops: [Gradient.Stop] {
-        let h = colors.hue
-        let sat = colors.saturation
+        let anchored = seamAnchored && colors.hasBottomColor
+        let h = anchored ? colors.bottomHue : colors.hue
+        let sat = anchored ? colors.bottomSaturation : colors.saturation
         if colors.isLight {
-            let top = min(max(colors.brightness, 0.72), 0.94)
+            // 交界锚定时顶部亮度同样取底部条带亮度
+            // 钳制（浅封面+深下沿时渐变顶部向底部
+            // 实际色靠拢，融合带内不爬明暗坡）。
+            let topBase = anchored ? colors.bottomBrightness : colors.brightness
+            let top = min(max(topBase, 0.72), 0.94)
             return [
                 .init(color: Color(hue: h, saturation: sat * 0.9, brightness: top), location: 0),
                 .init(color: Color(hue: h, saturation: sat * 0.5, brightness: 0.96), location: 0.55),
@@ -1212,12 +1374,33 @@ struct ArtistFusedBackground: View {
         }
         // 深色/中等亮度封面：顶部封顶压到 0.44，下半部再压深一档，
         // 保证白色小字（元数据、歌名副行）在整页都够对比度。
-        let top = min(max(colors.brightness, 0.28), 0.44)
+        // 交界锚定时顶部亮度取底部条带亮度钳制值，与
+        // 封面底部压罩后的实际观感衔接。
+        let topBase = anchored ? colors.bottomBrightness : colors.brightness
+        let top = min(max(topBase, 0.28), 0.44)
         return [
             .init(color: Color(hue: h, saturation: min(sat * 1.1, 0.9), brightness: top), location: 0),
             .init(color: Color(hue: h, saturation: sat * 0.8, brightness: top * 0.68), location: 0.5),
             .init(color: Color(hue: h, saturation: sat * 0.55, brightness: top * 0.42), location: 1)
         ]
+    }
+
+    /// 色场源图：首帧种子图（#123 zoom 口径）作占位，
+    /// 源卡片已驻留的同图位图先行模糊上屏，主图就绪
+    /// 后占位自动移出，不与主图双层叠加不透明度。
+    private func fieldImage(url: URL) -> some View {
+        CachedAsyncImage(
+            url: url.absoluteString.resizedImageURL(1024) ?? url,
+            animated: false
+        ) {
+            if let seed = ImageCache.shared.cachedImageVariant(for: url) {
+                Image(platformImage: seed)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                Color.clear
+            }
+        }
     }
 
     var body: some View {
@@ -1236,35 +1419,61 @@ struct ArtistFusedBackground: View {
                     // drawingGroup rasterizes the blur once instead of
                     // re-filtering the full-screen layer while the
                     // page scrolls over it.
-                    // 首帧种子图（#123 zoom 口径）作占位：源卡片
-                    // 已驻留的同图位图先行模糊上屏，主图就绪后
-                    // 占位自动移出，不与主图双层叠加不透明度。
-                    CachedAsyncImage(
-                        url: imageURL.absoluteString.resizedImageURL(1024) ?? imageURL,
-                        animated: false
-                    ) {
-                        if let seed = ImageCache.shared.cachedImageVariant(for: imageURL) {
-                            Image(platformImage: seed)
-                                .resizable()
-                                .aspectRatio(contentMode: .fill)
-                        } else {
-                            Color.clear
-                        }
+                    if seamAnchored {
+                        // 交界锚定色场：色场图层按封面图
+                        // 层最坏高留足（封面方形区 + 3 行
+                        // 标题块 + 交界延伸 ≈ +275），底
+                        // 边 70pt 平滑收尾进底部取色渐变
+                        // ——交界处色场与封面底部同源，收
+                        // 尾后纯渐变主导，不留色场硬边。
+                        // 1/12 降采样强模糊栅格化后按 12
+                        // 倍顶锚放大，滚动帧不全屏滤波；
+                        // 强模糊下色场与封面行差数十 pt
+                        // 不可辨。
+                        let fieldHeight = seamFieldHeight
+                            ?? (min(geometry.size.width, 560) + 275)
+                        fieldImage(url: imageURL)
+                            .frame(width: geometry.size.width / 12,
+                                   height: fieldHeight / 12)
+                            .clipped()
+                            .blur(radius: 15)
+                            .drawingGroup()
+                            .scaleEffect(12, anchor: .top)
+                            .frame(width: geometry.size.width,
+                                   height: fieldHeight, alignment: .top)
+                            .mask {
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: .black, location: 0),
+                                        .init(color: .black,
+                                              location: max(fieldHeight - 70, 0) / fieldHeight),
+                                        .init(color: .clear, location: 1)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            }
+                            .saturation(1.2)
+                            .opacity(0.5)
+                            .frame(width: geometry.size.width,
+                                   height: geometry.size.height, alignment: .top)
+                    } else {
+                        // 降采样强模糊色场（三层联动第 1 层）：
+                        // 1/12 分辨率渲染 + 半径 15 模糊 +
+                        // drawingGroup 栅格化再放大，等效半径
+                        // 180 的全屏色场，只留封面色调不留
+                        // 可辨图像——封面图层溶入时与色场同
+                        // 色衔接，不产生双影。滚动帧不再全屏
+                        // 滤波。
+                        fieldImage(url: imageURL)
+                            .frame(width: geometry.size.width / 12, height: geometry.size.height / 12)
+                            .clipped()
+                            .blur(radius: 15)
+                            .drawingGroup()
+                            .scaleEffect(12 * 1.3)
+                            .saturation(1.2)
+                            .opacity(0.5)
                     }
-                    // 降采样强模糊色场（三层联动第 1 层）：
-                    // 1/12 分辨率渲染 + 半径 15 模糊 +
-                    // drawingGroup 栅格化再放大，等效半径
-                    // 180 的全屏色场，只留封面色调不留
-                    // 可辨图像——封面图层溶入时与色场同
-                    // 色衔接，不产生双影。滚动帧不再全屏
-                    // 滤波。
-                    .frame(width: geometry.size.width / 12, height: geometry.size.height / 12)
-                    .clipped()
-                    .blur(radius: 15)
-                    .drawingGroup()
-                    .scaleEffect(12 * 1.3)
-                    .saturation(1.2)
-                    .opacity(0.5)
                 }
 
                 // 只留一层极轻的融合罩，不再压黑：
@@ -1350,6 +1559,18 @@ struct ArtistHeroView: View {
     /// 恒 ∈ [0.6, 1]，两候选至多一个落入区间）。
     @State private var naturalLineHeight: CGFloat = 0
     @State private var nameHeight: CGFloat = 0
+    /// 大名静止顶边实测值（形变修饰符上报）：封面
+    /// 模糊由标题位置驱动的锚，未到位时修饰符内
+    /// 以封面几何兜底。
+    @State private var titleRestingTop: CGFloat?
+
+    /// 交界融合带：带下沿为照片底边，带高 120pt
+    /// （带中心距底边 60pt，与三圆钮行中心对齐：
+    /// 底部内距 30 + 行半高 30），带上沿比例供清
+    /// 晰/模糊两层掩码共用。
+    private var seamBandStart: CGFloat {
+        1 - 120 / photoHeight
+    }
 
     private var nameEffectiveScale: CGFloat {
         guard naturalLineHeight > 0, nameHeight > 0 else { return 1 }
@@ -1441,6 +1662,12 @@ struct ArtistHeroView: View {
         }
         .frame(width: width, height: photoHeight)
         .foregroundStyle(ink)
+        .onPreferenceChange(DetailHeroTitleRestingTopKey.self) { value in
+            guard let value else { return }
+            if titleRestingTop == nil || abs(titleRestingTop! - value) > 0.5 {
+                titleRestingTop = value
+            }
+        }
     }
 
     private var photo: some View {
@@ -1463,22 +1690,27 @@ struct ArtistHeroView: View {
                 .frame(width: width, height: photoHeight)
                 .clipped()
 
-                photoScrims
+                photoScrims()
             }
             .frame(width: width, height: photoHeight)
             .clipped()
             // 照片与压暗渐变整组一起渐隐：任何一层单独
             // 留下硬下边缘，都会在 Hero 与内容区之间
             // 形成一条看得见的分界线。
-            .mask { photoMask }
+            .mask { DetailSeamMask.sharp(bandStart: seamBandStart) }
             .contentShape(Rectangle())
-            // 三层联动第 2 层：只变换封面图层，上滑
-            // 以 80% 速度上移、轻微收缩、模糊溶入
-            // 常驻背景层，下拉过冲底边锚放大；大名
-            // 与三圆钮在外层 ZStack（第 3 层），不随
-            // 封面变换。模糊层走预烘焙变体（#138
-            // P3），构图与清晰层同帧同压罩同 mask。
-            .detailArtworkLayer(coverURL: imageURL) { blurred in
+            // 两段式交界联动：只变换封面图层，下拉
+            // 过冲顶边钉定放大，上滑模糊由大名位置
+            // 驱动、底边升入顶栏区溶入渐变；大名与
+            // 三圆钮在外层 ZStack 独立运动，不随封
+            // 面变换。模糊层走预烘焙变体（#138 P3），
+            // 掩码按进度构建（融合带内先模糊再渐
+            // 隐），压罩随进度衰减、带内等效单层。
+            .detailArtworkLayer(
+                coverURL: imageURL,
+                titleRestingTop: titleRestingTop,
+                seamBandStart: seamBandStart
+            ) { blurred, progress in
                 ZStack {
                     Image(platformImage: blurred)
                         .resizable()
@@ -1486,11 +1718,11 @@ struct ArtistHeroView: View {
                         .frame(width: width, height: photoHeight)
                         .clipped()
 
-                    photoScrims
+                    photoScrims(opacityScale: progress)
                 }
                 .frame(width: width, height: photoHeight)
                 .clipped()
-                .mask { photoMask }
+                .mask { DetailSeamMask.blurred(bandStart: seamBandStart, progress: progress) }
             }
         }
         .buttonStyle(.plain)
@@ -1502,16 +1734,16 @@ struct ArtistHeroView: View {
     /// 来；压罩色随照片明暗自适应（浅照片罩白、
     /// 深照片罩黑），不再一律压黑把浅色照片底部
     /// 弄脏。左右边缘轻微压罩，照片两侧也和背景
-    /// 融合。清晰层与预烘焙模糊层共用同一组，
-    /// 两层只差清晰度（#138 P3）。
-    private var photoScrims: some View {
+    /// 融合。清晰层全量、模糊层按进度衰减，合成
+    /// 后带内压罩等效单层（#138 P3）。
+    private func photoScrims(opacityScale: CGFloat = 1) -> some View {
         Group {
             LinearGradient(
                 stops: [
-                    .init(color: scrim.opacity(0.30), location: 0),
+                    .init(color: scrim.opacity(0.30 * opacityScale), location: 0),
                     .init(color: .clear, location: 0.30),
                     .init(color: .clear, location: 0.54),
-                    .init(color: scrim.opacity(0.42), location: 1)
+                    .init(color: scrim.opacity(0.42 * opacityScale), location: 1)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
@@ -1519,31 +1751,15 @@ struct ArtistHeroView: View {
 
             LinearGradient(
                 stops: [
-                    .init(color: scrim.opacity(0.18), location: 0),
+                    .init(color: scrim.opacity(0.18 * opacityScale), location: 0),
                     .init(color: .clear, location: 0.16),
                     .init(color: .clear, location: 0.84),
-                    .init(color: scrim.opacity(0.18), location: 1)
+                    .init(color: scrim.opacity(0.18 * opacityScale), location: 1)
                 ],
                 startPoint: .leading,
                 endPoint: .trailing
             )
         }
-    }
-
-    /// 照片底部融合 mask：下半部 alpha 渐隐融进
-    /// ArtistFusedBackground。清晰层与预烘焙模糊
-    /// 层共用（#138 P3）。
-    private var photoMask: some View {
-        LinearGradient(
-            stops: [
-                .init(color: .black, location: 0),
-                .init(color: .black, location: 0.55),
-                .init(color: .black.opacity(0.45), location: 0.78),
-                .init(color: .clear, location: 1)
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
     }
 
     /// 三圆钮行：26 上放进 GlassEffectContainer，三颗原生玻璃

@@ -137,7 +137,7 @@ struct ArtistDetailView: View {
             ZStack(alignment: .top) {
                 // #137 C9：官方头像未到时背景先用种子
                 // 头像取色，zoom 首帧背景即歌手色调。
-                ArtistFusedBackground(imageURL: artist?.picUrl?.resizedImageURL(512) ?? seedAvatarURL, isLight: $immersiveIsLight)
+                ArtistFusedBackground(imageURL: artist?.picUrl?.resizedImageURL(512) ?? seedAvatarURL, isLight: $immersiveIsLight, seamAnchored: true, seamFieldHeight: isCompact ? 580 : 560)
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Theme.Spacing.wide) {

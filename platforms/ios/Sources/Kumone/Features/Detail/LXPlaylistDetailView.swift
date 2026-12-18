@@ -295,7 +295,7 @@ struct LXPlaylistDetailView: View {
         if isLikedPlaylist {
             LikedPlaylistBackground(coverURL: likedCoverURL, isLight: $immersiveIsLight)
         } else {
-            ArtistFusedBackground(imageURL: model.detail?.coverURL?.resizedImageURL(512), isLight: $immersiveIsLight)
+            ArtistFusedBackground(imageURL: model.detail?.coverURL?.resizedImageURL(512), isLight: $immersiveIsLight, seamAnchored: true)
         }
     }
 

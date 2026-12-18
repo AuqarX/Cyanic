@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreImage
 import SwiftUI
 
 /// Dominant-color extraction for artwork-driven backgrounds
@@ -10,6 +11,14 @@ struct ArtworkColors: Equatable {
     var brightness: Double = 0.18
     var hue: Double = 0
     var saturation: Double = 0
+    /// 封面底部条带（下 18%）实际色的 HSB：详情页
+    /// 交界融合的渐变衔接色，与封面下边缘同源，
+    /// 不是整图加权色。取不到时 hasBottomColor 为
+    /// false，背景回退整图色相口径。
+    var bottomHue: Double = 0
+    var bottomSaturation: Double = 0
+    var bottomBrightness: Double = 0
+    var hasBottomColor: Bool = false
 
     /// 浅色封面：文字转深色。
     var isLight: Bool { brightness > 0.60 }
@@ -118,8 +127,76 @@ enum ArtworkPalette {
         let secondary = Color(hue: (hue + 0.06).truncatingRemainder(dividingBy: 1),
                               saturation: min(saturation * 1.1, 0.8),
                               brightness: min(max(brightness * 0.5, 0.12), 0.26))
+        let bottom = bottomStripHSB(from: image)
         return ArtworkColors(primary: primary, secondary: secondary,
                              brightness: Double(rawBrightness),
-                             hue: Double(hue), saturation: Double(saturation))
+                             hue: Double(hue), saturation: Double(saturation),
+                             bottomHue: bottom?.h ?? 0,
+                             bottomSaturation: bottom?.s ?? 0,
+                             bottomBrightness: bottom?.b ?? 0,
+                             hasBottomColor: bottom != nil)
+    }
+
+    /// 封面底部条带平均色（下 18%）：CIImage 坐标
+    /// 原点在左下，条带取 extent 的 minY 侧即视觉
+    /// 底部，与位图行序无关。CIAreaAverage 输出整
+    /// 幅同色，裁 1×1 读像素即可。失败返回 nil，
+    /// 调用方回退整图色相。
+    /// 条带平均共用上下文（extract 在 MainActor 上
+    /// 同步调用，静态复用避免每次新建 CIContext）。
+    private static let stripContext = CIContext(options: [.cacheIntermediates: false])
+
+    private static func bottomStripHSB(
+        from image: PlatformImage
+    ) -> (h: Double, s: Double, b: Double)? {
+        guard let cgImage = image.cgImageRef else { return nil }
+        var ciImage = CIImage(cgImage: cgImage)
+        #if os(iOS)
+        ciImage = ciImage.oriented(image.imageOrientation.cgOrientation)
+        #endif
+        let extent = ciImage.extent
+        guard extent.width > 0, extent.height > 0 else { return nil }
+        let stripRect = CGRect(
+            x: extent.minX, y: extent.minY,
+            width: extent.width, height: extent.height * 0.18)
+        let strip = ciImage.cropped(to: stripRect)
+        guard let filter = CIFilter(name: "CIAreaAverage") else { return nil }
+        filter.setValue(strip, forKey: kCIInputImageKey)
+        filter.setValue(CIVector(cgRect: stripRect), forKey: kCIInputExtentKey)
+        guard let output = filter.outputImage else { return nil }
+        let pixelRect = CGRect(
+            x: output.extent.minX, y: output.extent.minY, width: 1, height: 1)
+        guard let cgPixel = stripContext.createCGImage(output, from: pixelRect) else {
+            return nil
+        }
+        var rgba: [UInt8] = [0, 0, 0, 0]
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+            | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let bitmap = CGContext(
+            data: &rgba, width: 1, height: 1,
+            bitsPerComponent: 8, bytesPerRow: 4,
+            space: colorSpace, bitmapInfo: bitmapInfo) else { return nil }
+        bitmap.draw(cgPixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let r = CGFloat(rgba[0]) / 255.0
+        let g = CGFloat(rgba[1]) / 255.0
+        let bVal = CGFloat(rgba[2]) / 255.0
+        let maxC = max(r, max(g, bVal))
+        let minC = min(r, min(g, bVal))
+        let delta = maxC - minC
+        var h: CGFloat = 0
+        let s: CGFloat = maxC == 0 ? 0 : delta / maxC
+        if delta > 0.00001 {
+            if r == maxC {
+                h = (g - bVal) / delta
+            } else if g == maxC {
+                h = 2 + (bVal - r) / delta
+            } else {
+                h = 4 + (r - g) / delta
+            }
+            h /= 6.0
+            if h < 0 { h += 1.0 }
+        }
+        return (Double(h), Double(s), Double(maxC))
     }
 }

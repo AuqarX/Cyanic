@@ -570,7 +570,7 @@ struct LXArtistDetailView: View {
             // ignoresSafeArea）与滚动区帧（detailFullBleedScroll）
             // 延伸到屏幕边缘，顶栏与内容留在安全区内。
             ZStack(alignment: .top) {
-                ArtistFusedBackground(imageURL: resolvedImageURL, isLight: $immersiveIsLight)
+                ArtistFusedBackground(imageURL: resolvedImageURL, isLight: $immersiveIsLight, seamAnchored: true, seamFieldHeight: isCompact ? 580 : 560)
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Theme.Spacing.wide) {
