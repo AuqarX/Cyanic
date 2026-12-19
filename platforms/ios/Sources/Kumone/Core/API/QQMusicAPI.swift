@@ -62,6 +62,18 @@ actor QQMusicAPI {
         case qrCodeUnavailable
         case oauthFailed
         case serverMessage(String)
+        /// The account may not play this file (vkey result 104003:
+        /// membership, paid album or copyright). Distinct from a
+        /// dead login, which stays `.unavailable`.
+        case noPermission
+        /// QQ restricts playback on this device (vkey result 104013).
+        case deviceRestricted
+        /// The vkey request was refused with a business result code.
+        case refused(Int)
+        /// The answer carried no playable file for the requested
+        /// tier (empty purl with no refusal code): the tier file
+        /// is missing or the filename did not match.
+        case fileUnavailable
 
         var errorDescription: String? {
             switch self {
@@ -70,6 +82,10 @@ actor QQMusicAPI {
             case .qrCodeUnavailable: return "QQ 当前拒绝了二维码请求，请稍后重试"
             case .oauthFailed: return "QQ 扫码成功，但音乐登录凭证获取失败，请重新扫码"
             case .serverMessage(let message): return message
+            case .noPermission: return "当前账号没有播放权限（需会员、购买专辑或无版权）"
+            case .deviceRestricted: return "QQ 音乐限制了当前设备的播放"
+            case .refused(let code): return "播放请求被拒绝（\(code)）"
+            case .fileUnavailable: return "该音质暂无可播放文件"
             }
         }
     }
@@ -3082,7 +3098,32 @@ actor QQMusicAPI {
         let payload = container?["data"] as? [String: Any]
         let info = (payload?["midurlinfo"] as? [[String: Any]])?.first
         guard let path = Self.text(info?["purl"]), !path.isEmpty else {
-            throw APIError.unavailable
+            // An empty purl is QQ's silent refusal, and its cause
+            // is in the codes: container code 1000 means the
+            // login was not accepted, while the per-file result
+            // names the refusal (104003 no permission, 104013
+            // device restricted). Blaming the login for a tier
+            // the account may not play sent users to re-login
+            // for nothing.
+            let containerCode = container.flatMap { Self.integer(in: $0, keys: ["code"]) }
+            let rootCode = Self.integer(in: root, keys: ["code"])
+            let result = info.flatMap { Self.integer(in: $0, keys: ["result"]) }
+            Self.collectionLog("QQ 播放地址被拒",
+                detail: "quality=\(quality) code=\(containerCode ?? rootCode ?? -1) result=\(result ?? -1)",
+                failed: true)
+            if containerCode == 1000 || rootCode == 1000 {
+                throw APIError.unavailable
+            }
+            switch result {
+            case 104003:
+                throw APIError.noPermission
+            case 104013:
+                throw APIError.deviceRestricted
+            case let code? where code != 0:
+                throw APIError.refused(code)
+            default:
+                throw APIError.fileUnavailable
+            }
         }
         let rawURL: String
         if let absolute = URL(string: path), absolute.scheme != nil {
@@ -3090,11 +3131,11 @@ actor QQMusicAPI {
         } else if let host = (payload?["sip"] as? [String])?.first, !host.isEmpty {
             rawURL = host + path
         } else {
-            throw APIError.unavailable
+            throw APIError.fileUnavailable
         }
         guard let url = URL(string: rawURL.replacingOccurrences(of: "http://", with: "https://")),
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
-            throw APIError.unavailable
+            throw APIError.invalidResponse
         }
         // The requested filename is only a request. If QQ omits the returned
         // filename, there is no evidence that the server honoured it.

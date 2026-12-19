@@ -344,7 +344,7 @@ enum PlaybackSourceResolver {
         if purpose != .qualityProbe,
            let better = await betterLocalCopy(
             track: track, quality: quality, than: resolution.source,
-            copies: localCopies, excluding: excluded) {
+            mode: mode, copies: localCopies, excluding: excluded) {
             resolution.source = better
         }
 
@@ -410,16 +410,56 @@ enum PlaybackSourceResolver {
         // Copies are judged in order (download first, then the
         // best cache copy), each against the goal and the floor;
         // a copy whose source just failed is set aside (Coda's
-        // `skipsLocalCopies`).
+        // `skipsLocalCopies`). A cached copy answers only in a
+        // mode its origin belongs to: an official-sourced cache
+        // file playing in third-party mode is the official
+        // source by another name.
         guard let copy = copies.first(where: { copy in
             let id: AudioSourceID = copy.isDownload ? .local : .cache
             return !excluded.contains(id)
+                && Self.copyPlaysInMode(copy, mode: mode)
                 && Self.localPlays(copy: copy, goal: goal, floor: floor)
         }) else { return nil }
         let sourceID: AudioSourceID = copy.isDownload ? .local : .cache
         return LocalAnswer(source: await bridge.resolvedSource(
             from: ResolvedAudioSource(id: sourceID, stream: copy.stream),
             track: track, requestedQuality: quality))
+    }
+
+    /// Whether a local copy may answer in `mode`. Downloads
+    /// are the listener's own files and answer in every mode.
+    /// A cached copy carries its origin: official mode hits
+    /// official-sourced cache only, third-party mode hits
+    /// custom-sourced cache only, automatic hits both. A copy
+    /// with no recorded origin predates origin labels and is
+    /// read as official-sourced.
+    private static func copyPlaysInMode(
+        _ copy: CodaChainCacheBridge.LocalCopy, mode: PlaybackSourceMode
+    ) -> Bool {
+        if copy.isDownload { return true }
+        switch mode {
+        case .automatic:
+            return true
+        case .official:
+            return !isCustomOrigin(copy)
+        case .thirdParty:
+            return isCustomOrigin(copy)
+        }
+    }
+
+    /// Custom-sourced cache: the entry names its pin
+    /// (provider label), or its source label is a pin's
+    /// "source · platform" rather than a platform's own name.
+    private static func isCustomOrigin(_ copy: CodaChainCacheBridge.LocalCopy) -> Bool {
+        if copy.entry?.providerLabel != nil { return true }
+        guard let label = copy.cachedFrom else { return false }
+        let officialLabels: Set<String> = [
+            AudioSourceID.netease.displayName,
+            AudioSourceID.qq.displayName,
+            AudioSourceID.kugou.displayName,
+            AudioSourceID.kuwo.displayName,
+        ]
+        return !officialLabels.contains(label)
     }
 
     /// A local copy plays without a race when it meets the
@@ -452,11 +492,17 @@ enum PlaybackSourceResolver {
     /// (or the race found nothing).
     private static func betterLocalCopy(track: Track, quality: AudioQuality,
                                         than winner: ResolvedSource?,
+                                        mode: PlaybackSourceMode,
                                         copies: [CodaChainCacheBridge.LocalCopy],
                                         excluding excluded: Set<AudioSourceID>) async -> ResolvedSource? {
         let bridge = CodaChainCacheBridge.shared
+        // The mode's origin rule applies here too: on a tie
+        // the local copy stays, so an official-sourced cache
+        // file would otherwise replace a custom winner at the
+        // same tier in third-party mode.
         let usable = copies.filter { copy in
             !excluded.contains(copy.isDownload ? .local : .cache)
+                && Self.copyPlaysInMode(copy, mode: mode)
         }
         guard let copy = usable.max(by: {
             ($0.stream.quality.map(AudioSourceTiers.rank) ?? -1)

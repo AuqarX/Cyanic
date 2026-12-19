@@ -140,7 +140,10 @@ struct QQAudioSource: AudioSource {
     }
 
     func resolve(_ query: AudioSourceQuery, quality: AudioQuality) async throws -> AudioSourceStream? {
-        let cookie = await MainActor.run { QQMusicSessionStore.shared.cookie }
+        // Playback reads the same renewed cookie as account
+        // reads; the stored cookie alone can carry a musickey
+        // QQ has already rotated away.
+        let cookie = await QQMusicSessionStore.shared.freshCookie()
         guard let cookie, await isAvailable() else {
             throw AudioSourceMiss.noPermission("QQ 音乐账号未登录")
         }
@@ -160,7 +163,14 @@ struct QQAudioSource: AudioSource {
         // Step down tier by tier from the requested tier; QQ's vkey
         // answer names the file it really served, so a downgraded
         // answer is labelled truthfully and the race judges it.
+        // A tier refusal (no permission for that tier, a missing
+        // file) steps down like any other miss — aborting on the
+        // first refusal made a master request fail outright even
+        // when lossless would have played, and blamed the login.
         var lastError: Error?
+        var deniedTier: AudioQuality?
+        var sawDeviceRestricted = false
+        var refusedCode: Int?
         for token in Self.candidateTokens(startingAt: quality) {
             do {
                 let resolved = try await QQMusicAPI.shared.musicURL(
@@ -174,10 +184,39 @@ struct QQAudioSource: AudioSource {
                     format: resolved.url.pathExtension.isEmpty ? nil : resolved.url.pathExtension)
             } catch {
                 lastError = error
-                if let apiError = error as? QQMusicAPI.APIError, case .unavailable = apiError {
-                    throw AudioSourceMiss.noPermission("QQ 音乐登录已失效或当前账号无播放权限")
+                guard let apiError = error as? QQMusicAPI.APIError else { continue }
+                switch apiError {
+                case .unavailable:
+                    // QQ rejected the login itself (the cookie
+                    // was already renewed above): no lower tier
+                    // changes that answer.
+                    throw AudioSourceMiss.noPermission("QQ 音乐登录已失效，请重新登录")
+                case .noPermission:
+                    if deniedTier == nil {
+                        deniedTier = AudioQuality(lxType: token)
+                    }
+                case .deviceRestricted:
+                    sawDeviceRestricted = true
+                case .refused(let code):
+                    if refusedCode == nil { refusedCode = code }
+                case .fileUnavailable, .invalidResponse, .qrCodeUnavailable,
+                     .oauthFailed, .serverMessage:
+                    break
                 }
             }
+        }
+        if let deniedTier {
+            if deniedTier == quality {
+                let name = SourceQualityOption.unifiedTitle(quality: deniedTier)
+                throw AudioSourceMiss.noPermission("当前账号无「\(name)」音质的播放权限")
+            }
+            throw AudioSourceMiss.noPermission("当前账号没有这首歌的播放权限")
+        }
+        if sawDeviceRestricted {
+            throw AudioSourceMiss.noPermission("QQ 音乐限制了当前设备的播放")
+        }
+        if let refusedCode {
+            throw AudioSourceMiss.noStream("播放请求被拒绝（\(refusedCode)）")
         }
         if let lastError {
             throw CodaChainResolveError.classify(lastError, source: id)
@@ -198,16 +237,29 @@ struct QQAudioSource: AudioSource {
         // The platform's own per-song file table is exact when it answers.
         if let tiers = await PlatformQualityInfo.shared.tiers(for: track), !tiers.isEmpty {
             let signedIn = await isSignedIn()
+            let membership = await MainActor.run {
+                (isVIP: QQMusicSessionStore.shared.isVIP,
+                 label: QQMusicSessionStore.shared.vipLabel)
+            }
+            // The file table says which tiers exist, not which
+            // ones this account may play: listing every tier as
+            // available made the panel crown master as best for
+            // accounts QQ then refuses. Tiers the membership
+            // cannot play stay listed with their restriction,
+            // the way the NetEase rows already read.
             return tiers.compactMap { token in
                 guard let tier = AudioQuality(lxType: token) else { return nil }
+                let restriction = Self.tierRestriction(
+                    tier, signedIn: signedIn,
+                    isVIP: membership.isVIP, vipLabel: membership.label)
                 return SourceQualityOption(
                     quality: tier, token: token,
                     title: SourceQualityOption.unifiedTitle(quality: tier),
                     sourceID: id,
-                    available: signedIn,
-                    unavailableKind: signedIn ? nil : .noPermission,
-                    unavailableReason: signedIn ? nil : "QQ 音乐账号未登录",
-                    restriction: signedIn ? nil : "QQ 音乐账号未登录")
+                    available: restriction == nil,
+                    unavailableKind: restriction == nil ? nil : .noPermission,
+                    unavailableReason: restriction,
+                    restriction: restriction)
             }.sorted { AudioSourceTiers.rank($0.quality) > AudioSourceTiers.rank($1.quality) }
         }
         guard await isSignedIn() else {
@@ -217,6 +269,27 @@ struct QQAudioSource: AudioSource {
         return try await AudioSourceTiers.probe(
             self, AudioSourceQuery(track: track),
             [.master, .atmos, .dolby, .surround, .hires, .lossless, .exhigh, .standard])
+    }
+
+    /// Why this account may not play `tier`, or nil when it may.
+    /// QQ gates the 臻品 tiers （母带 and the spatial mixes)
+    /// behind the super membership （豪华绿钻） and the lossless
+    /// tiers behind any membership （绿钻）. An unanswered
+    /// membership lookup gates nothing: resolve steps down and
+    /// reports QQ's own refusal instead of guessing here.
+    static func tierRestriction(
+        _ tier: AudioQuality, signedIn: Bool, isVIP: Bool?, vipLabel: String?
+    ) -> String? {
+        guard signedIn else { return "QQ 音乐账号未登录" }
+        switch tier {
+        case .master, .atmos, .dolby, .surround:
+            if vipLabel == "豪华绿钻" || isVIP == nil { return nil }
+            return SourceQualityOption.noTierPermission
+        case .hires, .lossless:
+            return isVIP == false ? SourceQualityOption.noTierPermission : nil
+        case .exhigh, .higher, .standard:
+            return nil
+        }
     }
 
     /// LX tokens from the wanted tier down the ladder.
