@@ -680,9 +680,12 @@ private struct TrackSwipeReveal<Content: View>: View {
             .onChanged { value in
                 if gestureLockedOut { return }
                 if !isSwiping {
-                    // 首帧定轴：纵向占优放弃本轮手势，
-                    // 纵向滚动全程不受滑动容器影响。
-                    if abs(value.translation.height) > abs(value.translation.width) {
+                    // 首帧定轴（2026-12-19 详情页滚动
+                    // 治理）：横向位移须明显占优（> 纵向
+                    // 1.5 倍）才进入左滑，斜向起手一律
+                    // 让给纵向滚动，行上起手纵滑不被
+                    // 左滑手势拖住。
+                    if abs(value.translation.width) < abs(value.translation.height) * 1.5 {
                         gestureLockedOut = true
                         return
                     }
@@ -1702,8 +1705,11 @@ struct TrackListView: View {
                 Color.clear
                     .frame(height: 1)
                     .onAppear {
+                        // 倍增扩张（2026-12-19 滚动治理）：
+                        // 快速甩动触底时一次翻倍，减少
+                        // 逐批扩张的 body 重算次数。
                         visibleCount = min(tracks.count,
-                                           max(visibleCount, progressiveBatchSize) + progressiveBatchSize)
+                                           max(visibleCount * 2, progressiveBatchSize))
                     }
             }
         }
@@ -1717,12 +1723,15 @@ struct TrackListView: View {
             if visibleCount < progressiveBatchSize {
                 visibleCount = progressiveBatchSize
             }
-            // Grow batch by batch after the first frame so the full
-            // list materialises without one long initial layout.
+            // Grow geometrically after the first frame so the full
+            // list materialises without one long initial layout
+            // and with few body re-renders while the user starts
+            // scrolling (2026-12-19 scroll pass).
             while visibleCount < tracks.count {
                 try? await Task.sleep(for: .milliseconds(60))
                 if Task.isCancelled { return }
-                visibleCount = min(tracks.count, visibleCount + progressiveBatchSize)
+                visibleCount = min(tracks.count,
+                                   max(visibleCount * 2, visibleCount + progressiveBatchSize))
                 prefetchCovers(from: visibleCount, count: progressiveBatchSize * 2)
             }
         }

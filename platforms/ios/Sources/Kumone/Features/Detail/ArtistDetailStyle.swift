@@ -78,6 +78,10 @@ private struct DetailFullBleedScrollModifier: ViewModifier {
         content
             .detailFullBleedRoot()
             .detailTopScrollEdgeHidden()
+            // 内容不足一屏时也给回弹反馈（2026-12-19
+            // 详情页滚动治理）：短歌单/短专辑页任意
+            // 位置起手纵滑都有跟手反馈，不再像滑不动。
+            .scrollBounceBehavior(.always)
             .detailTopInsetReporter(topInset: $topInset)
             #if os(iOS)
             // 滚动区帧忽略底部容器安全区后，内容底部 inset
@@ -1093,7 +1097,14 @@ struct ArtistTopBar: View {
                 legacyTopBar
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // 命中区只收栏体本身（2026-12-19 详情页滚动
+        // 治理）：旧写法 maxHeight .infinity 把顶栏
+        // 帧撑满整屏，overlay 命中范围随之放大，栏
+        // 下区域起手纵滑有被顶栏层吃掉的风险；栏体
+        // 高 44（legacy 菜单展开时随内容增高），背板
+        // 仍以 background 对齐栏顶向上溢出绘制，视觉
+        // 与顶栏几何不变。
+        .frame(maxWidth: .infinity, alignment: .top)
         .background(alignment: .top) { collapseBackdrop }
         // 下拉露搜索等外部路径把 searchExpanded 置 true
         // 时同样聚焦键盘（与点胶囊搜索同一路径）。
@@ -1709,6 +1720,7 @@ struct ArtistAllSongsView: View {
                 .padding(.top, Theme.Spacing.md)
                 .frame(maxWidth: .infinity)
             }
+            .scrollBounceBehavior(.always)
             .background { ArtistFusedBackground(imageURL: backgroundURL, isLight: $immersiveIsLight) }
         }
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
@@ -1873,6 +1885,7 @@ struct ArtistAlbumGridView: View {
                     PlayerClearanceSpacer()
                 }
             }
+            .scrollBounceBehavior(.always)
             .background { ArtistFusedBackground(imageURL: backgroundURL, isLight: $immersiveIsLight) }
         }
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)

@@ -1163,6 +1163,7 @@ struct LXArtistAlbumGridView: View {
                     PlayerClearanceSpacer()
                 }
             }
+            .scrollBounceBehavior(.always)
             .background { ArtistFusedBackground(imageURL: backgroundURL, isLight: $immersiveIsLight) }
         }
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
