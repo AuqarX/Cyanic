@@ -507,15 +507,21 @@ public struct IOSMainWindow: View {
         // 展开/收回走 iOS 系统 zoom 呈现：迷你栏封面
         // 为 matchedTransitionSource，播放页以
         // fullScreenCover + navigationTransition(.zoom)
-        // 自封面缩放长成全屏，.resizes 提供下滑跟手收
-        // 回；背景透明让 zoom 形变透出下层页面。播放
-        // 页真全屏、隐藏状态栏（#103 布局基准口径）。
+        // 自封面缩放长成全屏。交互收回改走呈现层全域
+        // pan（任意位置下滑/右滑、歌词到顶衔接，见
+        // NowPlayingPresentation）：系统自带下滑关闭
+        // （interactiveDismissDisabled）避免双重位移，
+        // .scrolls 让滚动优先；收回时置 isPresented
+        // 触发 zoom 反向形变回迷你栏。背景透明让
+        // zoom 形变与拖动位移透出下层页面。播放页真
+        // 全屏、隐藏状态栏（#103 布局基准口径）。
         // iPad 双栏嵌入不经此呈现（常驻播放页）。
         appContent
             .fullScreenCover(isPresented: showNowPlayingBinding) {
                 nowPlayingPresentation()
                     .presentationBackground(.clear)
-                    .presentationContentInteraction(.resizes)
+                    .presentationContentInteraction(.scrolls)
+                    .interactiveDismissDisabled(true)
                     .navigationTransition(
                         .zoom(
                             sourceID: playerTransitionID,
