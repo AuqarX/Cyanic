@@ -110,6 +110,7 @@ public struct IOSMainWindow: View {
             }
             .preferredColorScheme(appearanceMirror.appearance.colorScheme)
             .modifier(EchoCustomFontModifier())
+            .modifier(PluginInterfaceHost())
             .animation(reduceMotion ? nil : AppAnimation.smooth, value: appearanceMirror.appearance)
             // Login is exposed on a separate account page. It is metadata
             // synchronisation only; audio URLs still come exclusively from LX.
@@ -240,6 +241,10 @@ public struct IOSMainWindow: View {
         let settings = SettingsManager.shared
 
         Task { @MainActor in
+            // Plugin host first (Coda startup order): enabled plugins
+            // register their platforms before the account bootstrap
+            // reads platform state.
+            await PluginManager.shared.bootstrap()
             await account.bootstrap()
         }
 
