@@ -78,6 +78,18 @@ final class HomeViewModel {
     @ObservationIgnored private var likedSimilarSeedCursor = 0
     @ObservationIgnored private var likedSimilarRotation = 0
     @ObservationIgnored private var likedSimilarShownIDs: Set<Int> = []
+    /// 最近批次用过的种子（fix167）：下拉刷新选窗时
+    /// 避开最近 3 批（18 颗）种子，种子池不足时才
+    /// 回绕复用；刷新与加载更多共用同一份记录。
+    @ObservationIgnored private var likedSimilarRecentSeeds: [Int] = []
+    /// 本轮刷新落定的种子顺序（fix167）：刷新时按
+    /// 「未用种子在前」重排，加载更多沿此顺序与
+    /// 游标续拉，不再按 rotation 重算窗口。
+    @ObservationIgnored private var likedSimilarSeedOrder: [Int] = []
+    /// 上一批已展示曲目（fix167）：刷新合并优先取
+    /// 未展示过的候选，不足 12 首才回填已展示的，
+    /// 保证连续下拉逐批出新。
+    @ObservationIgnored private var likedSimilarPreviousShownIDs: Set<Int> = []
 
     /// 刷新失败静默重试（fix166）：有旧内容上屏时
     /// 失败不报失败态，后台按 12/30/60 秒退避重试，
@@ -567,6 +579,15 @@ final class HomeViewModel {
         lxHotArtists = []
         lxLikedSimilarTracks = []
         lxSectionError = nil
+        // 种子账本随内容一起清（fix167）：换平台/账号后
+        // 旧游标与种子顺序不得续用到新红心池。
+        likedSimilarSeedCursor = 0
+        likedSimilarRotation = 0
+        likedSimilarShownIDs = []
+        likedSimilarRecentSeeds = []
+        likedSimilarSeedOrder = []
+        likedSimilarPreviousShownIDs = []
+        likedSimilarExhausted = true
     }
 
     private func apply(_ snapshot: HomeRecommendationCache.Snapshot) {
@@ -587,6 +608,14 @@ final class HomeViewModel {
         lxToplists = Self.deduped(snapshot.lxToplists ?? [], by: \.compositeKey)
         chartPreviews = snapshot.chartPreviews
         likedSimilarTracks = snapshot.likedSimilarTracks
+        // 快照批次同步进种子账本（fix167 复核建议 1）：
+        // 冷启动 TTL 命中不跑加载时加载更多仍可用，
+        // 首拉的未展示优先也有上一批可比。
+        if !snapshot.likedSimilarTracks.isEmpty {
+            likedSimilarShownIDs = Set(snapshot.likedSimilarTracks.map(\.id))
+            likedSimilarPreviousShownIDs = likedSimilarShownIDs
+            likedSimilarExhausted = false
+        }
         lxChartPreviews = snapshot.lxChartPreviews
         lxHotPlaylists = Self.deduped(snapshot.lxHotPlaylists, by: \.compositeKey)
         lxNewAlbums = Self.dedupedByID(snapshot.lxNewAlbums)
@@ -1798,12 +1827,15 @@ final class HomeViewModel {
     /// 「根据你喜爱的歌曲为你推荐」：取红心歌曲走官方相似
     /// 歌曲接口，汇总去重、剔除已红心的，封顶 12 首。
     /// simiSong 服务端恒 offset=0 固定窗口（fix166）：
-    /// 刷新多样性只靠种子窗口轮换与窗口内本地旋转，
     /// 不再传 offset>0（旧 offset=5/10 切片在窗口
     /// ≤ offset 时整批为 0，build-165 日志 count=0）。
-    /// 第一窗种子合并不足 12 首且还有未用种子时，
-    /// 轮换下一窗种子补齐；全部列表页可继续加载更多。
-    /// 没有红心歌曲时保持空，分区不出现。
+    /// 每次下拉刷新逐批出新（fix167）：种子顺序按
+    /// 「避开最近 3 批种子」重排、批内旋转步长与
+    /// 窗口长度互质推进、合并优先取上一批未展示过
+    /// 的候选（不足才回填）。第一窗种子合并不足
+    /// 12 首且还有未用种子时，轮换下一窗种子补齐；
+    /// 全部列表页可继续加载更多。没有红心歌曲时
+    /// 保持空，分区不出现。
     private func loadLikedSimilarTracks(rotation: Int, generation: Int) async {
         let liked = AccountStore.shared.likedTrackIDs
         guard !liked.isEmpty else {
@@ -1811,51 +1843,116 @@ final class HomeViewModel {
             likedSimilarSeedNames = [:]
             likedSimilarSeedCursor = 0
             likedSimilarShownIDs = []
+            likedSimilarSeedOrder = []
+            likedSimilarPreviousShownIDs = []
             likedSimilarExhausted = true
             return
         }
-        // 种子序固定排序：Set 迭代序随内容变化，排序后
-        // 游标跨调用稳定，加载更多不会重复消费同窗。
-        let rotatedSeeds = LXCatalogService.rotatedWindow(
-            Array(liked).sorted(), start: rotation * 6, take: liked.count)
+        // 种子顺序（fix167）：种子池先按刷新代次轮换，
+        // 再把最近 3 批用过的种子沉到队尾——连续下拉
+        // 每批种子互不重叠（池子够大时），池子不足
+        // 18 颗时靠批内旋转与未展示优先保证出新。
+        let pool = likedSimilarSeedPool(liked: liked)
+        let recent = Set(likedSimilarRecentSeeds)
+        let rotated = LXCatalogService.rotatedWindow(
+            pool, start: rotation * 6, take: pool.count)
+        let order = rotated.filter { !recent.contains($0) }
+            + rotated.filter { recent.contains($0) }
+        let previousShown = likedSimilarPreviousShownIDs
         likedSimilarRotation = rotation
         var shown = Set<Int>()
         var merged: [Track] = []
+        var reserve: [(track: Track, reason: String?)] = []
         var reasons: [String: String] = [:]
         var cursor = 0
-        while merged.count < 12, cursor < rotatedSeeds.count {
-            let seeds = Array(rotatedSeeds[cursor..<min(cursor + 6, rotatedSeeds.count)])
+        while merged.count < 12, cursor < order.count {
+            let seeds = Array(order[cursor..<min(cursor + 6, order.count)])
             cursor += seeds.count
             let batch = await fetchLikedSimilarBatch(
                 seeds: seeds, rotation: rotation, liked: liked, excluding: shown)
             guard generation == loadGeneration else { return }
-            for item in batch where merged.count < 12 {
-                merged.append(item.track)
+            for item in batch {
                 shown.insert(item.track.id)
-                if let reason = item.reason {
-                    reasons[item.track.playbackKey] = reason
+                if previousShown.contains(item.track.id) {
+                    // 上一批展示过：先入储备，本轮未展示
+                    // 候选不足 12 首时才回填。
+                    reserve.append(item)
+                } else if merged.count < 12 {
+                    merged.append(item.track)
+                    if let reason = item.reason {
+                        reasons[item.track.playbackKey] = reason
+                    }
                 }
             }
         }
-        likedSimilarSeedCursor = cursor
-        likedSimilarShownIDs = shown
-        likedSimilarExhausted = cursor >= rotatedSeeds.count
+        var reserveFilled = 0
+        for item in reserve where merged.count < 12 {
+            merged.append(item.track)
+            reserveFilled += 1
+            if let reason = item.reason {
+                reasons[item.track.playbackKey] = reason
+            }
+        }
+        let usedSeeds = Array(order.prefix(cursor))
         if merged.isEmpty, !likedSimilarTracks.isEmpty {
             // 有红心却取到空：保留旧推荐（#123）；红心为空
             // 已在上方合法清零。失败呈现走静默重试，
-            // 不在此报失败态（fix166）。
+            // 不在此报失败态（fix166）。种子未产出内容，
+            // 不记入最近批次，静默重试仍优先未用种子。
             refreshPartialFailure = true
         } else {
+            // 账本只在成功发布时落定（fix167 复核
+            // 建议 3）：失败保旧时种子顺序/游标/已
+            // 展示集保留上一成功轮，加载更多不断档。
             likedSimilarTracks = merged
             likedSimilarSeedNames = reasons
+            likedSimilarSeedOrder = order
+            likedSimilarSeedCursor = cursor
+            likedSimilarShownIDs = Set(merged.map(\.id))
+            likedSimilarExhausted = cursor >= order.count
+            likedSimilarPreviousShownIDs = likedSimilarShownIDs
+            recordLikedSimilarSeeds(usedSeeds)
         }
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "网易云推荐",
+            message: "推荐·根据喜爱推荐·种子轮换",
+            detail: "rotation=\(rotation) pool=\(pool.count) seeds=\(usedSeeds.map { String($0) }.joined(separator: ",")) newTracks=\(merged.count - reserveFilled) reserveFilled=\(reserveFilled)",
+            runCategory: .network, importance: .debug)
         LXCatalogService.logSection(.wy, page: "推荐", section: "根据喜爱推荐",
             endpoint: "/api/v1/discovery/simiSong(offset=0)", count: merged.count)
     }
 
-    /// 「根据你喜爱的歌曲推荐」加载更多（fix166）：轮换
-    /// 下一窗红心种子续拉相似歌曲并追加去重；种子
-    /// 消费完一圈即置 exhausted，按钮随之消失。
+    /// 记录最近批次种子（fix167）：保序去重后取
+    /// 最近 18 颗，重复消费不稀释避让深度。
+    private func recordLikedSimilarSeeds(_ seeds: [Int]) {
+        let merged = likedSimilarRecentSeeds + seeds
+        let deduped = merged.enumerated().filter { index, id in
+            merged.lastIndex(of: id) == index
+        }.map(\.element)
+        likedSimilarRecentSeeds = Array(deduped.suffix(18))
+    }
+
+    /// 种子池（fix167）：红心歌曲打头、周常听补位，
+    /// 去重后稳定序。常听只作红心池的补充轮换位
+    /// （红心池较小时仍有新种子可换），红心为空时
+    /// 分区不出现（与旧口径一致）；推荐理由只归属
+    /// 红心种子，常听种子不编「因为你红心了」。
+    private func likedSimilarSeedPool(liked: Set<Int>) -> [Int] {
+        var pool = Array(liked).sorted()
+        var seen = Set(pool)
+        for track in ListeningSyncStore.shared.recentTracks where track.id > 0 {
+            if seen.insert(track.id).inserted {
+                pool.append(track.id)
+            }
+        }
+        return pool
+    }
+
+    /// 「根据你喜爱的歌曲推荐」加载更多（fix166，
+    /// fix167 改沿刷新落定的种子顺序续拉）：下一窗
+    /// 种子续拉相似歌曲并追加去重；种子消费完一圈
+    /// 即置 exhausted，按钮随之消失。用过的种子
+    /// 同样记入最近批次，下一次下拉刷新避开它们。
     func loadMoreLikedSimilar() async {
         guard !likedSimilarLoadingMore, !likedSimilarExhausted else { return }
         let liked = AccountStore.shared.likedTrackIDs
@@ -1866,15 +1963,27 @@ final class HomeViewModel {
         likedSimilarLoadingMore = true
         defer { likedSimilarLoadingMore = false }
         let generation = loadGeneration
-        let rotatedSeeds = LXCatalogService.rotatedWindow(
-            Array(liked).sorted(), start: likedSimilarRotation * 6, take: liked.count)
-        let seeds = Array(rotatedSeeds.dropFirst(likedSimilarSeedCursor).prefix(6))
+        if likedSimilarSeedOrder.isEmpty {
+            // 快照上屏后尚未跑过本轮加载：按现行口径
+            // 现建种子顺序，游标归零、靠 excluding
+            // 排除快照已展示曲目。
+            let pool = likedSimilarSeedPool(liked: liked)
+            let recent = Set(likedSimilarRecentSeeds)
+            let rotated = LXCatalogService.rotatedWindow(
+                pool, start: likedSimilarRotation * 6, take: pool.count)
+            likedSimilarSeedOrder = rotated.filter { !recent.contains($0) }
+                + rotated.filter { recent.contains($0) }
+            likedSimilarSeedCursor = 0
+            likedSimilarShownIDs = Set(likedSimilarTracks.map(\.id))
+        }
+        let order = likedSimilarSeedOrder
+        let seeds = Array(order.dropFirst(likedSimilarSeedCursor).prefix(6))
         guard !seeds.isEmpty else {
             likedSimilarExhausted = true
             return
         }
         likedSimilarSeedCursor += seeds.count
-        if likedSimilarSeedCursor >= rotatedSeeds.count {
+        if likedSimilarSeedCursor >= order.count {
             likedSimilarExhausted = true
         }
         let batch = await fetchLikedSimilarBatch(
@@ -1882,12 +1991,22 @@ final class HomeViewModel {
             liked: liked, excluding: likedSimilarShownIDs)
         guard generation == loadGeneration else { return }
         for item in batch {
+            // 同代次刷新可能已落地新批次（静默重试在
+            // 点按前递增代次）：以现行已展示集去重，
+            // 重叠曲目不重复追加（fix167 复核必挂 1）。
+            guard likedSimilarShownIDs.insert(item.track.id).inserted else { continue }
             likedSimilarTracks.append(item.track)
-            likedSimilarShownIDs.insert(item.track.id)
             if let reason = item.reason {
                 likedSimilarSeedNames[item.track.playbackKey] = reason
             }
         }
+        likedSimilarPreviousShownIDs = likedSimilarShownIDs
+        recordLikedSimilarSeeds(seeds)
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "网易云推荐",
+            message: "推荐·根据喜爱推荐·种子轮换",
+            detail: "loadMore rotation=\(likedSimilarRotation) seeds=\(seeds.map { String($0) }.joined(separator: ",")) added=\(batch.count)",
+            runCategory: .network, importance: .debug)
         LXCatalogService.logSection(.wy, page: "推荐", section: "根据喜爱推荐",
             endpoint: "/api/v1/discovery/simiSong(offset=0)", count: batch.count)
         saveSnapshot()
@@ -1921,12 +2040,13 @@ final class HomeViewModel {
             }
             bySeed.merge(fetched) { _, new in new }
         }
-        let batches: [(Int, [Track])] = seeds.map { seed in
+        let batches: [(Int, [Track])] = seeds.enumerated().map { ordinal, seed in
             let raw = bySeed[seed] ?? []
-            // 窗口内本地旋转：同一窗种子在不同刷新代次
-            // 给出不同头部，替代旧 simiSong offset 轮换。
+            // 窗口内本地旋转（fix167）：每代次头部
+            // 推进一位、窗内序号作种子间偏移——旧
+            // rotation*5 在窗口=5 时恒为 0，头部不变。
             return (seed, LXCatalogService.rotatedWindow(
-                raw, start: rotation * 5, take: raw.count))
+                raw, start: rotation + ordinal, take: raw.count))
         }
         let seedSongs = await seedDetails
         let seedNames = Dictionary(seedSongs.map { ($0.id, $0.name) },
@@ -1942,8 +2062,12 @@ final class HomeViewModel {
                 guard !liked.contains(track.id), seen.insert(track.id).inserted else { continue }
                 let normalized = track.normalizedForLXPlayback()
                 guard !NotInterestedStore.shared.isTrackFiltered(normalized) else { continue }
+                // 推荐理由只归属红心种子（fix167 种子池
+                // 含周常听补位）：常听种子不编红心归属。
                 result.append((track: normalized,
-                               reason: seedNames[seed].map { "因为你红心了《\($0)》" }))
+                               reason: liked.contains(seed)
+                                   ? seedNames[seed].map { "因为你红心了《\($0)》" }
+                                   : nil))
             }
         }
         return result
