@@ -11,5 +11,9 @@ SKIP_INSTALL = YES
 TARGETED_DEVICE_FAMILY = 1,2
 APPLICATION_EXTENSION_API_ONLY = YES
 
-// IPA slimming, lossless tier (2026-12-19), Release only (this file serves both configs).
+// IPA slimming (2026-12-19), Release only (this file serves both configs).
 DEBUG_INFORMATION_FORMAT[config=Release] = dwarf-with-dsym
+SWIFT_OPTIMIZATION_LEVEL[config=Release] = -Osize
+GCC_OPTIMIZATION_LEVEL[config=Release] = s
+LLVM_LTO[config=Release] = YES_THIN
+SWIFT_LTO[config=Release] = YES_THIN

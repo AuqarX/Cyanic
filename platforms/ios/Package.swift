@@ -30,6 +30,11 @@ let package = Package(
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v5),
+                // IPA slimming (2026-12-19): SwiftPM targets do not
+                // inherit the app xcconfig, so -Osize rides here.
+                // unsafeFlags is permitted because this package is
+                // consumed as a local path dependency.
+                .unsafeFlags(["-Osize"], .when(configuration: .release)),
             ]
         ),
         .testTarget(

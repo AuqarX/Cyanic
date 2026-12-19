@@ -4,7 +4,14 @@
 
 #include "Shared.xcconfig"
 
-// IPA slimming, lossless tier (2026-12-19): emit a dSYM so CI can
-// strip the shipped binaries and keep symbols for crash logs.
-// No code-generation change in this tier (-Osize/LTO land later).
+// IPA slimming (2026-12-19): dSYM for CI strip + size-optimized
+// code generation. -Osize/ThinLTO here cover the app shell target;
+// the SwiftPM targets (KumoneCore/KumoneIOSFeature) get -Osize via
+// Package.swift unsafeFlags because packages do not inherit
+// xcconfig settings. Frame rate / power impact is verified on
+// device per release.
 DEBUG_INFORMATION_FORMAT = dwarf-with-dsym
+SWIFT_OPTIMIZATION_LEVEL = -Osize
+GCC_OPTIMIZATION_LEVEL = s
+LLVM_LTO = YES_THIN
+SWIFT_LTO = YES_THIN

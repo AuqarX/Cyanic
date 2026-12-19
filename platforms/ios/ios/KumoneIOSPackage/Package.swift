@@ -20,7 +20,11 @@ let package = Package(
             dependencies: [
                 .product(name: "KumoneCore", package: "ios"),
             ],
-            path: "Sources/KumoneIOSFeature"
+            path: "Sources/KumoneIOSFeature",
+            swiftSettings: [
+                // IPA slimming (2026-12-19): match KumoneCore -Osize.
+                .unsafeFlags(["-Osize"], .when(configuration: .release)),
+            ]
         ),
         .testTarget(
             name: "KumoneIOSFeatureTests",
