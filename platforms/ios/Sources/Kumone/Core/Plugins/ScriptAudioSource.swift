@@ -77,7 +77,14 @@ struct ScriptAudioSource: AudioSource, @unchecked Sendable {
     }
 
     func resolve(_ query: AudioSourceQuery, quality: AudioQuality) async throws -> AudioSourceStream? {
-        guard let song = try await songJSON(for: query) else { return nil }
+        // A match miss is a definite refusal, not a silent nil
+        // (fix166): the shadow source journals the real reason
+        // and remembers it, instead of every nil collapsing
+        // into 插件无此曲. Races already read a nil answer as
+        // `noMatch`, so the outcome is unchanged.
+        guard let song = try await songJSON(for: query) else {
+            throw AudioSourceMiss.noMatch
+        }
         let value: JSONValue
         do {
             value = try await runtime.invoke(
@@ -88,7 +95,9 @@ struct ScriptAudioSource: AudioSource, @unchecked Sendable {
         } catch let error as PluginError {
             throw Self.mappedMiss(error)
         }
-        guard let url = Self.streamURL(value) else { return nil }
+        guard let url = Self.streamURL(value) else {
+            throw AudioSourceMiss.noStream("插件没有返回可播放地址")
+        }
         if Self.isQishuiEncrypted(value) {
             throw AudioSourceMiss.noStream("返回的是汽水加密流，当前链路不支持")
         }
@@ -269,6 +278,10 @@ struct ScriptAudioSource: AudioSource, @unchecked Sendable {
             return AudioSourceMiss.noStream(error.message)
         case "membership-required", "auth-required", "region-blocked":
             return AudioSourceMiss.noPermission(error.message)
+        case "timeout":
+            return AudioSourceMiss.timedOut(error.message)
+        case "cancelled":
+            return CancellationError()
         default:
             return error
         }

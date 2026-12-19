@@ -34,7 +34,7 @@ struct PlaybackSourceModeSection: View {
         var text = settings.playbackSourceMode.summary
         if !hasCustomSources, settings.playbackSourceMode != .official {
             text += settings.playbackSourceMode == .thirdParty
-                ? "当前没有启用的自定义音源，歌曲将无法播放。"
+                ? "当前没有启用的自定义音源，播放时会提示先导入。"
                 : "当前没有启用的自定义音源，只会使用官方接口。"
         }
         text += "已下载和已缓存的歌曲优先从本地播放。"

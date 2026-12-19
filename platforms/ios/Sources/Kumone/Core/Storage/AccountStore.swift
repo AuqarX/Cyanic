@@ -204,10 +204,32 @@ final class AccountStore {
     /// first one lands.
     @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
 
+    /// 最近一次 bootstrap 落地时刻与当时的供应方指纹
+    /// （fix166）：登录采纳链上 refreshFacade / 回写 /
+    /// handlePluginAccountChange 会在数秒内连调 bootstrap，
+    /// 单飞只合并进行中的那次，顺序到达的后几次每次都
+    /// 重跑 refreshLibrary(force:) 把账号打到「操作频繁」
+    /// （build-165 日志 02:00:30–35 歌单列表发布 ×4）。
+    /// 同指纹且资料已落地时 8 秒内直接复用；换号/换
+    /// 供应方指纹变化，不合并。
+    @ObservationIgnored private var lastBootstrapCompletedAt: Date?
+    @ObservationIgnored private var lastBootstrapFingerprint: String?
+
+    private var currentBootstrapFingerprint: String {
+        pluginPlatform.map { "plugin:\($0.sessionFingerprint ?? "nosession")" }
+            ?? "builtin:\(profile?.userId ?? 0)"
+    }
+
     /// Called at launch and after login succeeds.
     func bootstrap() async {
         if let bootstrapTask {
             await bootstrapTask.value
+            return
+        }
+        if profile != nil,
+           let completedAt = lastBootstrapCompletedAt,
+           Date().timeIntervalSince(completedAt) < 8,
+           lastBootstrapFingerprint == currentBootstrapFingerprint {
             return
         }
         let task = Task { await performBootstrap() }
@@ -217,7 +239,11 @@ final class AccountStore {
     }
 
     private func performBootstrap() async {
-        defer { isBootstrapped = true }
+        defer {
+            isBootstrapped = true
+            lastBootstrapCompletedAt = Date()
+            lastBootstrapFingerprint = currentBootstrapFingerprint
+        }
         if let plugin = pluginPlatform {
             if await performBootstrapPlugin(plugin) { return }
             // Plugin read failed: fall through to the built-in
@@ -250,7 +276,7 @@ final class AccountStore {
         async let membership = try? plugin.membership(of: pluginSavedAccount(plugin))
         await refreshLibrary(force: true)
         pluginMembership = await membership
-        await ListeningSyncStore.shared.refreshRemoteRecords(uid: profile.userId)
+        scheduleListeningSyncRefresh(uid: profile.userId)
         return true
     }
 
@@ -278,7 +304,23 @@ final class AccountStore {
         async let vip = NeteaseAPI.vipInfo()
         await refreshLibrary(force: true)
         vipInfo = await vip
-        await ListeningSyncStore.shared.refreshRemoteRecords(uid: profile.userId)
+        scheduleListeningSyncRefresh(uid: profile.userId)
+    }
+
+    /// 听歌记录远端回读错峰（fix166）：登录后批量拉取
+    /// 串行化的一环——资料库落地后再延 3 秒拉远端
+    /// 记录，不与 refreshLibrary / 收藏重建同秒并发。
+    /// 回读是只读对账，延迟不影响 NCBL 上报通道。
+    @ObservationIgnored private var listeningSyncTask: Task<Void, Never>?
+
+    private func scheduleListeningSyncRefresh(uid: Int) {
+        listeningSyncTask?.cancel()
+        listeningSyncTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            self?.listeningSyncTask = nil
+            await ListeningSyncStore.shared.refreshRemoteRecords(uid: uid)
+        }
     }
 
     /// In-flight library refresh, shared by every caller. The 「我的」
@@ -303,6 +345,15 @@ final class AccountStore {
         guard let until = libraryRateLimitUntil else { return false }
         return Date() < until
     }
+
+    /// 限流冷却剩余秒数（fix166）：推荐页下拉刷新与
+    /// 收藏重建据此给「稍后再试」提示并排定冷却后
+    /// 的静默重试，不在冷却内继续打服务端。
+    var libraryRateLimitRemaining: TimeInterval {
+        guard let until = libraryRateLimitUntil else { return 0 }
+        return max(0, until.timeIntervalSinceNow)
+    }
+
     @ObservationIgnored private var libraryTrailingTask: Task<Void, Never>?
     private static let libraryRefreshMinInterval: TimeInterval = 10
     private static let libraryRateLimitCooldown: TimeInterval = 60
@@ -321,6 +372,14 @@ final class AccountStore {
         }
         if !force, let last = lastLibraryRefreshAt,
            Date().timeIntervalSince(last) < Self.libraryRefreshMinInterval {
+            return
+        }
+        // force 的 2 秒硬下限（fix166）：登录采纳链上
+        // 多次 force 顺序到达时折叠成一次真实拉取；
+        // 刚成功落地过的刷新在 2 秒内可复用，写后回读
+        // 的写入往返本身超过该窗口，不受影响。
+        if force, likedIDsLoaded, let last = lastLibraryRefreshAt,
+           Date().timeIntervalSince(last) < 2 {
             return
         }
         let task = Task { await performRefreshLibrary() }
@@ -525,6 +584,9 @@ final class AccountStore {
     }
 
     func refreshSublists() async {
+        // 限流冷却内不拉专辑/歌手子列表（fix166）：
+        // 保留旧子列表，冷却结束后的下一次刷新自然补齐。
+        guard !isLibraryRateLimited else { return }
         if let plugin = pluginPlatform {
             guard plugin.hasSession else { return }
             async let albums = pluginSavedAlbums(plugin)

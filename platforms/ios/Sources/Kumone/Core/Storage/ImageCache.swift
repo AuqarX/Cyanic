@@ -72,11 +72,67 @@ final class DeclaredSizeMemo: @unchecked Sendable {
     }
 }
 
+/// 驻留档位登记（内存治理 fix166）：NSCache 无枚举
+/// 接口，另行登记每个归一键当前驻留的尺寸档，供
+/// 「同封面大档互斥」与「进后台削大档」按档淘汰。
+/// 登记是尽力而为：NSCache 自行淘汰后登记可能多
+/// 记，淘汰多记档位只是空操作；登记条数封顶，
+/// 超限整表清空（互斥暂时失效，行为退回现状）。
+final class ResidentBucketRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bucketsByDiskKey: [String: Set<Int>] = [:]
+
+    /// 登记新驻留档位，返回应淘汰的同键大档（大于
+    /// 行封面档 160 且不等于新档位）：同封面 768/
+    /// 1024/1536 三档并存时单张封面可占约 16MB，
+    /// 互斥后只留行档与最新大档，大档切换时从磁盘
+    /// 重解码（磁盘保留最高分辨率数据）。
+    func record(diskKey: String, bucket: Int) -> [Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        if bucketsByDiskKey.count >= 3000 {
+            bucketsByDiskKey.removeAll(keepingCapacity: true)
+        }
+        var buckets = bucketsByDiskKey[diskKey] ?? []
+        var evicted: [Int] = []
+        if bucket > 160 {
+            evicted = buckets.filter { $0 > 160 && $0 != bucket }
+            buckets.subtract(evicted)
+        }
+        buckets.insert(bucket)
+        bucketsByDiskKey[diskKey] = buckets
+        return evicted
+    }
+
+    /// 快照所有大于上限的驻留档位（进后台削档用），
+    /// 同时把它们从登记中移除。
+    func takeBuckets(above limit: Int) -> [(diskKey: String, bucket: Int)] {
+        lock.lock()
+        defer { lock.unlock() }
+        var taken: [(diskKey: String, bucket: Int)] = []
+        for (diskKey, buckets) in bucketsByDiskKey {
+            let large = buckets.filter { $0 > limit }
+            guard !large.isEmpty else { continue }
+            taken += large.map { (diskKey: diskKey, bucket: $0) }
+            let kept = buckets.subtracting(large)
+            bucketsByDiskKey[diskKey] = kept.isEmpty ? nil : kept
+        }
+        return taken
+    }
+
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        bucketsByDiskKey.removeAll(keepingCapacity: true)
+    }
+}
+
 /// Two-tier (memory + disk) image cache with in-flight request coalescing.
 actor ImageCache {
     static let shared = ImageCache()
 
     private nonisolated(unsafe) let memory = NSCache<NSString, PlatformImage>()
+    private nonisolated(unsafe) let bucketRegistry = ResidentBucketRegistry()
     private nonisolated(unsafe) let colorStore = DominantColorStore()
     private nonisolated(unsafe) let keyMemo = CacheKeyMemo()
     private let diskURL: URL
@@ -93,9 +149,10 @@ actor ImageCache {
     private var writesSinceTrim = 0
 
     private init() {
-        // 内存分档上限（内存优化 B 组）：高档与分档前
-        // 一致（64MB/800），中低档收上限；只改上限，
-        // 取图、解码与磁盘层行为不变。
+        // 内存分档上限（内存优化 B 组，fix166 收高档
+        // 至 44MB/560）：只改上限，取图、解码与磁盘
+        // 层行为不变；同封面大档互斥与进后台削档
+        // 见 ResidentBucketRegistry 与 trimLargeBuckets。
         let tier = DeviceMemoryTier.current
         memory.countLimit = tier.imageCacheCountLimit
         memory.totalCostLimit = tier.imageCacheCostLimit
@@ -273,6 +330,12 @@ actor ImageCache {
         if let image = result.image {
             memory.setObject(image, forKey: key as NSString,
                              cost: Self.pixelCost(of: image))
+            // 同封面大档互斥（内存治理 fix166）：新大档
+            // 落缓存时淘汰同键旧大档，行档（≤160）保留。
+            for evictedBucket in bucketRegistry.record(diskKey: diskKey, bucket: bucket) {
+                memory.removeObject(
+                    forKey: Self.memoryKey(diskKey: diskKey, bucket: evictedBucket) as NSString)
+            }
             // 磁盘修剪计数（build130）：磁盘命中也计
             // 数只会让检查略提前，修剪本身幂等。
             noteDiskWrite()
@@ -478,6 +541,18 @@ actor ImageCache {
     /// 重新解码。NSCache 线程安全，可从通知队列直调。
     nonisolated func handleMemoryWarning() {
         memory.removeAllObjects()
+        bucketRegistry.clear()
+    }
+
+    /// 进后台削大档（内存治理 fix166）：淘汰所有大于
+    /// 上限的驻留档位（播放页 768、详情 Hero 1024、
+    /// 锁屏 1536），行封面小档保留；回前台大图按需
+    /// 从磁盘重解码。登记为空时为空操作。
+    nonisolated func trimLargeBuckets(keepingAtMost limit: Int) {
+        for entry in bucketRegistry.takeBuckets(above: limit) {
+            memory.removeObject(
+                forKey: Self.memoryKey(diskKey: entry.diskKey, bucket: entry.bucket) as NSString)
+        }
     }
 
     /// Drops the in-memory tier as well as any in-flight image requests. The
@@ -485,6 +560,7 @@ actor ImageCache {
     /// progress indicator for images and player/video temporary files.
     func removeAll() {
         memory.removeAllObjects()
+        bucketRegistry.clear()
         inflight.values.forEach { $0.cancel() }
         inflight.removeAll()
         maxedDiskKeys.removeAll()
@@ -628,6 +704,11 @@ struct CachedAsyncImage<Placeholder: View>: View {
     /// 内存命中不播淡入（审计 #5c）：快速滚动时大量并发
     /// 淡入动画叠加是帧成本；只有网络/磁盘新解码才淡入。
     @State private var revealAnimated = false
+    /// 内存警告重载计数（内存治理 fix166）：警告时
+    /// 丢弃视图持有的位图并递增计数，task 以新身份
+    /// 重跑、从磁盘重解码；否则 task 身份不变，
+    /// 丢弃后占位图不再恢复。
+    @State private var reloadNonce = 0
 
     init(url: URL?, animated: Bool = true, maxPixelSize: Int? = nil,
          @ViewBuilder placeholder: @escaping () -> Placeholder) {
@@ -661,7 +742,40 @@ struct CachedAsyncImage<Placeholder: View>: View {
                 placeholder()
             }
         }
-        .task(id: loadKey) {
+        .onAppear {
+            // 离屏释放后的同步回填（内存治理 fix166）：
+            // 内存命中时同帧上屏，不闪占位；未命中由
+            // 下方 task 走变体替身与磁盘/网络加载。
+            if image == nil, let url,
+               let hit = ImageCache.shared.cachedImage(for: url, maxPixelSize: maxPixelSize) {
+                revealAnimated = false
+                image = hit
+                loadedKey = loadKey
+            }
+        }
+        .onDisappear {
+            // 离屏释放（内存治理 fix166）：行封面小档
+            // 在视图离屏（滚动出懒加载缓冲、详情页被
+            // 导航覆盖、切 tab）时丢弃视图持有的位图。
+            // NSCache 淘汰管不到视图引用，被覆盖的
+            // 详情页行图此前一直驻留；大图（播放页/
+            // Hero）不丢，避免形变与展开时重解码。
+            guard let url else { return }
+            let bucket = ImageCache.bucket(maxPixelSize: maxPixelSize, url: url)
+            if bucket <= 256 {
+                image = nil
+                loadedKey = nil
+            }
+        }
+        #if os(iOS)
+        .onReceive(NotificationCenter.default.publisher(
+            for: Notification.Name("UIApplicationDidReceiveMemoryWarningNotification"))) { _ in
+            image = nil
+            loadedKey = nil
+            reloadNonce += 1
+        }
+        #endif
+        .task(id: "\(loadKey)#\(reloadNonce)") {
             guard let url else {
                 image = nil
                 loadedKey = nil

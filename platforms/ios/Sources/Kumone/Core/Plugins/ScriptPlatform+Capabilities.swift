@@ -208,6 +208,16 @@ extension ScriptPlatform {
             description = returned["description"]?.string
         }
         let flags = bridge.flags(forPlaylist: id)
+        // The echoed playlist may still lack a cover or a
+        // real total (fix166): the first song's cover
+        // stands in for the immersive background, and the
+        // registered summary's count stands in for the
+        // total so truncation stays detectable upstream.
+        if coverURL == nil { coverURL = songs.first?.album.picUrl }
+        if trackCount <= songs.count, let known = flags.trackCount, known > trackCount {
+            trackCount = known
+        }
+        if name.isEmpty, let known = flags.name { name = known }
         let liked = value["isLiked"]?.bool ?? flags.isLiked
         // Someone else's 「我喜欢」 is flagged as liked too, so a
         // known owner decides ownership.

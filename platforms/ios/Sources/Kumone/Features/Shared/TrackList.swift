@@ -1767,7 +1767,15 @@ struct TrackListView: View {
                 if Task.isCancelled { return }
                 visibleCount = min(tracks.count,
                                    max(visibleCount * 2, visibleCount + progressiveBatchSize))
-                prefetchCovers(from: visibleCount, count: progressiveBatchSize * 2)
+                // 内存治理 fix166：增长预取只覆盖首屏
+                // 窗口（160 行内）。此前每批增长都预取
+                // 下一批，522 首歌单进页数秒内整表封面
+                // 被解码进内存缓存、把主缓存顶到上限；
+                // 160 行外由行 onAppear 的 32 行滚动
+                // 窗口预取接续，滑到时仍提前两屏就绪。
+                if visibleCount <= 160 {
+                    prefetchCovers(from: visibleCount, count: progressiveBatchSize * 2)
+                }
             }
         }
         #if os(iOS)

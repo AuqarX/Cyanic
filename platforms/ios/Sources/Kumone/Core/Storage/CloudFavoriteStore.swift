@@ -104,10 +104,14 @@ final class CloudFavoriteStore {
     /// rebuild the index; the account bridge calls
     /// `handlePluginAccountChange` when a signed-in account
     /// itself changes under the same plugin.
-    func handlePluginPlatformChange() async {
+    private func currentPluginFingerprint() -> String {
         let wy = OfficialCollectionsService.pluginPlatform(.wy)
         let tx = OfficialCollectionsService.pluginPlatform(.tx)
-        let fingerprint = "wy:\(wy?.sessionFingerprint ?? "builtin")|tx:\(tx?.sessionFingerprint ?? "builtin")"
+        return "wy:\(wy?.sessionFingerprint ?? "builtin")|tx:\(tx?.sessionFingerprint ?? "builtin")"
+    }
+
+    func handlePluginPlatformChange() async {
+        let fingerprint = currentPluginFingerprint()
         guard fingerprint != lastPluginFingerprint else { return }
         lastPluginFingerprint = fingerprint
         loadedPlatforms.remove(.wy)
@@ -117,6 +121,12 @@ final class CloudFavoriteStore {
 
     func handlePluginAccountChange() async {
         await Task.yield()
+        // 指纹未变时不重建（fix166）：同一次登录会连发
+        // signedIn 与 platformArrived 两次失效，旧实现
+        // 无条件清指纹导致收藏全量重读两遍，与资料库
+        // 刷新同秒叠加撞限流。换号/换会话时指纹必变，
+        // 重建照常。
+        guard currentPluginFingerprint() != lastPluginFingerprint else { return }
         lastPluginFingerprint = nil
         await handlePluginPlatformChange()
     }
@@ -222,16 +232,39 @@ final class CloudFavoriteStore {
             || text.contains("429")
     }
 
+    /// 限流冷却结束后的尾随重建（fix166）：单飞，
+    /// 冷却内到达的刷新请求合并成冷却后的一次。
+    @ObservationIgnored private var trailingRefreshTask: Task<Void, Never>?
+
+    private func scheduleTrailingRefresh(after delay: TimeInterval) {
+        guard trailingRefreshTask == nil else { return }
+        trailingRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, delay)))
+            guard let self, !Task.isCancelled else { return }
+            self.trailingRefreshTask = nil
+            await self.refreshIfNeeded(force: true)
+        }
+    }
+
     func refreshIfNeeded(force: Bool = false) async {
         guard !isRefreshing else { return }
+        // 先占位再 await（fix166）：串行化等待期间
+        // 并发调用须被 isRefreshing 挡住，不重入。
+        isRefreshing = true
+        defer { isRefreshing = false }
+        // 与资料库刷新串行化（fix166）：强制重建（登录/
+        // 平台到达）先等网易云资料库刷新落地再读喜欢
+        // 列表，两路 likedSongs 不再同秒并发；资料库
+        // 刷新本身单飞且带最小间隔，已落地时近乎零成本。
+        if force, OfficialCollectionsService.isLoggedIn(.wy) {
+            await AccountStore.shared.refreshLibrary()
+        }
         if !force, let lastRefreshAt,
            Date().timeIntervalSince(lastRefreshAt) < refreshInterval {
             // 回前台等轻触发：索引不刷新也重试待同步队列。
             Task { await PendingFavoriteSyncStore.shared.retryQueued() }
             return
         }
-        isRefreshing = true
-        defer { isRefreshing = false }
 
         var collected = Set<String>()
         var succeeded: Set<LXCatalogPlatform> = []
@@ -244,6 +277,15 @@ final class CloudFavoriteStore {
         // previous shard so stars never misreport.
         for platform in [LXCatalogPlatform.wy, .tx] where OfficialCollectionsService.isLoggedIn(platform) {
             if let until = rateLimitCooldownUntil[platform], Date() < until {
+                continue
+            }
+            // 网易云资料库限流冷却与收藏冷却对齐（fix166）：
+            // 资料库已被服务端限流时收藏读不再单独去撞，
+            // 保留旧分片并排定冷却后的一次尾随重建。
+            if platform == .wy, AccountStore.shared.isLibraryRateLimited {
+                let remaining = AccountStore.shared.libraryRateLimitRemaining
+                rateLimitCooldownUntil[.wy] = Date().addingTimeInterval(remaining)
+                scheduleTrailingRefresh(after: remaining + 1)
                 continue
             }
             do {

@@ -207,7 +207,7 @@ enum PlaybackSourceMode: String, CaseIterable, Identifiable {
         case .official:
             return "同时查询所有已启用平台的官方接口（含登录与游客状态），最先返回且满足期望音质的平台用于播放。"
         case .thirdParty:
-            return "只使用已启用的自定义音源，所有歌曲都从自定义音源获取。"
+            return "优先使用已启用的自定义音源，并取其最高可播音质；自定义音源没有可播放结果时，才用官方接口兜底。"
         }
     }
 

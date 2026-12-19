@@ -58,6 +58,11 @@ struct ResolvedSource: Sendable {
     let isTrial: Bool
     /// The script / platform / tier that gave the address (custom sources).
     let pin: CustomSourcePin?
+    /// Third-party priority's official fallback produced
+    /// this stream (fix166): a prepared fallback is not
+    /// reused at playback start — the custom sources get
+    /// one user-priority re-ask first.
+    var officialFallback = false
 
     var displayName: String { pin.map { "\($0.sourceName) · \($0.platformName)" } ?? sourceID.displayName }
 }
@@ -87,6 +92,11 @@ enum CodaChainResolveError: Error, LocalizedError, Sendable {
     case decryptFailed(reason: String)
     /// Nothing is enabled that could be asked.
     case noSourceAvailable
+    /// Third-party mode with no enabled custom source: the
+    /// listener can fix this (import a source, or switch the
+    /// source mode), so it is presented as guidance, never as
+    /// a resolve failure (fix166).
+    case noCustomSourceEnabled
     case cancelled
     /// Every asked source failed; carries each one's reason, in
     /// preference order, for the failure sheet.
@@ -132,7 +142,7 @@ enum CodaChainResolveError: Error, LocalizedError, Sendable {
         case .noStream: return .noStream
         case .timeout: return .timeout
         case .decryptFailed: return .decryptFailed
-        case .noSourceAvailable, .cancelled, .allSourcesFailed: return .other
+        case .noSourceAvailable, .noCustomSourceEnabled, .cancelled, .allSourcesFailed: return .other
         }
     }
 
@@ -161,6 +171,8 @@ enum CodaChainResolveError: Error, LocalizedError, Sendable {
             return "加密文件无法播放：\(reason)"
         case .noSourceAvailable:
             return "没有可用的音源"
+        case .noCustomSourceEnabled:
+            return "第三方模式下没有启用的自定义音源，请到设置-自定义源管理导入，或切换音源模式"
         case .cancelled:
             return "请求被取消"
         case .allSourcesFailed(let failures):
@@ -184,6 +196,7 @@ enum CodaChainResolveError: Error, LocalizedError, Sendable {
             case .noStream(let reason): return .noStream(source: source, reason: reason)
             case .noPermission(let reason): return .noPermission(source: source, reason: reason)
             case .signatureExpired(let reason): return .signatureExpired(source: source, reason: reason)
+            case .timedOut: return .timeout(source: source)
             }
         }
         let reason = PlaybackFailure.describe(error)

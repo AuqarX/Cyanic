@@ -238,9 +238,9 @@ final class LXPlaylistDetailCache {
     private func prune() {
         let now = Date()
         entries = entries.filter { now.timeIntervalSince($0.value.savedAt) < ttl }
-        if entries.count > 30 {
+        if entries.count > 12 {
             let oldest = entries.sorted { $0.value.savedAt < $1.value.savedAt }
-            for entry in oldest.prefix(entries.count - 30) {
+            for entry in oldest.prefix(entries.count - 12) {
                 entries[entry.key] = nil
             }
         }
@@ -293,14 +293,16 @@ final class NeteasePlaylistDetailCache {
         prune()
     }
 
-    /// 条数上限（build130）：同 LXPlaylistDetailCache
-    /// 口径，保存时清过期并封顶 30 条。
+    /// 条数上限（build130 封顶 30，fix166 内存治理
+    /// 收至 12）：保存时清过期并封顶 12 条。单条可
+    /// 含 522 首曲目表，会话内重进 12 个歌单外走
+    /// 网络重拉，首屏即时上屏口径不变。
     private func prune() {
         let now = Date()
         entries = entries.filter { now.timeIntervalSince($0.value.savedAt) < ttl }
-        if entries.count > 30 {
+        if entries.count > 12 {
             let oldest = entries.sorted { $0.value.savedAt < $1.value.savedAt }
-            for entry in oldest.prefix(entries.count - 30) {
+            for entry in oldest.prefix(entries.count - 12) {
                 entries[entry.key] = nil
             }
         }
@@ -348,14 +350,16 @@ final class AccountPlaylistTracksCache {
         prune()
     }
 
-    /// 条数上限（build130）：同 LXPlaylistDetailCache
-    /// 口径，保存时清过期并封顶 30 条。
+    /// 条数上限（build130 封顶 30，fix166 内存治理
+    /// 收至 12）：保存时清过期并封顶 12 条。单条可
+    /// 含 522 首曲目表，会话内重进 12 个歌单外走
+    /// 网络重拉，首屏即时上屏口径不变。
     private func prune() {
         let now = Date()
         entries = entries.filter { now.timeIntervalSince($0.value.savedAt) < ttl }
-        if entries.count > 30 {
+        if entries.count > 12 {
             let oldest = entries.sorted { $0.value.savedAt < $1.value.savedAt }
-            for entry in oldest.prefix(entries.count - 30) {
+            for entry in oldest.prefix(entries.count - 12) {
                 entries[entry.key] = nil
             }
         }

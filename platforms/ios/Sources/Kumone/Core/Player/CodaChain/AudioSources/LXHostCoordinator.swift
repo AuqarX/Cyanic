@@ -31,6 +31,10 @@ final class LXHostCoordinator {
     /// In-flight / finished pre-resolves by `playbackKey|quality`.
     private var preResolveTasks: [String: Task<ResolvedSource?, Never>] = [:]
     private var preResolved: [String: ResolvedSource] = [:]
+    /// 预解析保留顺序（内存治理 fix166）：预解析只
+    /// 服务下一首交接，保留最近 4 个键（跳歌/换档
+    /// 产生的旧键及时淘汰），不再无上限累积。
+    private var preResolvedOrder: [String] = []
 
     private init() {}
 
@@ -240,7 +244,7 @@ final class LXHostCoordinator {
         defer { recordSample(Date().timeIntervalSince(started)) }
         let failureKey = "\(query.playbackKey)|\(AudioSourceTiers.rank(goal.wanted))"
         if priority != .user, let cached = prefetchFailures[failureKey] {
-            let cooldown = min(120.0, 10.0 * pow(2.0, Double(min(cached.attempts - 1, 4))))
+            let cooldown = min(30.0, 5.0 * pow(2.0, Double(min(cached.attempts - 1, 4))))
             if Date().timeIntervalSince(cached.at) < cooldown {
                 throw CodaChainResolveError.allSourcesFailed([
                     .init(source: .custom, kind: .noStream,
@@ -264,12 +268,20 @@ final class LXHostCoordinator {
             let active = states.filter { state in !state.done && state.tokens.contains { Self.round(of: $0) == round } }
             guard !active.isEmpty else { continue }
             let runs: [@Sendable () async -> QualityRace.Answer<AudioSourceStream>] = active.map { state in
-                { await Self.answer(state, round: round, query: query) }
+                { await Self.answer(state, round: round, query: query, priority: priority) }
             }
+            // At the master stop (fix166): an answer below
+            // the master tier does not win the round at
+            // once — the round's other entries get the floor
+            // grace to serve the master tier, so automatic
+            // playback lands on the custom sources' highest
+            // playable tier without a manual panel pick.
             let (winner, answers) = await QualityRace.run(
                 runs, goal: goal, deadline: raceDeadline,
                 initial: staging.initial, hedge: staging.hedge,
-                isSlow: { Self.requiresWholeFileDecryption($0.url) })
+                isSlow: { Self.requiresWholeFileDecryption($0.url) },
+                winRankFloor: goal.wanted == .master
+                    ? AudioSourceTiers.fineRank(.master) : nil)
             try Task.checkCancellation()
             if let winner, case .found(let stream, let served)? = answers[winner] {
                 let slow = Self.requiresWholeFileDecryption(stream.url)
@@ -297,10 +309,25 @@ final class LXHostCoordinator {
             level: .warning, category: "音源解析",
             message: "自定义源解析失败",
             detail: "《\(query.track.name)》条目 \(states.count) 个，耗时 \(String(format: "%.1f", Date().timeIntervalSince(started)))s：\(failure.errorDescription ?? "")", runCategory: .source)
-        let reason = failure.errorDescription ?? ""
-        if priority != .user {
+        var reason = failure.errorDescription ?? ""
+        if reason.isEmpty {
+            // No entry named a refusal (fix166): say so
+            // plainly instead of the generic no-address
+            // line, and do not bench the song in the
+            // prefetch cooldown for an unnamed transient.
+            reason = "脚本未返回任何档位结果"
+        }
+        if priority != .user, failure.errorDescription?.isEmpty == false {
             let attempts = (prefetchFailures[failureKey]?.attempts ?? 0) + 1
             prefetchFailures[failureKey] = (Date(), attempts, reason)
+            // 失败冷却表封顶（内存治理 fix166）：超
+            // 96 条按时间淘汰最旧，冷却语义不变。
+            if prefetchFailures.count > 96 {
+                let oldest = prefetchFailures.sorted { $0.value.at < $1.value.at }
+                for entry in oldest.prefix(prefetchFailures.count - 96) {
+                    prefetchFailures[entry.key] = nil
+                }
+            }
         }
         throw CodaChainResolveError.allSourcesFailed([
             .init(source: .custom, kind: .noStream,
@@ -361,7 +388,8 @@ final class LXHostCoordinator {
     /// no lower round. An address whose server did not answer
     /// the check is kept for the entry's last round.
     private nonisolated static func answer(_ state: EntryState, round: Int,
-                               query: AudioSourceQuery) async -> QualityRace.Answer<AudioSourceStream> {
+                               query: AudioSourceQuery,
+                               priority: CodaChainCustomSourcePriority) async -> QualityRace.Answer<AudioSourceStream> {
         let entry = state.entry
         let script = (id: entry.scriptID, name: entry.script)
         let platform = entry.platform
@@ -374,7 +402,9 @@ final class LXHostCoordinator {
             guard !Task.isCancelled, !state.done else { break }
             let pin = CustomSourcePin(sourceID: script.id, sourceName: script.name, platform: platform, token: token)
             let (known, failedPlaying, neverServes) = await MainActor.run {
-                (CodaChainCustomSourceResults.shared.outcome(query, pin),
+                (CodaChainCustomSourceResults.shared.outcome(
+                    query, pin,
+                    failureMaxAge: priority == .user ? 30 : .infinity),
                  CodaChainCustomSourceResults.shared.hasFailedPlaying(query, pin),
                  CodaChainCustomSourceStats.shared.neverServes(script.id, platform: platform, token: token))
             }
@@ -880,7 +910,15 @@ final class LXHostCoordinator {
                         track: next, quality: quality, purpose: .prefetch)
                 }
             guard let self else { return resolved }
-            if let resolved { self.preResolved[key] = resolved }
+            if let resolved {
+                self.preResolved[key] = resolved
+                self.preResolvedOrder.removeAll { $0 == key }
+                self.preResolvedOrder.append(key)
+                while self.preResolvedOrder.count > 4 {
+                    let evicted = self.preResolvedOrder.removeFirst()
+                    self.preResolved[evicted] = nil
+                }
+            }
             self.preResolveTasks[key] = nil
             return resolved
         }
@@ -894,6 +932,7 @@ final class LXHostCoordinator {
         let key = preResolveKey(track: track, quality: quality)
         if let resolved = preResolved[key] {
             preResolved[key] = nil
+            preResolvedOrder.removeAll { $0 == key }
             return .ready(resolved)
         }
         schedulePreResolve(next: track, quality: quality,
@@ -916,12 +955,14 @@ final class LXHostCoordinator {
         let key = preResolveKey(track: track, quality: quality)
         if let resolved = preResolved[key] {
             preResolved[key] = nil
+            preResolvedOrder.removeAll { $0 == key }
             return resolved
         }
         guard let task = preResolveTasks[key] else { return nil }
         _ = await task.value
         if let resolved = preResolved[key] {
             preResolved[key] = nil
+            preResolvedOrder.removeAll { $0 == key }
             return resolved
         }
         return nil
@@ -932,12 +973,25 @@ final class LXHostCoordinator {
         preResolveTasks[key]?.cancel()
         preResolveTasks[key] = nil
         preResolved[key] = nil
+        preResolvedOrder.removeAll { $0 == key }
     }
 
     func cancelAllPreResolves() {
         for task in preResolveTasks.values { task.cancel() }
         preResolveTasks.removeAll()
         preResolved.removeAll()
+        preResolvedOrder.removeAll()
+    }
+
+    /// 内存警告回收（内存治理 fix166）：取消在途预
+    /// 解析并清暂存与冷却表；脚本运行时不卸载
+    /// （卸载后下一次解析要付脚本冷启动，正在
+    /// 播放的流不受影响）。由 MemoryWarningReclaimer
+    /// 在主线程调用。
+    func handleMemoryWarning() {
+        cancelAllPreResolves()
+        prefetchFailures.removeAll()
+        resolveSamples.removeAll()
     }
 
     private func recordSample(_ seconds: TimeInterval) {

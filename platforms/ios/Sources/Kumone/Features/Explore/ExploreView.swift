@@ -1552,8 +1552,11 @@ struct DiscoverView: View {
         .onChange(of: model.items.count) { _, _ in
             // 续页落地（build130）：新一批封面提前
             // 进缓存，滑到时直接上屏。
+            // 内存治理 fix166：续页预取 24 → 12 张
+            // （512 档单张约 1MB），其余靠卡片出现时
+            // 的窗口预取与行内加载接续。
             ImageCache.prefetch(
-                urls: model.items.suffix(24).compactMap(\.coverURL),
+                urls: model.items.suffix(12).compactMap(\.coverURL),
                 maxPixelSize: 512)
         }
         .onChange(of: favorites.tracks) { _, _ in refreshFavoriteSnapshots() }
@@ -1917,7 +1920,11 @@ struct DiscoverView: View {
         if force, hadDynamics, !retainedPlatforms.isEmpty {
             FeedbackCenter.shared.show("部分平台动态刷新失败，已保留原动态", kind: .info)
         }
-        ImageCache.prefetch(urls: merged.prefix(12).compactMap { $0.coverURL?.resizedImageURL(1024) },
+        // 内存治理 fix166：动态横幅首批预取 12 → 4
+        // 张（1024 档单张约 4.2MB，12 张约 50MB
+        // 解码需求）；横滑时 prefetchDynamicsWindow
+        // 逐卡补后续 4 张，首屏观感不变。
+        ImageCache.prefetch(urls: merged.prefix(4).compactMap { $0.coverURL?.resizedImageURL(1024) },
                             maxPixelSize: 1024)
     }
 

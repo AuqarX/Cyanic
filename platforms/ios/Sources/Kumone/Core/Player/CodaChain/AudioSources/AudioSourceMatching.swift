@@ -35,6 +35,24 @@ enum AudioSourceTiers {
         }
     }
 
+    /// Finer rank for winner tie-breaks only (fix166): the
+    /// coarse bands above put the master tier and the mixes
+    /// in one band, which let a fast official effect tier
+    /// tie-win over a custom master tier still resolving.
+    /// The coarse `rank` keeps governing goal satisfaction.
+    static func fineRank(_ quality: AudioQuality) -> Int {
+        switch quality {
+            case .standard: return 0
+            case .higher: return 10
+            case .exhigh: return 20
+            case .lossless: return 30
+            case .hires: return 40
+            case .atmos: return 50
+            case .dolby,.surround: return 55
+            case .master: return 60
+        }
+    }
+
     /// Rank of an LX token / provider label; nil when unjudgeable.
     static func rank(token: String?) -> Int? {
         guard let token,!token.isEmpty else { return nil}

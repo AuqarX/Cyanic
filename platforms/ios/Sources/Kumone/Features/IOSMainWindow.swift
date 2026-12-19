@@ -82,6 +82,12 @@ public struct IOSMainWindow: View {
     @State private var showSettingsSheet = false
     /// 冷启动预热只跑一次（承接原启动协调器的 didStart 守卫）。
     @State private var didWarmUp = false
+    /// 悬浮歌词 PiP 源层延后到首帧后挂载（fix166 冷
+    /// 启动）：源层不可见（96x32、关命中），首帧前挂载
+    /// 只增加首帧布局与 display layer 挂接成本；挂载
+    /// 时机不影响悬浮歌词功能（monitor 任务照常运行，
+    /// 源层在首帧后约一帧内补挂）。
+    @State private var floatingLyricsSourceReady = false
     /// 屏幕常亮协调器（#131）：根视图 @State 持有单例式实例再
     /// 注入环境，视图重建不丢常亮请求集合。
     @State private var screenAwakeCoordinator = ScreenAwakeCoordinator()
@@ -126,12 +132,15 @@ public struct IOSMainWindow: View {
                 profilePath = NavigationPath()
             })
             .task {
-                // 冷启动错峰（#137 P6）：首帧必需项同步
-                // 先行，其余按档位延后到首帧后/空闲，
-                // 头 3 秒滑动不与启动任务抢主线程。
+                // 冷启动错峰（#137 P6 + fix166）：.task 在
+                // 首帧布局同窗启动，同步前缀只做档位排队，
+                // 不做任何重活——字体注册由根修饰符
+                // EchoCustomFontModifier 在首帧渲染前触达
+                // AppFontStore 完成（首帧文字必需，保留）；
+                // 听歌统计订阅与播放器运行时激活移入
+                // startWarmUpTiers 的首帧后任务（订阅在
+                // 续播自动起播前落定，不错过起播事件）。
                 // 档位明细见 startWarmUpTiers。
-                AppFontStore.shared
-                ListeningStatsStore.shared.attach(player)
                 startWarmUpTiers()
                 #if DEBUG
                 await DebugHarness.runIfRequested()
@@ -165,12 +174,19 @@ public struct IOSMainWindow: View {
             // keeps the floating window in sync, and a restoration request
             // (tapping the PiP window) reopens the player.
             .background(alignment: .topLeading) {
-                FloatingLyricsPictureInPictureSource(controller: player.floatingLyricsController)
-                    .frame(width: 96, height: 32)
-                    .allowsHitTesting(false)
+                if floatingLyricsSourceReady {
+                    FloatingLyricsPictureInPictureSource(controller: player.floatingLyricsController)
+                        .frame(width: 96, height: 32)
+                        .allowsHitTesting(false)
+                }
             }
             .task {
                 await player.floatingLyricsController.monitor()
+            }
+            .task {
+                // PiP 源层首帧后补挂（见 floatingLyricsSourceReady）。
+                await StartupTiming.waitForFirstFrame()
+                floatingLyricsSourceReady = true
             }
             .onChange(of: player.floatingLyricsController.restorationRequestID) { _ in
                 player.showNowPlaying = true
@@ -212,10 +228,13 @@ public struct IOSMainWindow: View {
     /// 五路并发改为分档启动，功能可用性时序语义
     /// 不变（每项仍在冷启动窗口内完成，只是先后
     /// 错开，互不抢主线程与连接池）：
-    /// - 0 档（首帧必需，同步先行）：AppFontStore
-    ///   字体注册（首帧文字）、ListeningStatsStore
-    ///   订阅（不错过续播起播）、播放器运行时
-    ///   （音频会话与续播恢复）。
+    /// - 0 档（首帧必需，同步先行）：仅 AppFontStore
+    ///   字体注册（经根修饰符在首帧渲染前完成，
+    ///   首帧文字必需）与 PlayerService init 内的
+    ///   单曲续播快照（迷你栏首帧在场）。听歌统计
+    ///   订阅、播放器运行时激活（音频会话/引擎
+    ///   接线/远程命令）与 PiP 源层挂载移首帧后
+    ///   （fix166：原同步段占锚点→首帧约 400ms）。
     /// - 1 档（首帧后立即）：账号会话恢复；首页
     ///   加载延后 200ms（会话恢复先行，登录态更
     ///   新，首页磁盘快照已先行上屏不闪骨架）；
@@ -235,7 +254,16 @@ public struct IOSMainWindow: View {
         guard !didWarmUp else { return }
         didWarmUp = true
 
-        player.startRuntime()
+        // 0 档（fix166）：播放器运行时激活与听歌统计
+        // 订阅移首帧后——startRuntime 同步前缀只启动
+        // 续播后台解码并排队激活（见 PlayerService）；
+        // 订阅先于激活落定，续播自动起播事件不丢失。
+        // PiP 源层同窗补挂。
+        Task { @MainActor in
+            await StartupTiming.waitForFirstFrame()
+            ListeningStatsStore.shared.attach(player)
+            player.startRuntime()
+        }
 
         let account = AccountStore.shared
         let settings = SettingsManager.shared

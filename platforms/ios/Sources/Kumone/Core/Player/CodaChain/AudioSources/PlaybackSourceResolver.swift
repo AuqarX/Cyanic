@@ -291,6 +291,13 @@ enum PlaybackSourceResolver {
             let custom = await AudioSourceResolver.resolve(track, quality: quality, excluding: excluded)
             resolution.attemptedSources = custom.attemptedSources
             resolution.failure.sources = custom.failures
+            if custom.source == nil, custom.attemptedSources.isEmpty, custom.failures.isEmpty {
+                // Nothing was asked: no custom source is enabled
+                // (fix166 guidance, same as the playback race).
+                resolution.failure.sources = [.init(
+                    source: .custom, kind: .other, reason: "没有启用的自定义音源")]
+                resolution.error = .noCustomSourceEnabled
+            }
             if let winner = custom.source {
                 resolution.source = await CodaChainCacheBridge.shared.resolvedSource(
                     from: winner, track: track, requestedQuality: quality)
@@ -308,13 +315,26 @@ enum PlaybackSourceResolver {
         // the local fallback below decides. The own platform's
         // answer is reused across these passes (Coda's known
         // official answer), never re-asked.
+        // Third-party priority at the 最高 stop judges the
+        // custom race strictly (fix166): the Hi-Res floor
+        // no longer counts as met there, so the custom
+        // sources' master tier is what automatic playback
+        // lands on. The official fallback below keeps the
+        // slider's own goal.
+        let raceGoal = mode == .thirdParty && !wanted.strict && wanted.wanted == .master
+            ? QualityRace.Goal(wanted: .master, strict: true, spatial: wanted.spatial)
+            : wanted
         let ownMemo = OwnAnswerBox()
         let raced = await resolveRace(
-            track: track, query: query, goal: wanted,
-            excluding: raceExcluded, purpose: purpose, ownMemo: ownMemo)
+            track: track, query: query, goal: raceGoal,
+            excluding: raceExcluded, purpose: purpose, ownMemo: ownMemo,
+            holdForCustom: mode == .automatic && !wanted.strict)
         resolution.failure.sources += raced.failure.sources
         resolution.failure.official = resolution.failure.official ?? raced.failure.official
         resolution.attemptedSources.formUnion(raced.attemptedSources)
+        if case .noCustomSourceEnabled = raced.error {
+            resolution.error = .noCustomSourceEnabled
+        }
         if let winner = raced.source {
             resolution.source = winner
         } else if let pin = raced.decryptRetryPin, !Task.isCancelled {
@@ -339,12 +359,77 @@ enum PlaybackSourceResolver {
             }
         }
 
+        // Third-party priority (fix166, user定版): the
+        // custom sources answer first, at their best tier;
+        // the official platforms are asked only when the
+        // custom sources gave nothing playable at all, and
+        // the fallback is named as such. A custom source
+        // that was never asked (none enabled) keeps the
+        // guidance outcome instead of silently falling back.
+        var officialFallback = false
+        // The gate is whether custom sources are enabled
+        // at all (fix166 review M2): with none enabled the
+        // guidance outcome stands and no official fallback
+        // runs; with some enabled, a first pass that gave
+        // nothing playable — asked and failed, excluded by
+        // stream attempts, or hung to the window — falls
+        // back.
+        let customEnabled = CodaChainCustomSourceStore.shared.hasEnabledSources
+        if resolution.source == nil, mode == .thirdParty,
+           purpose == .playback || purpose == .prefetch,
+           !Task.isCancelled, customEnabled,
+           !isGuidanceError(resolution.error) {
+            var fallbackExcluded = excluded
+            fallbackExcluded.insert(.custom)
+            let fallback = await resolveRace(
+                track: track, query: query, goal: wanted,
+                excluding: fallbackExcluded, purpose: purpose, ownMemo: ownMemo)
+            resolution.failure.sources += fallback.failure.sources
+            resolution.failure.official = resolution.failure.official ?? fallback.failure.official
+            resolution.attemptedSources.formUnion(fallback.attemptedSources)
+            if let winner = fallback.source {
+                var winner = winner
+                winner.officialFallback = true
+                resolution.source = winner
+                officialFallback = true
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "音源解析",
+                    message: "第三方优先：自定义源无可播结果，已用官方音源兜底",
+                    detail: "《\(track.name)》来源：\(winner.sourceID.displayName) \(winner.qualityToken ?? winner.quality?.lxType ?? "")",
+                    runCategory: .source)
+            } else if let failedSource = fallback.decryptRetrySource,
+                      failedSource == query.origin, !Task.isCancelled {
+                var nextExcluded = fallbackExcluded
+                nextExcluded.insert(failedSource)
+                let retry = await resolveRace(
+                    track: track, query: query, goal: wanted,
+                    excluding: nextExcluded, purpose: purpose, ownMemo: ownMemo)
+                resolution.failure.sources += retry.failure.sources
+                resolution.attemptedSources.formUnion(retry.attemptedSources)
+                if let winner = retry.source {
+                    var winner = winner
+                    winner.officialFallback = true
+                    resolution.source = winner
+                    officialFallback = true
+                    DiagnosticLogStore.shared.append(
+                        level: .info, category: "音源解析",
+                        message: "第三方优先：自定义源无可播结果，已用官方音源兜底",
+                        detail: "《\(track.name)》来源：\(winner.sourceID.displayName) \(winner.qualityToken ?? winner.quality?.lxType ?? "")",
+                        runCategory: .source)
+                }
+            }
+        }
+
         // A local copy better than the race's best plays
-        // instead (the race may have settled below it).
+        // instead (the race may have settled below it). Once
+        // the official fallback ran, official copies count
+        // too (fix166): the fallback already left strict
+        // third-party territory.
         if purpose != .qualityProbe,
            let better = await betterLocalCopy(
             track: track, quality: quality, than: resolution.source,
-            mode: mode, copies: localCopies, excluding: excluded) {
+            mode: officialFallback ? .automatic : mode,
+            copies: localCopies, excluding: excluded) {
             resolution.source = better
         }
 
@@ -567,7 +652,8 @@ enum PlaybackSourceResolver {
                                     goal: QualityRace.Goal,
                                     excluding excluded: Set<AudioSourceID>,
                                     purpose: CodaChainResolvePurpose,
-                                    ownMemo: OwnAnswerBox) async -> Resolution {
+                                    ownMemo: OwnAnswerBox,
+                                    holdForCustom: Bool = false) async -> Resolution {
         var resolution = Resolution()
         resolution.failure.platform = query.origin?.displayName
         let wanted = goal.wanted
@@ -647,19 +733,33 @@ enum PlaybackSourceResolver {
         guard !entries.isEmpty else {
             resolution.failure.reason = "没有可用的音源"
             // Third-party mode with no custom source to ask still
-            // names the custom sources as the failure (Coda).
-            if excluded.isSuperset(of: [.netease, .qq, .kugou, .kuwo]) {
+            // names the custom sources as the failure (Coda), and
+            // the error is the guidance case (fix166): the player
+            // presents it as an import / mode-switch prompt, not
+            // as a resolve failure.
+            if excluded.isSuperset(of: [.netease, .qq, .kugou, .kuwo]), !customAvailable {
                 resolution.failure.sources = [.init(
                     source: .custom, kind: .other, reason: "没有启用的自定义音源")]
+                resolution.error = .noCustomSourceEnabled
+            } else {
+                resolution.error = .noSourceAvailable
             }
-            resolution.error = .noSourceAvailable
             return resolution
         }
 
+        // Automatic mode at the 最高 stop (fix166): an
+        // official answer meeting only the Hi-Res floor is
+        // held while the custom sources are still resolving,
+        // so their master tier is not cut off by a fast
+        // official answer; the hold releases the moment the
+        // custom entry answers or the window ends.
+        let customIndex = usesCustom ? ids.firstIndex(of: .custom) : nil
         let (winner, answers) = await QualityRace.run(
             entries, goal: goal, deadline: deadline,
             catchUp: platformCount > 0 ? (lead: platformCount, seconds: catchUp) : nil,
-            isSlow: { $0.isSlow })
+            isSlow: { $0.isSlow },
+            holdIndex: holdForCustom ? customIndex : nil,
+            holdBelowRank: holdForCustom ? AudioSourceTiers.fineRank(goal.wanted) : nil)
 
         var attempted = Set<AudioSourceID>()
         let boxedFailures = await failureBox.failures
@@ -871,9 +971,32 @@ enum PlaybackSourceResolver {
 
     // MARK: - Helpers
 
+    private static func isGuidanceError(_ error: CodaChainResolveError) -> Bool {
+        if case .noCustomSourceEnabled = error { return true }
+        return false
+    }
+
     private static func finish(_ resolution: inout Resolution, track: Track, start: Date) {
+        // One line per source platform, custom first
+        // (fix166): the own platform and its match source
+        // used to repeat the same refusal (QQ 无权限 twice
+        // in one failure list), and the custom sources'
+        // reason — the one the user can act on — was buried
+        // behind official refusals. Official no-permission
+        // lines stay as supporting detail after it.
+        var seen = Set<String>()
+        resolution.failure.sources = resolution.failure.sources.filter {
+            seen.insert("\($0.source.displayName)|\($0.reason)").inserted
+        }
+        resolution.failure.sources.sort {
+            ($0.source == .custom ? 0 : 1) < ($1.source == .custom ? 0 : 1)
+        }
         if resolution.source == nil {
-            if resolution.failure.sources.isEmpty {
+            if case .noCustomSourceEnabled = resolution.error {
+                // The guidance case keeps its identity (fix166):
+                // folding it into `allSourcesFailed` is what
+                // turned a fixable setup state into an ERROR.
+            } else if resolution.failure.sources.isEmpty {
                 resolution.error = .noSourceAvailable
             } else {
                 resolution.error = .allSourcesFailed(resolution.failure.sources.map {
@@ -888,8 +1011,15 @@ enum PlaybackSourceResolver {
     }
 
     private static func logEnd(track: Track, chosen: String, start: Date, resolution: Resolution) {
+        // The no-custom-source guidance state is not a failure
+        // (fix166): it logs at info, so prefetch rounds do not
+        // fill the log with warnings for a setup state.
+        let guidance: Bool = {
+            if case .noCustomSourceEnabled = resolution.error { return true }
+            return false
+        }()
         DiagnosticLogStore.shared.append(
-            level: resolution.source == nil ? .warning : .info,
+            level: resolution.source == nil && !guidance ? .warning : .info,
             category: "音源解析",
             message: "《\(track.name)》→ \(chosen)",
             detail: "耗时 \(String(format: "%.1f", Date().timeIntervalSince(start)))s"

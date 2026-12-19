@@ -70,6 +70,24 @@ final class HomeViewModel {
     /// 分页/窗口轮换。
     private(set) var refreshGeneration = 0
 
+    /// 「根据你喜爱的歌曲推荐」加载更多状态（fix166）：
+    /// 种子游标记录已消费的红心种子数，加载更多轮换
+    /// 下一窗种子续拉，不再用 simiSong offset 翻页。
+    private(set) var likedSimilarExhausted = true
+    private(set) var likedSimilarLoadingMore = false
+    @ObservationIgnored private var likedSimilarSeedCursor = 0
+    @ObservationIgnored private var likedSimilarRotation = 0
+    @ObservationIgnored private var likedSimilarShownIDs: Set<Int> = []
+
+    /// 刷新失败静默重试（fix166）：有旧内容上屏时
+    /// 失败不报失败态，后台按 12/30/60 秒退避重试，
+    /// 耗尽才给中性提示；手动下拉重置计数。
+    @ObservationIgnored private var silentRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var silentRetryCount = 0
+    /// reload() 置位、load() 消费：区分手动强制刷新与
+    /// .task 重触发的普通 load，后者走同请求合并。
+    @ObservationIgnored private var forceNextLoad = false
+
     /// LX 官方排行榜分页区实际展示的榜：已拉到预览的官方榜（最多 6 个）。
     /// 「减少建议」标记过的榜不展示（与榜单菜单标记同键）。
     var lxOfficialCharts: [LXPlaylistSummary] {
@@ -207,6 +225,17 @@ final class HomeViewModel {
         guard generation == loadGeneration else { return }
         pendingSections.remove(section)
         resumeCoreSettleWaitersIfCoreSettled()
+        finishSectionsIfSettled(generation: generation)
+    }
+
+    /// 分区齐判据（fix166）：核心五区与首屏可见补充
+    /// 区（榜单预览/每日封面/雷达）全部落地即结算；
+    /// 「根据你喜爱的歌曲推荐」有等高占位、不挡首屏
+    /// 内容呈现，其 6 路相似调用在插件 JS 队列尾部
+    /// 排队，原判据等它把分区齐拖尾约 600ms。它仍
+    /// 按原路落地替换占位，只是不再计入启动完成点。
+    private var sectionsSettledForStartup: Bool {
+        pendingSections.subtracting([.likedSimilar]).isEmpty
     }
 
     /// 核心集合清空时恢复转圈等待（慢分区已全部落地，
@@ -292,7 +321,14 @@ final class HomeViewModel {
     /// 分区齐结算：核心与补充全部分区落地后打点并
     /// 启动榜单预览行后台补齐（同代次只启动一次）。
     private func finishSectionsIfSettled(generation: Int) {
-        guard generation == loadGeneration, pendingSections.isEmpty else { return }
+        guard generation == loadGeneration, sectionsSettledForStartup else { return }
+        // 整轮真正成功（有内容且无分区保留旧值）才清零
+        // 静默重试链（fix166）：核心先行上屏时 performLoad
+        // 已返回，补充区部分失败在此之前已排定重试，
+        // 不能被核心成功误清零成无限重试。
+        if pendingSections.isEmpty, !refreshPartialFailure, hasDisplayedContent {
+            silentRetryCount = 0
+        }
         StartupTiming.markSectionsReady()
         startBackfillToplistPreviewRows(generation: generation)
     }
@@ -374,12 +410,63 @@ final class HomeViewModel {
         deduped(items, by: \.id)
     }
 
-    /// 部分失败提示：整轮全失败的回滚提示优先（已置位
-    /// 时不覆盖）。
+    /// 部分失败收尾（fix166）：有旧内容上屏时不报
+    /// 失败态，静默后台重试（12/30/60 秒退避共 3 次）；
+    /// 重试耗尽才给中性提示。无旧内容时由整页错误
+    /// 路径处理，不在此提示。
     private func surfacePartialFailureIfNeeded() {
-        if refreshPartialFailure, lxSectionError == nil {
-            lxSectionError = "部分内容刷新失败，已保留上次内容"
+        guard refreshPartialFailure else { return }
+        if hasDisplayedContent, silentRetryCount < 3 {
+            scheduleSilentRetry(after: Self.silentRetryDelays[silentRetryCount],
+                                request: activeRequest)
+            return
         }
+        if lxSectionError == nil {
+            lxSectionError = "已保留上次内容，网络恢复后将自动更新"
+        }
+    }
+
+    private static let silentRetryDelays: [TimeInterval] = [12, 30, 60]
+
+    /// 排定一次静默重试（fix166）：单飞，代次变化
+    /// （手动刷新/切平台）时自动作废。限流重试不计入
+    /// 3 次退避额度，冷却未结束时由 load 的限流门
+    /// 再次排定。
+    private func scheduleSilentRetry(after delay: TimeInterval,
+                                     request: LoadRequest?,
+                                     isRateLimitRetry: Bool = false) {
+        guard let request else { return }
+        silentRetryTask?.cancel()
+        let generation = loadGeneration
+        silentRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, delay)))
+            guard let self, !Task.isCancelled,
+                  generation == self.loadGeneration else { return }
+            self.silentRetryTask = nil
+            if !isRateLimitRetry { self.silentRetryCount += 1 }
+            await self.reload(loggedIn: request.loggedIn, mode: request.mode,
+                              platform: request.platform, silentRetry: true)
+        }
+    }
+
+    /// 整轮刷新失败（回滚旧内容后）的统一收尾
+    /// （fix166）：先静默重试，耗尽才提示；网易云
+    /// 限流时按冷却剩余排定并给明确稍后再试提示。
+    private func handleRefreshRoundFailed(request: LoadRequest) {
+        let wyRelevant = request.mode == .netease || request.platform == .wy
+        if wyRelevant, AccountStore.shared.isLibraryRateLimited {
+            let remaining = AccountStore.shared.libraryRateLimitRemaining
+            lxSectionError = "网易云请求频繁，约 \(Int(remaining.rounded(.up))) 秒后自动刷新"
+            scheduleSilentRetry(after: remaining + 1, request: request,
+                                isRateLimitRetry: true)
+            return
+        }
+        if silentRetryCount < 3 {
+            scheduleSilentRetry(after: Self.silentRetryDelays[silentRetryCount],
+                                request: request)
+            return
+        }
+        lxSectionError = "已保留上次内容，网络恢复后将自动更新"
     }
 
     /// 首个核心分区落地即上屏：骨架只等最快的一路，
@@ -544,11 +631,28 @@ final class HomeViewModel {
               platform: LXCatalogPlatform) async {
         let request = LoadRequest(loggedIn: loggedIn, mode: mode, platform: platform)
         let requestKey = cacheKey(for: request)
+        let forced = forceNextLoad
+        forceNextLoad = false
+
+        // 同请求合并（fix166）：.task(id:) 在登录态翻转/
+        // 快照失效时数秒内重触发多次，旧实现只在
+        // loading/error 态合并，loaded 态每次都新起一轮
+        // 全分区拉取（build-165 日志 02:00:50–57 同
+        // 分区 ×3）。已有同请求在跑时直接等它落地。
+        if !forced, activeRequest == request, let loadTask {
+            await loadTask.value
+            return
+        }
+
 
         // Apply a source-specific snapshot before starting a request. This is
         // the stale-while-revalidate pattern used by Beans Music: fresh data
         // returns immediately; stale data remains visible while refreshing.
         if activeRequest != request {
+            // The keep-displayed guard below compares the
+            // request being replaced, not the one just
+            // assigned (fix166 review M3).
+            let previousRequest = activeRequest
             activeRequest = request
             // Keep the displayed platform in step with the cached snapshot we apply.
             activeMode = mode
@@ -560,11 +664,61 @@ final class HomeViewModel {
                 }
                 // An old snapshot without charts is shown, then refreshed in place.
                 lastLoadedAt = (mode == .lx && snapshot.lxToplists == nil) ? nil : snapshot.savedAt
+            } else if hasDisplayedContent,
+                      previousRequest?.mode == mode,
+                      previousRequest?.platform == platform {
+                // 仅登录态翻转且快照被登录失效清掉
+                // （fix166）：旧内容保持上屏逐区替换，
+                // 整轮失败回滚到这份快照，不再先清空
+                // 成骨架再被限流打成整页错误。
+                refreshFallback = makeSnapshot()
+                lastLoadedAt = nil
             } else {
                 resetContent()
                 lastLoadedAt = nil
                 state = .idle
             }
+        }
+
+        // 网易云限流门（fix166）：快照已上屏后判定——
+        // 资料库冷却期内不发新一轮分区拉取（同账号限流
+        // 会连带目录接口），有内容时保留上屏并排定冷却
+        // 后静默重试，无内容时给明确稍后再试的错误态，
+        // 同样自动重试。下拉刷新走 reload → load 同样
+        // 经过此门。限流门先于汇合等待：冷却期内在跑的
+        // 轮次同样只会拿到空返回。
+        let wyRelevant = mode == .netease || platform == .wy
+        // A non-forced load that the TTL cache would answer
+        // anyway never reaches the gate (fix166 review S5):
+        // revisiting the tab inside the cooldown must not
+        // flash the rate-limit banner over fresh content.
+        let ttlHit = !forced && activeRequest == request
+            && lastLoadedAt.map {
+                recommendationCache.snapshot(for: requestKey) != nil
+                    && Date().timeIntervalSince($0) < recommendationCache.ttl
+            } ?? false
+        if wyRelevant, !ttlHit, AccountStore.shared.isLibraryRateLimited {
+            let remaining = AccountStore.shared.libraryRateLimitRemaining
+            if hasDisplayedContent {
+                lxSectionError = "网易云请求频繁，约 \(Int(remaining.rounded(.up))) 秒后自动刷新"
+                state = .loaded
+            } else {
+                state = .error("网易云请求频繁，请稍后再试")
+            }
+            scheduleSilentRetry(after: remaining + 1, request: request,
+                                isRateLimitRetry: true)
+            return
+        }
+
+        // 同请求已有加载在跑则汇合等待，不取消重开
+        // （fix166 冷启动）：快照上屏时 state 为 .loaded，
+        // 原逻辑在 .loaded 分支落空后会取消在跑轮次并
+        // 重开一轮，两轮插件调用在同一 JS 队列叠加
+        // （真机日志两轮核心组并存、分区齐被第二轮
+        // 拖尾）。reload 路径已先清 loadTask，不受影响。
+        if activeRequest == request, let loadTask {
+            await loadTask.value
+            return
         }
 
         if activeRequest == request {
@@ -713,41 +867,59 @@ final class HomeViewModel {
             }
             enum LXCoreSection {
                 case toplists([LXPlaylistSummary])
-                case content(playlists: [LXPlaylistSummary], tracks: [Track])
+                case playlists([LXPlaylistSummary])
+                case contentTracks([Track])
                 case liveTracks([Track])
+            }
+            // 歌单池独立成路先发布（fix166）：原 content
+            // 一路把歌单扣到歌曲腿（每日尝试 + 派生详情）
+            // 跑完才返回，歌单 452ms 就绪、1411ms 上屏。
+            // 歌曲腿的派生兜底需要歌单池，经共享任务取
+            // 值，每日腿与歌单池并行不互等。
+            let playlistsTask = Task {
+                await LXCatalogService.recommendedPlaylists(
+                    platform: platform, limit: 30, variety: variety, generation: rotation)
             }
             var contentPlaylists: [LXPlaylistSummary] = []
             var contentTracks: [Track] = []
             var liveTracks: [Track] = []
-            var contentSettled = false
+            var contentTracksSettled = false
             var liveSettled = platform != .wy
             var tracksAssigned = false
 
-            func assignTracksIfReady() {
-                guard contentSettled, liveSettled, !tracksAssigned else { return }
-                tracksAssigned = true
-                var tracks = contentTracks
-                // The WY catalogue has a reliable live song feed, while its
-                // recommended playlist details can occasionally fail independently
-                // of the playlist list request. Keep the homepage useful in that
-                // case and normalize these tracks before they enter the queue so
-                // playback still goes through the selected LX source.
+            // 推荐歌曲发布口径（与原 assignTracksIfReady
+            // 最终值一致，只提前发布时机）：网易平台以
+            // 热歌榜实时流为准，实时流非空一落地即发布，
+            // 不再等歌曲腿（原双路汇合门把 1076ms 的
+            // 实时流扣到 1411ms）；实时流为空时等歌曲腿
+            // 兜底；歌曲腿先到时暂存，等实时流判定。
+            func publishTracksIfReady() {
+                guard !tracksAssigned else { return }
+                let chosen: [Track]
                 if platform == .wy {
-                    // 推荐歌曲走官方热歌榜窗口轮换（offset 推进），
-                    // 不再本地洗牌同一批前 30 首。
-                    if !liveTracks.isEmpty {
-                        tracks = liveTracks
+                    if liveSettled, !liveTracks.isEmpty {
+                        chosen = liveTracks
+                    } else if liveSettled, contentTracksSettled {
+                        chosen = contentTracks
+                    } else {
+                        return
                     }
+                } else {
+                    guard contentTracksSettled else { return }
+                    chosen = contentTracks
+                }
+                tracksAssigned = true
+                if platform == .wy {
                     LXCatalogService.logSection(.wy, page: "推荐", section: "推荐歌曲",
                         endpoint: "/api/v6/playlist/detail(热歌榜3778678,offset=\(rotation * 30))",
-                        count: tracks.count)
+                        count: chosen.count)
                 }
                 recommendTracks = keptIfEmpty(
-                    NotInterestedStore.shared.filterTracks(tracks), recommendTracks)
+                    NotInterestedStore.shared.filterTracks(chosen), recommendTracks)
                 dailyFirstCover = recommendTracks.first?.album.picUrl
                     ?? contentPlaylists.first?.coverURL
-                // .tracks 在真正赋值后才结算（content+live
-                // 双路汇合语义不变）。
+                // .tracks 在真正赋值后才结算（发布口径与
+                // 原双路汇合的最终值一致）。
                 removePending(.tracks, generation: generation)
                 markCoreReadyIfNeeded()
             }
@@ -766,15 +938,35 @@ final class HomeViewModel {
                 }
                 group.addTask {
                     let start = Date()
-                    let content = await LXCatalogService.recommendedContent(
-                        platform: platform, limit: 30, variety: variety, generation: rotation)
+                    let playlists = await playlistsTask.value
                     await MainActor.run {
                         DiagnosticLogStore.shared.append(
                             level: .info, category: "推荐加载",
-                            message: "分区耗时·推荐目录",
-                            detail: "ms=\(Int(Date().timeIntervalSince(start) * 1000)) count=\(content.playlists.count + content.tracks.count)", runCategory: .interface)
+                            message: "分区耗时·推荐歌单",
+                            detail: "ms=\(Int(Date().timeIntervalSince(start) * 1000)) count=\(playlists.count)", runCategory: .interface)
                     }
-                    return .content(playlists: content.playlists, tracks: content.tracks)
+                    return .playlists(playlists)
+                }
+                group.addTask {
+                    let start = Date()
+                    let daily = await LXCatalogService.recommendedDailyTracks(
+                        platform: platform, limit: 30, variety: variety, generation: rotation)
+                    let tracks: [Track]
+                    if !daily.isEmpty {
+                        tracks = daily
+                    } else {
+                        let playlists = await playlistsTask.value
+                        tracks = await LXCatalogService.derivedRecommendedTracks(
+                            platform: platform, playlists: playlists, limit: 30,
+                            variety: variety, generation: rotation)
+                    }
+                    await MainActor.run {
+                        DiagnosticLogStore.shared.append(
+                            level: .info, category: "推荐加载",
+                            message: "分区耗时·推荐歌曲",
+                            detail: "ms=\(Int(Date().timeIntervalSince(start) * 1000)) count=\(tracks.count)", runCategory: .interface)
+                    }
+                    return .contentTracks(tracks)
                 }
                 if platform == .wy {
                     group.addTask {
@@ -792,6 +984,7 @@ final class HomeViewModel {
                 for await section in group {
                     guard generation == loadGeneration else {
                         group.cancelAll()
+                        playlistsTask.cancel()
                         break
                     }
                     switch section {
@@ -801,20 +994,27 @@ final class HomeViewModel {
                         // 榜单落地即触发排行榜预览一路（非网易
                         // 分支的 loadLXChartExtras 在此信号后跑）。
                         signalLXToplistsLanded(generation: generation)
-                    case .content(let playlists, let tracks):
+                    case .playlists(let playlists):
                         contentPlaylists = playlists
-                        contentTracks = tracks
-                        contentSettled = true
                         lxRecommendPlaylists = keptIfEmpty(Self.deduped(playlists.filter {
                             !NotInterestedStore.shared.isPlaylistFiltered(
                                 platform: $0.source, id: $0.id)
                         }, by: \.compositeKey), lxRecommendPlaylists)
                         removePending(.playlists, generation: generation)
+                        // 实时流先发布时歌单池可能未到：封面
+                        // 兜底在此补齐（与原双路汇合时
+                        // dailyFirstCover 取值一致）。
+                        if tracksAssigned, dailyFirstCover == nil {
+                            dailyFirstCover = contentPlaylists.first?.coverURL
+                        }
+                    case .contentTracks(let tracks):
+                        contentTracks = tracks
+                        contentTracksSettled = true
                     case .liveTracks(let tracks):
                         liveTracks = tracks
                         liveSettled = true
                     }
-                    assignTracksIfReady()
+                    publishTracksIfReady()
                     markCoreReadyIfNeeded()
                 }
             }
@@ -848,16 +1048,25 @@ final class HomeViewModel {
             if lxAllEmpty, let refreshFallback, refreshFallback.hasContent {
                 // 下拉刷新整轮失败：回滚刷新前内容，不顶掉页面。
                 apply(refreshFallback)
-                lxSectionError = "刷新失败，已保留上次内容"
+                handleRefreshRoundFailed(request: LoadRequest(
+                    loggedIn: loggedIn, mode: mode, platform: platform))
                 state = .loaded
                 finishSectionsIfSettled(generation: generation)
                 return
             }
             surfacePartialFailureIfNeeded()
             saveSnapshot()
-            state = lxAllEmpty
-                ? .error("LX 暂无推荐结果，请检查网络或切换推荐平台")
-                : .loaded
+            if lxAllEmpty {
+                state = .error("LX 暂无推荐结果，请检查网络或切换推荐平台")
+                if silentRetryCount < 3 {
+                    scheduleSilentRetry(
+                        after: Self.silentRetryDelays[silentRetryCount],
+                        request: LoadRequest(loggedIn: loggedIn, mode: mode,
+                                             platform: platform))
+                }
+            } else {
+                state = .loaded
+            }
             finishSectionsIfSettled(generation: generation)
             return
         }
@@ -993,16 +1202,36 @@ final class HomeViewModel {
         if netEaseAllEmpty, let refreshFallback, refreshFallback.hasContent {
             // 下拉刷新整轮失败：回滚刷新前内容，不顶掉页面。
             apply(refreshFallback)
-            lxSectionError = "刷新失败，已保留上次内容"
+            handleRefreshRoundFailed(request: LoadRequest(
+                loggedIn: loggedIn, mode: mode, platform: platform))
             state = .loaded
             finishSectionsIfSettled(generation: generation)
             return
         }
         surfacePartialFailureIfNeeded()
         saveSnapshot()
-        state = netEaseAllEmpty
-            ? .error("网易云推荐暂时不可用，请检查网络后重试")
-            : .loaded
+        if netEaseAllEmpty {
+            // 限流中途开启时给稍后再试口径并排定冷却后
+            // 重试（fix166），不与普通网络失败混同。
+            if AccountStore.shared.isLibraryRateLimited {
+                state = .error("网易云请求频繁，请稍后再试")
+                scheduleSilentRetry(
+                    after: AccountStore.shared.libraryRateLimitRemaining + 1,
+                    request: LoadRequest(loggedIn: loggedIn, mode: mode,
+                                         platform: platform),
+                    isRateLimitRetry: true)
+            } else {
+                state = .error("网易云推荐暂时不可用，请检查网络后重试")
+                if silentRetryCount < 3 {
+                    scheduleSilentRetry(
+                        after: Self.silentRetryDelays[silentRetryCount],
+                        request: LoadRequest(loggedIn: loggedIn, mode: mode,
+                                             platform: platform))
+                }
+            }
+        } else {
+            state = .loaded
+        }
         finishSectionsIfSettled(generation: generation)
     }
 
@@ -1035,16 +1264,38 @@ final class HomeViewModel {
         }
     }
 
+    /// 补充区错峰启动（fix166）：各路以 300ms 间隔
+    /// 依次起跑，把登录/刷新瞬间的并发请求峰摊平，
+    /// 不与核心区五路同毫秒叠加；取消时直接放弃
+    /// （新一轮加载已接管 pending 集合）。
+    private func staggered(_ milliseconds: Int,
+                           _ work: @MainActor () async -> Void) async {
+        if milliseconds > 0 {
+            try? await Task.sleep(for: .milliseconds(milliseconds))
+        }
+        guard !Task.isCancelled else { return }
+        await work()
+    }
+
+    /// staggered 的失败计数版（LX 补充区用）：取消时
+    /// 返回 0（新一轮已接管，不计本轮失败）。
+    private func staggeredFailures(_ milliseconds: Int,
+                                   _ work: @MainActor () async -> Int) async -> Int {
+        if milliseconds > 0 {
+            try? await Task.sleep(for: .milliseconds(milliseconds))
+        }
+        guard !Task.isCancelled else { return 0 }
+        return await work()
+    }
+
     /// 网易模式的下方分区：排行榜预览、每日推荐封面、雷达歌单、
-    /// 红心相似推荐四路并行，互不等待；各路落地即赋值上屏。
+    /// 红心相似推荐四路错峰并行，各路落地即赋值上屏。
     private func loadNetEaseDeferredExtras(loggedIn: Bool, variety: Bool, rotation: Int,
                                            generation: Int) async {
-        async let previews: Void = loadChartPreviews(generation: generation)
-        async let daily: Void = loadDailyFirstCover(loggedIn: loggedIn, variety: variety,
-                                                    generation: generation)
-        async let radar: Void = loadRadarIfLoggedIn(loggedIn: loggedIn, generation: generation)
-        async let liked: Void = loadLikedSimilarIfLoggedIn(loggedIn: loggedIn, rotation: rotation,
-                                                           generation: generation)
+        async let previews: Void = staggered(0) { await self.loadChartPreviews(generation: generation) }
+        async let daily: Void = staggered(300) { await self.loadDailyFirstCover(loggedIn: loggedIn, variety: variety, generation: generation) }
+        async let radar: Void = staggered(600) { await self.loadRadarIfLoggedIn(loggedIn: loggedIn, generation: generation) }
+        async let liked: Void = staggered(900) { await self.loadLikedSimilarIfLoggedIn(loggedIn: loggedIn, rotation: rotation, generation: generation) }
         _ = await (previews, daily, radar, liked)
     }
 
@@ -1109,7 +1360,13 @@ final class HomeViewModel {
     }
 
     func reload(loggedIn: Bool, mode: HomeRecommendationMode,
-                platform: LXCatalogPlatform) async {
+                platform: LXCatalogPlatform, silentRetry: Bool = false) async {
+        if !silentRetry {
+            // 手动刷新重置静默重试链（fix166）。
+            silentRetryTask?.cancel()
+            silentRetryTask = nil
+            silentRetryCount = 0
+        }
         if let activeRequest {
             recommendationCache.invalidate(cacheKey(for: activeRequest))
         }
@@ -1136,6 +1393,7 @@ final class HomeViewModel {
             state = .idle
         }
         lastLoadedAt = nil
+        forceNextLoad = true
         await load(loggedIn: loggedIn, mode: mode, platform: platform)
     }
 
@@ -1206,16 +1464,12 @@ final class HomeViewModel {
         // 六路补充（预览/雷达/红心/每日/新碟/歌手）与
         // 歌单/榜单组并行：async let 在组之前启动，组
         // 排空后统一 await，不再等歌单/榜单回来才启动。
-        async let previews: Void = loadChartPreviews(generation: generation)
-        async let radar: Void = loadRadarIfLoggedIn(loggedIn: loggedIn, generation: generation)
-        async let liked: Void = loadLikedSimilarIfLoggedIn(loggedIn: loggedIn, rotation: rotation,
-                                                           generation: generation)
-        async let daily: Void = loadDailyFirstCover(loggedIn: loggedIn, variety: variety,
-                                                    generation: generation)
-        async let albums: Void = loadNewAlbumsExtra(variety: variety, rotation: rotation,
-                                                    generation: generation)
-        async let artists: Void = loadTopArtistsExtra(variety: variety, rotation: rotation,
-                                                      generation: generation)
+        async let previews: Void = staggered(0) { await self.loadChartPreviews(generation: generation) }
+        async let radar: Void = staggered(300) { await self.loadRadarIfLoggedIn(loggedIn: loggedIn, generation: generation) }
+        async let liked: Void = staggered(600) { await self.loadLikedSimilarIfLoggedIn(loggedIn: loggedIn, rotation: rotation, generation: generation) }
+        async let daily: Void = staggered(900) { await self.loadDailyFirstCover(loggedIn: loggedIn, variety: variety, generation: generation) }
+        async let albums: Void = staggered(1200) { await self.loadNewAlbumsExtra(variety: variety, rotation: rotation, generation: generation) }
+        async let artists: Void = staggered(1500) { await self.loadTopArtistsExtra(variety: variety, rotation: rotation, generation: generation) }
         // 推荐歌单与榜单并发、逐区落地，不再等歌单回来才赋榜单。
         enum ExtrasSection {
             case playlists([PlaylistSummary])
@@ -1293,21 +1547,27 @@ final class HomeViewModel {
         // 不再串行排队等前一路跑完。
         async let chartFailures = loadLXChartExtrasGated(platform: platform, rotation: rotation,
                                                          generation: generation)
-        async let hotFailures = loadLXHotPlaylists(platform: platform, rotation: rotation,
-                                                   generation: generation)
-        async let albumsArtists: Void = loadLXAlbumsAndArtists(platform: platform,
-                                                               rotation: rotation,
-                                                               generation: generation)
-        async let likedSimilar: Void = loadLXLikedSimilar(platform: platform, rotation: rotation,
-                                                          generation: generation)
+        async let hotFailures = staggeredFailures(300) {
+            await self.loadLXHotPlaylists(platform: platform, rotation: rotation,
+                                          generation: generation)
+        }
+        async let albumsArtists: Void = staggered(600) { await self.loadLXAlbumsAndArtists(platform: platform, rotation: rotation, generation: generation) }
+        async let likedSimilar: Void = staggered(900) { await self.loadLXLikedSimilar(platform: platform, rotation: rotation, generation: generation) }
         let failures = await chartFailures + hotFailures
         _ = await (albumsArtists, likedSimilar)
         guard generation == loadGeneration else { return }
 
-        if failures > 0 {
-            lxSectionError = "部分推荐内容加载失败，下拉可重试"
-        } else if refreshPartialFailure {
-            lxSectionError = "部分内容刷新失败，已保留上次内容"
+        // 分区失败静默重试（fix166）：有内容上屏时不报
+        // 失败态，后台重试；耗尽才给中性提示。
+        if failures > 0 || refreshPartialFailure {
+            if hasDisplayedContent, silentRetryCount < 3 {
+                scheduleSilentRetry(
+                    after: Self.silentRetryDelays[silentRetryCount],
+                    request: activeRequest)
+                lxSectionError = nil
+            } else {
+                lxSectionError = "已保留上次内容，网络恢复后将自动更新"
+            }
         } else {
             lxSectionError = nil
         }
@@ -1535,40 +1795,144 @@ final class HomeViewModel {
             count: previews.values.reduce(0) { $0 + $1.count })
     }
 
-    /// 「根据你喜爱的歌曲为你推荐」：取几首红心歌曲走官方相似
-    /// 歌曲接口，汇总去重、剔除已红心的，封顶 12 首。刷新时
-    /// 轮换种子窗口与 simiSong 的 offset，避免永远同一批种子
-    /// 给出同一批结果。没有红心歌曲时保持空，分区不出现。
+    /// 「根据你喜爱的歌曲为你推荐」：取红心歌曲走官方相似
+    /// 歌曲接口，汇总去重、剔除已红心的，封顶 12 首。
+    /// simiSong 服务端恒 offset=0 固定窗口（fix166）：
+    /// 刷新多样性只靠种子窗口轮换与窗口内本地旋转，
+    /// 不再传 offset>0（旧 offset=5/10 切片在窗口
+    /// ≤ offset 时整批为 0，build-165 日志 count=0）。
+    /// 第一窗种子合并不足 12 首且还有未用种子时，
+    /// 轮换下一窗种子补齐；全部列表页可继续加载更多。
+    /// 没有红心歌曲时保持空，分区不出现。
     private func loadLikedSimilarTracks(rotation: Int, generation: Int) async {
         let liked = AccountStore.shared.likedTrackIDs
         guard !liked.isEmpty else {
             likedSimilarTracks = []
             likedSimilarSeedNames = [:]
+            likedSimilarSeedCursor = 0
+            likedSimilarShownIDs = []
+            likedSimilarExhausted = true
             return
         }
-        let likedList = Array(liked)
-        let seeds = LXCatalogService.rotatedWindow(likedList, start: rotation * 3, take: 6)
-        let offset = (rotation % 3) * 5
+        // 种子序固定排序：Set 迭代序随内容变化，排序后
+        // 游标跨调用稳定，加载更多不会重复消费同窗。
+        let rotatedSeeds = LXCatalogService.rotatedWindow(
+            Array(liked).sorted(), start: rotation * 6, take: liked.count)
+        likedSimilarRotation = rotation
+        var shown = Set<Int>()
+        var merged: [Track] = []
+        var reasons: [String: String] = [:]
+        var cursor = 0
+        while merged.count < 12, cursor < rotatedSeeds.count {
+            let seeds = Array(rotatedSeeds[cursor..<min(cursor + 6, rotatedSeeds.count)])
+            cursor += seeds.count
+            let batch = await fetchLikedSimilarBatch(
+                seeds: seeds, rotation: rotation, liked: liked, excluding: shown)
+            guard generation == loadGeneration else { return }
+            for item in batch where merged.count < 12 {
+                merged.append(item.track)
+                shown.insert(item.track.id)
+                if let reason = item.reason {
+                    reasons[item.track.playbackKey] = reason
+                }
+            }
+        }
+        likedSimilarSeedCursor = cursor
+        likedSimilarShownIDs = shown
+        likedSimilarExhausted = cursor >= rotatedSeeds.count
+        if merged.isEmpty, !likedSimilarTracks.isEmpty {
+            // 有红心却取到空：保留旧推荐（#123）；红心为空
+            // 已在上方合法清零。失败呈现走静默重试，
+            // 不在此报失败态（fix166）。
+            refreshPartialFailure = true
+        } else {
+            likedSimilarTracks = merged
+            likedSimilarSeedNames = reasons
+        }
+        LXCatalogService.logSection(.wy, page: "推荐", section: "根据喜爱推荐",
+            endpoint: "/api/v1/discovery/simiSong(offset=0)", count: merged.count)
+    }
+
+    /// 「根据你喜爱的歌曲推荐」加载更多（fix166）：轮换
+    /// 下一窗红心种子续拉相似歌曲并追加去重；种子
+    /// 消费完一圈即置 exhausted，按钮随之消失。
+    func loadMoreLikedSimilar() async {
+        guard !likedSimilarLoadingMore, !likedSimilarExhausted else { return }
+        let liked = AccountStore.shared.likedTrackIDs
+        guard !liked.isEmpty else {
+            likedSimilarExhausted = true
+            return
+        }
+        likedSimilarLoadingMore = true
+        defer { likedSimilarLoadingMore = false }
+        let generation = loadGeneration
+        let rotatedSeeds = LXCatalogService.rotatedWindow(
+            Array(liked).sorted(), start: likedSimilarRotation * 6, take: liked.count)
+        let seeds = Array(rotatedSeeds.dropFirst(likedSimilarSeedCursor).prefix(6))
+        guard !seeds.isEmpty else {
+            likedSimilarExhausted = true
+            return
+        }
+        likedSimilarSeedCursor += seeds.count
+        if likedSimilarSeedCursor >= rotatedSeeds.count {
+            likedSimilarExhausted = true
+        }
+        let batch = await fetchLikedSimilarBatch(
+            seeds: seeds, rotation: likedSimilarRotation,
+            liked: liked, excluding: likedSimilarShownIDs)
+        guard generation == loadGeneration else { return }
+        for item in batch {
+            likedSimilarTracks.append(item.track)
+            likedSimilarShownIDs.insert(item.track.id)
+            if let reason = item.reason {
+                likedSimilarSeedNames[item.track.playbackKey] = reason
+            }
+        }
+        LXCatalogService.logSection(.wy, page: "推荐", section: "根据喜爱推荐",
+            endpoint: "/api/v1/discovery/simiSong(offset=0)", count: batch.count)
+        saveSnapshot()
+    }
+
+    /// 一窗种子的相似歌曲拉取与轮流合并（fix166）：
+    /// 每颗种子 simiSong 恒 offset=0，批内按 rotation
+    /// 本地旋转取多样性；种子并发上限 3，种子详情
+    /// 并行拉取供推荐理由归属。返回按种子轮流排序
+    /// 的候选（已剔除红心、已展示与不感兴趣）。
+    private func fetchLikedSimilarBatch(
+        seeds: [Int], rotation: Int, liked: Set<Int>, excluding: Set<Int>
+    ) async -> [(track: Track, reason: String?)] {
         // 种子歌名与相似批并行拉：推荐理由「因为你红心了《…》」
         // 只写能如实归属到种子的曲目，取不到名字的种子不编。
         async let seedDetails = (try? await LXCatalogService.songDetails(platform: .wy, ids: seeds)) ?? []
-        let batches = await withTaskGroup(of: (Int, [Track]).self) { group in
-            for seed in seeds {
-                group.addTask {
-                    (seed, (try? await LXCatalogService.similarSongs(platform: .wy, id: seed, limit: 10, offset: offset)) ?? [])
+        var bySeed: [Int: [Track]] = [:]
+        var chunkStart = 0
+        while chunkStart < seeds.count {
+            let chunk = Array(seeds[chunkStart..<min(chunkStart + 3, seeds.count)])
+            chunkStart += chunk.count
+            let fetched = await withTaskGroup(of: (Int, [Track]).self) { group in
+                for seed in chunk {
+                    group.addTask {
+                        (seed, (try? await LXCatalogService.similarSongs(platform: .wy, id: seed, limit: 10, offset: 0)) ?? [])
+                    }
                 }
+                var collected: [Int: [Track]] = [:]
+                for await (seed, batch) in group { collected[seed] = batch }
+                return collected
             }
-            var bySeed: [Int: [Track]] = [:]
-            for await (seed, batch) in group { bySeed[seed] = batch }
-            return seeds.map { ($0, bySeed[$0] ?? []) }
+            bySeed.merge(fetched) { _, new in new }
+        }
+        let batches: [(Int, [Track])] = seeds.map { seed in
+            let raw = bySeed[seed] ?? []
+            // 窗口内本地旋转：同一窗种子在不同刷新代次
+            // 给出不同头部，替代旧 simiSong offset 轮换。
+            return (seed, LXCatalogService.rotatedWindow(
+                raw, start: rotation * 5, take: raw.count))
         }
         let seedSongs = await seedDetails
-        guard generation == loadGeneration else { return }
         let seedNames = Dictionary(seedSongs.map { ($0.id, $0.name) },
                                    uniquingKeysWith: { first, _ in first })
-        var seen = Set<Int>()
-        var merged: [Track] = []
-        var reasons: [String: String] = [:]
+        var seen = excluding
+        var result: [(track: Track, reason: String?)] = []
         // 按种子轮流取，保证每首红心歌的相似歌都有露脸机会，
         // 而不是被第一批刷满。
         let maxBatch = batches.map { $0.1.count }.max() ?? 0
@@ -1578,24 +1942,11 @@ final class HomeViewModel {
                 guard !liked.contains(track.id), seen.insert(track.id).inserted else { continue }
                 let normalized = track.normalizedForLXPlayback()
                 guard !NotInterestedStore.shared.isTrackFiltered(normalized) else { continue }
-                merged.append(normalized)
-                if let seedName = seedNames[seed] {
-                    reasons[normalized.playbackKey] = "因为你红心了《\(seedName)》"
-                }
-                if merged.count >= 12 { break }
+                result.append((track: normalized,
+                               reason: seedNames[seed].map { "因为你红心了《\($0)》" }))
             }
-            if merged.count >= 12 { break }
         }
-        if merged.isEmpty, !likedSimilarTracks.isEmpty {
-            // 有红心却取到空：保留旧推荐（#123）；红心为空
-            // 已在上方合法清零。
-            refreshPartialFailure = true
-        } else {
-            likedSimilarTracks = merged
-            likedSimilarSeedNames = reasons
-        }
-        LXCatalogService.logSection(.wy, page: "推荐", section: "根据喜爱推荐",
-            endpoint: "/api/v1/discovery/simiSong(offset=\(offset))", count: merged.count)
+        return result
     }
 
     /// 推荐歌单：登录时官方每日推荐歌单（recommend/resource，
@@ -3010,6 +3361,12 @@ struct LikedSimilarAllView: View {
     @Environment(AccountStore.self) private var account
     @Environment(SettingsManager.self) private var settings
 
+    /// 加载更多只适用网易云种子轮换路径（fix166）；
+    /// 非网易 LX 分区走同歌手汇总，无种子游标。
+    private var isNetEaseLikedSimilar: Bool {
+        !(model.activeMode == .lx && model.activePlatform != .wy)
+    }
+
     private var tracks: [Track] {
         notInterested.filterTracks(
             model.activeMode == .lx && model.activePlatform != .wy
@@ -3046,6 +3403,22 @@ struct LikedSimilarAllView: View {
                                                       startAt: track, context: nil)
                         }
                         .equatable()
+                    }
+                    if isNetEaseLikedSimilar, !model.likedSimilarExhausted {
+                        Button {
+                            Task { await model.loadMoreLikedSimilar() }
+                        } label: {
+                            HStack(spacing: Theme.Spacing.sm) {
+                                if model.likedSimilarLoadingMore {
+                                    ProgressView()
+                                }
+                                Text("加载更多")
+                                    .font(AppFont.font(.subheadline))
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.likedSimilarLoadingMore)
                     }
                 } else if isLoading {
                     VStack(spacing: Theme.Spacing.xl) {

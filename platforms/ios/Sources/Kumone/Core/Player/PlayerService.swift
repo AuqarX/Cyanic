@@ -1413,6 +1413,9 @@ final class PlayerService {
     private enum ChainOpenOutcome {
         case opened(LoadedSource)
         case noSourceAvailable
+        /// Third-party mode with no enabled custom source
+        /// (fix166): presented as guidance, not a failure.
+        case noCustomSourceEnabled
         case failed(Error)
         case superseded
     }
@@ -1459,6 +1462,7 @@ final class PlayerService {
                 resolved = try await CodaChainSourceResolver.shared.resolve(
                     track: track, quality: requestedQuality, purpose: .playback)
             } catch let error as CodaChainResolveError {
+                if case .noCustomSourceEnabled = error { return .noCustomSourceEnabled }
                 if case .noSourceAvailable = error { return .noSourceAvailable }
                 if case .cancelled = error { return .superseded }
                 return .failed(error)
@@ -1620,6 +1624,20 @@ final class PlayerService {
     ) -> ResolvedSource? {
         guard let prepared = preparedNextResolved else { return nil }
         guard prepared.trackKey == track.playbackKey else { return nil }
+        // A prepared official fallback in third-party
+        // priority is re-asked at playback start (fix166):
+        // the prefetch may have missed the custom sources
+        // transiently, and the user-priority ask must get
+        // its chance before the fallback plays.
+        if prepared.resolved.officialFallback,
+           SettingsManager.shared.playbackSourceMode == .thirdParty {
+            dropPreparedNextResolved()
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "后台衔接",
+                message: "预备为官方兜底，起播前重问自定义源",
+                detail: "《\(track.name)》", runCategory: .source)
+            return nil
+        }
         guard prepared.requestedQuality == quality,
               prepared.sourceMode == SettingsManager.shared.playbackSourceMode,
               prepared.isFresh,
@@ -1670,6 +1688,19 @@ final class PlayerService {
             publishLoadedSource(loaded, track: track, generation: generation,
                                 basis: "音源解析档")
             landAfterChainLoad(track: track, startAt: startAt)
+        case .noCustomSourceEnabled:
+            // A fixable setup state, not a resolve failure
+            // (fix166): one guidance prompt and a stop — the
+            // next song faces the same state, so an
+            // auto-advance start stops here too instead of
+            // burning the queue's failure budget.
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "音源解析",
+                message: "第三方模式无启用的自定义音源，已提示导入",
+                detail: "《\(track.name)》未解析：第三方模式下没有启用的自定义音源。", runCategory: .source)
+            FeedbackCenter.shared.show(
+                "第三方模式下没有启用的自定义音源，请到设置-自定义源管理导入，或切换音源模式", kind: .info)
+            stopAfterPlaybackFailure()
         case .noSourceAvailable:
             if currentStartWasAutoAdvance {
                 skipAfterHandoffFailure(track: track, reason: "没有可用的播放音源")
@@ -2820,6 +2851,14 @@ final class PlayerService {
         }
     }
     @ObservationIgnored private var runtimeStarted = false
+    /// 运行时系统面（音频会话/引擎接线/远程命令）是否已
+    /// 激活（fix166 冷启动）：startRuntime 只启动续播解码
+    /// 并排队激活，激活在首帧后执行；用户首帧后抢先点播
+    /// 时由 play/toggle 入口同步补激活，不等排队任务。
+    @ObservationIgnored private var runtimeActivated = false
+    /// 后台续播解码结果（激活与解码谁后到谁触发落定）。
+    @ObservationIgnored private var pendingLaunchRestore: (state: PersistedState?, position: PersistedPosition?)?
+    @ObservationIgnored private var launchRestoreDecodeFinished = false
 
     private init() {
         // 冷启动打点的 t0 锚点：本单例在场景搭建期最早被触达
@@ -2864,6 +2903,31 @@ final class PlayerService {
     func startRuntime() {
         guard !runtimeStarted else { return }
         runtimeStarted = true
+        // fix166 冷启动：续播完整状态的磁盘解码立即在后台
+        // 启动（与首帧渲染并行，纯文件 IO 不占主线程）；
+        // 系统面激活（音频会话 setActive、引擎接线、远程
+        // 命令中心、Now Playing 元数据）整体延后到首帧
+        // 上屏后——原同步段实测占锚点→首帧 1163ms 中的
+        // 约 400ms（真机日志：播放链 +236ms 后主线程静默
+        // 至首帧 +1163ms）。单曲快照已在 init 同步应用，
+        // 迷你栏首帧在场不受影响；自动起播在激活与解码
+        // 双落定后触发，墙钟不晚于原路径。
+        beginLaunchRestoreDecode()
+        Task { @MainActor [weak self] in
+            await StartupTiming.waitForFirstFrame()
+            self?.activateRuntimeIfNeeded()
+        }
+    }
+
+    /// 激活运行时系统面（幂等）：首帧后由 startRuntime 的
+    /// 排队任务调用；用户抢先点播时由 play/toggle 入口
+    /// 同步调用，点播不等待排队任务。
+    func activateRuntimeIfNeeded() {
+        if !runtimeStarted {
+            startRuntime()
+        }
+        guard !runtimeActivated else { return }
+        runtimeActivated = true
 
         #if os(iOS)
         // 后台下载会话尽早接回（Coda 借鉴 #5）：系统
@@ -3047,7 +3111,9 @@ final class PlayerService {
         }
 
         NowPlayingManager.shared.attach(to: self)
-        restoreState()
+        restoreSystemSideEffects()
+        finishLaunchRestoreIfReady()
+        StartupTiming.mark("运行时激活完成")
     }
 
     /// Starts (or restarts) the position ticker: the chain's
@@ -3346,6 +3412,9 @@ final class PlayerService {
     func play(tracks: [Track], source: PlaySource, startAtIndex: Int?,
               context: PlayContext? = nil, shuffleOrder: Bool = false) {
         guard !tracks.isEmpty else { return }
+        // 首帧后抢先点播：运行时系统面可能尚未激活，
+        // 同步补激活再走解析/起播（fix166 冷启动）。
+        activateRuntimeIfNeeded()
         userPlayBeganToken += 1
         if let context { recordRecent(context) }
         isFMMode = false
@@ -3743,6 +3812,7 @@ final class PlayerService {
     }
 
     func togglePlayPause() {
+        activateRuntimeIfNeeded()
         guard let track = currentTrack else {
             _ = resumeLastPlayback()
             return
@@ -3779,6 +3849,7 @@ final class PlayerService {
     }
 
     func next() {
+        activateRuntimeIfNeeded()
         cancelTransition()
         guard autoMixEnabled else {
             advanceToNext(userInitiated: true)
@@ -3794,6 +3865,7 @@ final class PlayerService {
     }
 
     func previous() {
+        activateRuntimeIfNeeded()
         if isFMMode { return }
         cancelTransition()
         let position = backendHasItem ? livePlaybackTime : progress
@@ -5715,6 +5787,11 @@ final class PlayerService {
                               resumeAt: TimeInterval? = nil,
                               autoAdvance: Bool = false,
                               transitionEntry: Bool = false) {
+        // Every start path funnels here (fix166 review
+        // S4): queue jumps and FM starts that skip the
+        // play/toggle/next/previous entries still get the
+        // deferred runtime wiring before they resolve.
+        activateRuntimeIfNeeded()
         // A single-deck AutoMix entry: the outgoing side
         // already faded to silence, so this start fades
         // in even when it lands through a seek.
@@ -6874,18 +6951,30 @@ final class PlayerService {
     /// 决定是否自动从落盘进度起播。旧实现只有后台解码一条
     /// 路：currentTrack 迟到赋值让迷你栏偶发不出现、主窗口
     /// 的一次性自动播放检查也常在恢复前跑完而失效。
-    private func restoreState() {
-        // 快照状态通常已在 init 内应用；这里补系统面副作用
-        // （init 阶段不触碰远程命令中心）。init 未应用时
-        // （如快照在 init 后才落盘的边缘情形）先补状态。
-        if launchSnapshotKey == nil {
-            applyLaunchSnapshotState()
-        }
+    /// 续播恢复的系统面副作用（远程命令已 attach 后才
+    /// 可调用）：Now Playing 元数据与歌词加载。快照状态
+    /// 本身已在 init 应用（迷你栏首帧在场），此处只补
+    /// init 阶段不能触碰的系统媒体服务。
+    private func restoreSystemSideEffects() {
         if let track = currentTrack, launchSnapshotKey == track.playbackKey {
             NowPlayingManager.shared.updateMetadata(for: track, duration: duration)
             Task {
                 await loadLyrics(for: track, generation: resolveGeneration)
             }
+        }
+    }
+
+    /// 后台解码完整续播状态（队列/下标/最近播放）：纯
+    /// 文件读取与 JSON 解码在 detached 任务执行，与首帧
+    /// 渲染并行；落定合并等运行时激活后由
+    /// finishLaunchRestoreIfReady 触发（自动起播依赖
+    /// 音频会话与引擎接线）。
+    private func beginLaunchRestoreDecode() {
+        // 快照状态通常已在 init 内应用；init 未应用时
+        // （如快照在 init 后才落盘的边缘情形）先补状态，
+        // 保证首帧迷你栏与激活后的元数据口径一致。
+        if launchSnapshotKey == nil {
+            applyLaunchSnapshotState()
         }
         let stateURL = Self.stateFileURL
         let positionURL = Self.positionFileURL
@@ -6897,9 +6986,22 @@ final class PlayerService {
                 try? JSONDecoder().decode(PersistedPosition.self, from: $0)
             }
             await MainActor.run {
-                self?.finishLaunchRestore(state: state, position: position)
+                guard let self else { return }
+                self.pendingLaunchRestore = (state: state, position: position)
+                self.launchRestoreDecodeFinished = true
+                self.finishLaunchRestoreIfReady()
             }
         }
+    }
+
+    /// 激活与解码双落定后合并续播状态（任一先到都只
+    /// 记账不落定）；finishLaunchRestore 内部的用户抢先
+    /// 播放守卫不变。
+    private func finishLaunchRestoreIfReady() {
+        guard runtimeActivated, launchRestoreDecodeFinished,
+              let pending = pendingLaunchRestore else { return }
+        pendingLaunchRestore = nil
+        finishLaunchRestore(state: pending.state, position: pending.position)
     }
 
     /// 同步应用单曲快照的纯状态部分：只解码一首歌，开销可

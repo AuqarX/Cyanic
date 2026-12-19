@@ -38,16 +38,21 @@ enum DeviceMemoryTier: String, Sendable {
     var imageCacheCostLimit: Int {
         switch self {
         case .low: return 32 * 1024 * 1024
-        case .medium: return 48 * 1024 * 1024
-        case .high: return 64 * 1024 * 1024
+        case .medium: return 40 * 1024 * 1024
+        // 内存治理 fix166：高档 64MB → 44MB。真机长时
+        // 采样 311MB 时主缓存已饱和（磁盘层 1460 个/
+        // 60.1MB）；44MB 仍可驻留约 430 张 160 档行
+        // 封面，淘汰后按需从磁盘重解码（160 档解码
+        // 为毫秒级），滚动窗口预取不变。
+        case .high: return 44 * 1024 * 1024
         }
     }
 
     var imageCacheCountLimit: Int {
         switch self {
         case .low: return 400
-        case .medium: return 600
-        case .high: return 800
+        case .medium: return 520
+        case .high: return 560
         }
     }
 
@@ -57,7 +62,10 @@ enum DeviceMemoryTier: String, Sendable {
         switch self {
         case .low: return 4 * 1024 * 1024
         case .medium: return 6 * 1024 * 1024
-        case .high: return 8 * 1024 * 1024
+        // 内存治理 fix166：背景纹理为 256px（约
+        // 256KB/张），高档 12 张实际约 3MB，成本
+        // 上限 6MB 不绑手，只收驻留张数。
+        case .high: return 6 * 1024 * 1024
         }
     }
 
@@ -65,7 +73,7 @@ enum DeviceMemoryTier: String, Sendable {
         switch self {
         case .low: return 8
         case .medium: return 12
-        case .high: return 16
+        case .high: return 12
         }
     }
 
@@ -110,6 +118,7 @@ enum MemoryWarningReclaimer {
     /// 注册监听（幂等）：由 ImageCache 初始化时调用。
     static func install() {
         _ = observerToken
+        _ = backgroundToken
     }
 
     private static let observerToken: NSObjectProtocol? = {
@@ -126,6 +135,23 @@ enum MemoryWarningReclaimer {
         #endif
     }()
 
+    /// 进后台监听（内存治理 fix166）：后台只削大图档
+    /// （播放页/锁屏大图），行封面小档保留，回前台
+    /// 列表不冷启动；降低后台驻留被系统回收的概率。
+    private static let backgroundToken: NSObjectProtocol? = {
+        #if os(iOS)
+        return NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            ImageCache.shared.trimLargeBuckets(keepingAtMost: 384)
+        }
+        #else
+        return nil
+        #endif
+    }()
+
     private static func reclaim() {
         ImageCache.shared.handleMemoryWarning()
         #if os(iOS)
@@ -134,6 +160,17 @@ enum MemoryWarningReclaimer {
         FlowingLightPaletteExtractor.clearCache()
         let tierLabel = DeviceMemoryTier.current.label
         Task { @MainActor in
+            // 内存治理 fix166：回收面扩到详情会话缓存与
+            // LX 预解析暂存。详情缓存清掉后重进详情页
+            // 走网络重拉（警告罕见，可接受）；预解析
+            // 暂存清掉后下一次交接重新解析，不影响
+            // 正在播放的流。
+            NeteasePlaylistDetailCache.shared.clear()
+            LXPlaylistDetailCache.shared.clear()
+            AccountPlaylistTracksCache.shared.clear()
+            #if os(iOS)
+            LXHostCoordinator.shared.handleMemoryWarning()
+            #endif
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "内存",
                 message: "内存警告回收：图片缓存已清空（档位 \(tierLabel)）",

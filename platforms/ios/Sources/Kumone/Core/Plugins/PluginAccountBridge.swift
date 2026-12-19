@@ -589,12 +589,19 @@ final class PluginAccountBridge {
         // hook subsumes the forced mirror rebuild (and clears
         // the signed-out shard via its fingerprint reset).
         Task { @MainActor in
-            await CloudFavoriteStore.shared.handlePluginAccountChange()
+            // 错峰串行化（fix166）：先让账号门面落地
+            // （资料库刷新单飞合并），再延 2 秒重建
+            // 收藏索引，避免登录采纳同秒内资料库 /
+            // 收藏 / 推荐分区三路批量拉取叠加撞
+            // 网易云「操作频繁」（build-165 日志
+            // 02:00:30–35）。
             if provider == .netease {
                 await AccountStore.shared.handlePluginAccountChange()
             } else if provider == .qq {
                 await QQMusicSessionStore.shared.handlePluginAccountChange()
             }
+            try? await Task.sleep(for: .seconds(2))
+            await CloudFavoriteStore.shared.handlePluginAccountChange()
         }
         let userInfo: [String: String] = [Self.providerKey: provider.rawValue, Self.reasonKey: reason.rawValue]
         NotificationCenter.default.post(name: Self.lyricsCacheInvalidationNotification, object: self, userInfo: userInfo)

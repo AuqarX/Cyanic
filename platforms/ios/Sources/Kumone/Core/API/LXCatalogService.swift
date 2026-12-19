@@ -1277,19 +1277,31 @@ enum LXCatalogService {
     /// 不再靠本地 shuffled 碰运气。
     /// `preferNewest`（#123 广场口径）：歌单走官方最新排序
     /// 第一页、不按代次轮换分页；默认关，推荐页口径不变。
-    static func recommendedContent(platform: LXCatalogPlatform, limit: Int = 30, variety: Bool = false,
-                                   generation: Int = 0, preferNewest: Bool = false)
-        async -> (playlists: [LXPlaylistSummary], tracks: [Track]) {
-        guard platform != .aggregate else { return ([], []) }
+    /// 推荐歌单（LX 首页核心分区）：官方推荐歌单池，
+    /// 与推荐歌曲的每日/派生腿无数据依赖，独立成路
+    /// 供首页先发布歌单、后补歌曲（fix166 冷启动：
+    /// 原 recommendedContent 把歌单扣到歌曲腿跑完
+    /// 才返回，歌单实测 452ms 就绪却 1411ms 才上屏）。
+    static func recommendedPlaylists(platform: LXCatalogPlatform, limit: Int = 30,
+                                     variety: Bool = false, generation: Int = 0,
+                                     preferNewest: Bool = false) async -> [LXPlaylistSummary] {
+        guard platform != .aggregate else { return [] }
         let rotation = variety ? max(generation, 1) : generation
-
         let page = preferNewest ? 1 : 1 + (rotation % 5)
         let playlists = (try? await recommendedSonglists(platform: platform, limit: limit, page: page,
                                                          preferNewest: preferNewest)) ?? []
+        logSection(platform, page: "推荐", section: "推荐歌单",
+                   endpoint: songlistEndpoint(platform), count: playlists.count)
+        return playlists
+    }
 
-        // 官方推荐歌曲优先：QQ 每日30首（需登录）。插件
-        // 接管时两平台都走插件 dailySongs（网易云补对称
-        // 腿，内置网易云仍走下方歌单派生装配不变）。
+    /// 官方每日推荐歌曲腿（插件 dailySongs / QQ 每日
+    /// 30 首）：与歌单池无依赖，可并行启动。返回空
+    /// 表示官方腿无货，调用方走歌单派生兜底。
+    static func recommendedDailyTracks(platform: LXCatalogPlatform, limit: Int = 30,
+                                       variety: Bool = false, generation: Int = 0) async -> [Track] {
+        guard platform != .aggregate else { return [] }
+        let rotation = variety ? max(generation, 1) : generation
         var officialTracks: [Track] = []
         var officialEndpoint = ""
         if let plugin = await pluginPlatform(for: platform) {
@@ -1303,30 +1315,28 @@ enum LXCatalogService {
                 officialTracks = []
             }
         }
-        if officialTracks.isEmpty {
-            switch platform {
-            case .tx:
-                officialEndpoint = "music.srfDissInfo.aiDissInfo/uniform_get_Dissinfo(dirid=202)"
-                if let cookie = await MainActor.run(body: { QQMusicSessionStore.shared.cookie }), !cookie.isEmpty {
-                    officialTracks = await QQMusicAPI.shared.dailyRecommendTracks(cookie: cookie)
-                }
-            default:
-                break
+        if officialTracks.isEmpty, platform == .tx {
+            officialEndpoint = "music.srfDissInfo.aiDissInfo/uniform_get_Dissinfo(dirid=202)"
+            if let cookie = await MainActor.run(body: { QQMusicSessionStore.shared.cookie }), !cookie.isEmpty {
+                officialTracks = await QQMusicAPI.shared.dailyRecommendTracks(cookie: cookie)
             }
         }
-        if !officialTracks.isEmpty {
-            // 每日推荐本身按天更新、批内稳定：刷新时窗口轮换
-            // 展示顺序，内容仍是官方当日推荐。
-            let windowed = rotatedWindow(officialTracks, start: rotation * 10, take: limit)
-            logSection(platform, page: "推荐", section: "推荐歌曲",
-                       endpoint: officialEndpoint, count: windowed.count)
-            logSection(platform, page: "推荐", section: "推荐歌单",
-                       endpoint: songlistEndpoint(platform), count: playlists.count)
-            return (playlists: playlists, tracks: windowed)
-        }
+        guard !officialTracks.isEmpty else { return [] }
+        // 每日推荐本身按天更新、批内稳定：刷新时窗口轮换
+        // 展示顺序，内容仍是官方当日推荐。
+        let windowed = rotatedWindow(officialTracks, start: rotation * 10, take: limit)
+        logSection(platform, page: "推荐", section: "推荐歌曲",
+                   endpoint: officialEndpoint, count: windowed.count)
+        return windowed
+    }
 
-        // 兜底派生：官方推荐歌单的歌曲轮流拼装（候选歌单按
-        // 代次轮换窗口、歌曲按歌单轮流取，避免第一张歌单刷满）。
+    /// 歌单派生兜底：官方推荐歌单的歌曲轮流拼装（候选
+    /// 歌单按代次轮换窗口、歌曲按歌单轮流取，避免第一
+    /// 张歌单刷满）。只在每日腿无货时调用。
+    static func derivedRecommendedTracks(platform: LXCatalogPlatform,
+                                         playlists: [LXPlaylistSummary], limit: Int = 30,
+                                         variety: Bool = false, generation: Int = 0) async -> [Track] {
+        let rotation = variety ? max(generation, 1) : generation
         let candidates = rotatedWindow(playlists, start: rotation * 3, take: 3)
         let groups = await withTaskGroup(of: [Track].self, returning: [[Track]].self) { group in
             for playlist in candidates {
@@ -1356,8 +1366,32 @@ enum LXCatalogService {
         }
         logSection(platform, page: "推荐", section: "推荐歌曲",
                    endpoint: "派生自官方推荐歌单歌曲(\(songlistEndpoint(platform)))", count: tracks.count)
-        logSection(platform, page: "推荐", section: "推荐歌单",
-                   endpoint: songlistEndpoint(platform), count: playlists.count)
+        return tracks
+    }
+
+    static func recommendedContent(platform: LXCatalogPlatform, limit: Int = 30, variety: Bool = false,
+                                   generation: Int = 0, preferNewest: Bool = false)
+        async -> (playlists: [LXPlaylistSummary], tracks: [Track]) {
+        guard platform != .aggregate else { return ([], []) }
+        // 歌单池与每日腿并行（fix166）：原串行链在每日
+        // 腿失败时还要再等派生三路详情，歌单与歌曲
+        // 双双被拖到链尾；两腿无依赖，并行后总耗时取
+        // 慢腿而非两腿之和。派生兜底仍等歌单（候选
+        // 歌单来自歌单池），语义不变。
+        async let playlistsTask = recommendedPlaylists(
+            platform: platform, limit: limit, variety: variety,
+            generation: generation, preferNewest: preferNewest)
+        async let dailyTask = recommendedDailyTracks(
+            platform: platform, limit: limit, variety: variety,
+            generation: generation)
+        let playlists = await playlistsTask
+        let daily = await dailyTask
+        if !daily.isEmpty {
+            return (playlists: playlists, tracks: daily)
+        }
+        let tracks = await derivedRecommendedTracks(
+            platform: platform, playlists: playlists, limit: limit,
+            variety: variety, generation: generation)
         return (playlists: playlists, tracks: tracks)
     }
 
@@ -2574,14 +2608,38 @@ enum LXCatalogService {
                     id: pluginPlaylistIntID(id, bridge: bridge))
                 let detail = content.detail
                 guard !detail.tracks.isEmpty else { throw LXCatalogError.invalidResponse }
+                var tracks = pluginTracks(detail.tracks, platform: source)
+                var coverURL = detail.coverImgUrl
+                var name = detail.name
+                // QQ plugin truncation guard (fix166): the
+                // plugin's first getcdinfo page can come
+                // back short of the playlist's real total
+                // (its paging assumes a 300-song first page
+                // the endpoint does not promise), and its
+                // echoed playlist can lack the cover. When
+                // the plugin answer is short or coverless,
+                // the built-in QQ detail (song_num=1000,
+                // dirinfo cover) completes it; equal counts
+                // keep the plugin tracks with their
+                // plugin_data intact.
+                if source == .tx,
+                   detail.trackCount > detail.tracks.count || coverURL == nil || name.isEmpty,
+                   let builtin = try? await qqPlaylistDetail(id: id) {
+                    if builtin.tracks.count > tracks.count {
+                        tracks = builtin.tracks
+                    }
+                    if coverURL == nil { coverURL = builtin.coverURL }
+                    if name.isEmpty { name = builtin.name }
+                }
+                if coverURL == nil { coverURL = tracks.first?.album.picUrl }
                 return LXPlaylistDetail(
                     id: id,
-                    name: detail.name.isEmpty && source == .tx ? "QQ 音乐歌单" : detail.name,
-                    coverURL: detail.coverImgUrl,
+                    name: name.isEmpty && source == .tx ? "QQ 音乐歌单" : name,
+                    coverURL: coverURL,
                     description: detail.description,
                     author: detail.creator?.nickname,
                     playCount: detail.playCount,
-                    tracks: pluginTracks(detail.tracks, platform: source),
+                    tracks: tracks,
                     source: source)
             } catch is CancellationError {
                 throw CancellationError()
@@ -4546,16 +4604,29 @@ extension LXCatalogService {
         return tracks
     }
 
+    /// 相似歌曲本地轮换切片（fix166）：simiSong 服务端
+    /// 固定窗口且忽略 limit/offset，dropFirst(offset) 在
+    /// 窗口 ≤ offset 时整批为 0（build-165 日志 offset=5
+    /// count=0）。改为窗口内旋转：offset 只决定起点，
+    /// 超过窗口长度回绕，窗口非空时永不返回空。
+    private static func rotatedSimilarSlice(_ tracks: [Track],
+                                            limit: Int, offset: Int) -> [Track] {
+        guard !tracks.isEmpty else { return [] }
+        let start = max(0, offset) % tracks.count
+        let rotated = Array(tracks[start...]) + Array(tracks[..<start])
+        return Array(rotated.prefix(max(1, limit)))
+    }
+
     /// 相似歌曲。插件无 offset，按 limit+offset 拉取后
-    /// 客户端切片保持分页口径。
+    /// 客户端轮换切片（服务端请求不带 offset）。
     static func similarSongs(track: Track, limit: Int = 30, offset: Int = 0) async throws -> [Track] {
         if let plugin = await pluginPlatform(for: .wy) {
             do {
                 await pluginBridge(plugin).remember(track)
                 let tracks = try await plugin.similarSongs(
                     id: track.id, limit: limit + max(0, offset))
-                return Array(pluginTracks(tracks, platform: .wy)
-                    .dropFirst(max(0, offset)).prefix(max(1, limit)))
+                return rotatedSimilarSlice(pluginTracks(tracks, platform: .wy),
+                                           limit: limit, offset: offset)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -4956,8 +5027,8 @@ extension LXCatalogService {
         if let plugin = await pluginPlatform(for: .wy) {
             do {
                 let tracks = try await plugin.similarSongs(id: id, limit: limit + max(0, offset))
-                return Array(pluginTracks(tracks, platform: .wy)
-                    .dropFirst(max(0, offset)).prefix(max(1, limit)))
+                return rotatedSimilarSlice(pluginTracks(tracks, platform: .wy),
+                                           limit: limit, offset: offset)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {

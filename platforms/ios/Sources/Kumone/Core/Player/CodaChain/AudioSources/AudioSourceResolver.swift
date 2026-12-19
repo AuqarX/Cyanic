@@ -375,27 +375,67 @@ struct PluginShadowSource: AudioSource, Sendable {
     }
 
     func resolve(_ query: AudioSourceQuery, quality: AudioQuality) async throws -> AudioSourceStream? {
-        do {
-            if let stream = try await plugin.resolve(query, quality: quality) {
-                return stream
-            }
-            return try await builtinStream(query, quality: quality, pluginError: nil)
-        } catch let miss as AudioSourceMiss {
-            if case .noPermission = miss { throw miss }
-            return try await builtinStream(query, quality: quality, pluginError: miss)
-        } catch {
-            if error is CancellationError || Task.isCancelled { throw error }
-            return try await builtinStream(query, quality: quality, pluginError: error)
+        // A remembered plugin miss (fix166): the same song at the
+        // same tier goes straight to the built-in source for the
+        // memory's lifetime, so a plugin gap costs one plugin ask
+        // per window instead of one per resolve, probe and retry.
+        if let remembered = await PluginMissMemory.shared.miss(
+            source: plugin.sourceID, query: query, quality: quality) {
+            return try await builtinStream(
+                query, quality: quality, pluginError: remembered, journal: false)
         }
+        let outcome = await PluginAskGate.shared.ask(
+            source: plugin.sourceID, query: query, quality: quality
+        ) { [plugin] in
+            do {
+                return PluginAskOutcome(stream: try await plugin.resolve(query, quality: quality), error: nil)
+            } catch {
+                return PluginAskOutcome(stream: nil, error: error)
+            }
+        }
+        // The gate does not answer caller cancellation
+        // (fix166 review S2): a resolve the race already
+        // abandoned must not go on to ask the built-in
+        // source. Miss bookkeeping below is kept — the
+        // memory serves the next ask either way.
+        if Task.isCancelled { throw CancellationError() }
+        if let stream = outcome.stream {
+            await PluginMissMemory.shared.clear(
+                source: plugin.sourceID, query: query, quality: quality)
+            return stream
+        }
+        if let error = outcome.error {
+            if let miss = error as? AudioSourceMiss {
+                if case .noPermission = miss { throw miss }
+                await PluginMissMemory.shared.remember(
+                    miss, source: plugin.sourceID, query: query, quality: quality)
+                return try await builtinStream(query, quality: quality, pluginError: miss, journal: true)
+            }
+            if error is CancellationError || Task.isCancelled { throw error }
+            await PluginMissMemory.shared.rememberTransient(
+                source: plugin.sourceID, query: query, quality: quality)
+            return try await builtinStream(query, quality: quality, pluginError: error, journal: true)
+        }
+        // The plugin answered with no stream and no refusal
+        // (kept for source shapes that still return nil): a
+        // definite miss, remembered like a `noStream` refusal.
+        let miss = AudioSourceMiss.noStream("插件没有返回可播放地址")
+        await PluginMissMemory.shared.remember(
+            miss, source: plugin.sourceID, query: query, quality: quality)
+        return try await builtinStream(query, quality: quality, pluginError: miss, journal: true)
     }
 
     /// The built-in source's answer after the plugin could not
     /// serve the song. The built-in's own error is the last word
     /// on the account; a built-in miss rethrows the plugin's
     /// refusal, which names the song the plugin actually found.
+    /// `journal` is false on a remembered miss: the fresh miss
+    /// already left its 插件 line for this window.
     private func builtinStream(_ query: AudioSourceQuery, quality: AudioQuality,
-                               pluginError: Error?) async throws -> AudioSourceStream? {
-        await Self.journalFallback(id: id, query: query, pluginError: pluginError)
+                               pluginError: Error?, journal: Bool) async throws -> AudioSourceStream? {
+        if journal {
+            await Self.journalFallback(id: id, query: query, pluginError: pluginError)
+        }
         if let stream = try await builtin.resolve(query, quality: quality) {
             return stream
         }
@@ -404,6 +444,14 @@ struct PluginShadowSource: AudioSource, Sendable {
     }
 
     func qualityOptions(_ query: AudioSourceQuery) async throws -> [SourceQualityOption] {
+        // The panel asks per tier, so the memory is read across
+        // tiers here — but only a no-copy miss skips the plugin:
+        // a no-stream miss at one tier says nothing about the
+        // tiers the plugin could list.
+        if await PluginMissMemory.shared.hasNoMatchMiss(
+            source: plugin.sourceID, query: query) {
+            return try await builtin.qualityOptions(query)
+        }
         do {
             let options = try await plugin.qualityOptions(query)
             if !options.isEmpty { return options }
@@ -483,6 +531,9 @@ enum AudioSourceMiss: LocalizedError, Equatable {
     case noPermission(String)
     /// The signed address was refused as expired.
     case signatureExpired(String)
+    /// The source did not answer inside its budget (a plugin
+    /// script that never settled its call).
+    case timedOut(String)
 
     var errorDescription: String? {
         switch self {
@@ -490,6 +541,7 @@ enum AudioSourceMiss: LocalizedError, Equatable {
         case .noStream(let reason): return reason
         case .noPermission(let reason): return reason
         case .signatureExpired(let reason): return reason
+        case .timedOut(let reason): return reason
         }
     }
 
@@ -502,7 +554,125 @@ enum AudioSourceMiss: LocalizedError, Equatable {
         case .noStream: return 60
         case .noPermission: return 60
         case .signatureExpired: return nil
+        case .timedOut: return 60
         }
+    }
+}
+
+/// One plugin ask's answer, boxed for the gate below.
+struct PluginAskOutcome: @unchecked Sendable {
+    let stream: AudioSourceStream?
+    let error: Error?
+}
+
+/// Concurrent identical plugin asks share one script call
+/// (fix166): playback, prefetch, tier probes and retries used
+/// to ask the same plugin for the same song and tier at the
+/// same moment, each paying the script round-trip and each
+/// leaving its own fallback line. A finished ask is never
+/// reused — the next ask goes through `PluginMissMemory` or
+/// asks again, as in Coda.
+actor PluginAskGate {
+    static let shared = PluginAskGate()
+
+    private struct Key: Hashable {
+        let source: String
+        let playbackKey: String
+        let quality: String
+    }
+
+    private var inFlight: [Key: Task<PluginAskOutcome, Never>] = [:]
+
+    func ask(source: String, query: AudioSourceQuery, quality: AudioQuality,
+             operation: @escaping @Sendable () async -> PluginAskOutcome) async -> PluginAskOutcome {
+        let key = Key(source: source, playbackKey: query.playbackKey, quality: quality.rawValue)
+        if let running = inFlight[key] { return await running.value }
+        let task = Task { await operation() }
+        inFlight[key] = task
+        let outcome = await task.value
+        inFlight[key] = nil
+        return outcome
+    }
+}
+
+/// Remembers, for a while, that a plugin could not serve a
+/// song at a tier, so the shadow source goes straight to the
+/// built-in source instead of re-asking the script on every
+/// resolve (fix166). Definite misses (no copy, no stream)
+/// hold for ten minutes — the same window the match cache
+/// and the failure memory give a platform's no-match answer;
+/// transient failures (timeout, script error) hold for a
+/// minute. A permission refusal is never remembered here:
+/// the shadow source rethrows it untouched. A plugin success
+/// clears the entry, so a plugin that recovers serves the
+/// next ask at once.
+actor PluginMissMemory {
+    static let shared = PluginMissMemory()
+
+    static let definiteLifetime: TimeInterval = 10 * 60
+    static let transientLifetime: TimeInterval = 60
+
+    private struct Key: Hashable {
+        let source: String
+        let playbackKey: String
+        let quality: String
+    }
+
+    private var misses: [Key: (miss: AudioSourceMiss, expiry: Date, definite: Bool)] = [:]
+
+    func miss(source: String, query: AudioSourceQuery,
+              quality: AudioQuality) -> AudioSourceMiss? {
+        let key = Key(source: source, playbackKey: query.playbackKey, quality: quality.rawValue)
+        guard let entry = misses[key] else { return nil }
+        if entry.expiry > Date() { return entry.miss }
+        misses[key] = nil
+        return nil
+    }
+
+    /// Whether any tier holds a no-copy miss for the song
+    /// (the quality panel's cross-tier read).
+    func hasNoMatchMiss(source: String, query: AudioSourceQuery) -> Bool {
+        let now = Date()
+        return misses.contains { key, entry in
+            guard key.source == source, key.playbackKey == query.playbackKey,
+                  entry.expiry > now else { return false }
+            if case .noMatch = entry.miss { return true }
+            return false
+        }
+    }
+
+    func remember(_ miss: AudioSourceMiss, source: String,
+                  query: AudioSourceQuery, quality: AudioQuality) {
+        let definite: Bool
+        switch miss {
+        case .noMatch, .noStream:
+            definite = true
+        case .timedOut:
+            definite = false
+        case .noPermission, .signatureExpired:
+            return
+        }
+        store(miss, definite: definite, source: source, query: query, quality: quality)
+    }
+
+    func rememberTransient(source: String, query: AudioSourceQuery,
+                           quality: AudioQuality) {
+        store(.timedOut("插件暂时没有响应"), definite: false,
+              source: source, query: query, quality: quality)
+    }
+
+    func clear(source: String, query: AudioSourceQuery, quality: AudioQuality) {
+        misses[Key(source: source, playbackKey: query.playbackKey,
+                   quality: quality.rawValue)] = nil
+    }
+
+    private func store(_ miss: AudioSourceMiss, definite: Bool, source: String,
+                       query: AudioSourceQuery, quality: AudioQuality) {
+        let now = Date()
+        if misses.count > 500 { misses = misses.filter { $0.value.expiry > now } }
+        let lifetime = definite ? Self.definiteLifetime : Self.transientLifetime
+        misses[Key(source: source, playbackKey: query.playbackKey,
+                   quality: quality.rawValue)] = (miss, now.addingTimeInterval(lifetime), definite)
     }
 }
 
@@ -673,6 +843,9 @@ enum QualityRace {
         case hedge(Int)
         /// A slow answer has waited long enough for a quick one.
         case graceEnded
+        /// A below-floor answer has waited long enough for
+        /// an at-floor one (fix166).
+        case floorEnded
     }
 
     static func run<T: Sendable>(
@@ -698,6 +871,17 @@ enum QualityRace {
     ///   - catchUp: once the first `lead` entries have all answered
     ///     and one of them has a stream, the others have at most
     ///     `seconds` more to beat it, rather than the rest of the window.
+    /// - Parameters:
+    ///   - holdIndex: an entry whose answer is worth waiting
+    ///     for even after another entry meets the goal below
+    ///     `holdBelowRank` (fix166: in automatic mode at the
+    ///     最高 stop, an official answer meeting only the
+    ///     Hi-Res floor must not cut off the custom sources
+    ///     still resolving the master tier). The held win is
+    ///     released as soon as the held entry answers, the
+    ///     window ends, or every entry has answered.
+    ///   - holdBelowRank: served ranks below this are held;
+    ///     an answer at or above it wins at once as before.
     static func run<T: Sendable>(
         _ entries: [@Sendable () async -> Answer<T>],
         goal: Goal,
@@ -707,7 +891,11 @@ enum QualityRace {
         hedge: TimeInterval? = nil,
         catchUp: (lead: Int, seconds: TimeInterval)? = nil,
         slowGrace: TimeInterval = QualityRace.slowGrace,
-        isSlow: (@Sendable (T) -> Bool)? = nil
+        isSlow: (@Sendable (T) -> Bool)? = nil,
+        holdIndex: Int? = nil,
+        holdBelowRank: Int? = nil,
+        winRankFloor: Int? = nil,
+        floorGrace: TimeInterval = 2.5
     ) async -> (winner: Int?, answers: [Answer<T>?]) {
         guard !entries.isEmpty else { return (nil, []) }
         let deadline = shared ?? Deadline(after: window)
@@ -740,10 +928,12 @@ enum QualityRace {
 
             var answers: [Answer<T>?] = Array(repeating: nil, count: entries.count)
             var remaining = entries.count
-            var best: (index: Int, rank: Int)?
+            var best: (index: Int, rank: Int, servedRank: Int)?
             var windowEnded = false
             var graceStarted = false
             var graceEnded = false
+            var floorStarted = false
+            var floorEnded = false
             var leadAnswered = 0
             var caughtUp = false
             for await event in group {
@@ -755,7 +945,26 @@ enum QualityRace {
                     if let catchUp, index < catchUp.lead { leadAnswered += 1 }
                     if case .found(let value, let served) = answer {
                         let slow = isSlow?(value) == true
-                        if goal.meets(served), !slow { return (index, answers) }
+                        let held = holdIndex != nil && index != holdIndex
+                            && answers[holdIndex!] == nil
+                            && (served.map(AudioSourceTiers.fineRank) ?? -1) < (holdBelowRank ?? Int.max)
+                        // Below the win floor (fix166): meeting
+                        // the goal's coarse floor is not enough
+                        // for an instant win while a higher
+                        // tier may still answer — the answer is
+                        // tracked as best and released by the
+                        // floor grace, the window, or the last
+                        // answer.
+                        let belowFloor = winRankFloor != nil
+                            && (served.map(AudioSourceTiers.fineRank) ?? -1) < winRankFloor!
+                        if goal.meets(served), !slow, !held, !belowFloor { return (index, answers) }
+                        if belowFloor, goal.meets(served), !floorStarted {
+                            floorStarted = true
+                            group.addTask {
+                                try? await Task.sleep(nanoseconds: UInt64(max(0, floorGrace) * 1_000_000_000))
+                                return .floorEnded
+                            }
+                        }
                         // Only reached with the spatial mix wanted, or
                         // for a slow answer: one meeting the goal, then
                         // the tier, outranks every other one; a quick
@@ -763,7 +972,15 @@ enum QualityRace {
                         var rank = goal.meets(served) ? 200 : goal.meetsTier(served) ? 100
                             : (served.map(AudioSourceTiers.rank) ?? -1) * 2
                         if !slow { rank += 1 }
-                        if best == nil || rank > best!.rank { best = (index, rank) }
+                        let servedRank = served.map(AudioSourceTiers.fineRank) ?? -1
+                        // Equal race rank: the higher served tier
+                        // wins (fix166 — a held official answer
+                        // at the Hi-Res floor must not tie-win
+                        // over the custom master tier).
+                        if best == nil || rank > best!.rank
+                            || (rank == best!.rank && servedRank > best!.servedRank) {
+                            best = (index, rank, servedRank)
+                        }
                         if slow, goal.meets(served), !graceStarted {
                             graceStarted = true
                             group.addTask {
@@ -780,10 +997,16 @@ enum QualityRace {
                     windowEnded = true
                 case .graceEnded:
                     graceEnded = true
+                case .floorEnded:
+                    floorEnded = true
                 case .hedge(let round):
                     startNext = round == hedgeRound ? 1 : 0
                 }
                 if graceEnded, let best, best.rank >= 200 { return (best.index, answers) }
+                // The held entry answered (either way): a held
+                // goal-meeting win no longer waits (fix166).
+                if let holdIndex, answers[holdIndex] != nil,
+                   let best, best.rank >= 200 { return (best.index, answers) }
                 if let catchUp, !caughtUp, best != nil,
                    leadAnswered >= min(catchUp.lead, entries.count) {
                     caughtUp = true
@@ -803,6 +1026,7 @@ enum QualityRace {
                         }
                     }
                 }
+                if let best, floorEnded, best.rank >= 200 { return (best.index, answers) }
                 if let best, windowEnded || remaining == 0 { return (best.index, answers) }
                 if remaining == 0 { break }
             }

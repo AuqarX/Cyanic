@@ -22,8 +22,12 @@ final class CodaChainCustomSourceResults {
 
     /// How long an address is reused when it names no expiry of its own.
     nonisolated static let addressLifetime: TimeInterval = 10 * 60
-    /// How long a failure is believed.
-    nonisolated static let failureLifetime: TimeInterval = 10 * 60
+    /// How long a failure is believed. Short (fix166): a
+    /// transient script or network failure used to bench a
+    /// pin for ten minutes, so automatic playback kept
+    /// falling back while a manual panel pick — which asks
+    /// the pin directly — worked.
+    nonisolated static let failureLifetime: TimeInterval = 90
     /// Records kept at most; the least recently used go first.
     nonisolated static let capacity = 500
 
@@ -53,6 +57,9 @@ final class CodaChainCustomSourceResults {
         var outcome: Outcome
         var expiry: Date
         var lastAccess: Date
+        /// When the outcome was recorded (failure age is
+        /// judged from here, not from the last read).
+        var storedAt: Date
     }
 
     private static let everyTier = "*"
@@ -75,12 +82,21 @@ final class CodaChainCustomSourceResults {
     // MARK: - Reading
 
     /// The fresh answer for one script, platform and tier, if there is one.
-    func outcome(_ query: AudioSourceQuery, _ pin: CustomSourcePin) -> Outcome? {
+    /// - Parameter failureMaxAge: a recorded failure older
+    ///   than this is treated as unknown, so a user-priority
+    ///   ask re-asks instead of inheriting a stale refusal
+    ///   (fix166). Found addresses ignore it.
+    func outcome(_ query: AudioSourceQuery, _ pin: CustomSourcePin,
+                 failureMaxAge: TimeInterval = .infinity) -> Outcome? {
         let key = Self.key(query, pin)
         guard var record = records[key] else { return nil }
         let now = Date()
         guard record.expiry > now else {
             records[key] = nil
+            return nil
+        }
+        if case .failed = record.outcome,
+           now.timeIntervalSince(record.storedAt) > failureMaxAge {
             return nil
         }
         record.lastAccess = now
@@ -125,7 +141,7 @@ final class CodaChainCustomSourceResults {
         case .failed: expiry = now.addingTimeInterval(Self.failureLifetime)
         }
         records[Self.key(query, pin)] = Record(
-            outcome: outcome, expiry: expiry, lastAccess: now)
+            outcome: outcome, expiry: expiry, lastAccess: now, storedAt: now)
         trim(now: now)
         revision &+= 1
     }

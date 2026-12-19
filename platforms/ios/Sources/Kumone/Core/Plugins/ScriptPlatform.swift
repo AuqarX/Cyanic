@@ -586,6 +586,16 @@ final class PluginModelBridge: @unchecked Sendable {
         var kind: String = "playlist"
         var description: String?
         var data: [String: JSONValue] = [:]
+        // Summary facts remembered at registration
+        // (fix166): the detail call sends the playlist
+        // back to the plugin, which echoes it — without
+        // these the echoed playlist lost its title,
+        // cover and track count, so QQ detail pages
+        // rendered nameless with no immersive background.
+        // Optional so older persisted registries decode.
+        var name: String?
+        var coverURL: String?
+        var trackCount: Int?
     }
 
     init(sourceID: String) {
@@ -899,6 +909,9 @@ final class PluginModelBridge: @unchecked Sendable {
         flags.ownerID = object["ownerId"]?.string
         flags.kind = object["type"]?.string ?? "playlist"
         flags.description = object["description"]?.string
+        flags.name = object["title"]?.string ?? object["name"]?.string
+        flags.coverURL = object["coverUrl"]?.string
+        flags.trackCount = object["trackCount"]?.int
         flags.data = object["data"]?.object ?? [:]
         registerPlaylist(intID, nativeID: nativeID, flags: flags)
         let creatorName = object["creatorName"]?.string
@@ -1073,6 +1086,14 @@ final class PluginModelBridge: @unchecked Sendable {
             object["title"] = .string(summary.name)
             object["trackCount"] = .number(Double(summary.trackCount))
             if let cover = summary.coverURL { object["coverUrl"] = .string(cover) }
+        } else {
+            // The registered summary's facts (fix166): the
+            // plugin echoes this object back as the detail's
+            // playlist, so title/cover/count must ride along
+            // or the detail page loses all three.
+            if let name = flags.name { object["title"] = .string(name) }
+            if let cover = flags.coverURL { object["coverUrl"] = .string(cover) }
+            if let count = flags.trackCount { object["trackCount"] = .number(Double(count)) }
         }
         if let owner = flags.ownerID { object["ownerId"] = .string(owner) }
         if let owned = flags.isOwned { object["isOwned"] = .bool(owned) }

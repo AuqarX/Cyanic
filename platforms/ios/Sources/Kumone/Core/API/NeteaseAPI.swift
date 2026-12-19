@@ -1514,16 +1514,22 @@ enum NeteaseAPI {
 
     static func similarSongs(id: Int, limit: Int = 30, offset: Int = 0) async throws -> [Track] {
         // simiSong 的 offset 非条目偏移：真机 offset=5/10 恒返回
-        // 0 条、limit 亦被服务端固定窗口忽略（build-164 日志）。
-        // 改为 offset=0 拉满窗口后客户端切片，轮换偏移在本地实现。
+        // 0 条、limit 亦被服务端固定窗口忽略（build-164/165
+        // 日志）。服务端恒 offset=0 拉固定窗口，入参 offset
+        // 只作本地轮换起点：窗口内旋转取 want 条，skip 超过
+        // 窗口长度时回绕，永不因切片越界返回空（fix166：
+        // 旧 dropFirst(skip) 在窗口 ≤ skip 时整批为 0）。
         let want = max(1, limit)
         let skip = max(0, offset)
         let response: MeloXSimilarSongsResponse = try await client.weapi(
             "/api/v1/discovery/simiSong",
-            data: ["songid": id, "limit": want + skip, "offset": 0]
+            data: ["songid": id, "limit": min(want + skip, 50), "offset": 0]
         )
         let tracks = MeloXNeteaseAdapter.tracks(from: response.songs)
-        return Array(tracks.dropFirst(skip).prefix(want))
+        guard !tracks.isEmpty else { return [] }
+        let start = skip % tracks.count
+        let rotated = Array(tracks[start...]) + Array(tracks[..<start])
+        return Array(rotated.prefix(want))
     }
 
     // MARK: - Albums

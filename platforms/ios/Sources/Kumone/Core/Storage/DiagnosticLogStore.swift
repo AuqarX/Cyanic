@@ -314,6 +314,11 @@ final class DiagnosticLogStore {
             var inBackground = false
             var persistWork: DispatchWorkItem?
             var textFlushWork: DispatchWorkItem?
+            /// 历史日志后台解码是否已合并落定（fix166）：
+            /// 落定前 JSON 落盘暂停，防止合并前的新行
+            /// 快照覆盖未读完的历史文件；clear() 同样
+            /// 置位，合并随后跳过（不复活已清历史）。
+            var initialLoadSettled = false
         }
 
         private let lock = NSLock()
@@ -352,7 +357,13 @@ final class DiagnosticLogStore {
     @ObservationIgnored private var samplingTask: Task<Void, Never>?
 
     private init() {
-        load()
+        // fix166 冷启动：历史日志解码移出 init 同步段。
+        // 本单例首次触达发生在首帧前（启动打点 append），
+        // 原 load() 在主线程同步读文件并解码至多 500 条
+        // Entry，直接占用锚点→首帧预算；改为首帧后后台
+        // 解码再合并（append 在合并前照常入缓冲，合并按
+        // id 去重、按时间倒序，不丢新行）。
+        scheduleInitialLoad()
         #if os(iOS)
         // 进后台同步刷盘：后台被系统回收时缓冲行不丢；
         // 前后台标记供落盘合并延迟取档（前台 3 秒、
@@ -390,6 +401,10 @@ final class DiagnosticLogStore {
     private func startLongRunSampling() {
         samplingTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            // 启动采样含目录统计与多单例计数，移首帧后
+            // （fix166 冷启动）；采样行时间差一帧不影响
+            // 长时退化对照口径。
+            await StartupTiming.waitForFirstFrame()
             self.recordStorageSnapshot(reason: "启动")
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(300))
@@ -554,13 +569,20 @@ final class DiagnosticLogStore {
                 state.entries.insert(merged, at: 0)
             } else {
                 let safeDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+                // 明细封顶（内存治理 fix166）：个别接口
+                // 明细可达数 KB（整段 JSON），条目上限
+                // 500 条下单条封顶 1500 字，日志页与
+                // 导出仍可读，驻留量有界。
+                let cappedDetail = safeDetail.map {
+                    $0.count > 1500 ? String($0.prefix(1500)) + "…" : $0
+                }
                 let entry = Entry(
                     id: UUID(),
                     date: now,
                     level: level,
                     category: category,
                     message: message,
-                    detail: safeDetail?.isEmpty == false ? safeDetail : nil,
+                    detail: cappedDetail?.isEmpty == false ? cappedDetail : nil,
                     runCategory: runCategory,
                     importance: resolvedImportance,
                     repeatCount: 1,
@@ -660,7 +682,14 @@ final class DiagnosticLogStore {
     /// 在文本写队列上执行：编码锁内快照全量原子写，
     /// 随即修剪文本日志（与写文件同序）。
     private nonisolated func persistNow() {
-        let snapshot = storage.withLock { $0.entries }
+        // 历史合并落定前不写 JSON：快照只有合并前
+        // 的新行，写盘会覆盖尚未读完的历史文件
+        // （fix166）；落定时 scheduleInitialLoad 会
+        // 重新 schedulePersist 补写全量。
+        let snapshot = storage.withLock { state -> [Entry]? in
+            state.initialLoadSettled ? state.entries : nil
+        }
+        guard let snapshot else { return }
         let url = fileURL
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -677,6 +706,9 @@ final class DiagnosticLogStore {
 
     func clear() {
         storage.withLock { state in
+            // 历史合并未落定时先置位：随后到达的合并
+            // 跳过，不复活刚清掉的历史（fix166）。
+            state.initialLoadSettled = true
             state.persistWork?.cancel()
             state.persistWork = nil
             state.textFlushWork?.cancel()
@@ -932,13 +964,39 @@ final class DiagnosticLogStore {
 
     private nonisolated var fileURL: URL { Self.jsonFileURL }
 
-    private func load() {
-        guard let data = try? Data(contentsOf: fileURL) else { return }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let loaded = Array((try? decoder.decode([Entry].self, from: data))?.prefix(Self.maxEntries) ?? [])
-        storage.withLock { $0.entries = loaded }
-        entries = loaded
+    /// 首帧后后台解码历史日志并合并：读文件与 JSON
+    /// 解码在 detached 任务执行（Entry 为 Sendable），
+    /// 合并回主线程发布镜像。合并前 append 的新行在
+    /// 缓冲中保留，按 id 去重后按时间倒序拼回（新行
+    /// 时间不早于历史行，排序后口径与原 load 一致）。
+    private func scheduleInitialLoad() {
+        let url = fileURL
+        Task { @MainActor [weak self] in
+            await StartupTiming.waitForFirstFrame()
+            let loaded = await Task.detached(priority: .utility) {
+                () -> [Entry] in
+                guard let data = try? Data(contentsOf: url) else { return [] }
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                return Array((try? decoder.decode([Entry].self, from: data))?.prefix(Self.maxEntries) ?? [])
+            }.value
+            guard let self else { return }
+            let merged = storage.withLock { state -> Bool in
+                guard !state.initialLoadSettled else { return false }
+                state.initialLoadSettled = true
+                guard !loaded.isEmpty else { return true }
+                let bufferedIDs = Set(state.entries.map(\.id))
+                let older = loaded.filter { !bufferedIDs.contains($0.id) }
+                state.entries = Array(
+                    (state.entries + older)
+                        .sorted { $0.date > $1.date }
+                        .prefix(Self.maxEntries))
+                return true
+            }
+            guard merged else { return }
+            publishSnapshot()
+            schedulePersist()
+        }
     }
 }
 
