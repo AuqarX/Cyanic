@@ -54,8 +54,8 @@ struct ListeningReportPage: View {
                 periodSwitcher
                 periodBar
                 periodCard
-                distributionSection
                 topSongsSection
+                distributionSection
                 platformSection
                 PlayerClearanceSpacer()
             }
@@ -610,38 +610,49 @@ struct ListeningReportPage: View {
             if effectiveSnapshot.topTracks.isEmpty {
                 emptyCard("逐曲统计从 build-152 后开始积累，听几首歌后这里会出现你的最常听歌曲")
             } else {
-                VStack(spacing: Theme.Spacing.md) {
+                // 单张液态玻璃卡包全部行（2026-12-19 用户
+                // 定版）：行本身无材质直接呈现，行间分割线
+                // （末行下不加），行首序号 1–5。
+                VStack(spacing: 0) {
                     ForEach(Array(effectiveSnapshot.topTracks.enumerated()), id: \.element.id) { index, stat in
+                        if index > 0 {
+                            topRowDivider
+                        }
                         Button {
                             player.play(tracks: effectiveSnapshot.topTracks.map(\.track),
                                         source: .none, startAtIndex: index)
                         } label: {
-                            topSongRow(stat)
-                                .padding(Theme.Spacing.lg)
-                                .compatGlass(interactive: true, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                            topSongRow(stat, rank: index + 1)
+                                .padding(.horizontal, Theme.Spacing.page)
+                                .padding(.vertical, Theme.Spacing.lg)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("播放\(stat.track.name)，听了 \(stat.count) 次")
                     }
                 }
+                .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             }
         case .artists:
             if effectiveSnapshot.topArtists.isEmpty {
                 emptyCard("逐曲统计从 build-152 后开始积累，听几首歌后这里会出现你的最常听歌手")
             } else {
-                VStack(spacing: Theme.Spacing.md) {
-                    ForEach(effectiveSnapshot.topArtists) { stat in
+                VStack(spacing: 0) {
+                    ForEach(Array(effectiveSnapshot.topArtists.enumerated()), id: \.element.id) { index, stat in
+                        if index > 0 {
+                            topRowDivider
+                        }
                         NavigationLink(value: stat.destination) {
-                            topArtistRow(stat)
-                                .padding(Theme.Spacing.lg)
-                                .compatGlass(interactive: true, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                            topArtistRow(stat, rank: index + 1)
+                                .padding(.horizontal, Theme.Spacing.page)
+                                .padding(.vertical, Theme.Spacing.lg)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("查看歌手\(stat.name)，听了 \(stat.count) 次")
                     }
                 }
+                .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             }
         }
     }
@@ -717,8 +728,27 @@ struct ListeningReportPage: View {
         }
     }
 
-    private func topArtistRow(_ stat: ReportArtistStat) -> some View {
+    /// 行首序号（OPPO Sans 4.0 Bold 15pt、定宽 36，
+    /// 与详情页单曲行序号同口径）。
+    private func topRankNumeral(_ rank: Int) -> some View {
+        Text(String(rank))
+            .font(RankNumeralFont.font(size: 15))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.65)
+            .frame(width: 36)
+    }
+
+    /// 最常听行间分割线：左缩进对齐文字起始
+    /// （卡内边距 + 序号列 36 + 间距 + 图 44 + 间距）。
+    private var topRowDivider: some View {
+        Divider()
+            .padding(.leading, Theme.Spacing.page + 36 + Theme.Spacing.lg + 44 + Theme.Spacing.lg)
+    }
+
+    private func topArtistRow(_ stat: ReportArtistStat, rank: Int) -> some View {
         HStack(spacing: Theme.Spacing.lg) {
+            topRankNumeral(rank)
             CachedAsyncImage(url: stat.avatarURL?.absoluteString.resizedImageURL(200) ?? stat.avatarURL,
                              animated: false) {
                 Circle()
@@ -737,8 +767,9 @@ struct ListeningReportPage: View {
         }
     }
 
-    private func topSongRow(_ stat: ReportTrackStat) -> some View {
+    private func topSongRow(_ stat: ReportTrackStat, rank: Int) -> some View {
         HStack(spacing: Theme.Spacing.lg) {
+            topRankNumeral(rank)
             CachedAsyncImage(url: stat.track.album.picUrl?.resizedImageURL(200)
                              ?? stat.track.album.picUrl.flatMap { URL(string: $0) },
                              animated: false) {
