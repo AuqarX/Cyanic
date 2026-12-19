@@ -597,16 +597,6 @@ struct CompactVolumeControl: View {
                 .font(.system(size: 12))
             MPSystemVolumeSlider(onInteraction: onInteraction)
                 .frame(height: 40)
-                // 全域收回手势避让帧上报（只读、不参与
-                // 布局）：起手落在音量条内时横向让音量。
-                .background {
-                    GeometryReader { proxy in
-                        Color.clear.preference(
-                            key: PlayerDismissExclusionFramesKey.self,
-                            value: ["volume": proxy.frame(in: .global)]
-                        )
-                    }
-                }
             Image(systemName: "speaker.wave.3.fill")
                 .font(.system(size: 15))
             // 官方同款：AirPlay 在音量行右端。
@@ -1120,8 +1110,8 @@ private struct ScrubberTrackView: View {
 
     @State private var isHovering = false
     /// 本轮拖动是否已判定为横向 scrub（F4-20）：竖向
-    /// 主导的拖动不接管、不 seek，把下滑收回让给呈现
-    /// 层全域 pan。
+    /// 主导的拖动不接管、不 seek，把下滑收回让给系统
+    /// zoom 的 .resizes 交互。
     @State private var scrubEngaged = false
     @State private var scrubRejected = false
 
@@ -1177,21 +1167,14 @@ private struct ScrubberTrackView: View {
                     .opacity(isHovering || isDragging ? 1 : 0)
             }
             .frame(maxHeight: .infinity, alignment: .top)
-            // 全域收回手势避让帧上报（只读、不参与
-            // 布局）：起手落在进度条内时横向让 scrub，
-            // 竖向仍可收回（下方仲裁已对竖向让行）。
-            .preference(
-                key: PlayerDismissExclusionFramesKey.self,
-                value: ["scrubber": geo.frame(in: .global)]
-            )
             .contentShape(Rectangle())
             .gesture(
                 // F4-20 手势仲裁：起手先看方向——竖向
                 // 主导（下滑收回意图）整轮不接管 scrub、
                 // 不 seek、不置 isScrubbing，把收回让给
-                // 呈现层全域 pan；横向位移达 6pt 才进入
-                // 拖动；位移不足 6pt 的松手按点按轨道
-                // 定位处理。
+                // 系统 zoom 的 .resizes 交互；横向位移
+                // 达 6pt 才进入拖动；位移不足 6pt 的
+                // 松手按点按轨道定位处理。
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         guard duration > 0, !scrubRejected else { return }

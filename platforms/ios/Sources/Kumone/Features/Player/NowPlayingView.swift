@@ -321,12 +321,10 @@ struct NowPlayingView: View {
         // 不挂 DragGesture，避免与系统 zoom 下滑收回
         // 竞争。收起状态下歌词行点按 seek 由歌词层按
         // isInterfaceHidden 自行拦截（只恢复不 seek）。
-        // 下滑/右滑收回走呈现层全域 pan（见
-        // NowPlayingPresentation，UIKit 识别器挂
-        // window、定轴后才取消 touches，点按与弹簧
-        // 控件不受影响），本页不自绘收回手势；拖动
-        // 交互经 cyanicNowPlayingInteraction 信号重置
-        // 控件计时。
+        // 下滑收回走系统 zoom 呈现的 .resizes 交互
+        // （#111 MeloX 机制），本页不自绘收回手势；左
+        // 边缘收回走呈现层的边缘手势（见
+        // NowPlayingPresentation）。
         .overlay(alignment: .topLeading) { closeChromeOverlay(isCompact: isCompact) }
         .overlay(alignment: .topTrailing) { trailingChromeOverlay(isCompact: isCompact) }
         #if os(iOS)
@@ -373,13 +371,6 @@ struct NowPlayingView: View {
         }
         .onChange(of: player.currentTrack?.playbackKey) { _ in
             // 切歌后控件短暂显示，再按计时收起。
-            noteControlsInteraction()
-        }
-        .onReceive(
-            NotificationCenter.default.publisher(
-                for: .cyanicNowPlayingInteraction)
-        ) { _ in
-            // 全域收回拖动也算交互：拖动期间控件不收起。
             noteControlsInteraction()
         }
         .onChange(of: scenePhase) { phase in
