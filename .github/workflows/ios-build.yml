@@ -43,6 +43,32 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= \
             build 2>&1 | tee build.log | tail -n 400
 
+      - name: Strip binaries and archive dSYM
+        working-directory: platforms/ios/ios
+        run: |
+          set -euo pipefail
+          APP_NAME=$(grep -m1 '^PRODUCT_NAME' Config/Shared.xcconfig | sed -E 's/.*= *//')
+          PRODUCTS="build/Build/Products/Release-iphoneos"
+          APP_PATH="$PRODUCTS/${APP_NAME}.app"
+          mkdir -p dist/dsym
+          for bin in "$APP_PATH/$APP_NAME" "$APP_PATH/PlugIns/EchoMusicWidget.appex/EchoMusicWidget"; do
+            name=$(basename "$bin")
+            if [ -d "$PRODUCTS/$name.dSYM" ]; then
+              cp -R "$PRODUCTS/$name.dSYM" "dist/dsym/$name.dSYM"
+            else
+              xcrun dsymutil "$bin" -o "dist/dsym/$name.dSYM"
+            fi
+            xcrun strip -x "$bin"
+            echo "stripped: $bin"
+          done
+          ls -la "$APP_PATH/$APP_NAME" "$APP_PATH/PlugIns/EchoMusicWidget.appex/EchoMusicWidget"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cyanic-dSYM-${{ github.run_number }}
+          path: platforms/ios/ios/dist/dsym
+          retention-days: 90
+
       - name: Surface compile errors
         if: failure()
         working-directory: platforms/ios/ios
@@ -69,7 +95,7 @@ jobs:
           mkdir -p dist/Payload
           cp -R "$APP_PATH" dist/Payload/${APP_NAME}.app
           plutil -p dist/Payload/${APP_NAME}.app/Info.plist | grep -E "CFBundleShortVersionString|CFBundleVersion|MinimumOSVersion"
-          ditto -c -k --sequesterRsrc --keepParent dist/Payload dist/Cyanic-full-ios26-unsigned.ipa
+          ditto -c -k --zlibCompressionLevel 9 --sequesterRsrc --keepParent dist/Payload dist/Cyanic-full-ios26-unsigned.ipa
 
       - uses: actions/upload-artifact@v4
         with:
