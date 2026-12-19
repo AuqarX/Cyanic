@@ -1002,6 +1002,20 @@ struct SettingsView: View {
             Text("查看 Cyanic 占用、清理数据与音乐缓存、设置音乐缓存上限。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
+            Picker("下载音质", selection: Binding(
+                get: { settings.downloadQuality },
+                set: { settings.downloadQuality = $0 })) {
+                ForEach(DownloadQuality.allCases) { quality in
+                    Text(quality.displayName).tag(quality)
+                }
+            }
+            .pickerStyle(.menu)
+            .settingFeedback(of: settings.downloadQuality, message: { (quality: DownloadQuality) in
+                "下载音质已切换为\(quality.displayName)"
+            })
+            Text("新下载按此音质请求音源；跟随播放音质时，「总是最高」按自定义源能提供的最高档请求。")
+                .font(AppFont.font(.caption))
+                .foregroundStyle(.secondary)
 #else
             Text("存储空间在 iOS 上提供。")
                 .font(AppFont.font(.caption))

@@ -92,7 +92,7 @@ actor BestOfferMemory {
         guard let offer = offers[playbackKey],
               now.timeIntervalSince(offer.checkedAt) < Self.lifetime,
               offer.goal.covers(goal) else { return nil }
-        return AudioSourceTiers.rank(token: offer.best) ?? 0
+        return AudioSourceTiers.rank(token: offer.best) ?? -1
     }
 
     /// The remembered offer as the contract type, when recent and
@@ -105,7 +105,7 @@ actor BestOfferMemory {
             quality: offer.best.flatMap { AudioQuality(lxType: $0) },
             qualityToken: offer.best,
             checkedAt: offer.checkedAt,
-            floorRank: AudioSourceTiers.rank(token: offer.best) ?? 0)
+            floorRank: AudioSourceTiers.rank(token: offer.best) ?? -1)
     }
 
     func removeAll() {

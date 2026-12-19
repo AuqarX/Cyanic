@@ -105,8 +105,10 @@ final class CodaChainCustomSourceStats {
 #endif
 
 /// How eagerly a resolve starts its entries (Coda
-/// `CustomSourcePriority`): a user tap starts every entry at
-/// once, a prefetch starts one and hedges after two seconds, a
+/// `CustomSourcePriority`): a user tap starts two entries and
+/// hedges after a second (the playback race itself starts them
+/// all at once — `LXHostCoordinator` applies Coda's override),
+/// a prefetch starts one and hedges after two seconds, a
 /// background resolve starts one and only starts another on
 /// failure. The current priority rides a task-local so nested
 /// resolves inherit the caller's eagerness.
@@ -120,7 +122,7 @@ enum CodaChainCustomSourcePriority: Int, Sendable {
     /// (entries started at once, hedge seconds) for `QualityRace`.
     var staging: (initial: Int, hedge: TimeInterval?) {
         switch self {
-        case .user: return (Int.max, nil)
+        case .user: return (2, 1)
         case .prefetch: return (1, 2)
         case .background: return (1, nil)
         }

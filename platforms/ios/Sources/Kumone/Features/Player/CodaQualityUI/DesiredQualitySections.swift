@@ -75,7 +75,7 @@ struct DesiredQualitySection: View {
         } header: {
             Text("期望音质")
         } footer: {
-            Text("按当前网络使用对应的期望音质：标准 128k、较高 192k、极高 320k、无损 16bit、Hi-Res 24bit；“母带”只在找不到母带时降级，“最高”为音源可提供的最高音质。音源达不到期望音质时，使用能找到的最高音质。开启“优先全景声”后先查找杜比全景声等全景声版本，没有时按期望音质播放，从下一首歌开始生效。音质受歌曲版权和账号权限限制。")
+            Text("按当前网络使用对应的期望音质：标准 128k、较高 192k、极高 320k、无损 16bit、Hi-Res 24bit；“母带”只在找不到母带时降级，“最高”为音源可提供的最高音质。音源达不到期望音质时，使用能找到的最高音质。开启“优先全景声”后先查找杜比全景声等全景声版本，没有时按期望音质播放，从下一首歌开始生效。")
         }
     }
 }
@@ -163,12 +163,14 @@ private struct DesiredQualitySliderRow: View {
         let level = Self.levels[Self.index(draft)]
         self.draft = nil
         guard level != stored else { return }
+        // The preference is written first, as Coda's
+        // `switchAudioQuality` writes it before switching: the
+        // choice stands even when the song cannot move now
+        // (offline, still loading, nothing playing).
+        settings.setDesiredQualityTier(level, metered: metered)
         if isActive {
-            // Writes the active slider through the preference and
-            // moves the song that is playing to it.
+            // Moves the song that is playing to it.
             onCommitActive(level)
-        } else {
-            settings.setDesiredQualityTier(level, metered: metered)
         }
         FeedbackCenter.shared.show("\(title)期望音质已调整为\(level.title)", kind: .success)
     }

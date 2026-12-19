@@ -35,9 +35,6 @@ final class StreamAttempts {
     /// plus CoreMedia file-format rejections (-12700 family).
     nonisolated static func playsAsWholeFile(_ error: Error?) -> Bool {
         guard let error else { return false }
-        if let chain = error as? CodaChainResolveError {
-            return chain.kind == .decryptFailed
-        }
         var queue = [error as NSError]
         var visited = 0
         while !queue.isEmpty, visited < 16 {
@@ -71,10 +68,7 @@ final class StreamAttempts {
         guard let error else { return nil }
         if let chain = error as? CodaChainResolveError {
             switch chain.kind {
-            case .signatureExpired: return 403
-            case .noPermission: return 403
-            case .timeout: return 408
-            case .network: return 503
+            case .signatureExpired, .noPermission: return 403
             default: return nil
             }
         }
@@ -90,7 +84,6 @@ final class StreamAttempts {
             }
             if current.domain == NSURLErrorDomain {
                 switch current.code {
-                case NSURLErrorTimedOut: return 408
                 case NSURLErrorBadServerResponse: return 502
                 case NSURLErrorUserAuthenticationRequired: return 401
                 default: break
@@ -109,12 +102,9 @@ final class StreamAttempts {
     /// A refusal that may not repeat: some script servers answer
     /// 400 or 5xx at random. LX Music asks the script once more
     /// when a song fails to play; so does CodaChain, before ruling
-    /// the tier out. An expired signature is the same shape: the
-    /// address died, not the tier.
+    /// the tier out. A timeout carries no status and is not
+    /// asked again (Coda reads the HTTP status only).
     nonisolated static func asksAgain(_ error: Error?) -> Bool {
-        if let chain = error as? CodaChainResolveError, chain.kind == .signatureExpired {
-            return true
-        }
         guard let code = refusalStatus(error) else { return false }
         return code == 400 || code == 408 || code == 429 || code >= 500
     }

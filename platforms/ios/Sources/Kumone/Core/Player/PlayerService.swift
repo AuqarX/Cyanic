@@ -1517,7 +1517,7 @@ final class PlayerService {
             startTimeout: loaded.url.isFileURL ? nil : AutoMix017StreamTimeout.noData)
         guard generation == resolveGeneration, !Task.isCancelled else { return false }
         if !started, !loaded.url.isFileURL,
-           CodaChainEngine.playsAsWholeFile(autoMixEngine.error) {
+           StreamAttempts.playsAsWholeFile(autoMixEngine.error) {
             // The streaming parser could not read this stream:
             // download it whole and open it as a file.
             if let fileURL = try? await CodaChainWholeFileDownload.fetch(
@@ -1880,8 +1880,10 @@ final class PlayerService {
 #if os(iOS)
     /// The picker's pick landing (Coda `switchSource(to:choice)`):
     /// resolve the chosen source exactly, then switch streams
-    /// at the live position with rollback. Offline and
-    /// still-loading picks only save the preference.
+    /// at the live position with rollback. A pick made while
+    /// the song is still loading replaces the loading stream
+    /// (Coda `switchStream` with a choice); offline picks
+    /// only save the preference.
     func switchSource(to choice: PlaybackSourceChoice, quality: AudioQuality,
                       track: Track) async {
         guard currentTrack?.playbackKey == track.playbackKey else { return }
@@ -1890,13 +1892,10 @@ final class PlayerService {
             FeedbackCenter.shared.show("联网后才能切换音源", kind: .info)
             return
         }
-        let replacesLoading = !backendHasItem || isBuffering
-        if replacesLoading {
-            FeedbackCenter.shared.show("音质偏好已保存，下次载入时生效", kind: .info)
-            return
-        }
-        // Same source, same tier: nothing to land.
-        if isCurrentChoice(choice, quality: quality) {
+        // Same source, same tier, already serving: nothing to
+        // land. While loading, the serving state is not the
+        // pick's answer yet, so the pick still replaces it.
+        if backendHasItem, !isBuffering, isCurrentChoice(choice, quality: quality) {
             let actual = currentServedQuality
             if let actual, actual != quality,
                !SettingsManager.shared.alwaysHighestQuality {
@@ -1993,15 +1992,22 @@ final class PlayerService {
                               track: Track) async -> Bool {
         guard currentTrack?.playbackKey == track.playbackKey else { return false }
         guard !isSwitchingSource else { return false }
+        // Coda `switchStream` writes the preference first, so
+        // it persists even when the switch itself must wait
+        // (offline, still loading): the active network's
+        // desired tier takes the choice.
+        SettingsManager.shared.setDesiredQualityTier(
+            alwaysHighest ? .highest
+                : DesiredQualityTier(legacyQuality: quality, alwaysHighest: false),
+            metered: SettingsManager.shared.isCellularConnection)
         if SettingsManager.shared.isOffline {
             FeedbackCenter.shared.show("音质偏好已保存，联网播放时生效", kind: .info)
             return false
         }
-        if !backendHasItem || isBuffering {
-            FeedbackCenter.shared.show("音质偏好已保存，下次载入时生效", kind: .info)
-            return false
-        }
-        if currentServedQuality == quality, !alwaysHighest {
+        // Already serving this tier: nothing to move. While
+        // the song is still loading the pick replaces the
+        // loading stream instead (Coda `switchStream`).
+        if backendHasItem, !isBuffering, currentServedQuality == quality, !alwaysHighest {
             return true
         }
         isSwitchingSource = true
@@ -4569,11 +4575,18 @@ final class PlayerService {
                 quality: SettingsManager.shared.effectiveAudioQuality,
                 remaining: remaining, deckBAllowance: 12)
         }
-        CodaChainSourceResolver.shared.updatePrefetchWindow(
-            current: outgoing,
-            upcoming: peeked.upcoming,
-            quality: SettingsManager.shared.effectiveAudioQuality,
-            held: isBuffering)
+        if CodaChainSourceResolver.shared.prefetchPermitted,
+           !SettingsManager.shared.alwaysHighestQuality {
+            CodaChainSourceResolver.shared.updatePrefetchWindow(
+                current: outgoing,
+                upcoming: peeked.upcoming,
+                quality: SettingsManager.shared.effectiveAudioQuality,
+                held: isBuffering)
+        } else {
+            CodaChainSourceResolver.shared.updatePrefetchWindow(
+                current: nil, upcoming: [],
+                quality: SettingsManager.shared.effectiveAudioQuality)
+        }
 #endif
         autoMixCoordinator.prepareIfNeeded(
             isEnabled: autoMixEnabled,
@@ -5114,9 +5127,19 @@ final class PlayerService {
                 next: next, quality: quality,
                 remaining: remainingSeconds, deckBAllowance: 12)
         }
-        CodaChainSourceResolver.shared.updatePrefetchWindow(
-            current: currentTrack, upcoming: upcoming,
-            quality: quality, held: isBuffering)
+        // Coda `updatePrefetch` gate: the window runs only
+        // while playing, on a permitted network, and not under
+        // 总是最高 (the cache target tier is then undecided);
+        // otherwise the window is cancelled, not held.
+        if isPlaying, CodaChainSourceResolver.shared.prefetchPermitted,
+           !SettingsManager.shared.alwaysHighestQuality {
+            CodaChainSourceResolver.shared.updatePrefetchWindow(
+                current: currentTrack, upcoming: upcoming,
+                quality: quality, held: isBuffering)
+        } else {
+            CodaChainSourceResolver.shared.updatePrefetchWindow(
+                current: nil, upcoming: [], quality: quality)
+        }
     }
 
     /// 切歌后 LX 预解析分片（#138 P8）：出声后第一

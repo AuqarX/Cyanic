@@ -1,12 +1,10 @@
 // Encrypted-stream injection point for the CodaChain port.
 //
-// Coda 0.1.7's `RemoteAudioSource` decrypts QMC (and Qishui) streams
+// Coda 0.1.7's `RemoteAudioSource` decrypts QMC and Qishui streams
 // inline through `ContentDecryption` / `EncryptedAudio` /
-// `QMCDecryptor`. Cyanic carries no QMC decryption today — its
-// NetEase, QQ and LX sources resolve to plain direct links — and
-// Qishui was removed from Cyanic by user decision, so neither
-// decryptor is ported. Instead the source talks to this protocol
-// pair, which preserves every behavior the Coda code relied on:
+// `QMCDecryptor` / `QishuiAudio`. The Cyanic engine talks to this
+// protocol pair instead, which preserves every behavior the Coda
+// code relied on:
 //
 // - synchronous resolution at source creation (clean URL, merged
 //   headers, a decryptor, optional pre-fetched initial bytes);
@@ -19,10 +17,11 @@
 //   bytes; Qishui: M4A);
 // - whole-file conversion for the parser-failure fallback.
 //
-// With no provider installed (`CodaChainEngineSettings.
-// decryptorProvider == nil`) every URL takes the plain path, exactly
-// as Coda treats a non-encrypted URL. An integration-stage QMC
-// provider only has to conform here; no engine code changes.
+// `CodaChainContentDecryptorProvider` below is the Coda behavior
+// behind the pair, over `CodaChainEncryptedAudio`. The engine
+// settings must install it (`decryptorProvider`); with no provider
+// installed every URL takes the plain path, as Coda treats a
+// non-encrypted URL.
 
 import AudioToolbox
 import Foundation
@@ -92,6 +91,75 @@ extension CodaChainDecryptorProviding {
     func requiresAsyncResolution(for url: URL) -> Bool { false }
     func resolve(_ url: URL) async -> CodaChainDecryptorResolution? { nil }
     func playableFile(for url: URL) async -> URL? { nil }
+}
+
+/// Coda's streaming decryption (`RemoteAudioSource` +
+/// `ContentDecryption`) behind the injection pair: QMC resolves
+/// synchronously from the address's key, its QTag tail shrinks
+/// the audio byte count; Qishui resolves from the cached
+/// fast-start header when one is warm and fetches `ftyp` +
+/// `moov` otherwise, failing the stream when it cannot.
+final class CodaChainContentDecryptorProvider: CodaChainDecryptorProviding, @unchecked Sendable {
+    private final class QMCStream: CodaChainStreamDecrypting, @unchecked Sendable {
+        let decryptor: CodaChainQMCDecryptor
+        init(_ decryptor: CodaChainQMCDecryptor) { self.decryptor = decryptor }
+        func decrypt(_ data: Data, offset: Int) -> Data { decryptor.decrypt(data, offset: offset) }
+        var fileHint: AudioFileTypeID { 0 }
+        func audioByteLimit(tail: Data, fileSize: Int) -> Int? {
+            CodaChainQMCDecryptor.embeddedKey(tail: Array(tail), fileSize: fileSize)?.audioSize
+        }
+    }
+
+    private final class QishuiStream: CodaChainStreamDecrypting, @unchecked Sendable {
+        let decryptor: CodaChainQishuiAudio.StreamDecryptor
+        init(_ decryptor: CodaChainQishuiAudio.StreamDecryptor) { self.decryptor = decryptor }
+        func decrypt(_ data: Data, offset: Int) -> Data { decryptor.decrypt(data, offset: offset) }
+        var fileHint: AudioFileTypeID { kAudioFileM4AType }
+        func audioByteLimit(tail: Data, fileSize: Int) -> Int? { nil }
+    }
+
+    private func headers(for url: URL) -> [String: String] {
+        var merged = CodaChainEncryptedAudio.downloadHeaders(for: url)
+        merged["User-Agent"] = LXQualityToken.lxUserAgent
+        return merged
+    }
+
+    private func qishuiResolution(for url: URL, context: CodaChainEncryptedAudio.QishuiStreamContext) -> CodaChainDecryptorResolution {
+        CodaChainDecryptorResolution(
+            cleanURL: CodaChainEncryptedAudio.remote(url),
+            headers: headers(for: url),
+            decryptor: QishuiStream(context.decryptor),
+            initialData: context.initialData,
+            fileHint: kAudioFileM4AType)
+    }
+
+    func synchronousResolution(for url: URL) -> CodaChainDecryptorResolution? {
+        if let ekey = CodaChainEncryptedAudio.key(in: url), !ekey.isEmpty,
+           let decryptor = try? CodaChainQMCDecryptor(ekey: ekey) {
+            return CodaChainDecryptorResolution(
+                cleanURL: CodaChainEncryptedAudio.remote(url),
+                headers: headers(for: url),
+                decryptor: QMCStream(decryptor))
+        }
+        if let context = CodaChainEncryptedAudio.cachedQishuiStream(for: url) {
+            return qishuiResolution(for: url, context: context)
+        }
+        return nil
+    }
+
+    func requiresAsyncResolution(for url: URL) -> Bool {
+        CodaChainEncryptedAudio.qishuiKey(in: url) != nil
+            && CodaChainEncryptedAudio.cachedQishuiStream(for: url) == nil
+    }
+
+    func resolve(_ url: URL) async -> CodaChainDecryptorResolution? {
+        guard let context = await CodaChainEncryptedAudio.resolveQishuiStream(for: url) else { return nil }
+        return qishuiResolution(for: url, context: context)
+    }
+
+    func playableFile(for url: URL) async -> URL? {
+        try? await CodaChainEncryptedAudio.playable(url)
+    }
 }
 
 enum CodaChainDecryptorError: LocalizedError {

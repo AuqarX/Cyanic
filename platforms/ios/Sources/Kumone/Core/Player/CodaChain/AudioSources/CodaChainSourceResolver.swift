@@ -275,6 +275,19 @@ final class CodaChainSourceResolver {
         throw resolution.error
     }
 
+    /// A `playable()` failure, classified honestly: only a
+    /// decryption failure is `decryptFailed`; a network or
+    /// key-fetch failure keeps its own kind.
+    private static func playableFailure(_ error: Error,
+                                        source: AudioSourceID) -> CodaChainResolveError {
+        if error is CodaChainEncryptedAudio.Failure
+            || error is CodaChainQMCDecryptor.Failure
+            || error is CodaChainQishuiAudioError {
+            return .decryptFailed(reason: PlaybackFailure.describe(error))
+        }
+        return CodaChainResolveError.classify(error, source: source)
+    }
+
     /// Resolves through one named source (the picker's switch-to
     /// action, or a tier change on that source).
     func resolve(track: Track, source id: AudioSourceID,
@@ -288,8 +301,14 @@ final class CodaChainSourceResolver {
                 .init(source: $0.source, kind: $0.kind, reason: $0.reason)
             })
         }
+        let playable: ResolvedAudioSource
+        do {
+            playable = try await resolved.playable()
+        } catch {
+            throw Self.playableFailure(error, source: resolved.id)
+        }
         return await CodaChainCacheBridge.shared.resolvedSource(
-            from: try await resolved.playable(), track: track, requestedQuality: quality)
+            from: playable, track: track, requestedQuality: quality)
     }
 
     /// Warms the cache (and the LX resolve cache) for one upcoming
@@ -305,11 +324,18 @@ final class CodaChainSourceResolver {
                               quality: AudioQuality, held: Bool = false) {
         prefetcher.update(
             current.map {
-                CodaChainPrefetchRequest(currentKey: $0.playbackKey,
-                                         upcoming: upcoming, quality: quality)
+                CodaChainPrefetchRequest(
+                    currentKey: $0.playbackKey, upcoming: upcoming,
+                    quality: quality,
+                    pendingKeys: Set(DownloadManager.shared.activeDownloads.keys))
             },
             held: held)
     }
+
+    /// Whether the prefetch window may run now (Coda
+    /// `QueuePrefetcher.permits`): the playback layer cancels
+    /// the window when this turns false.
+    var prefetchPermitted: Bool { prefetcher.permitsNow }
 
     /// The own platform's official tiers for the picker.
     func officialQualities(track: Track) async -> PlaybackSourceResolver.SectionResult {
@@ -332,9 +358,14 @@ final class CodaChainSourceResolver {
         let stream = try await LXHostCoordinator.shared.resolvePin(
             query: AudioSourceQuery(track: track), pin: pin)
         let resolved = ResolvedAudioSource(id: .custom, stream: stream)
+        let playable: ResolvedAudioSource
+        do {
+            playable = try await resolved.playable()
+        } catch {
+            throw Self.playableFailure(error, source: .custom)
+        }
         return await CodaChainCacheBridge.shared.resolvedSource(
-            from: try await resolved.playable(), track: track,
-            requestedQuality: pin.quality)
+            from: playable, track: track, requestedQuality: pin.quality)
     }
 
     /// The remembered best offer for the song at the current goal,

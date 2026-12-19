@@ -17,7 +17,10 @@ final class CodaChainQualityPickerDataSource: QualityPickerDataSource {
     func currentState(track: Track) -> QualityPickerCurrentState {
         let resolved = player.servingResolvedSource
         var state = QualityPickerCurrentState()
-        state.quality = player.currentQuality
+        // The current line names the tier actually serving
+        // (Coda compares `servedQuality` against each row's
+        // named tier), never the desired one.
+        state.quality = player.currentServedQuality
         state.isTrial = player.isTrial
         state.isSwitching = player.isSwitchingSource
         state.mode = SettingsManager.shared.playbackSourceMode
@@ -27,31 +30,25 @@ final class CodaChainQualityPickerDataSource: QualityPickerDataSource {
         state.description = Self.description(
             resolved: resolved, pin: player.servingPin,
             sourceID: player.servingSourceID,
-            quality: player.currentQuality, bitrate: player.currentServedBitrate)
-        if let resolved {
-            let quality = player.currentQuality
-            let option = SourceQualityOption(
-                quality: quality, token: resolved.qualityToken ?? quality.lxType,
-                title: "", sourceID: resolved.sourceID)
-                .served(quality)
-            state.warning = option.checked(bitrate: player.currentServedBitrate).warning
-        }
+            quality: player.currentServedQuality)
         return state
     }
 
     /// 「当前：…」 (Coda `currentDescription`): a download or
     /// cache copy names the file, a pin names script · platform,
     /// an external source its name, an official stream its
-    /// platform; the tier carries the measured bitrate.
+    /// platform. The tier is named by its unified title — an
+    /// unknown tier still shows （未知音质）; the picker appends
+    /// the measured bitrate.
     private static func description(resolved: ResolvedSource?,
                                     pin: CustomSourcePin?,
                                     sourceID: AudioSourceID?,
-                                    quality: AudioQuality?, bitrate: Int?) -> String? {
-        let tier = quality.map { tier in
-            CodaChainPlaybackBitrate.title(bitrate: bitrate)
-                .map { "\(tier.unifiedName) · \($0)" } ?? tier.unifiedName
-        }
-        let suffix = tier.map { " · \($0)" } ?? ""
+                                    quality: AudioQuality?) -> String? {
+        let tier = quality.map {
+            CodaChainAudioQualityCheck.unifiedTitle(
+                quality: $0, byteCount: nil, durationSeconds: nil)
+        } ?? "未知音质"
+        let suffix = " · \(tier)"
         switch sourceID {
         case .local:
             return "当前：已下载的文件\(suffix)"
@@ -85,7 +82,12 @@ final class CodaChainQualityPickerDataSource: QualityPickerDataSource {
     }
 
     func accountHeader(track: Track) -> QualityPickerAccount? {
-        switch AudioSourceQuery(track: track).origin {
+        guard let origin = AudioSourceQuery(track: track).origin else { return nil }
+        return platformAccountHeader(track: track, source: origin)
+    }
+
+    func platformAccountHeader(track: Track, source id: AudioSourceID) -> QualityPickerAccount? {
+        switch id {
         case .netease:
             let store = AccountStore.shared
             return QualityPickerAccount(
@@ -123,8 +125,16 @@ final class CodaChainQualityPickerDataSource: QualityPickerDataSource {
     }
 
     func measuredBitrate(track: Track) async -> Int? {
-        guard let resolved = player.servingResolvedSource else { return nil }
+        guard !player.isSwitchingSource else { return nil }
         guard track.duration > 0 else { return nil }
+        // The size the source's first bytes told, without asking
+        // the server again (Coda `measureBitrate`).
+        if let pin = player.servingPin,
+           let bytes = CodaChainCustomSourceResults.shared
+               .found(AudioSourceQuery(track: track), pin)?.byteCount, bytes > 0 {
+            return Int((Double(bytes) * 8 / track.duration).rounded())
+        }
+        guard let resolved = player.servingResolvedSource else { return nil }
         return await CodaChainPlaybackBitrate.measure(
             url: resolved.url, durationSeconds: track.duration)
     }

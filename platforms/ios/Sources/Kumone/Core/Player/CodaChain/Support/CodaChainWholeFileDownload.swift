@@ -17,8 +17,9 @@ enum CodaChainWholeFileDownload {
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         // A server silent this long will not send the file
-        // (CodaChainEngineSettings.noDataTimeout, Coda's 12 s).
-        configuration.timeoutIntervalForRequest = CodaChainEngineSettings.default.noDataTimeout
+        // (Coda `StreamAttempts.noDataTimeout`, 12 s — the one
+        // definition every whole-file path reads).
+        configuration.timeoutIntervalForRequest = StreamAttempts.noDataTimeout
         return URLSession(configuration: configuration)
     }()
 
@@ -30,20 +31,17 @@ enum CodaChainWholeFileDownload {
         return url
     }
 
-    /// Downloads `url` to a local file. `headers` ride on the
-    /// request (Cyanic port: NetEase/QQ CDN links refuse headerless
-    /// downloads); an installed decryptor provider converts
-    /// encrypted URLs to a playable file instead.
+    /// Downloads `url` to a local file. An encrypted address is
+    /// decrypted to a playable file instead (Coda
+    /// `ContentDecryption.playable`); `headers` ride on the
+    /// request (Cyanic port: NetEase/QQ CDN links refuse
+    /// headerless downloads).
     static func fetch(_ url: URL,
                       headers: [String: String] = [:],
                       settings: CodaChainEngineSettings = .default) async throws -> URL {
-        if let provider = settings.decryptorProvider,
-           provider.synchronousResolution(for: url) != nil
-            || provider.requiresAsyncResolution(for: url) {
-            guard let playable = await provider.playableFile(for: url) else {
-                throw CodaChainDecryptorError.unresolvedEncryptedStream
-            }
-            return playable
+        if CodaChainEncryptedAudio.isEncrypted(url)
+            || CodaChainEncryptedAudio.looksEncrypted(url) {
+            return try await CodaChainEncryptedAudio.playable(url)
         }
         var request = URLRequest(url: url)
         request.setValue(settings.userAgent, forHTTPHeaderField: "User-Agent")

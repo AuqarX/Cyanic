@@ -39,6 +39,7 @@ struct DownloadOptionsSheet: View {
                 if isSingle, let search {
                     CustomSourceSections(
                         search: search, current: QualityPickerCurrentState(),
+                        bestPin: search.bestPin,
                         switchingID: nil, failedRows: [:],
                         choose: { pin in
                             dismiss()

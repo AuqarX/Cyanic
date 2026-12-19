@@ -15,8 +15,9 @@
 // - `userAgent`: leave as the LX agent for LX-resolved streams;
 //   official NetEase/QQ streams carry their own headers from the
 //   resolver and override it per request.
-// - `decryptorProvider`: nil until a Cyanic-side QMC provider exists;
-//   plain streams (all current NetEase/QQ/LX direct links) need none.
+// - `decryptorProvider`: installed by default
+//   (`CodaChainContentDecryptorProvider`), as Coda decrypts
+//   encrypted streams inline; plain streams need none.
 
 import Foundation
 
@@ -46,10 +47,10 @@ struct CodaChainEngineSettings {
     }
     /// Fails a load when no audio has started this long after loading
     /// began (Coda `StreamAttempts.noDataTimeout`, 12 s).
-    var startTimeout: TimeInterval? = 12
+    var startTimeout: TimeInterval? = StreamAttempts.noDataTimeout
     /// Whole-file fallback download: a server silent this long will
-    /// not send the file (same 12 s no-data budget).
-    var noDataTimeout: TimeInterval = 12
+    /// not send the file (the same no-data budget, one source).
+    var noDataTimeout: TimeInterval = StreamAttempts.noDataTimeout
     /// User-Agent sent on stream and whole-file requests unless the
     /// caller supplies its own. Coda's LX agent string, verbatim.
     var userAgent: String = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/69.0.3497.100 Safari/537.36"
@@ -61,9 +62,13 @@ struct CodaChainEngineSettings {
     /// Enables the chain's OSLog debug lines. Error lines always
     /// reach `DiagnosticLogStore` through `CodaChainLog`.
     var enableStreamingLogs: Bool = false
-    /// Optional encrypted-stream support (QMC-style). See
-    /// `CodaChainStreamDecryptor.swift`; nil plays plain streams.
-    var decryptorProvider: (any CodaChainDecryptorProviding)?
+    /// Encrypted-stream support (QMC / Qishui), Coda's
+    /// `ContentDecryption` behind the injection pair in
+    /// `CodaChainStreamDecryptor.swift`: installed by default,
+    /// as Coda decrypts encrypted streams inline; nil would
+    /// play only plain streams.
+    var decryptorProvider: (any CodaChainDecryptorProviding)? =
+        CodaChainContentDecryptorProvider()
 
     static let `default` = CodaChainEngineSettings()
 }

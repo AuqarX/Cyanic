@@ -12,7 +12,7 @@ import Observation
 /// What one custom pin answered, for the picker and download rows.
 enum DownloadCandidateResult: Sendable, Equatable {
     struct Found: Sendable, Equatable {
-        let quality: AudioQuality?
+        let quality: AudioQuality
         let format: String?
         let byteCount: Int64?
         let bitrate: Int?
@@ -23,23 +23,23 @@ enum DownloadCandidateResult: Sendable, Equatable {
     case found(Found)
     case failed(String)
 
-    init(outcome: CodaChainCustomSourceResults.Outcome) {
+    /// A recorded answer, as a source list shows it.
+    init(outcome: CodaChainCustomSourceResults.Outcome, token: String) {
         switch outcome {
+        case .failed(let reason):
+            self = .failed(reason)
         case .found(let found):
             guard found.reached else {
                 self = .failed("播放地址无法连接")
                 return
             }
             self = .found(Found(
-                quality: found.stream.quality,
+                quality: found.stream.quality ?? CustomSourcePin.quality(token: token),
                 format: found.stream.format,
                 byteCount: found.byteCount,
                 bitrate: found.stream.bitrate,
                 elapsed: found.elapsed,
-                isEncrypted: CodaChainEncryptedAudio.isEncrypted(found.stream.url)
-                    || CodaChainEncryptedAudio.looksEncrypted(found.stream.url)))
-        case .failed(let reason):
-            self = .failed(reason)
+                isEncrypted: CodaChainEncryptedAudio.isEncrypted(found.stream.url)))
         }
     }
 
@@ -49,14 +49,19 @@ enum DownloadCandidateResult: Sendable, Equatable {
     }
 }
 
-/// The custom sources' rows for one song: one section per
-/// script, one row per platform and tier it declares. Opening
-/// asks nothing; tapping a row asks that pin; 「查询其余」 asks
-/// each platform until its first hit.
+/// Every enabled custom source on every platform and tier it
+/// declares, as the 音源优选 page and the download picker list
+/// them.
+///
+/// Opening the list asks nothing: each row shows what
+/// `CodaChainCustomSourceResults` already holds — from
+/// playback, prefetch or an earlier look — and stays "未查询"
+/// otherwise. A row is asked for when the user taps it, the
+/// rest when the user asks for them.
 @MainActor
 @Observable
 final class CodaChainCustomSourceSearch {
-    struct Row: Identifiable {
+    struct Row: Identifiable, Equatable {
         let pin: CustomSourcePin
         var result: DownloadCandidateResult?
         var isQuerying = false
@@ -64,7 +69,7 @@ final class CodaChainCustomSourceSearch {
         var id: String { "\(pin.platform)|\(pin.token)" }
     }
 
-    struct Platform: Identifiable {
+    struct Platform: Identifiable, Equatable {
         let code: String
         var rows: [Row] = []
 
@@ -72,7 +77,7 @@ final class CodaChainCustomSourceSearch {
         var name: String { CustomSourcePin.platformName(code) }
     }
 
-    struct Source: Identifiable {
+    struct Source: Identifiable, Equatable {
         let sourceID: String
         let sourceName: String
         var platforms: [Platform] = []
@@ -82,222 +87,224 @@ final class CodaChainCustomSourceSearch {
         var id: String { sourceID }
     }
 
+    /// How a row's request ended, for deciding what to ask next.
+    private enum Asked { case found, failed, notFound }
+
     let track: Track
     private let query: AudioSourceQuery
+    private let store: CodaChainCustomSourceStore
+    /// Stops each platform at its first tier that answers,
+    /// highest first: enough to learn the best a source offers,
+    /// at a fraction of the requests.
+    private let firstFoundOnly = true
     private(set) var sources: [Source] = []
     private(set) var isSearching = false
 
-    @ObservationIgnored private var searchTask: Task<Void, Never>?
-    @ObservationIgnored private var transientFailures: [String: String] = [:]
+    /// Answers not worth keeping for other readers (a refusal
+    /// for asking too often, a script that would not load), by row.
+    @ObservationIgnored private var transient: [String: String] = [:]
+    @ObservationIgnored private var loadFailures: [String: String] = [:]
+    @ObservationIgnored private var querying: Set<String> = []
+    @ObservationIgnored private var loading: Set<String> = []
+    @ObservationIgnored private var tasks: [Task<Void, Never>] = []
 
     init(track: Track) {
         self.track = track
         query = AudioSourceQuery(track: track)
+        store = .shared
         refresh()
+        // Answers that arrive from playback while the list is open show at once.
+        observeResults()
     }
 
-    // MARK: - Building rows
+    deinit { tasks.forEach { $0.cancel() } }
 
-    /// Rebuilds the rows from the store and the results cache.
-    /// Asks nothing.
-    func refresh() {
-        let store = CodaChainCustomSourceStore.shared
-        sources = store.enabledSources.map { source in
-            var built = Source(sourceID: source.id, sourceName: source.name)
-            built.isLoading = store.statuses[source.id] == .loading
-            guard let capabilities = source.capabilities else { return built }
-            let codes = LXQualityToken.searchablePlatforms.filter {
-                capabilities[$0] != nil
+    private func observeResults() {
+        withObservationTracking {
+            _ = CodaChainCustomSourceResults.shared.revision
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.refresh()
+                self.observeResults()
             }
-            if codes.isEmpty {
-                built.failure = "脚本不支持可匹配的平台"
-                return built
-            }
-            built.platforms = codes.map { code in
-                Platform(code: code, rows: Self.tokens(
-                    declared: capabilities[code] ?? []).map { token in
-                    let pin = CustomSourcePin(
-                        sourceID: source.id, sourceName: source.name,
-                        platform: code, token: token)
-                    return Row(pin: pin, result: result(for: pin))
-                })
-            }
-            return built
         }
     }
 
-    private func result(for pin: CustomSourcePin) -> DownloadCandidateResult? {
-        let results = CodaChainCustomSourceResults.shared
-        if let transient = transientFailures[rowKey(pin)] {
-            return .failed(transient)
+    /// Asks for every row without an answer and returns once all have one.
+    func run() async {
+        start()
+        while let task = tasks.first {
+            await task.value
+            tasks.removeFirst()
         }
-        if results.hasFailedPlaying(query, pin) {
-            return .failed("该音质刚才无法播放")
-        }
-        guard let outcome = results.outcome(query, pin) else { return nil }
-        return DownloadCandidateResult(outcome: outcome)
-    }
-
-    private func rowKey(_ pin: CustomSourcePin) -> String {
-        "\(pin.sourceID)|\(pin.platform)|\(pin.token)"
-    }
-
-    /// Declared tokens, highest first; a script declaring none
-    /// is asked at the basic four.
-    private static func tokens(declared: [String]) -> [String] {
-        let effective = LXQualityToken.effective(declared)
-        return effective.isEmpty
-            ? Array(LXQualityToken.basicTokens.reversed())
-            : Array(effective.reversed())
     }
 
     // MARK: - Best
 
+    /// Results found so far, best first: higher tier, then one
+    /// that plays straight away over an encrypted one, then
+    /// larger file.
+    var bestPin: CustomSourcePin? {
+        let found = sources.flatMap { $0.platforms.flatMap(\.rows) }.compactMap { row -> (CustomSourcePin, DownloadCandidateResult.Found)? in
+            if case .found(let value)? = row.result { return (row.pin, value) }
+            return nil
+        }
+        return found.max { lhs, rhs in
+            let l = AudioSourceTiers.rank(lhs.1.quality), r = AudioSourceTiers.rank(rhs.1.quality)
+            if l != r { return l < r }
+            if lhs.1.isEncrypted != rhs.1.isEncrypted { return lhs.1.isEncrypted }
+            return (lhs.1.byteCount ?? 0) < (rhs.1.byteCount ?? 0)
+        }?.0
+    }
+
+    /// Rows nobody has asked about yet, of scripts that can be asked now.
     var hasUnasked: Bool {
         sources.contains { source in
-            source.platforms.contains { platform in
-                platform.rows.contains { $0.result == nil && !$0.isQuerying }
-            }
+            source.failure == nil
+                && (source.platforms.isEmpty || source.platforms.contains { $0.rows.contains { $0.result == nil && !$0.isQuerying } })
         }
     }
 
-    /// The best found pin: highest tier, then a plain file over
-    /// an encrypted one, then the larger file.
-    var bestPin: CustomSourcePin? {
-        var best: (pin: CustomSourcePin, found: DownloadCandidateResult.Found)?
-        for source in sources {
-            for platform in source.platforms {
-                for row in platform.rows {
-                    guard let found = row.result?.found else { continue }
-                    if let current = best {
-                        if Self.isBetter(found, than: current.found) {
-                            best = (row.pin, found)
+    // MARK: - Showing what is known
+
+    private static func key(_ pin: CustomSourcePin) -> String { "\(pin.sourceID)|\(pin.platform)|\(pin.token)" }
+
+    /// Rebuilds the rows from the scripts' declared tiers and the answers on record.
+    func refresh() {
+        let results = CodaChainCustomSourceResults.shared
+        let rebuilt: [Source] = store.enabledSources.map { script in
+            var source = Source(sourceID: script.id, sourceName: script.name)
+            source.failure = loadFailures[script.id]
+            if let capabilities = script.capabilities {
+                let codes = LXHostCoordinator.platforms(for: query.originCode, declared: capabilities)
+                if codes.isEmpty, source.failure == nil { source.failure = "脚本不支持可匹配的平台" }
+                source.platforms = codes.map { code in
+                    Platform(code: code, rows: Self.tokens(declared: capabilities[code] ?? []).map { token in
+                        let pin = CustomSourcePin(sourceID: script.id, sourceName: script.name, platform: code, token: token)
+                        var row = Row(pin: pin, isQuerying: querying.contains(Self.key(pin)))
+                        if let reason = transient[Self.key(pin)] {
+                            row.result = .failed(reason)
+                        } else if results.hasFailedPlaying(query, pin) {
+                            row.result = .failed("该音质刚才无法播放")
+                        } else if let outcome = results.outcome(query, pin) {
+                            row.result = DownloadCandidateResult(outcome: outcome, token: token)
                         }
-                    } else {
-                        best = (row.pin, found)
-                    }
+                        return row
+                    })
                 }
             }
+            source.isLoading = loading.contains(script.id)
+                || source.platforms.contains { $0.rows.contains(where: \.isQuerying) }
+            return source
         }
-        return best?.pin
-    }
-
-    private static func isBetter(_ candidate: DownloadCandidateResult.Found,
-                                 than current: DownloadCandidateResult.Found) -> Bool {
-        let candidateRank = AudioSourceTiers.rank(candidate.quality ?? .standard)
-        let currentRank = AudioSourceTiers.rank(current.quality ?? .standard)
-        if candidateRank != currentRank { return candidateRank > currentRank }
-        if candidate.isEncrypted != current.isEncrypted { return !candidate.isEncrypted }
-        return (candidate.byteCount ?? 0) > (current.byteCount ?? 0)
+        if rebuilt != sources { sources = rebuilt }
+        let searching = !querying.isEmpty || !loading.isEmpty
+        if searching != isSearching { isSearching = searching }
     }
 
     // MARK: - Asking
 
-    /// Asks one pin (a row tap).
+    /// Asks one row's script, platform and tier: one request.
     func query(_ pin: CustomSourcePin) {
-        Task { await ask(pin) }
+        guard !querying.contains(Self.key(pin)) else { return }
+        tasks.append(Task { [weak self] in _ = await self?.ask(pin) })
     }
 
-    /// 「查询其余」: every source, each platform until its first
-    /// hit.
+    /// Asks every row without an answer, each platform stopping
+    /// at its first tier that answers.
     func start() {
-        guard searchTask == nil else { return }
-        isSearching = true
-        searchTask = Task { [weak self] in
-            guard let self else { return }
-            for source in sources {
-                if Task.isCancelled { break }
-                await askRemaining(sourceID: source.sourceID)
-            }
-            isSearching = false
-            searchTask = nil
-            refresh()
+        for script in store.enabledSources {
+            let id = script.id
+            tasks.append(Task { [weak self] in await self?.askRemaining(sourceID: id) })
         }
     }
 
     func cancel() {
-        searchTask?.cancel()
-        searchTask = nil
-        isSearching = false
+        tasks.forEach { $0.cancel() }
+        tasks = []
+        querying.removeAll()
+        loading.removeAll()
+        refresh()
     }
 
     private func askRemaining(sourceID: String) async {
-        // Load the script first when its capabilities are not
-        // known yet; a load failure is the section's failure.
-        if let index = sources.firstIndex(where: { $0.sourceID == sourceID }),
-           sources[index].platforms.isEmpty, sources[index].failure == nil {
-            sources[index].isLoading = true
+        if store.sources.first(where: { $0.id == sourceID })?.capabilities == nil || store.statuses[sourceID] != .ready {
+            loading.insert(sourceID)
+            refresh()
             do {
-                _ = try await LXHostCoordinator.shared.loadRuntime(sourceID: sourceID)
-                refresh()
+                _ = try await store.runtime(for: sourceID)
+                loadFailures[sourceID] = nil
             } catch {
-                if let index = sources.firstIndex(where: { $0.sourceID == sourceID }) {
-                    sources[index].isLoading = false
-                    sources[index].failure = "音源加载失败：\(PlaybackFailure.describe(error))"
-                }
-                return
+                loadFailures[sourceID] = "音源加载失败：\(PlaybackFailure.describe(error))"
             }
-        }
-        guard let source = sources.first(where: { $0.sourceID == sourceID })
-        else { return }
-        for platform in source.platforms {
-            if Task.isCancelled { return }
-            for row in platform.rows where row.result == nil {
-                if Task.isCancelled { return }
-                let outcome = await ask(row.pin)
-                if case .found = outcome { break }
-                if case .notFound = outcome { break }
-            }
-        }
-    }
-
-    private enum AskOutcome {
-        case found
-        case failed
-        case notFound
-    }
-
-    @discardableResult
-    private func ask(_ pin: CustomSourcePin) async -> AskOutcome {
-        setQuerying(pin, true)
-        defer { setQuerying(pin, false) }
-        guard let track = await LXHostCoordinator.shared.matchedTrack(
-            query: query, platform: pin.platform) else {
-            CodaChainCustomSourceResults.shared.record(
-                query, pin, .failed("未在该平台找到这首歌"))
+            loading.remove(sourceID)
             refresh()
+            guard loadFailures[sourceID] == nil else { return }
+        }
+        guard let platforms = sources.first(where: { $0.sourceID == sourceID })?.platforms else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for platform in platforms {
+                group.addTask { [weak self] in await self?.askRemaining(sourceID: sourceID, platform: platform.code) }
+            }
+        }
+    }
+
+    private func askRemaining(sourceID: String, platform: String) async {
+        func rows() -> [Row] {
+            sources.first { $0.sourceID == sourceID }?.platforms.first { $0.code == platform }?.rows ?? []
+        }
+        for pin in rows().map(\.pin) {
+            guard !Task.isCancelled else { return }
+            guard let row = rows().first(where: { $0.pin == pin }) else { continue }
+            switch row.result {
+            case .found?: if firstFoundOnly { return } else { continue }
+            case .failed?: continue
+            case nil: break
+            }
+            switch await ask(pin) {
+            case .found: if firstFoundOnly { return }
+            case .failed: continue
+            case .notFound: return
+            }
+        }
+    }
+
+    private func ask(_ pin: CustomSourcePin) async -> Asked {
+        let key = Self.key(pin)
+        querying.insert(key)
+        transient[key] = nil
+        refresh()
+        defer {
+            querying.remove(key)
+            refresh()
+        }
+        switch await LXHostCoordinator.shared.askPin(query: query, pin: pin) {
+        case .found(let found):
+            return found.reached ? .found : .failed
+        case .notFound:
             return .notFound
-        }
-        switch await LXHostCoordinator.shared.askPin(
-            query: query, pin: pin, track: track) {
-        case .found:
-            transientFailures[rowKey(pin)] = nil
-            refresh()
-            return .found
-        case .failed(let reason, _):
-            if CodaChainCustomSourceResults.shared.outcome(query, pin) == nil {
-                transientFailures[rowKey(pin)] = reason
-            }
-            refresh()
-            return .failed
         case .cancelled:
             return .failed
+        case .failed(let reason, _):
+            // `ask` keeps every answer about the song; anything else stays with this list.
+            if CodaChainCustomSourceResults.shared.outcome(query, pin) == nil { transient[key] = reason }
+            return .failed
         }
     }
 
-    private func setQuerying(_ pin: CustomSourcePin, _ value: Bool) {
-        for sourceIndex in sources.indices {
-            for platformIndex in sources[sourceIndex].platforms.indices {
-                for rowIndex in sources[sourceIndex].platforms[platformIndex].rows.indices
-                where sources[sourceIndex].platforms[platformIndex].rows[rowIndex].pin == pin {
-                    sources[sourceIndex].platforms[platformIndex].rows[rowIndex]
-                        .isQuerying = value
-                }
-            }
-        }
+    // MARK: - Platforms and tiers
+
+    /// Every tier the script lists for the platform, LX Music's
+    /// further tiers and the scripts' aliases included, each
+    /// tier once, highest first; LX's basic four when it lists
+    /// none CodaChain knows.
+    nonisolated static func tokens(declared: [String]) -> [String] {
+        let known = LXQualityToken.effective(declared)
+        return (known.isEmpty ? LXQualityToken.basicTokens : known).reversed()
     }
 
-    // MARK: - Row text (Coda `CustomSourceSections` detail)
+    // MARK: - Row text (Coda `DownloadSourcePicker` detail)
 
     /// The detail line under one row's title.
     func detail(for row: Row) -> String {
@@ -307,21 +314,19 @@ final class CodaChainCustomSourceSearch {
         case .failed(let reason):
             return reason
         case .found(let found):
-            var parts: [String] = []
-            if let quality = found.quality {
-                parts.append(SourceQualityOption.unifiedTitle(
-                    quality: quality, provider: row.pin.platform,
-                    bitrate: found.bitrate, estimated: true))
+            let title = SourceQualityOption.unifiedTitle(
+                quality: found.quality, bitrate: found.bitrate, estimated: true)
+            var parts = [found.isEncrypted ? "\(title) · 加密流" : title]
+            if found.elapsed > 0 {
+                parts.append(String(format: "%.1f 秒", found.elapsed))
+            }
+            if let byteCount = found.byteCount {
+                parts.append(ByteCountFormatter.string(
+                    fromByteCount: byteCount, countStyle: .file))
             }
             if let format = found.format, !format.isEmpty {
                 parts.append(format.uppercased())
             }
-            if let byteCount = found.byteCount, byteCount > 0 {
-                parts.append(ByteCountFormatter.string(
-                    fromByteCount: byteCount, countStyle: .file))
-            }
-            parts.append(String(format: "%.1f 秒", found.elapsed))
-            if found.isEncrypted { parts.append("加密流") }
             return parts.joined(separator: " · ")
         }
     }
@@ -329,11 +334,12 @@ final class CodaChainCustomSourceSearch {
     /// The red line when the found file holds less than the
     /// asked tier.
     func warning(for row: Row) -> String? {
-        guard let found = row.result?.found, let quality = found.quality else { return nil }
-        let option = SourceQualityOption(
-            quality: row.pin.quality, token: row.pin.token,
-            title: "", sourceID: .custom).served(quality)
-        return option.warning
+        guard let found = row.result?.found else { return nil }
+        let requested = row.pin.quality
+        guard AudioSourceTiers.rank(found.quality) < AudioSourceTiers.rank(requested) else { return nil }
+        let title = SourceQualityOption.unifiedTitle(
+            quality: found.quality, bitrate: found.bitrate, estimated: true)
+        return "标称音质与实际不符：实际为\(title)"
     }
 }
 #endif

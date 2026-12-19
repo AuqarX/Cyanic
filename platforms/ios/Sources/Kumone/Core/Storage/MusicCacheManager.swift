@@ -553,9 +553,9 @@ actor MusicCacheManager {
                           servedQuality: String?,
                           providerLabel: String?,
                           sourceLabel: String?,
-                          platform: String?) async throws -> Int64? {
+                          platform: String?,
+                          headers: [String: String] = [:]) async throws -> Int64? {
         ensureLoaded()
-        guard !streamURL.isFileURL else { return nil }
         let limit = effectiveLimitBytes()
         guard limit > 0 else { return nil }
         let servedTier = servedQuality.flatMap { AudioQuality(lxType: $0) }
@@ -598,9 +598,41 @@ actor MusicCacheManager {
             requestedAt: Date()
         )
         savePending()
+        // A decrypted copy already on disk (Coda `store`'s
+        // fileURL branch): the cache keeps its own copy, since
+        // the decrypted copies are pruned on their own schedule.
+        if streamURL.isFileURL {
+            let staging = BackgroundDownloadService.stagingURL(entryID: id)
+            try? fileManager.createDirectory(
+                at: BackgroundDownloadService.stagingDirectory,
+                withIntermediateDirectories: true)
+            try? fileManager.removeItem(at: staging)
+            do {
+                try fileManager.copyItem(at: streamURL, to: staging)
+            } catch {
+                pendingDownloads[id] = nil
+                savePending()
+                throw error
+            }
+            let sidecar: [String: String] = [
+                "statusCode": "200",
+                "mimeType": "",
+                "url": streamURL.absoluteString
+            ]
+            if let data = try? JSONEncoder().encode(sidecar) {
+                try? data.write(
+                    to: BackgroundDownloadService.stagingSidecarURL(entryID: id),
+                    options: .atomic)
+            }
+            await finalizeBackgroundDownload(entryID: id)
+            return entries[id]?.byteCount
+        }
         var request = URLRequest(url: streamURL)
         request.allowsExpensiveNetworkAccess = false
         request.allowsConstrainedNetworkAccess = false
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
         let temporary: URL
         let response: URLResponse
         do {

@@ -114,6 +114,13 @@ enum PlaybackSourceResolver {
         var failure = PlaybackFailure()
         /// The contract error when `source` is nil.
         var error: CodaChainResolveError = .noSourceAvailable
+        /// Set by `resolveRace` when the winner's file could not be
+        /// made playable: the pin to set aside (custom winners), or
+        /// the source that failed decryption. The caller retries the
+        /// way Coda does (custom alone, or a re-race without the own
+        /// platform) instead of re-racing everyone.
+        var decryptRetryPin: CustomSourcePin?
+        var decryptRetrySource: AudioSourceID?
     }
 
     /// Once every platform has answered and the best falls short of
@@ -125,11 +132,10 @@ enum PlaybackSourceResolver {
 
     /// The three pre-resolve paths (LX gate task, PlayerService
     /// direct resolve, queue prefetcher) used to race the same
-    /// next track independently. Resolves now merge here: one
-    /// in-flight race per merge key, and a successful full
-    /// result is reused for a short TTL. Only duplicate asks
-    /// disappear — the race itself, its result, and start
-    /// latency are unchanged.
+    /// next track independently. Identical in-flight asks merge
+    /// here (one race per merge key, priority included); a
+    /// finished resolution is never reused — the next ask races
+    /// again, as in Coda.
     private struct MergeKey: Hashable {
         let playbackKey: String
         let menuTier: String
@@ -142,10 +148,13 @@ enum PlaybackSourceResolver {
         let excluded: String
         let goal: String
         let offline: Bool
+        /// A playback ask never joins a prefetch-started race: the
+        /// two run at different custom-source staging (Coda keeps
+        /// their resolutions apart the same way).
+        let priority: Int
     }
 
     private static var inFlightResolves: [MergeKey: Task<Resolution, Never>] = [:]
-    private static var recentResults: [MergeKey: (resolution: Resolution, validUntil: Date)] = [:]
 
     static func resolve(_ track: Track, quality: AudioQuality,
                         purpose: CodaChainResolvePurpose = .playback,
@@ -173,14 +182,9 @@ enum PlaybackSourceResolver {
             purposeClass: purposeClass,
             excluded: excluded.map(\.rawValue).sorted().joined(separator: ","),
             goal: "\(wanted.wanted.rawValue)|\(wanted.strict)|\(wanted.spatial)",
-            offline: SettingsManager.shared.isOffline)
+            offline: SettingsManager.shared.isOffline,
+            priority: CodaChainCustomSourcePriority.current.rawValue)
 
-        if let recent = recentResults[key], Date() < recent.validUntil {
-            await recordBestOfferIfNeeded(
-                track: track, purpose: purpose, excluded: excluded,
-                wanted: wanted, resolution: recent.resolution)
-            return recent.resolution
-        }
         if let running = inFlightResolves[key] {
             let resolution = await running.value
             await recordBestOfferIfNeeded(
@@ -196,24 +200,10 @@ enum PlaybackSourceResolver {
         inFlightResolves[key] = task
         let resolution = await task.value
         inFlightResolves[key] = nil
-        if let source = resolution.source, !source.isTrial {
-            let validUntil = min(
-                Date().addingTimeInterval(60),
-                source.expiresAt?.addingTimeInterval(-10) ?? .distantFuture)
-            if validUntil > Date() {
-                recentResults[key] = (resolution, validUntil)
-                pruneRecentResults()
-            }
-        }
         await recordBestOfferIfNeeded(
             track: track, purpose: purpose, excluded: excluded,
             wanted: wanted, resolution: resolution)
         return resolution
-    }
-
-    private static func pruneRecentResults() {
-        let now = Date()
-        recentResults = recentResults.filter { $0.value.validUntil > now }
     }
 
     /// A fresh full resolution records the best offer, so a
@@ -225,8 +215,12 @@ enum PlaybackSourceResolver {
         track: Track, purpose: CodaChainResolvePurpose,
         excluded: Set<AudioSourceID>, wanted: QualityRace.Goal,
         resolution: Resolution) async {
+        // Only a race winner counts: a local copy that answered
+        // first says nothing about what the sources had (Coda
+        // records in its race-opening path only).
         guard purpose == .playback, excluded.isEmpty,
-              let source = resolution.source, !source.isTrial else { return }
+              let source = resolution.source, !source.isTrial,
+              source.sourceID != .local, source.sourceID != .cache else { return }
         await BestOfferMemory.shared.record(
             playbackKey: track.playbackKey, goal: wanted,
             best: source.qualityToken ?? source.quality?.lxType)
@@ -254,7 +248,8 @@ enum PlaybackSourceResolver {
         // reason — no race is started without a network.
         if SettingsManager.shared.isOffline, purpose != .qualityProbe {
             if let local = await anyLocalAnswer(
-                track: track, quality: quality, copies: localCopies) {
+                track: track, quality: quality, copies: localCopies,
+                excluding: excluded) {
                 resolution.source = local.source
                 resolution.attemptedSources = [local.source.sourceID]
                 logEnd(track: track, chosen: "\(local.source.sourceID.rawValue) local",
@@ -272,7 +267,7 @@ enum PlaybackSourceResolver {
         if purpose != .qualityProbe,
            let local = await localAnswer(
             track: track, quality: quality, goal: wanted, mode: mode,
-            copies: localCopies) {
+            copies: localCopies, excluding: excluded) {
             resolution.source = local.source
             resolution.attemptedSources = [local.source.sourceID]
             logEnd(track: track, chosen: "\(local.source.sourceID.rawValue) local",
@@ -304,46 +299,43 @@ enum PlaybackSourceResolver {
             return resolution
         }
 
-        // The race, with decrypt-failure retries: a winner
-        // whose file cannot be made playable is set aside (its
-        // pin, or its whole source) and the race runs again,
-        // three times at most.
-        var retryExcluded = raceExcluded
-        for _ in 0...AudioSourceResolver.decryptRetryLimit {
-            let raced = await resolveRace(
+        // The race. A winner whose file cannot be made playable
+        // is retried the way Coda retries it: a custom winner's
+        // pin is set aside and the custom sources are asked alone
+        // (`AudioSourceResolver.resolve` loops the decrypt limit
+        // itself); the own platform's decrypt failure re-races
+        // once without it; another platform's failure stands and
+        // the local fallback below decides. The own platform's
+        // answer is reused across these passes (Coda's known
+        // official answer), never re-asked.
+        let ownMemo = OwnAnswerBox()
+        let raced = await resolveRace(
+            track: track, query: query, goal: wanted,
+            excluding: raceExcluded, purpose: purpose, ownMemo: ownMemo)
+        resolution.failure.sources += raced.failure.sources
+        resolution.failure.official = resolution.failure.official ?? raced.failure.official
+        resolution.attemptedSources.formUnion(raced.attemptedSources)
+        if let winner = raced.source {
+            resolution.source = winner
+        } else if let pin = raced.decryptRetryPin, !Task.isCancelled {
+            await customDecryptRetry(
+                pin: pin, track: track, quality: quality, query: query,
+                excluding: raceExcluded, resolution: &resolution)
+        } else if let failedSource = raced.decryptRetrySource,
+                  failedSource == query.origin, !Task.isCancelled {
+            var nextExcluded = raceExcluded
+            nextExcluded.insert(failedSource)
+            let retry = await resolveRace(
                 track: track, query: query, goal: wanted,
-                excluding: retryExcluded, purpose: purpose)
-            resolution.failure.sources += raced.failure.sources
-            resolution.failure.official = resolution.failure.official ?? raced.failure.official
-            resolution.attemptedSources.formUnion(raced.attemptedSources)
-            guard let winner = raced.source else { break }
-            do {
-                let playable = try await ResolvedAudioSource(
-                    id: winner.sourceID,
-                    stream: AudioSourceStream(
-                        url: winner.url, quality: winner.quality,
-                        qualityToken: winner.qualityToken, bitrate: winner.bitrate,
-                        title: nil, format: winner.format, headers: winner.headers,
-                        expiresAt: winner.expiresAt, isTrial: winner.isTrial,
-                        pin: winner.pin)).playable()
-                if playable.url != winner.url {
-                    resolution.source = await CodaChainCacheBridge.shared.resolvedSource(
-                        from: playable, track: track, requestedQuality: wanted.wanted)
-                } else {
-                    resolution.source = winner
-                }
-                break
-            } catch {
-                let classified = CodaChainResolveError.classify(error, source: winner.sourceID)
-                resolution.failure.sources.append(.init(
-                    source: winner.sourceID, kind: .decryptFailed,
-                    reason: classified.errorDescription ?? "加密文件无法播放"))
-                if let pin = winner.pin {
-                    await CodaChainCustomSourceResults.shared.markUnplayable(query, pin)
-                } else {
-                    retryExcluded.insert(winner.sourceID)
-                }
-                if Task.isCancelled { break }
+                excluding: nextExcluded, purpose: purpose, ownMemo: ownMemo)
+            resolution.failure.sources += retry.failure.sources
+            resolution.attemptedSources.formUnion(retry.attemptedSources)
+            if let winner = retry.source {
+                resolution.source = winner
+            } else if let pin = retry.decryptRetryPin, !Task.isCancelled {
+                await customDecryptRetry(
+                    pin: pin, track: track, quality: quality, query: query,
+                    excluding: nextExcluded, resolution: &resolution)
             }
         }
 
@@ -352,12 +344,53 @@ enum PlaybackSourceResolver {
         if purpose != .qualityProbe,
            let better = await betterLocalCopy(
             track: track, quality: quality, than: resolution.source,
-            copies: localCopies) {
+            copies: localCopies, excluding: excluded) {
             resolution.source = better
         }
 
         finish(&resolution, track: track, start: start)
         return resolution
+    }
+
+    /// Coda's custom decrypt retry: the pin is set aside and the
+    /// custom sources are asked alone; their resolver loops the
+    /// decrypt limit itself, so no platform is re-asked.
+    private static func customDecryptRetry(
+        pin: CustomSourcePin, track: Track, quality: AudioQuality,
+        query: AudioSourceQuery, excluding excluded: Set<AudioSourceID>,
+        resolution: inout Resolution) async {
+        await CodaChainCustomSourceResults.shared.markUnplayable(query, pin)
+        let custom = await AudioSourceResolver.resolve(
+            track, quality: quality, excluding: excluded)
+        resolution.failure.sources += custom.failures
+        resolution.attemptedSources.formUnion(custom.attemptedSources)
+        if let winner = custom.source {
+            resolution.source = await CodaChainCacheBridge.shared.resolvedSource(
+                from: winner, track: track, requestedQuality: quality)
+        }
+    }
+
+    /// The own platform's answer, reused across the decrypt
+    /// retries of one resolve (Coda passes its known official
+    /// answer from pass to pass instead of asking twice).
+    private actor OwnAnswerBox {
+        enum Outcome {
+            case found(AudioSourceStream)
+            case trial(AudioSourceStream)
+            case failed(AudioSourceResolver.Failure)
+        }
+        private(set) var outcome: Outcome?
+        func store(_ outcome: Outcome) { self.outcome = outcome }
+    }
+
+    /// Classified failures by source, so the race's failure
+    /// sheet keeps each source's real kind (timeout, no
+    /// permission, …) instead of re-deriving it from wording.
+    private actor FailureBox {
+        private(set) var failures: [AudioSourceID: AudioSourceResolver.Failure] = [:]
+        func store(_ failure: AudioSourceResolver.Failure) {
+            if failures[failure.source] == nil { failures[failure.source] = failure }
+        }
     }
 
     // MARK: - Local answer
@@ -369,14 +402,20 @@ enum PlaybackSourceResolver {
     private static func localAnswer(track: Track, quality: AudioQuality,
                                     goal: QualityRace.Goal,
                                     mode: PlaybackSourceMode,
-                                    copies: [CodaChainCacheBridge.LocalCopy]) async -> LocalAnswer? {
+                                    copies: [CodaChainCacheBridge.LocalCopy],
+                                    excluding excluded: Set<AudioSourceID>) async -> LocalAnswer? {
         let bridge = CodaChainCacheBridge.shared
-        guard let copy = copies.first(where: {
-            Self.localPlays(copy: $0, goal: goal, floor: nil)
-        }) ?? copies.first else { return nil }
         let floor = await BestOfferMemory.shared.floor(
             playbackKey: track.playbackKey, goal: goal)
-        guard Self.localPlays(copy: copy, goal: goal, floor: floor) else { return nil }
+        // Copies are judged in order (download first, then the
+        // best cache copy), each against the goal and the floor;
+        // a copy whose source just failed is set aside (Coda's
+        // `skipsLocalCopies`).
+        guard let copy = copies.first(where: { copy in
+            let id: AudioSourceID = copy.isDownload ? .local : .cache
+            return !excluded.contains(id)
+                && Self.localPlays(copy: copy, goal: goal, floor: floor)
+        }) else { return nil }
         let sourceID: AudioSourceID = copy.isDownload ? .local : .cache
         return LocalAnswer(source: await bridge.resolvedSource(
             from: ResolvedAudioSource(id: sourceID, stream: copy.stream),
@@ -384,23 +423,25 @@ enum PlaybackSourceResolver {
     }
 
     /// A local copy plays without a race when it meets the
-    /// goal, or reaches the best-offer floor (Coda's local
-    /// gate; the floor is nil when nothing recent is known).
+    /// goal's tier, or reaches the best-offer floor (Coda's
+    /// local gate: `meetsTier` or `rank >= floor`; an unknown
+    /// tier ranks -1, as `AudioCache.rank`).
     private static func localPlays(copy: CodaChainCacheBridge.LocalCopy,
                                    goal: QualityRace.Goal, floor: Int?) -> Bool {
-        let tier = copy.stream.quality
-        if let floor {
-            return AudioSourceTiers.rank(tier ?? .standard) >= floor
-        }
-        return goal.meetsTier(tier)
+        if goal.meetsTier(copy.stream.quality) { return true }
+        guard let floor else { return false }
+        return (copy.stream.quality.map(AudioSourceTiers.rank) ?? -1) >= floor
     }
 
     /// Any local copy at all (the offline answer).
     private static func anyLocalAnswer(track: Track,
                                        quality: AudioQuality,
-                                       copies: [CodaChainCacheBridge.LocalCopy]) async -> LocalAnswer? {
+                                       copies: [CodaChainCacheBridge.LocalCopy],
+                                       excluding excluded: Set<AudioSourceID>) async -> LocalAnswer? {
         let bridge = CodaChainCacheBridge.shared
-        guard let copy = copies.first else { return nil }
+        guard let copy = copies.first(where: { copy in
+            !excluded.contains(copy.isDownload ? .local : .cache)
+        }) else { return nil }
         let sourceID: AudioSourceID = copy.isDownload ? .local : .cache
         return LocalAnswer(source: await bridge.resolvedSource(
             from: ResolvedAudioSource(id: sourceID, stream: copy.stream),
@@ -411,15 +452,21 @@ enum PlaybackSourceResolver {
     /// (or the race found nothing).
     private static func betterLocalCopy(track: Track, quality: AudioQuality,
                                         than winner: ResolvedSource?,
-                                        copies: [CodaChainCacheBridge.LocalCopy]) async -> ResolvedSource? {
+                                        copies: [CodaChainCacheBridge.LocalCopy],
+                                        excluding excluded: Set<AudioSourceID>) async -> ResolvedSource? {
         let bridge = CodaChainCacheBridge.shared
-        guard let copy = copies.max(by: {
-            AudioSourceTiers.rank($0.stream.quality ?? .standard)
-                < AudioSourceTiers.rank($1.stream.quality ?? .standard)
+        let usable = copies.filter { copy in
+            !excluded.contains(copy.isDownload ? .local : .cache)
+        }
+        guard let copy = usable.max(by: {
+            ($0.stream.quality.map(AudioSourceTiers.rank) ?? -1)
+                < ($1.stream.quality.map(AudioSourceTiers.rank) ?? -1)
         }) else { return nil }
-        let localRank = AudioSourceTiers.rank(copy.stream.quality ?? .standard)
+        // At least as good as the race's answer plays instead
+        // (Coda `playBetterLocalCopy`: `>=`, ties stay local).
+        let localRank = copy.stream.quality.map(AudioSourceTiers.rank) ?? -1
         if let winner,
-           localRank <= AudioSourceTiers.rank(winner.quality ?? .standard) {
+           localRank < (winner.quality.map(AudioSourceTiers.rank) ?? -1) {
             return nil
         }
         let sourceID: AudioSourceID = copy.isDownload ? .local : .cache
@@ -434,16 +481,19 @@ enum PlaybackSourceResolver {
         case platform(AudioSourceID, AudioSourceStream)
         case custom(AudioSourceStream)
 
-        /// An encrypted file plays only once downloaded whole; the
-        /// custom race has already waited for a quick one.
+        /// An encrypted stream decrypts inline while it plays
+        /// (the streaming decryptor is installed), so a platform
+        /// answer waits `slowGrace` only when its file must land
+        /// whole before it can play — never, with streaming
+        /// decryption (Coda `requiresWholeFileDecryption`). A
+        /// custom answer is never slow here: the custom race
+        /// has already waited for a quick one (Coda).
         var isSlow: Bool {
             switch self {
-            case .platform(_, let stream), .custom(let stream):
-                // An encrypted file plays only once decrypted
-                // whole (Cyanic has no streaming decrypt hook),
-                // custom answers included.
-                return CodaChainEncryptedAudio.isEncrypted(stream.url)
-                    || PlaybackSourceResolver.isEncryptedContainer(stream)
+            case .platform(_, let stream):
+                return CodaChainEncryptedAudio.requiresWholeFileDecryption(stream.url)
+            case .custom:
+                return false
             }
         }
 
@@ -463,11 +513,15 @@ enum PlaybackSourceResolver {
     /// share the deadline so their best arrives before it ends;
     /// once every platform answered short of the tier, the rest
     /// have `catchUp` seconds to beat them. A trial fragment plays
-    /// only when nothing has a full stream.
+    /// only when nothing has a full stream. The winner is made
+    /// playable before it is mapped (and cached): a file that
+    /// cannot be decrypted never reaches the cache fill, and the
+    /// caller retries it Coda's way via the decrypt markers.
     private static func resolveRace(track: Track, query: AudioSourceQuery,
                                     goal: QualityRace.Goal,
                                     excluding excluded: Set<AudioSourceID>,
-                                    purpose: CodaChainResolvePurpose) async -> Resolution {
+                                    purpose: CodaChainResolvePurpose,
+                                    ownMemo: OwnAnswerBox) async -> Resolution {
         var resolution = Resolution()
         resolution.failure.platform = query.origin?.displayName
         let wanted = goal.wanted
@@ -480,22 +534,15 @@ enum PlaybackSourceResolver {
 
         var entries: [@Sendable () async -> QualityRace.Answer<Candidate>] = []
         var ids: [AudioSourceID] = []
-        var trialBox = TrialBox()
+        let trialBox = TrialBox()
+        let failureBox = FailureBox()
 
         if asksOwn, let own, await own.isAvailable() {
             ids.append(own.id)
             entries.append {
-                switch await AudioSourceResolver.attempt(
-                    own, query: query, quality: wanted,
-                    timeout: AudioSourceResolver.timeout(for: own.id)) {
-                case .found(let stream) where !stream.isTrial:
-                    return .found(.platform(own.id, stream), stream.quality)
-                case .found(let stream):
-                    await trialBox.keep(stream, source: own.id)
-                    return .failed("仅提供试听片段", nil)
-                case .failed(let failure):
-                    return .failed(failure.reason, nil)
-                }
+                await Self.ownEntry(
+                    own: own, query: query, goal: goal,
+                    memo: ownMemo, trialBox: trialBox, failureBox: failureBox)
             }
         }
         for source in others {
@@ -507,8 +554,11 @@ enum PlaybackSourceResolver {
                 case .found(let stream) where !stream.isTrial:
                     return .found(.platform(source.id, stream), stream.quality)
                 case .found:
+                    await failureBox.store(.init(
+                        source: source.id, kind: .noStream, reason: "仅提供试听片段"))
                     return .failed("仅提供试听片段", nil)
                 case .failed(let failure):
+                    await failureBox.store(failure)
                     return .failed(failure.reason, nil)
                 }
             }
@@ -527,18 +577,35 @@ enum PlaybackSourceResolver {
                         try await custom.resolve(query, goal: goal, within: deadline)
                     }
                     guard let stream else {
+                        await failureBox.store(.init(
+                            source: .custom, kind: .noMatch,
+                            reason: AudioSourceMiss.noMatch.errorDescription ?? ""))
                         return .failed(AudioSourceMiss.noMatch.errorDescription ?? "", nil)
                     }
-                    if stream.isTrial { return .failed("仅提供试听片段", nil) }
+                    if stream.isTrial {
+                        await failureBox.store(.init(
+                            source: .custom, kind: .noStream, reason: "仅提供试听片段"))
+                        return .failed("仅提供试听片段", nil)
+                    }
                     return .found(.custom(stream), stream.quality)
                 } catch {
-                    return .failed(PlaybackFailure.describe(error), nil)
+                    let classified = CodaChainResolveError.classify(error, source: .custom)
+                    let reason = classified.errorDescription ?? PlaybackFailure.describe(error)
+                    await failureBox.store(.init(
+                        source: .custom, kind: classified.kind, reason: reason))
+                    return .failed(reason, nil)
                 }
             }
         }
         let platformCount = entries.count - (usesCustom ? 1 : 0)
         guard !entries.isEmpty else {
             resolution.failure.reason = "没有可用的音源"
+            // Third-party mode with no custom source to ask still
+            // names the custom sources as the failure (Coda).
+            if excluded.isSuperset(of: [.netease, .qq, .kugou, .kuwo]) {
+                resolution.failure.sources = [.init(
+                    source: .custom, kind: .other, reason: "没有启用的自定义音源")]
+            }
             resolution.error = .noSourceAvailable
             return resolution
         }
@@ -549,12 +616,16 @@ enum PlaybackSourceResolver {
             isSlow: { $0.isSlow })
 
         var attempted = Set<AudioSourceID>()
+        let boxedFailures = await failureBox.failures
         for (index, id) in ids.enumerated() {
             guard case .failed(let reason, _)? = answers[index] else { continue }
             attempted.insert(id)
-            let kind = CodaChainResolveError.classify(
-                AudioSourceMiss.noStream(reason), source: id).kind
-            resolution.failure.sources.append(.init(source: id, kind: kind, reason: reason))
+            let failure = boxedFailures[id] ?? .init(
+                source: id,
+                kind: CodaChainResolveError.classify(
+                    AudioSourceMiss.noStream(reason), source: id).kind,
+                reason: reason)
+            resolution.failure.sources.append(failure)
             if id == query.origin { resolution.failure.official = reason }
         }
         resolution.attemptedSources = attempted
@@ -568,9 +639,21 @@ enum PlaybackSourceResolver {
             case .custom(let found): stream = found
             }
             let resolved = ResolvedAudioSource(id: candidate.sourceID, stream: stream)
-            resolution.source = await CodaChainCacheBridge.shared.resolvedSource(
-                from: (try? await resolved.playable()) ?? resolved,
-                track: track, requestedQuality: wanted)
+            do {
+                let playable = try await resolved.playable()
+                resolution.source = await CodaChainCacheBridge.shared.resolvedSource(
+                    from: playable, track: track, requestedQuality: wanted)
+            } catch {
+                let classified = CodaChainResolveError.classify(error, source: candidate.sourceID)
+                let reason = classified.errorDescription ?? "加密文件无法播放"
+                resolution.failure.sources.append(.init(
+                    source: candidate.sourceID, kind: .decryptFailed, reason: reason))
+                resolution.decryptRetryPin = candidate.sourceID == .custom ? stream.pin : nil
+                resolution.decryptRetrySource = candidate.sourceID
+                if candidate.sourceID == query.origin {
+                    resolution.failure.official = reason
+                }
+            }
             return resolution
         }
 
@@ -595,6 +678,69 @@ enum PlaybackSourceResolver {
             return resolution
         }
         return resolution
+    }
+
+    /// The own platform's race entry. The spatial mix is asked
+    /// for alone first (Coda's official probe): a platform
+    /// without it answers lower, which the wanted-tier ask then
+    /// decides. The probe calls the source directly, outside
+    /// `attempt`, so a missing spatial file never benches the
+    /// source in the failure memory. The outcome is memoized
+    /// for the resolve's decrypt retries.
+    private static func ownEntry(
+        own: any AudioSource, query: AudioSourceQuery, goal: QualityRace.Goal,
+        memo: OwnAnswerBox, trialBox: TrialBox,
+        failureBox: FailureBox) async -> QualityRace.Answer<Candidate> {
+        if let outcome = await memo.outcome {
+            switch outcome {
+            case .found(let stream):
+                return .found(.platform(own.id, stream), stream.quality)
+            case .trial(let stream):
+                await trialBox.keep(stream, source: own.id)
+                await failureBox.store(.init(
+                    source: own.id, kind: .noStream, reason: "仅提供试听片段"))
+                return .failed("仅提供试听片段", nil)
+            case .failed(let failure):
+                await failureBox.store(failure)
+                return .failed(failure.reason, nil)
+            }
+        }
+        if goal.spatial, !QualityRace.Goal.spatialTiers.contains(goal.wanted) {
+            let probed: AudioSourceStream?
+            do {
+                probed = try await AudioSourceResolver.withTimeout(
+                    AudioSourceResolver.timeout(for: own.id)) {
+                    // Coda asks its own platform for `.sky` here;
+                    // Cyanic's `.surround` is the same level
+                    // (`.atmos` is the effect tier, not spatial).
+                    try await own.resolve(query, quality: .surround)
+                }
+            } catch {
+                probed = nil
+            }
+            if let probed, !probed.isTrial,
+               QualityRace.Goal.spatialTiers.contains(probed.quality ?? .standard) {
+                await memo.store(.found(probed))
+                return .found(.platform(own.id, probed), probed.quality)
+            }
+        }
+        switch await AudioSourceResolver.attempt(
+            own, query: query, quality: goal.wanted,
+            timeout: AudioSourceResolver.timeout(for: own.id)) {
+        case .found(let stream) where !stream.isTrial:
+            await memo.store(.found(stream))
+            return .found(.platform(own.id, stream), stream.quality)
+        case .found(let stream):
+            await memo.store(.trial(stream))
+            await trialBox.keep(stream, source: own.id)
+            await failureBox.store(.init(
+                source: own.id, kind: .noStream, reason: "仅提供试听片段"))
+            return .failed("仅提供试听片段", nil)
+        case .failed(let failure):
+            await memo.store(.failed(failure))
+            await failureBox.store(failure)
+            return .failed(failure.reason, nil)
+        }
     }
 
     private actor TrialBox {
@@ -678,19 +824,6 @@ enum PlaybackSourceResolver {
     }
 
     // MARK: - Helpers
-
-    /// Containers Cyanic cannot play without decryption (QQ mflac /
-    /// mgg, encrypted MP4). The official QQ route returns a playable
-    /// purl, so this only fires on custom-source answers.
-    nonisolated static func isEncryptedContainer(_ stream: AudioSourceStream) -> Bool {
-        let ext = (stream.format ?? stream.url.pathExtension).lowercased()
-        return ["mflac", "mgg", "qmc0", "qmc2", "qmc3", "qmcflac", "qmcogg"].contains(ext)
-    }
-
-    nonisolated static func isEncryptedContainer(_ source: ResolvedSource) -> Bool {
-        let ext = (source.format ?? source.url.pathExtension).lowercased()
-        return ["mflac", "mgg", "qmc0", "qmc2", "qmc3", "qmcflac", "qmcogg"].contains(ext)
-    }
 
     private static func finish(_ resolution: inout Resolution, track: Track, start: Date) {
         if resolution.source == nil {

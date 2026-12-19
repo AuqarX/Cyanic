@@ -44,6 +44,11 @@ struct CodaChainPrefetchRequest: Equatable, Sendable {
     let currentKey: String
     let upcoming: [Track]
     let quality: AudioQuality
+    /// Tracks with an explicit download in flight: the background
+    /// download owns them, the window skips them (Coda
+    /// `pendingDownloadTrackIDs`). Not part of `==`: a pending
+    /// change restarts an idle window instead of replacing it.
+    var pendingKeys: Set<String> = []
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.currentKey == rhs.currentKey
@@ -77,6 +82,7 @@ final class CodaChainQueuePrefetcher {
     private let isDownloaded: @MainActor (Track) -> Bool
 
     private var request: CodaChainPrefetchRequest?
+    private var pendingKeys: Set<String> = []
     private var generation = 0
     private var worker: Task<Void, Never>?
     private var windowBytes: Int64 = 0
@@ -125,32 +131,21 @@ final class CodaChainQueuePrefetcher {
         self.isDownloaded = isDownloaded
     }
 
-    /// Only a free network and a device not saving power
-    /// fill the cache ahead of time. The metered-path
-    /// rule follows the music cache's own policy: a
-    /// metered path may fill in the foreground (the user
-    /// can see the trade), never in the background.
-    /// Heat fix H29: a serious/critical thermal state
-    /// also pauses prefetch — filling the cache ahead
-    /// is exactly the work that can wait for the
-    /// device to cool.
+    /// Only a free, unmetered network and a device not saving
+    /// power fill the cache ahead of time (Coda `permits`).
     nonisolated static func permits(connected: Bool, expensive: Bool,
-                                    constrained: Bool, lowPower: Bool,
-                                    thermallyThrottled: Bool,
-                                    inBackground: Bool) -> Bool {
-        guard connected, !lowPower, !thermallyThrottled else { return false }
-        if (expensive || constrained), inBackground { return false }
-        return true
+                                    constrained: Bool, lowPower: Bool) -> Bool {
+        connected && !expensive && !constrained && !lowPower
     }
 
-    private var permitsNow: Bool {
-        let thermal = ProcessInfo.processInfo.thermalState
-        return Self.permits(
+    /// Whether the window may run now; the playback layer
+    /// cancels the window when this turns false (Coda
+    /// `updatePrefetch`).
+    var permitsNow: Bool {
+        Self.permits(
             connected: pathConnected, expensive: pathExpensive,
             constrained: pathConstrained,
-            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
-            thermallyThrottled: thermal == .serious || thermal == .critical,
-            inBackground: UIApplication.shared.applicationState == .background)
+            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
     }
 
     private func startPathMonitorIfNeeded() {
@@ -174,19 +169,19 @@ final class CodaChainQueuePrefetcher {
     ///   its place and the song in hand, and goes on once released.
     func update(_ next: CodaChainPrefetchRequest?, held: Bool = false) {
         startPathMonitorIfNeeded()
+        // Pending explicit downloads are handled by the download
+        // queue; their change restarts an idle window (Coda).
+        let pending = next?.pendingKeys ?? []
+        let pendingChanged = pending != pendingKeys
+        pendingKeys = pending
         let released = self.held && !held
         self.held = held
         if next == request {
-            // Restart a worker that stopped on a permit
-            // gate (held release, or thermal/low-power
-            // recovery — H29): update() arrives about
-            // once a second from the playback drive, so
-            // recovery resumes the window promptly.
-            if let next, worker == nil, !windowStopped, !held,
-               released || permitsNow,
-               limits.window(next.upcoming).contains(where: {
-                   !visitedKeys.contains($0.playbackKey)
-               }) {
+            // An active worker rechecks eligibility after its
+            // current song. An idle window resumes with its
+            // original byte/track accounting.
+            if pendingChanged || released, let next, worker == nil,
+               !windowStopped, !held {
                 startWorker(next)
             }
             return
@@ -218,7 +213,7 @@ final class CodaChainQueuePrefetcher {
         startPathMonitorIfNeeded()
         guard permitsNow, !isDownloaded(track) else { return }
         if await CodaChainCacheBridge.shared.prefetchCachedBytes(
-            track: track, requestedQuality: quality) != nil {
+            track: track, goal: Self.goal(quality)) != nil {
             return
         }
         guard let source = await resolve(track, quality: quality) else { return }
@@ -281,14 +276,16 @@ final class CodaChainQueuePrefetcher {
 
     private func run(_ request: CodaChainPrefetchRequest, ticket: Int) async {
         let tracks = limits.window(request.upcoming)
-        while let track = tracks.first(where: { !visitedKeys.contains($0.playbackKey) }) {
+        while let track = tracks.first(where: {
+            !visitedKeys.contains($0.playbackKey) && !pendingKeys.contains($0.playbackKey)
+        }) {
             guard isCurrent(ticket) else { return }
             // Held: the next song waits for the release (`update`).
-            guard !held, permitsNow else { return }
+            guard !held else { return }
             visitedKeys.insert(track.playbackKey)
             if isDownloaded(track) { continue }
             if let cached = await CodaChainCacheBridge.shared.prefetchCachedBytes(
-                track: track, requestedQuality: request.quality) {
+                track: track, goal: Self.goal(request.quality)) {
                 guard isCurrent(ticket) else { return }
                 guard cached <= limits.bytes - windowBytes else {
                     windowStopped = true
@@ -297,17 +294,16 @@ final class CodaChainQueuePrefetcher {
                 windowBytes += cached
                 continue
             }
-            // A permit that closed mid-track (thermal,
-            // H29) un-visits the track so the resumed
-            // window retries it instead of skipping it.
-            guard isCurrent(ticket), permitsNow else {
-                visitedKeys.remove(track.playbackKey)
-                return
-            }
+            guard isCurrent(ticket) else { return }
             guard let source = await resolve(track, quality: request.quality) else { continue }
-            guard isCurrent(ticket), permitsNow else {
+            guard isCurrent(ticket) else { return }
+            // A better copy is already cached: nothing to fetch.
+            guard await CodaChainCacheBridge.shared.prefetchKeeps(
+                track: track, servedToken: source.servedQuality) else { continue }
+            guard isCurrent(ticket) else { return }
+            guard !pendingKeys.contains(track.playbackKey) else {
                 visitedKeys.remove(track.playbackKey)
-                return
+                continue
             }
             do {
                 let stored = try await store(source, track: track, quality: request.quality)
@@ -339,9 +335,18 @@ final class CodaChainQueuePrefetcher {
     /// gate, or a stream whose headers the existing API cannot carry).
     private func store(_ source: CodaChainPrefetchSource, track: Track,
                        quality: AudioQuality) async throws -> Int64? {
-        guard !source.url.isFileURL else { return nil }
+        // A decrypted copy lands in the cache like any other
+        // winner (Coda stores the playable file).
         return try await CodaChainCacheBridge.shared.prefetchStore(
             track: track, requestedQuality: quality, source: source)
+    }
+
+    /// The goal prefetch fills the cache for: the playback goal,
+    /// at the request's tier (Coda `goal`).
+    static func goal(_ quality: AudioQuality) -> QualityRace.Goal {
+        var goal = QualityRace.Goal.current
+        goal.wanted = quality
+        return goal
     }
 
     /// The stream playback would choose for the song

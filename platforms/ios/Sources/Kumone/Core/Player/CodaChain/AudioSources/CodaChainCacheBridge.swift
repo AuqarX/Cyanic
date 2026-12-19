@@ -98,16 +98,44 @@ final class CodaChainCacheBridge {
                 fileURL: MusicCacheManager.shared.fileURL(for: entry),
                 entry: entry)
             await MusicCacheManager.shared.markPlayed(entry)
-        } else if !resolved.url.isFileURL, !resolved.isTrial {
+        } else if !resolved.isTrial,
+                  !resolved.url.isFileURL
+                    || CodaChainEncryptedAudio.isDecryptedCopy(resolved.url) {
+            // A remote winner fills in the background; a winner
+            // that landed as a decrypted copy is copied in (the
+            // decrypted-copy directory prunes on its own
+            // schedule, the cache keeps its own). Encrypted
+            // bytes themselves never enter the cache.
             let streamURL = resolved.url
             let servedQuality = resolved.qualityToken ?? resolved.quality?.lxType
             let sourceLabel = resolved.displayName
             let platform = resolved.pin?.platform ?? resolved.id.platformCode
             Task {
-                await MusicCacheManager.shared.cacheStream(
-                    track: track, requestedQuality: requestedQuality,
-                    streamURL: streamURL, servedQuality: servedQuality,
-                    providerLabel: nil, sourceLabel: sourceLabel, platform: platform)
+                if streamURL.isFileURL {
+                    _ = try? await MusicCacheManager.shared.prefetchDownload(
+                        track: track, requestedQuality: requestedQuality,
+                        streamURL: streamURL, servedQuality: servedQuality,
+                        providerLabel: nil, sourceLabel: sourceLabel,
+                        platform: platform)
+                } else if CodaChainEncryptedAudio.isEncrypted(streamURL)
+                            || CodaChainEncryptedAudio.looksEncrypted(streamURL) {
+                    // An encrypted winner fills the cache as
+                    // its decrypted copy, the file playback
+                    // made playable (Coda caches the playable
+                    // file, never the encrypted bytes).
+                    if let copy = try? await CodaChainEncryptedAudio.playable(streamURL) {
+                        _ = try? await MusicCacheManager.shared.prefetchDownload(
+                            track: track, requestedQuality: requestedQuality,
+                            streamURL: copy, servedQuality: servedQuality,
+                            providerLabel: nil, sourceLabel: sourceLabel,
+                            platform: platform)
+                    }
+                } else {
+                    await MusicCacheManager.shared.cacheStream(
+                        track: track, requestedQuality: requestedQuality,
+                        streamURL: streamURL, servedQuality: servedQuality,
+                        providerLabel: nil, sourceLabel: sourceLabel, platform: platform)
+                }
             }
         }
         return ResolvedSource(
@@ -129,30 +157,65 @@ final class CodaChainCacheBridge {
 
     // MARK: - Prefetch fill
 
-    /// Byte count of a validated entry at the requested tier (the
-    /// prefetcher's window accounting), without the asset probe.
-    func prefetchCachedBytes(track: Track, requestedQuality: AudioQuality) async -> Int64? {
-        await MusicCacheManager.shared.prefetchCachedBytes(
-            track: track, requestedQuality: requestedQuality)
+    /// Byte count of the cached copy when it is good enough for
+    /// `goal` (the prefetcher's window accounting): it serves
+    /// the goal's tier, or reaches the best-offer floor (Coda
+    /// `AudioCache.entry(for:goal:)` + `goodCachedCopy`). Nil
+    /// when no cached copy satisfies the goal.
+    func prefetchCachedBytes(track: Track, goal: QualityRace.Goal) async -> Int64? {
+        let copies = await localCopies(for: track)
+        guard let cached = copies.first(where: { !$0.isDownload }),
+              let entry = cached.entry else { return nil }
+        // A broken entry (file missing or truncated) counts for
+        // nothing, as the cache layer's own byte check required.
+        let fileURL = MusicCacheManager.shared.fileURL(for: entry)
+        let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        guard size > 0, Int64(size) == entry.byteCount else { return nil }
+        if goal.meetsTier(cached.stream.quality) { return entry.byteCount }
+        guard let floor = await BestOfferMemory.shared.floor(
+                playbackKey: track.playbackKey, goal: goal),
+              (cached.stream.quality.map(AudioSourceTiers.rank) ?? -1) >= floor
+        else { return nil }
+        return entry.byteCount
+    }
+
+    /// Whether a stream served at `servedToken` would replace
+    /// the song's cached copy: never with a worse one (Coda
+    /// `AudioCache.keeps`; an unknown tier ranks lowest).
+    func prefetchKeeps(track: Track, servedToken: String?) async -> Bool {
+        let copies = await localCopies(for: track)
+        guard let cached = copies.first(where: { !$0.isDownload }) else { return true }
+        return (AudioSourceTiers.rank(token: servedToken) ?? -1)
+            >= (cached.stream.quality.map(AudioSourceTiers.rank) ?? -1)
     }
 
     /// Downloads one resolved stream into the cache for the
-    /// prefetcher; returns stored bytes, nil when skipped. Streams
-    /// needing custom headers cannot be stored through the existing
-    /// API (it takes no headers) and are skipped — they still play
-    /// by streaming.
+    /// prefetcher; returns stored bytes, nil when skipped
+    /// (Coda `QueuePrefetcher.store`): an encrypted stream is
+    /// decrypted whole first and the plain copy is what the
+    /// cache keeps — encrypted bytes never enter the cache;
+    /// a decrypted copy already on disk is copied in; plain
+    /// streams download with the source's headers.
     func prefetchStore(track: Track, requestedQuality: AudioQuality,
                        source: CodaChainPrefetchSource) async throws -> Int64? {
-        guard source.headers.isEmpty,
-              !CodaChainEncryptedAudio.isEncrypted(source.url),
-              !CodaChainEncryptedAudio.looksEncrypted(source.url) else { return nil }
+        var url = source.url
+        if !url.isFileURL,
+           CodaChainEncryptedAudio.scheme(of: url) != nil
+            || CodaChainEncryptedAudio.looksEncrypted(url) {
+            if CodaChainEncryptedAudio.scheme(of: url) == nil,
+               let keyed = try await CodaChainEncryptedAudio.keyed(url) {
+                url = keyed.url
+            }
+            url = try await CodaChainEncryptedAudio.playable(url)
+        }
         return try await MusicCacheManager.shared.prefetchDownload(
             track: track, requestedQuality: requestedQuality,
-            streamURL: NeteaseCDNHost.preferred(for: source.url),
+            streamURL: url.isFileURL ? url : NeteaseCDNHost.preferred(for: url),
             servedQuality: source.servedQuality,
             providerLabel: source.providerLabel,
             sourceLabel: source.sourceLabel,
-            platform: source.platform)
+            platform: source.platform,
+            headers: source.headers)
     }
 }
 #endif

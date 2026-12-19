@@ -59,9 +59,9 @@ final class CodaChainCustomSourcesPresentation: ObservableObject {
             for file in files {
                 do {
                     guard let data = file.data else { throw CocoaError(.fileReadUnknown) }
-                    let sources = try await CodaChainCustomSourceStore.shared.importFileData(
+                    _ = try await CodaChainCustomSourceStore.shared.importScript(
                         data, fileName: file.url.lastPathComponent)
-                    imported += sources.count
+                    imported += 1
                 } catch {
                     failures.append("\(file.url.lastPathComponent)：\(error.localizedDescription)")
                 }
@@ -92,15 +92,6 @@ final class CodaChainCustomSourcesPresentation: ObservableObject {
 
     func importLink(_ address: String) {
         run { try await CodaChainCustomSourceStore.shared.importOnline(address) }
-    }
-
-    // MARK: - Re-download
-
-    func redownload(_ source: CodaChainCustomSource) {
-        run {
-            try await CodaChainCustomSourceStore.shared.redownload(source)
-            return source
-        }
     }
 
     private func run(_ operation: @escaping @MainActor () async throws -> CodaChainCustomSource) {
@@ -137,11 +128,6 @@ struct CodaChainCustomSourcesSection: View {
 
     var body: some View {
         Section {
-            if store.sources.isEmpty {
-                Text("还没有音源，从下方导入脚本。")
-                    .font(AppFont.font(.subheadline))
-                    .foregroundStyle(.secondary)
-            }
             ForEach(store.sources) { source in
                 row(source)
             }
@@ -223,9 +209,9 @@ struct CodaChainCustomSourcesSection: View {
                     Label("检测延迟", systemImage: "speedometer")
                 }
             }
-            if source.sourceURL != nil {
+            if let address = source.sourceURL {
                 Button {
-                    presentation.redownload(source)
+                    presentation.importLink(address)
                 } label: {
                     Label("重新下载", systemImage: "arrow.down.circle")
                 }
@@ -250,10 +236,6 @@ struct CodaChainCustomSourcesSection: View {
                     .lineLimit(3)
                 if let url = notice.url {
                     Button("查看更新") { openURL(url) }
-                        .font(AppFont.font(.caption))
-                        .buttonStyle(.borderless)
-                } else if source.sourceURL != nil {
-                    Button("查看更新") { presentation.redownload(source) }
                         .font(AppFont.font(.caption))
                         .buttonStyle(.borderless)
                 }
@@ -358,18 +340,17 @@ struct CodaChainCustomSourcesSection: View {
 
     /// "网易云、QQ 音乐 · 最高 无损": the best tier by the name the source list uses.
     /// Only the searchable platforms are named — the ones playback can ask.
+    private static let platformNames = ["wy": "网易云", "tx": "QQ 音乐", "kg": "酷狗", "kw": "酷我", "mg": "咪咕", "qs": "汽水"]
+
     static func capabilitySummary(_ capabilities: [String: [String]]?) -> String? {
         guard let capabilities, !capabilities.isEmpty else { return nil }
-        let names = LXQualityToken.searchablePlatforms
-            .filter { capabilities[$0] != nil }
-            .map { CustomSourcePin.platformName($0) }
-        guard !names.isEmpty else { return nil }
+        let names = LXQualityToken.searchablePlatforms.filter { capabilities[$0] != nil }.compactMap { platformNames[$0] }
         let listed = capabilities.values.map(LXQualityToken.effective)
-        let best = LXQualityToken.all.reversed().first { entry in
-            listed.contains { $0.contains(entry.token) }
-        }
-        return names.joined(separator: "、")
-            + (best.map { " · 最高 \(CustomSourcePin.tokenTitle($0.token))" } ?? "")
+        let best = LXQualityToken.tokenOrder.last { token in listed.contains { $0.contains(token) } }
+        var parts: [String] = []
+        if !names.isEmpty { parts.append(names.joined(separator: "、")) }
+        if let best { parts.append("最高 \(CustomSourcePin.tokenTitle(best))") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 
@@ -423,8 +404,6 @@ struct CodaChainCustomSourcesPresenter: ViewModifier {
                     .autocorrectionDisabled()
                 Button("导入") { presentation.importLink(presentation.link) }
                 Button("取消", role: .cancel) {}
-            } message: {
-                Text("输入音源脚本的下载地址，GitHub 链接会自动走国内可达的通道")
             }
             .alert("导入失败", isPresented: Binding(get: { presentation.importError != nil },
                                                 set: { if !$0 { presentation.importError = nil } })) {

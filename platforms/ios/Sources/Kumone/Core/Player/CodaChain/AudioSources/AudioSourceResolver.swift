@@ -425,8 +425,14 @@ enum QualityRace {
         var strict = false
         var spatial = false
 
-        /// Tiers that count as the spatial mix in Cyanic.
-        static let spatialTiers: Set<AudioQuality> = QualityRaceSpatialTiers.all
+        /// Tiers that count as the spatial mix (Coda `.sky`):
+        /// Cyanic's `.surround` and `.dolby`. The effect tier
+        /// `.atmos` （高清臻音， Coda `.jyeffect`) is a different
+        /// version of the song, not a spatial mix, so it never
+        /// satisfies a spatial goal. (`QualityRaceSpatialTiers`
+        /// keeps the wider legacy set for the desired-quality
+        /// migration only.)
+        static let spatialTiers: Set<AudioQuality> = [.surround, .dolby]
 
         /// Whether an answer that was the best for this goal is also
         /// the best for `other`: the same kind of goal, asking no

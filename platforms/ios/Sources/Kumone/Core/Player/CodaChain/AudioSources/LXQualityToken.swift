@@ -7,8 +7,9 @@ import Foundation
 //
 // 映射口径（与 Cyanic 现有 `lxType` / `neteaseLevel` 对齐）：
 // - Coda `.jyeffect`（高清臻音）→ Cyanic `.atmos`（neteaseLevel 即 jyeffect）
-// - Coda `.sky`（沉浸环绕声）→ Cyanic `.surround`（neteaseLevel 即 sky）
-// - LX `atmos`（杜比全景声）→ Cyanic `.dolby`；`atmos_plus`（臻品全景声）→ `.atmos`
+// - Coda `.sky`（全景声）→ Cyanic `.surround`（neteaseLevel 即 sky）；
+//   LX `atmos` / `atmos_plus` 与 Coda 一致同归 `.sky`，即 Cyanic `.surround`
+//   （文件读出的声道/容器决定最终标注，见 `labelled`）
 // - Coda `.jymaster` → Cyanic `.master`
 //
 // 脚本用自己的词命名档位（jymaster、24bit 等）：别名只在脚本未列出
@@ -46,9 +47,18 @@ struct LXQualityToken: Sendable, Equatable {
 
     /// The LX token it stands for: itself, or the one it is an alias of.
     var canonical: String { aliasOf ?? token }
+    /// Coda `AudioQualityOption.branded(tier.displayName, brand)`:
+    /// the tier's unified name, with the brand in parentheses.
     var title: String {
-        guard let brand, !brand.isEmpty else { return tier.sourceDisplayName }
-        return "\(tier.sourceDisplayName) · \(brand)"
+        let name: String
+        switch tier {
+        case .surround, .dolby: name = "全景声"
+        case .atmos: name = "高清臻音"
+        case .master: name = "母带"
+        default: name = tier.unifiedName
+        }
+        guard let brand, !brand.isEmpty else { return name }
+        return "\(name)（\(brand)）"
     }
 
     /// Every token CodaChain understands, from lowest to highest as
@@ -65,10 +75,13 @@ struct LXQualityToken: Sendable, Equatable {
         LXQualityToken("jyeffect", .atmos, kind: .effect),
         // Scripts that list these map them to anything from a surround
         // file to plain lossless: the file read decides the label.
+        // `sky` is its own token, not an alias of `spatial` (Coda
+        // `LXQualityToken.all`): a script listing both is asked for
+        // each in its own word.
         LXQualityToken("spatial", .surround, kind: .spatial, brand: "空间音频"),
-        LXQualityToken("sky", .surround, kind: .spatial, aliasOf: "spatial", brand: "沉浸环绕声"),
-        LXQualityToken("atmos", .dolby, kind: .spatial, brand: "杜比全景声"),
-        LXQualityToken("atmos_plus", .atmos, kind: .spatial, brand: "臻品全景声"),
+        LXQualityToken("sky", .surround, kind: .spatial, brand: "沉浸环绕声"),
+        LXQualityToken("atmos", .surround, kind: .spatial, brand: "杜比全景声"),
+        LXQualityToken("atmos_plus", .surround, kind: .spatial, brand: "臻品全景声"),
         LXQualityToken("master", .master),
         LXQualityToken("jymaster", .master, aliasOf: "master"),
     ]
@@ -111,9 +124,17 @@ struct LXQualityToken: Sendable, Equatable {
     // MARK: - Ask order (Coda `CustomAudioSource` constants)
 
     /// Platforms CodaChain can supply a song ID for, in fallback
-    /// order. Cyanic 现行口径只有 wy / tx / kg / kw；脚本声明的
-    /// mg / qs 能力会被记录但永不提问（无目录匹配层）。
-    static let searchablePlatforms = ["wy", "tx", "kg", "kw"]
+    /// order: every platform LX Music scripts serve (Coda
+    /// `CustomAudioSource.searchablePlatforms`). This is the LX
+    /// parse core's platform set, not Cyanic's account-platform
+    /// set: mg / qs entries are asked with song IDs found by
+    /// search (`CodaChainCustomSourceSongSearch`), never through
+    /// a platform account.
+    static let searchablePlatforms = ["wy", "tx", "kg", "kw", "mg", "qs"]
+    /// Every quality token CodaChain understands, from lowest to
+    /// highest, LX Music's own and the aliases scripts use (Coda
+    /// `CustomAudioSource.tokenOrder`).
+    static let tokenOrder = all.map(\.token)
     /// The LX tokens a step down walks through: the spatial mixes are
     /// a different version of the song, asked for only when wanted.
     static let ladder = ["128k", "192k", "320k", "flac", "flac24bit", "hires", "master"]
@@ -124,24 +145,23 @@ struct LXQualityToken: Sendable, Equatable {
     static let basicTokens = ["128k", "320k", "flac", "flac24bit"]
     /// Streams below this are previews or placeholders, not the track.
     static let minimumBitrate: Double = 96_000
-    /// The LX Music user agent script servers expect (Coda `CustomAudioSource.lxUserAgent`).
-    static let lxUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 lx-music-mobile/1.0.0"
+    /// The browser LX Music presents itself as when it fetches
+    /// audio; some audio servers answer browsers only (Coda
+    /// `CustomAudioSource.lxUserAgent`, verbatim).
+    static let lxUserAgent = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/69.0.3497.100 Safari/537.36"
 
     // MARK: - Ask order (Coda `CustomAudioSource.token/tokens`, ported)
 
-    /// The ladder token a wanted tier asks at (Coda's `wanted`
-    /// mapping): the master tier asks `master` itself — never a
-    /// basic-tier ceiling — and the spatial / effect mixes ask
-    /// `hires` on the ladder (their own tokens go first).
-    static func wantedToken(for quality: AudioQuality) -> String {
-        switch quality {
-        case .standard: return "128k"
-        case .higher: return "192k"
-        case .exhigh: return "320k"
-        case .lossless: return "flac"
-        case .hires, .atmos, .dolby, .surround: return "hires"
-        case .master: return "master"
-        }
+    /// Cyanic's tiers split Coda's `.sky` / `.jyeffect` pair
+    /// three ways: `.surround` and `.dolby` are the spatial
+    /// stops (Coda `.sky`), `.atmos` is the effect tier
+    /// （高清臻音， Coda `.jyeffect`). The ask order below is
+    /// Coda's `token` / `tokens` with that mapping: a spatial
+    /// stop asks the spatial mixes first, the effect tier asks
+    /// its own token first, and neither list carries the other
+    /// kind's tokens.
+    private static func isSpatialStop(_ quality: AudioQuality) -> Bool {
+        quality == .surround || quality == .dolby
     }
 
     /// The highest declared token not above the wanted tier; the
@@ -151,16 +171,22 @@ struct LXQualityToken: Sendable, Equatable {
     /// (`spoken`): a script that lists only 24bit is asked 24bit.
     static func token(for quality: AudioQuality, declared: [String]) -> String {
         let spoken = spoken(declared)
-        // The effect tier （高清臻音） asks its own token first,
-        // as Coda's `.jyeffect` does.
-        if quality == .atmos, let effect = spoken["jyeffect"] { return effect }
-        if QualityRaceSpatialTiers.contains(quality),
-           let spatial = spatialTokens.first(where: { spoken[$0] != nil }) {
+        if isSpatialStop(quality), let spatial = spatialTokens.first(where: { spoken[$0] != nil }) {
             return spoken[spatial]!
         }
-        let wanted = wantedToken(for: quality)
+        if quality == .atmos, let effect = spoken["jyeffect"] { return effect }
+        let wanted: String
+        switch quality {
+        case .standard: wanted = "128k"
+        case .higher: wanted = "192k"
+        case .exhigh: wanted = "320k"
+        case .lossless: wanted = "flac"
+        case .hires, .atmos, .dolby, .surround: wanted = "hires"
+        case .master: wanted = "master"
+        }
         let known = ladder.filter { spoken[$0] != nil }
         guard !known.isEmpty else {
+            // A script that lists nothing is asked in LX's basic terms.
             if wanted == "192k" { return "320k" }
             return basicTokens.contains(wanted) ? wanted : "flac24bit"
         }
@@ -171,25 +197,20 @@ struct LXQualityToken: Sendable, Equatable {
         return spoken[known.last { ladder.firstIndex(of: $0)! <= limit } ?? known[0]]!
     }
 
-    /// The tier from `token(for:)`, then each tier below it on
-    /// the ladder, best first (master heads the sequence); with
-    /// the spatial mix wanted, the declared spatial tokens come
-    /// first, and with the effect tier wanted, the declared
-    /// effect token.
+    /// The tier from `token`, then each tier below it on the
+    /// ladder; with the spatial mix wanted, the declared spatial
+    /// tokens come first, and with the effect tier wanted, the
+    /// declared effect token.
     static func tokens(for quality: AudioQuality, declared: [String],
                        spatial: Bool = false) -> [String] {
         let spoken = spoken(declared)
-        if spatial || QualityRaceSpatialTiers.contains(quality) {
-            var mixes = spatialTokens.compactMap { spoken[$0] }
-            if quality == .atmos, let effect = spoken["jyeffect"], !mixes.contains(effect) {
-                mixes.insert(effect, at: 0)
-            }
-            // A spatial preference rides ahead of the wanted
-            // tier's own ladder (master stays master); a
-            // spatial tier itself ladders from Hi-Res.
-            let restQuality = QualityRaceSpatialTiers.contains(quality) ? AudioQuality.hires : quality
-            let rest = tokens(for: restQuality, declared: declared)
+        if spatial || isSpatialStop(quality) {
+            let mixes = spatialTokens.compactMap { spoken[$0] }
+            let rest = tokens(for: isSpatialStop(quality) ? .hires : quality, declared: declared)
             return mixes + rest.filter { !mixes.contains($0) }
+        }
+        if quality == .atmos, let effect = spoken["jyeffect"] {
+            return [effect] + tokens(for: .hires, declared: declared).filter { $0 != effect }
         }
         let first = token(for: quality, declared: declared)
         let available = declared.isEmpty ? basicTokens : ladder.compactMap { spoken[$0] }

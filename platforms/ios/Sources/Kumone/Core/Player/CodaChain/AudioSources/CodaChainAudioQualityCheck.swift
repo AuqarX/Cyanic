@@ -5,18 +5,26 @@ import Foundation
 // CodaChain port for Cyanic — adapted from Coda 0.1.7
 // (Wow-CaiCai/Coda, AGPL-3.0; see COPYING in the Coda
 // repository). Sources: `Core/API/Shared/AudioQualityCheck.swift`
-// (`flacTier` / `lossyTier` / `losslessTier` / `flacChannels`)
 // and `Core/Player/AudioSources/CustomSource/CustomAudioSource.swift`
-// (`labelled` / `checked` / `probe` / `audioFile`). Top-level
-// types carry the CodaChain prefix; tier names map to Cyanic's
-// `AudioQuality` (Coda `.jymaster` → `.master`, Coda `.sky` →
-// the spatial token's own tier). Qishui decryption paths are
-// not ported: Cyanic has no ContentDecryption layer.
+// (`labelled` / `checked` / `probe` / `audioFile` /
+// `downloadProbe` / `qishuiHeader`). Top-level types carry the
+// CodaChain prefix; tier names map to Cyanic's `AudioQuality`
+// (Coda `.jymaster` → `.master`, Coda `.sky` → `.surround`,
+// Coda `.jyeffect` → `.atmos`). Qishui MP4 headers are read
+// through `CodaChainQishuiAudio` for their tier and channel
+// count, as Coda reads them through `ContentDecryption`.
 
 /// File-header quality checks: what a stream's first bytes say
 /// the tier really is, so a server-named tier is never taken on
 /// faith and a master ask is judged by the file, not the ask.
 enum CodaChainAudioQualityCheck {
+
+    /// A bitrate in bits per second (Coda `bitrateBPS`): values
+    /// under 1000 are read as kilobits.
+    static func bitrateBPS(_ value: Double) -> Double? {
+        guard value.isFinite, value > 0 else { return nil }
+        return value < 1000 ? value * 1000 : value
+    }
 
     /// The tier a lossy bitrate serves (Coda `lossyTier`).
     static func lossyTier(bitrate: Double?, fallback: AudioQuality? = nil) -> AudioQuality? {
@@ -27,6 +35,14 @@ enum CodaChainAudioQualityCheck {
         }
         if let fallback, [.standard, .higher, .exhigh].contains(fallback) { return fallback }
         return nil
+    }
+
+    static func isLossless(_ codec: String) -> Bool {
+        ["flac", "alac", "wav", "wave", "pcm", "lpcm", "ape"].contains(codec.lowercased())
+    }
+
+    static func isLossy(_ codec: String) -> Bool {
+        ["aac", "mp4a", "he-aac", "mp3", "mpeg", "opus", "vorbis", "ogg"].contains(codec.lowercased())
     }
 
     /// CD-class or better: above 48 kHz or above 16 bit is
@@ -59,24 +75,91 @@ enum CodaChainAudioQualityCheck {
         return Int((info >> 41) & 7) + 1
     }
 
+    static func remoteTier(url address: String, session: URLSession, bitrate: Double? = nil) async -> AudioQuality? {
+        await remoteProbe(url: address, session: session, bitrate: bitrate)?.tier
+    }
+
+    /// The tier and, for FLAC, the channel count of a remote stream, from
+    /// its first 42 bytes (Coda `remoteProbe`).
+    static func remoteProbe(url address: String, session: URLSession,
+                            bitrate: Double? = nil) async -> (tier: AudioQuality?, channels: Int?)? {
+        guard let url = URL(string: address), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              url.host != nil else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 5)
+        request.setValue("bytes=0-41", forHTTPHeaderField: "Range")
+        guard let (bytes, response) = try? await session.bytes(for: request),
+              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
+        var header = Data()
+        do {
+            for try await byte in bytes {
+                header.append(byte)
+                if header.count == 42 { break }
+            }
+        } catch { return nil }
+        return (tier(header: header, mimeType: http.mimeType, bitrate: bitrate), flacChannels(header: header))
+    }
+
+    /// Tier from the first bytes of a stream (at least 42 for FLAC), e.g. a
+    /// Range probe that already fetched them (Coda `tier`).
+    static func tier(header: Data, mimeType: String?, bitrate: Double? = nil) -> AudioQuality? {
+        if let tier = flacTier(header: header) { return tier }
+        let type = mimeType?.lowercased()
+        let mp3 = type == "audio/mpeg" && header.starts(with: "ID3".utf8)
+        let adts = type == "audio/aac" && header.count >= 2 && header[0] == 0xff && header[1] & 0xf6 == 0xf0
+        return mp3 || adts ? (lossyTier(bitrate: bitrate) ?? .standard) : nil
+    }
+
     /// The tier a file answers for the token asked (Coda
     /// `labelled`): a master request served at high resolution
     /// is the master tier, and a spatial request served as a
     /// surround FLAC or an MP4 (Dolby) is the spatial mix. A
     /// stereo FLAC for a spatial request is the script stepping
     /// down, and a 16-bit file for a master request stays
-    /// lossless — the label is never inflated.
-    static func labelled(_ served: AudioQuality?, token: String?, header: Data) -> AudioQuality? {
+    /// lossless — the label is never inflated. Every spatial
+    /// token answers with the one spatial tier (Coda `.sky`),
+    /// never with the effect tier.
+    /// - Parameter channels: the MP4's channel count, when its header was read.
+    static func labelled(_ served: AudioQuality?, token: String?, header: Data, channels: Int? = nil) -> AudioQuality? {
         guard let served, let token else { return served }
         let named = LXQualityToken.named(token)
-        if let named, named.kind == .spatial {
-            if let channels = flacChannels(header: header) {
-                return channels > 2 ? named.tier : served
-            }
-            return CodaChainAudioContainer.sniff(header) == .m4a ? named.tier : served
+        if named?.kind == .spatial {
+            if let channels = flacChannels(header: header) ?? channels { return channels > 2 ? .surround : served }
+            return CodaChainAudioContainer.sniff(header) == .m4a ? .surround : served
         }
         if named?.canonical == "master", served == .hires { return .master }
         return served
+    }
+
+    /// The average bitrate a size and a length imply (Coda
+    /// `AudioQualityOption.estimatedBitrate`).
+    static func estimatedBitrate(byteCount: Double?, durationSeconds: Double?) -> Double? {
+        guard let byteCount, let durationSeconds, byteCount.isFinite, durationSeconds.isFinite,
+              byteCount > 0, durationSeconds > 0 else { return nil }
+        let bitrate = byteCount * 8 / durationSeconds
+        return bitrate.isFinite && bitrate > 0 ? bitrate : nil
+    }
+
+    /// The unified stream title (Coda `AudioQualityOption.unifiedTitle`
+    /// with no provider): the one name every platform's tier is
+    /// shown by, then the estimated bitrate. Spatial mixes read
+    /// 全景声， the effect tier 高清臻音， the master tier 母带.
+    static func unifiedTitle(quality: AudioQuality, byteCount: Double?, durationSeconds: Double?) -> String {
+        let name: String
+        switch quality {
+        case .standard: name = "标准"
+        case .higher: name = "较高"
+        case .exhigh: name = "极高"
+        case .lossless: name = "无损"
+        case .hires: name = "Hi-Res"
+        case .atmos: name = "高清臻音"
+        case .dolby, .surround: name = "全景声"
+        case .master: name = "母带"
+        }
+        guard let bitrate = estimatedBitrate(byteCount: byteCount, durationSeconds: durationSeconds) else { return name }
+        let kbps = bitrate / 1000
+        let rounded = String(format: "%.1f", kbps)
+        let text = rounded.hasSuffix(".0") ? String(rounded.dropLast(2)) : rounded
+        return "\(name) · 约\(text) kbps"
     }
 
     // MARK: - Stream check (Coda `checked` / `probe`)
@@ -91,60 +174,60 @@ enum CodaChainAudioQualityCheck {
         let reached: Bool
         /// The file's total size, when the server named one.
         var byteCount: Int64? = nil
+        /// The unified stream title (Coda's stream `title`):
+        /// the tier's unified name with the estimated bitrate.
+        var title: String? = nil
+        /// The probed first bytes (decrypted, past any ID3 tag),
+        /// for a download's own tiering (Coda `downloadProbe`).
+        var header: Data = Data()
     }
 
     // MARK: - Local files (Coda `localLevel` / `localBitrate` / `localTier`)
 
     /// The tier a local file answers for a reported tier: a
-    /// lossless-class report is corrected by the file itself, a
-    /// lossy report stands (Coda `localLevel`).
+    /// lossless or Hi-Res report is corrected by the file
+    /// itself, every other report stands (Coda `localLevel`).
     static func localLevel(url: URL, reported: AudioQuality?) -> AudioQuality? {
-        guard let reported else { return localTier(url: url) }
-        if AudioSourceTiers.rank(reported) >= AudioSourceTiers.rank(.lossless),
-           let measured = localTier(url: url) {
-            return measured
-        }
-        return reported
+        guard let reported, [.lossless, .hires].contains(reported) else { return reported }
+        return localTier(url: url, bitrate: nil, fallback: reported) ?? reported
     }
 
     /// The container's own bitrate, when it reports one (Coda
     /// `localBitrate`, `kAudioFilePropertyBitRate`).
     static func localBitrate(url: URL) -> Int? {
         var file: AudioFileID?
-        guard AudioFileOpenURL(url as CFURL, .readPermission, 0, &file) == noErr,
-              let file else { return nil }
+        guard AudioFileOpenURL(url as CFURL, .readPermission, 0, &file) == noErr, let file else { return nil }
         defer { AudioFileClose(file) }
-        var bitRate: UInt32 = 0
+        return bitrate(of: file)
+    }
+
+    private static func bitrate(of file: AudioFileID) -> Int? {
+        var bitrate: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
-        guard AudioFileGetProperty(
-            file, kAudioFilePropertyBitRate, &size, &bitRate) == noErr,
-            bitRate > 0 else { return nil }
-        return Int(bitRate)
+        guard AudioFileGetProperty(file, kAudioFilePropertyBitRate, &size, &bitrate) == noErr, bitrate > 0 else { return nil }
+        return Int(bitrate)
     }
 
     /// The tier a local file's own format declares (Coda
     /// `localTier`): FLAC/ALAC/PCM by sample rate and bit depth,
     /// lossy codecs by bitrate.
-    static func localTier(url: URL) -> AudioQuality? {
+    static func localTier(url: URL, bitrate: Double?, fallback: AudioQuality) -> AudioQuality? {
         var file: AudioFileID?
-        guard AudioFileOpenURL(url as CFURL, .readPermission, 0, &file) == noErr,
-              let file else { return nil }
+        guard AudioFileOpenURL(url as CFURL, .readPermission, 0, &file) == noErr, let file else { return nil }
         defer { AudioFileClose(file) }
         var format = AudioStreamBasicDescription()
         var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-        guard AudioFileGetProperty(
-            file, kAudioFilePropertyDataFormat, &size, &format) == noErr
-        else { return nil }
-        let depths: [UInt32: Int] = [1: 16, 2: 20, 3: 24, 4: 32]
+        guard AudioFileGetProperty(file, kAudioFilePropertyDataFormat, &size, &format) == noErr else { return nil }
         switch format.mFormatID {
         case kAudioFormatFLAC, kAudioFormatAppleLossless, kAudioFormatLinearPCM:
-            let depth = depths[format.mFormatFlags & 0xFF] ?? Int(format.mBitsPerChannel)
-            return losslessTier(
-                sampleRate: format.mSampleRate, bitDepth: depth > 0 ? depth : 16)
-        case kAudioFormatMPEG4AAC, kAudioFormatMPEGLayer3, kAudioFormatOpus:
-            return lossyTier(bitrate: localBitrate(url: url).map(Double.init))
-        default:
-            return lossyTier(bitrate: localBitrate(url: url).map(Double.init))
+            let flagDepths: [UInt32: Int] = [1: 16, 2: 20, 3: 24, 4: 32]
+            let depth = format.mBitsPerChannel > 0 ? Int(format.mBitsPerChannel) : flagDepths[format.mFormatFlags] ?? 0
+            return losslessTier(sampleRate: format.mSampleRate, bitDepth: depth)
+        case kAudioFormatMPEG4AAC, kAudioFormatMPEG4AAC_HE, kAudioFormatMPEG4AAC_HE_V2,
+             kAudioFormatMPEGLayer3, kAudioFormatOpus:
+            let rate = Self.bitrate(of: file).map(Double.init) ?? bitrate
+            return lossyTier(bitrate: rate, fallback: fallback) ?? .standard
+        default: return nil
         }
     }
 
@@ -152,7 +235,7 @@ enum CodaChainAudioQualityCheck {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
-        configuration.timeoutIntervalForRequest = 8
+        configuration.timeoutIntervalForRequest = 6
         return URLSession(configuration: configuration)
     }()
 
@@ -166,35 +249,56 @@ enum CodaChainAudioQualityCheck {
     static func checked(url: URL, durationMS: Int, token: String?,
                         decryptor: CodaChainQMCDecryptor? = nil) async throws -> Checked {
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else {
-            return Checked(quality: nil, bitrate: nil, format: nil, reached: false)
+            throw AudioSourceMiss.noStream("返回的播放地址无效")
         }
         guard let (file, bitrate) = try await audioFile(
             at: url, durationMS: durationMS, decryptor: decryptor) else {
             return Checked(quality: nil, bitrate: nil, format: nil, reached: false)
         }
+        let seconds = Double(durationMS) / 1000
+        let qishui = await CodaChainEncryptedAudio.qishuiHeader(url)
+        let headerTier = qishui.flatMap(CodaChainQishuiAudio.headerTier) ?? flacTier(header: file.header)
         let served = labelled(
-            flacTier(header: file.header)
-                ?? lossyTier(bitrate: bitrate.map { $0 * 0.95 }),
-            token: token, header: file.header)
+            headerTier ?? lossyTier(bitrate: bitrate.map { $0 * 0.95 }),
+            token: token, header: file.header,
+            channels: qishui.flatMap(CodaChainQishuiAudio.channelCount))
+        let title = served.map {
+            unifiedTitle(quality: $0, byteCount: file.byteCount, durationSeconds: seconds)
+        }
         return Checked(
             quality: served,
             bitrate: bitrate.map { Int($0) },
             format: CodaChainAudioContainer.sniff(file.header)?.rawValue,
             reached: true,
-            byteCount: file.byteCount.map { Int64($0) })
+            byteCount: file.byteCount.map { Int64($0) },
+            title: title,
+            header: file.header)
     }
 
-    /// The download check (Coda `downloadProbe`): like `checked`,
-    /// but a file whose size the server will not name cannot be
-    /// downloaded — its completeness could never be verified.
-    static func downloadProbe(url: URL, durationMS: Int, token: String?,
-                              decryptor: CodaChainQMCDecryptor? = nil) async throws -> Checked {
-        let found = try await checked(
-            url: url, durationMS: durationMS, token: token, decryptor: decryptor)
-        guard found.reached, found.byteCount != nil else {
-            throw AudioSourceMiss.noStream("音源未提供文件大小")
+    /// The first bytes and total size of a resolved address, for a download
+    /// that has to know both before the transfer starts (Coda
+    /// `downloadProbe`): no tier is read here and no preview is
+    /// dropped — the download tiers the file from its header,
+    /// and completeness is judged after the transfer.
+    static func downloadProbe(url: URL, decryptor: CodaChainQMCDecryptor? = nil) async throws -> Checked {
+        var result = await probe(url, ranged: true, decryptor: decryptor)
+        if case .refused = result { result = await probe(url, ranged: false, decryptor: decryptor) }
+        switch result {
+        case .file(let file):
+            guard let size = file.byteCount, size > 0 else {
+                throw AudioSourceMiss.noStream("音源未提供文件大小")
+            }
+            return Checked(
+                quality: nil, bitrate: nil,
+                format: CodaChainAudioContainer.sniff(file.header)?.rawValue,
+                reached: true, byteCount: Int64(size), header: file.header)
+        case .refused(let status):
+            throw AudioSourceMiss.noStream("播放地址已失效（HTTP \(status)）")
+        case .notAudio:
+            throw AudioSourceMiss.noStream("返回的不是音频文件")
+        case .unknown:
+            throw URLError(.cannotConnectToHost)
         }
-        return found
     }
 
     /// The probed file and its estimated bitrate, or nil when
@@ -215,9 +319,7 @@ enum CodaChainAudioQualityCheck {
             return nil
         }
         let seconds = Double(durationMS) / 1000
-        let bitrate: Double? = file.byteCount.flatMap { size in
-            seconds > 0 && size > 0 ? size * 8 / seconds : nil
-        }
+        let bitrate = estimatedBitrate(byteCount: file.byteCount, durationSeconds: seconds)
         let minimum = file.isCompact ? LXQualityToken.minimumBitrate / 2 : LXQualityToken.minimumBitrate
         if let bitrate, bitrate < minimum {
             throw AudioSourceMiss.noStream("仅提供试听片段")
@@ -242,11 +344,8 @@ enum CodaChainAudioQualityCheck {
         // the ID3 skip below runs on decrypted bytes too.
         var request = URLRequest(
             url: CodaChainEncryptedAudio.remote(url), timeoutInterval: 8)
-        request.setValue(LXQualityToken.lxUserAgent, forHTTPHeaderField: "User-Agent")
-        for (field, value) in CodaChainEncryptedAudio.downloadHeaders(for: url) {
-            request.setValue(value, forHTTPHeaderField: field)
-        }
         if ranged { request.setValue("bytes=0-41", forHTTPHeaderField: "Range") }
+        request.setValue(LXQualityToken.lxUserAgent, forHTTPHeaderField: "User-Agent")
         guard let (bytes, response) = try? await probeSession.bytes(for: request),
               let http = response as? HTTPURLResponse else { return .unknown }
         guard (200...299).contains(http.statusCode) else {
@@ -272,7 +371,10 @@ enum CodaChainAudioQualityCheck {
         // Judged by the bytes, as a browser's player would: the
         // type a server names can be wrong, and an error body
         // must not be taken for a song.
-        guard CodaChainAudioContainer.sniff(header) != nil else { return .notAudio }
+        guard CodaChainAudioContainer.sniff(header) != nil else {
+            CodaChainPlaybackDiagnostics.note("    probe \(url.host ?? "?") .\(url.pathExtension) type=\(type) head=\(CodaChainAudioContainer.hex(header)): not audio")
+            return .notAudio
+        }
         let total: Double?
         if http.statusCode == 206,
            let range = http.value(forHTTPHeaderField: "Content-Range"),
@@ -292,6 +394,7 @@ enum CodaChainAudioQualityCheck {
         var request = URLRequest(
             url: CodaChainEncryptedAudio.remote(url), timeoutInterval: 8)
         request.setValue("bytes=\(offset)-\(offset + 41)", forHTTPHeaderField: "Range")
+        request.setValue(LXQualityToken.lxUserAgent, forHTTPHeaderField: "User-Agent")
         guard let (bytes, response) = try? await probeSession.bytes(for: request),
               (response as? HTTPURLResponse)?.statusCode == 206 else { return nil }
         var data = Data()

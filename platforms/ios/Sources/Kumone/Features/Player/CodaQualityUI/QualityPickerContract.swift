@@ -41,6 +41,9 @@ protocol QualityPickerDataSource: AnyObject {
     func platformQualities(track: Track, source id: AudioSourceID) async -> PlaybackSourceResolver.SectionResult
     func localQualities(track: Track) async -> [SourceQualityOption]
     func accountHeader(track: Track) -> QualityPickerAccount?
+    /// The account line over one platform's tiers (Coda puts
+    /// the account header on every platform section).
+    func platformAccountHeader(track: Track, source id: AudioSourceID) -> QualityPickerAccount?
     func customSearch(track: Track) -> CodaChainCustomSourceSearch
     func switchSource(track: Track, choice: PlaybackSourceChoice, quality: AudioQuality) async
     func applyDesiredQuality(track: Track, quality: AudioQuality, alwaysHighest: Bool) async

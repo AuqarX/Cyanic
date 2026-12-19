@@ -40,7 +40,7 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
         case .atmos: return "高清环绕声"
         case .dolby: return "杜比全景声"
         case .surround: return "沉浸环绕声"
-        case .hires: return "高解析"
+        case .hires: return "Hi-Res"
         case .lossless: return "无损"
         case .exhigh: return "极高"
         case .higher: return "较高"
@@ -68,8 +68,9 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .master: return "母带"
         case .atmos: return "高清臻音"
-        case .dolby: return "杜比全景声"
-        case .surround: return "沉浸环绕声"
+        // Coda `.sky`'s one name; a platform's own product
+        // name rides beside it through `brand`, never instead.
+        case .dolby, .surround: return "全景声"
         case .hires: return "Hi-Res"
         case .lossless: return "无损"
         case .exhigh: return "极高"
@@ -287,6 +288,40 @@ enum DesiredQualityTier: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Downloads come from custom sources, which offer the LX tiers
+/// (Coda `DownloadQuality`).
+enum DownloadQuality: String, CaseIterable, Identifiable, Sendable {
+    case followPlayback
+    case standard
+    case higher
+    case exhigh
+    case lossless
+    case hires
+    case master
+
+    var id: String { rawValue }
+
+    /// Nil follows the playback preference.
+    var fixedQuality: AudioQuality? {
+        switch self {
+        case .followPlayback: return nil
+        case .standard: return .standard
+        case .higher: return .higher
+        case .exhigh: return .exhigh
+        case .lossless: return .lossless
+        case .hires: return .hires
+        case .master: return .master
+        }
+    }
+
+    var displayName: String {
+        fixedQuality.map { SourceQualityOption.unifiedTitle(quality: $0) }
+            ?? String(localized: "跟随播放音质")
+    }
+
+    static var fixedChoices: [DownloadQuality] { allCases.filter { $0 != .followPlayback } }
+}
+
 /// The tiers that count as a spatial mix, shared by the desired-
 /// quality migration and `QualityRace.Goal`.
 enum QualityRaceSpatialTiers {
@@ -380,6 +415,7 @@ final class SettingsManager {
         static let alwaysHighestQuality = "settings.alwaysHighestQuality"
         static let desiredQualityTierWifi = "settings.desiredQualityTier.wifi"
         static let desiredQualityTierCellular = "settings.desiredQualityTier.cellular"
+        static let downloadQuality = "settings.downloadQuality"
         static let preferSpatialAudio = "settings.preferSpatialAudio"
         static let playbackSourceMode = "settings.playbackSourceMode"
         static let appearance = "settings.appearance"
@@ -417,6 +453,20 @@ final class SettingsManager {
         didSet { UserDefaults.standard.set(preferSpatialAudio, forKey: Keys.preferSpatialAudio) }
     }
 
+    /// Kept per device: what fits one device's storage may not
+    /// fit another's (Coda `downloadQuality`).
+    var downloadQuality: DownloadQuality {
+        didSet { UserDefaults.standard.set(downloadQuality.rawValue, forKey: Keys.downloadQuality) }
+    }
+
+    /// The level new downloads request. Following playback maps
+    /// "always highest" to the best tier a custom source can
+    /// serve (Coda `preferredDownloadQuality`).
+    var preferredDownloadQuality: AudioQuality {
+        if let fixed = downloadQuality.fixedQuality { return fixed }
+        return desiredQualityTier == .highest ? .hires : effectiveAudioQuality
+    }
+
     /// The desired tier for the network currently in use.
     var desiredQualityTier: DesiredQualityTier {
         isCellularConnection ? desiredQualityTierCellular : desiredQualityTierWifi
@@ -444,9 +494,14 @@ final class SettingsManager {
         set { desiredQualityTierWifi = DesiredQualityTier(legacyQuality: newValue, alwaysHighest: false) }
     }
 
-    /// 「总是最高」: both networks at the `.highest` stop.
+    /// 「总是最高」 for the network in use (Coda's single
+    /// `alwaysHighest`, kept in step with the active slider):
+    /// playback decisions read the active network's stop, so
+    /// a network switch never rewrites the other network's
+    /// preference. Setting it raises both networks; clearing
+    /// it lowers any network sitting at `.highest` to master.
     var alwaysHighestQuality: Bool {
-        get { desiredQualityTierWifi == .highest && desiredQualityTierCellular == .highest }
+        get { desiredQualityTier == .highest }
         set {
             if newValue {
                 desiredQualityTierWifi = .highest
@@ -532,15 +587,6 @@ final class SettingsManager {
     var playbackSourceMode: PlaybackSourceMode {
         didSet {
             UserDefaults.standard.set(playbackSourceMode.rawValue, forKey: Keys.playbackSourceMode)
-            #if os(iOS)
-            // Official mode never asks custom sources:
-            // release their LX hosts right away (memory
-            // optimization A); switching back rebuilds
-            // them on demand at the next resolve.
-            if playbackSourceMode == .official {
-                CodaChainCustomSourceStore.shared.releaseAllHostsForOfficialMode()
-            }
-            #endif
         }
     }
 
@@ -650,6 +696,8 @@ final class SettingsManager {
         desiredQualityTierWifi = migratedQuality.wifi
         desiredQualityTierCellular = migratedQuality.cellular
         preferSpatialAudio = migratedQuality.spatial
+        downloadQuality = defaults.string(forKey: Keys.downloadQuality)
+            .flatMap(DownloadQuality.init(rawValue:)) ?? .followPlayback
         playbackSourceMode = defaults.string(forKey: Keys.playbackSourceMode)
             .flatMap(PlaybackSourceMode.init(rawValue:)) ?? .automatic
         appearance = defaults.string(forKey: Keys.appearance).flatMap(AppAppearance.init) ?? .auto
@@ -724,9 +772,23 @@ final class SettingsManager {
         }
     }
 
+    /// Cellular or a personal hotspot (Coda `isCellular`): a
+    /// VPN tunnel can hide both from `isExpensive`, so the
+    /// physical interface it runs over decides too.
+    nonisolated private static func isCellular(_ path: NWPath) -> Bool {
+        if path.isExpensive || path.usesInterfaceType(.cellular) { return true }
+        guard path.usesInterfaceType(.other) else { return false }
+        let physical = path.availableInterfaces.first { $0.type != .other && $0.type != .loopback }
+        return physical?.type == .cellular
+    }
+
     private func startPathMonitor() {
         pathMonitor.pathUpdateHandler = { [weak self] path in
-            let cellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+            // Metered (Coda): connected and expensive or
+            // constrained — a hotspot or Low Data Mode counts,
+            // so the cellular slider applies there too.
+            let cellular = path.status == .satisfied
+                && (Self.isCellular(path) || path.isConstrained)
             let offline = path.status != .satisfied
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -754,6 +816,8 @@ final class SettingsManager {
         desiredQualityTierWifi = migratedQuality.wifi
         desiredQualityTierCellular = migratedQuality.cellular
         preferSpatialAudio = migratedQuality.spatial
+        downloadQuality = defaults.string(forKey: Keys.downloadQuality)
+            .flatMap(DownloadQuality.init(rawValue:)) ?? .followPlayback
         playbackSourceMode = defaults.string(forKey: Keys.playbackSourceMode)
             .flatMap(PlaybackSourceMode.init(rawValue:)) ?? .automatic
         appearance = defaults.string(forKey: Keys.appearance)

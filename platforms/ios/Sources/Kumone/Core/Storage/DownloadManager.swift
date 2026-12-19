@@ -1,4 +1,5 @@
 #if os(iOS)
+import AVFoundation
 import Combine
 import Observation
 import Foundation
@@ -192,7 +193,7 @@ final class DownloadManager: NSObject {
     /// The preferred download tier: the current network's
     /// desired quality, or the highest a source serves.
     var preferredDownloadQuality: AudioQuality {
-        SettingsManager.shared.effectiveAudioQuality
+        SettingsManager.shared.preferredDownloadQuality
     }
 
     func download(_ track: Track, quality: AudioQuality? = nil,
@@ -276,16 +277,18 @@ final class DownloadManager: NSObject {
                 let fileName = "\(UUID().uuidString).\(resource.format)"
                 let destination = Self.downloadDirectory.appendingPathComponent(fileName)
                 try? FileManager.default.removeItem(at: destination)
-                if let decryptor = resource.decryptor {
+                if let lock = resource.lock {
                     // An encrypted download is stored decrypted
-                    // (the key trailer is kept, as Coda keeps it).
-                    // The whole-file decrypt runs detached (perf
-                    // fix 5.9), mirroring the playback path: on
-                    // the main actor it froze the UI for the
-                    // duration of a lossless decrypt.
+                    // (the key trailer is kept, as Coda keeps it);
+                    // the lock covers every scheme, Qishui's
+                    // encrypted MP4 included. The whole-file
+                    // decrypt runs detached (perf fix 5.9),
+                    // mirroring the playback path: on the main
+                    // actor it froze the UI for the duration of
+                    // a lossless decrypt.
                     let decrypt = Task.detached(priority: .userInitiated) {
-                        try CodaChainEncryptedAudio.decryptFile(
-                            temporaryURL, to: destination, decryptor: decryptor,
+                        try lock.decryptFile(
+                            temporaryURL, to: destination,
                             keepsTrailer: true)
                     }
                     _ = try await withTaskCancellationHandler {
@@ -297,9 +300,32 @@ final class DownloadManager: NSObject {
                 } else {
                     try FileManager.default.moveItem(at: temporaryURL, to: destination)
                 }
+                // The landed file must prove the whole song
+                // arrived (Coda `OfflineAudioValidator`): a
+                // plain download matches the served size, and
+                // every file decodes end to end at the track's
+                // duration. A file that fails is removed, not
+                // recorded.
+                do {
+                    let expectedBytes = resource.lock == nil && resource.byteCount > 0
+                        ? resource.byteCount : nil
+                    let duration = Double(normalized.durationMS) / 1000
+                    let validate = Task.detached(priority: .utility) {
+                        try DownloadedAudioValidator.validate(
+                            url: destination, expectedBytes: expectedBytes,
+                            duration: duration)
+                    }
+                    try await withTaskCancellationHandler {
+                        try await validate.value
+                    } onCancel: {
+                        validate.cancel()
+                    }
+                } catch {
+                    try? FileManager.default.removeItem(at: destination)
+                    throw error
+                }
                 let item = Record(id: key, track: normalized,
-                                  quality: resource.pin?.token
-                                      ?? resource.servedQuality.lxType,
+                                  quality: resource.servedQuality.lxType,
                                   fileName: fileName, createdAt: Date())
                 records.insert(item, at: 0)
                 save()
@@ -460,6 +486,54 @@ extension DownloadManager: URLSessionDownloadDelegate {
         guard let error else { return }
         Task { @MainActor [weak self] in
             self?.continuations.removeValue(forKey: task.taskIdentifier)?.resume(throwing: error)
+        }
+    }
+}
+
+/// A landed download proves the whole song arrived before it
+/// is recorded (Coda `OfflineAudioValidator`): an HTTP 200 or
+/// a playable header is not evidence. A plain download must
+/// match the served size exactly; every file must decode
+/// end to end at the track's duration. Coda's checksum leg
+/// has no Cyanic counterpart (no content MD5 is served).
+private enum DownloadedAudioValidator {
+    enum Failure: LocalizedError {
+        case incomplete
+        case invalidAudio
+
+        var errorDescription: String? {
+            switch self {
+            case .incomplete: return "下载不完整，请重试"
+            case .invalidAudio: return "下载的文件无法播放，请重试"
+            }
+        }
+    }
+
+    static func validate(url: URL, expectedBytes: Int64?,
+                         duration: Double) throws {
+        if let expectedBytes {
+            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize
+            guard size.map(Int64.init) == expectedBytes else { throw Failure.incomplete }
+        }
+        do {
+            let audio = try AVAudioFile(forReading: url)
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 16_384),
+                  audio.processingFormat.sampleRate > 0 else { throw Failure.invalidAudio }
+            var frames: Int64 = 0
+            while audio.framePosition < audio.length {
+                let count = AVAudioFrameCount(min(Int64(buffer.frameCapacity), audio.length - audio.framePosition))
+                try audio.read(into: buffer, frameCount: count)
+                guard buffer.frameLength > 0 else { throw Failure.invalidAudio }
+                frames += Int64(buffer.frameLength)
+            }
+            let decoded = Double(frames) / audio.processingFormat.sampleRate
+            guard frames > 0, abs(decoded - duration) <= max(2, duration * 0.03) else {
+                throw Failure.invalidAudio
+            }
+        } catch let failure as Failure {
+            throw failure
+        } catch {
+            throw Failure.invalidAudio
         }
     }
 }

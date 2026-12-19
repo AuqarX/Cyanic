@@ -98,7 +98,15 @@ struct CustomSourcePin: Codable, Hashable, Sendable {
     }
 
     static func platformName(_ platform: String) -> String {
-        AudioSourceID(platformCode: platform)?.displayName ?? platform
+        switch platform {
+        case "wy": return "网易云"
+        case "tx": return "QQ 音乐"
+        case "kg": return "酷狗"
+        case "kw": return "酷我音乐"
+        case "mg": return "咪咕音乐"
+        case "qs": return "汽水音乐"
+        default: return platform
+        }
     }
 
     /// The tier this pin asks for.
@@ -161,7 +169,12 @@ struct ResolvedAudioSource: Sendable {
     func playable() async throws -> ResolvedAudioSource {
         var copy = self
         if !url.isFileURL {
-            copy.url = try await CodaChainEncryptedAudio.playable(
+            // Coda `ContentDecryption.prepareForPlayback`: an
+            // encrypted stream is verified and then played
+            // streaming (the engine decrypts inline); only a
+            // stream that cannot stream lands as a whole-file
+            // decrypted copy.
+            copy.url = try await CodaChainEncryptedAudio.prepareForPlayback(
                 NeteaseCDNHost.preferred(for: url))
         }
         return copy
@@ -198,11 +211,21 @@ struct AudioSourceQuery: Sendable, Hashable {
     /// Native handles, when the track carries them.
     var songmid: String? = nil
     var mediaMid: String? = nil
+    /// QQ's numeric song ID, when the track carries it (Coda
+    /// `platformSongID` / `qqSongId`).
+    var songID: Int? = nil
     var hash: String? = nil
     var hashFlac: String? = nil
     var albumID: String? = nil
     var albumAudioID: String? = nil
     var copyrightID: String? = nil
+    /// Kuwo's song ID when the track itself comes from Kuwo
+    /// (Coda `kuwoID`); settable so the latency probe can carry
+    /// its preset, as Coda's `latencyQuery` does.
+    var kuwoID: String? = nil
+    /// Qishui's track ID when the track itself carries one
+    /// (Coda `qishuiID`).
+    var qishuiID: String? = nil
     /// The track itself, for matchers and platform clients that take
     /// a `Track` (`LXCatalogService.matchingTrack`, NeteaseAPI).
     let track: Track
@@ -224,11 +247,20 @@ struct AudioSourceQuery: Sendable, Hashable {
         mediaMid = normalized.sourceMetadata["strMediaMid"]?.isEmpty == false
             ? normalized.sourceMetadata["strMediaMid"]
             : normalized.sourceMetadata["media_mid"]
+        songID = normalized.sourceMetadata["songId"].flatMap(Int.init)
+            ?? (originCode == "tx" && normalized.id > 0 ? normalized.id : nil)
         hash = normalized.sourceMetadata["hash"]
         hashFlac = normalized.sourceMetadata["hashflac"]
         albumID = normalized.sourceMetadata["albumId"]
         albumAudioID = normalized.sourceMetadata["albumAudioID"]
         copyrightID = normalized.sourceMetadata["copyrightId"]
+        if originCode == "kw" {
+            kuwoID = songmid ?? copyrightID
+                ?? (normalized.id > 0 ? String(normalized.id) : nil)
+        }
+        if originCode == "qs" {
+            qishuiID = songmid ?? (normalized.id > 0 ? String(normalized.id) : nil)
+        }
         self.track = normalized
     }
 
@@ -374,11 +406,19 @@ struct SourceQualityOption: Sendable, Identifiable, Equatable, Hashable {
     /// The platform's own name for a tier, where it differs from
     /// the unified one.
     static func brand(quality: AudioQuality, provider: String?) -> String? {
+        // Coda `AudioQuality.brandName`: the platform's own
+        // name for a tier the unified name covers for several
+        // products (Cyanic `.surround` / `.dolby` are Coda
+        // `.sky`).
         switch (provider ?? "").lowercased() {
         case "wy", "netease":
-            return quality == .master ? "超清母带" : nil
+            if quality == .master { return "超清母带" }
+            if quality == .surround || quality == .dolby { return "沉浸环绕声" }
+            return nil
         case "kg", "kugou":
-            return quality == .master ? "蝰蛇超清" : nil
+            if quality == .master { return "蝰蛇超清" }
+            if quality == .surround || quality == .dolby { return "蝰蛇全景声" }
+            return nil
         default:
             return nil
         }

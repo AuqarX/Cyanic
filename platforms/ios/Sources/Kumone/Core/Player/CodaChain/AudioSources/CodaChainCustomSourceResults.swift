@@ -165,13 +165,6 @@ final class CodaChainCustomSourceResults {
         revision &+= 1
     }
 
-    func removeAll() {
-        records.removeAll()
-        unplayable.removeAll()
-        chosen.removeAll()
-        revision &+= 1
-    }
-
     private func trim(now: Date) {
         guard records.count > Self.capacity else { return }
         records = records.filter { $0.value.expiry > now }

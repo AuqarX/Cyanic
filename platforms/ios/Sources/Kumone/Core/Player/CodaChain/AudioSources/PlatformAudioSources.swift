@@ -46,9 +46,10 @@ struct NeteaseAudioSource: AudioSource {
                 NeteaseRefusal.describe(fee: data?.fee ?? track.fee, payed: data?.payed))
         }
         let served = NeteaseAPI.officialQuality(for: data)
+        // Coda judges a preview by `freeTrialInfo` alone; a duration
+        // heuristic would demote full streams whose metadata length
+        // disagrees with the file.
         let isTrial = data.freeTrialInfo != nil
-            || (data.time > 0 && track.duration > 0
-                && TimeInterval(data.time) / 1000 < max(45, track.duration * 0.65))
         return AudioSourceStream(
             url: NeteaseCDNHost.preferred(for: url),
             quality: served,
@@ -307,14 +308,11 @@ struct LocalAudioSource: AudioSource {
     func isSignedIn() async -> Bool { false }
 
     func resolve(_ query: AudioSourceQuery, quality: AudioQuality) async throws -> AudioSourceStream? {
-        if let local = await CodaChainCacheBridge.shared.downloadedSource(for: query.track) {
-            return local
-        }
-        if let cached = await CodaChainCacheBridge.shared.cachedSource(
-            for: query.track, requestedQuality: quality) {
-            return cached
-        }
-        return nil
+        // A manual local pick lands the best copy on disk (download
+        // first, then the best cached copy), whatever tier was named:
+        // the picker rows already name the copy's own tier.
+        let copies = await CodaChainCacheBridge.shared.localCopies(for: query.track)
+        return copies.first?.stream
     }
 
     func qualityOptions(_ query: AudioSourceQuery) async throws -> [SourceQualityOption] {
