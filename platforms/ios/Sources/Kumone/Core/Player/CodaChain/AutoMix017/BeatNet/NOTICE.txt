@@ -1,10 +1,11 @@
-BeatNet model binaries pending upload.
+BeatNet compiled model.
 
-The compiled model (BeatNetBDA.mlmodelc: coremldata.bin,
-weights/weight.bin, analytics/coremldata.bin, model.mil) and the
-legacy package payload (BeatNetBDA.mlpackage/Data/...) are binary
-files that the GitHub connector's UTF-8 snapshot push cannot carry.
-They must be uploaded through another route (GitHub web upload or a
-local git push). Until then AutoMixAudioAnalyzer.bundledModelURL
-returns nil and beat analysis degrades gracefully to the fixed
+The precompiled BeatNetBDA.mlmodelc in this directory
+(coremldata.bin, weights/weight.bin, analytics/coremldata.bin,
+model.mil, metadata.json) is the only BeatNet model Cyanic
+ships; AutoMixAudioAnalyzer.bundledModelURL loads it from the
+SwiftPM resource bundle. The legacy BeatNetBDA.mlpackage
+fallback was removed in the 2026-12-19 IPA slimming pass
+(it duplicated the same weights). If the compiled model is
+missing, beat analysis degrades gracefully to the fixed
 fallback transition; playback is unaffected.

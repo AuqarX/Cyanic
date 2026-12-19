@@ -4,5 +4,7 @@
 
 #include "Shared.xcconfig"
 
-// No additional release-specific overrides needed
-// All release settings use Xcode project defaults
+// IPA slimming, lossless tier (2026-12-19): emit a dSYM so CI can
+// strip the shipped binaries and keep symbols for crash logs.
+// No code-generation change in this tier (-Osize/LTO land later).
+DEBUG_INFORMATION_FORMAT = dwarf-with-dsym

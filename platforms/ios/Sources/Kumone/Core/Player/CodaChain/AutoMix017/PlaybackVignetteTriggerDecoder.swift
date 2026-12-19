@@ -1,6 +1,6 @@
 // Ported verbatim from MeloX/Core/Playback/Analysis/PlaybackVignetteTriggerDecoder.swift
 // (GPL-3.0-only; see ThirdPartyNotices/MeloX.md). BeatNet model attribution:
-// BeatNet-NOTICE.md beside BeatNetBDA.mlpackage.
+// BeatNet-NOTICE.md at Sources/Kumone root; model notice in BeatNet/NOTICE.txt.
 import Foundation
 
 nonisolated enum PlaybackVignetteTriggerDecoder {

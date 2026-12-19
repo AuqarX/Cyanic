@@ -49,11 +49,5 @@ decode "PlatformGlyphKw" "$ASSETS/PlatformGlyphKw.imageset/PlatformGlyphKw.png" 
 decode "TranslateGlyphFilled" "$ASSETS/TranslateGlyphFilled.imageset/TranslateGlyphFilled.png" "2358b104b3caf2d8c5992ce37063aff6991378ac3034f67da91fa5cc1c2bed13"
 decode "TranslateGlyphOutline" "$ASSETS/TranslateGlyphOutline.imageset/TranslateGlyphOutline.png" "adcbb6f658a17330711d728bdbbfbcdded3679a4fb0beb2c70550c3806ea64fa"
 
-# BeatNet CoreML model package (binary; travels as base64 like the icons).
-# Manifest.json is plain text and ships in the repo; the two binary parts
-# materialize here before XcodeGen/xcodebuild run.
-decode "BeatNetBDA-weight" "$IOS_ROOT/Sources/Kumone/BeatNetBDA.mlpackage/Data/com.apple.CoreML/weights/weight.bin" "46b5bbc5d3a327384859d550b4d50a42606a68f11d12916e03564ccc9555c35a"
-decode "BeatNetBDA-model" "$IOS_ROOT/Sources/Kumone/BeatNetBDA.mlpackage/Data/com.apple.CoreML/model.mlmodel" "c1c280b874731cd5736edbe87cf83ff65ec5d4a36856864b5f4f63d5546d3b12"
-
 # macOS Icon Composer bundle layer (build-app.sh).
 decode "AppIcon" "$ICON_COMPOSER/AppIcon.png" "ee9f029b1b224ae73494422587ddfcb5648f33b9b394e87354ffa229431fe64d"

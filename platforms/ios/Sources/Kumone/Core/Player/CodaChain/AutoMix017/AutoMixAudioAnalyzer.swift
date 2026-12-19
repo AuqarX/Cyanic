@@ -680,108 +680,20 @@ actor AutoMix017AudioAnalyzer {
 
     /// The compiled BeatNet model.
     ///
-    /// Cyanic ships the model two ways: the precompiled
-    /// `BeatNetBDA.mlmodelc` under `BeatNet/` in the SwiftPM
-    /// resource bundle (Package.swift `.copy`), and the legacy
-    /// `BeatNetBDA.mlpackage` at the resource root. The compiled
-    /// copy wins; the package is compiled once and cached under
-    /// Application Support, keyed by a content fingerprint so an
-    /// updated model never reuses a stale compilation (the
-    /// resolution the pre-017 analyzer used).
+    /// Cyanic ships the precompiled `BeatNetBDA.mlmodelc` under
+    /// `BeatNet/` in the SwiftPM resource bundle (Package.swift
+    /// `.copy`). The legacy `BeatNetBDA.mlpackage` fallback was
+    /// removed in the IPA slimming pass: it duplicated the same
+    /// weights (803,588 bytes) and the compiled copy always ships
+    /// alongside, so the runtime-compile path was unreachable in
+    /// practice. A missing model still degrades gracefully via
+    /// `AutoMix017AnalysisError.modelMissing`.
     nonisolated static var bundledModelURL: URL? {
-        if let compiled = Bundle.module.url(
+        Bundle.module.url(
             forResource: "BeatNetBDA", withExtension: "mlmodelc", subdirectory: "BeatNet"
         ) ?? Bundle.module.url(forResource: "BeatNetBDA", withExtension: "mlmodelc")
             ?? Bundle.main.url(forResource: "BeatNetBDA", withExtension: "mlmodelc", subdirectory: "BeatNet")
-            ?? Bundle.main.url(forResource: "BeatNetBDA", withExtension: "mlmodelc") {
-            return compiled
-        }
-        guard let packageURL = bundledModelPackageURL() else { return nil }
-        let cacheURL = compiledModelCacheURL(forPackageAt: packageURL)
-        if FileManager.default.fileExists(atPath: cacheURL.path) {
-            return cacheURL
-        }
-        guard let freshlyCompiledURL = try? MLModel.compileModel(at: packageURL) else {
-            return nil
-        }
-        do {
-            try FileManager.default.createDirectory(
-                at: cacheURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            try FileManager.default.moveItem(at: freshlyCompiledURL, to: cacheURL)
-            return cacheURL
-        } catch {
-            return FileManager.default.fileExists(atPath: cacheURL.path)
-                ? cacheURL : freshlyCompiledURL
-        }
-    }
-
-    private nonisolated static func bundledModelPackageURL() -> URL? {
-        if let packageURL = Bundle.module.url(
-            forResource: "BeatNetBDA", withExtension: "mlpackage"
-        ) {
-            return packageURL
-        }
-        guard let resourceURL = Bundle.module.resourceURL else { return nil }
-        let packageURL = resourceURL.appending(
-            path: "BeatNetBDA.mlpackage", directoryHint: .isDirectory
-        )
-        return FileManager.default.fileExists(atPath: packageURL.path)
-            ? packageURL : nil
-    }
-
-    private nonisolated static func compiledModelCacheURL(
-        forPackageAt packageURL: URL
-    ) -> URL {
-        let fileManager = FileManager.default
-        let applicationSupportURL = fileManager.urls(
-            for: .applicationSupportDirectory, in: .userDomainMask
-        ).first ?? fileManager.temporaryDirectory
-        return applicationSupportURL
-            .appending(path: "BeatNetModelCache", directoryHint: .isDirectory)
-            .appending(
-                path: modelPackageFingerprint(at: packageURL),
-                directoryHint: .isDirectory
-            )
-            .appending(path: "BeatNetBDA.mlmodelc", directoryHint: .isDirectory)
-    }
-
-    /// FNV-1a fingerprint over the package manifest, model spec
-    /// and weight size; changes whenever the bundled model does.
-    private nonisolated static func modelPackageFingerprint(
-        at packageURL: URL
-    ) -> String {
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        func mix(_ data: Data) {
-            for byte in data {
-                hash ^= UInt64(byte)
-                hash &*= 0x0000_0100_0000_01b3
-            }
-        }
-        let coreMLURL = packageURL
-            .appending(path: "Data", directoryHint: .isDirectory)
-            .appending(path: "com.apple.CoreML", directoryHint: .isDirectory)
-        if let manifest = try? Data(
-            contentsOf: packageURL.appending(path: "Manifest.json", directoryHint: .notDirectory)
-        ) {
-            mix(manifest)
-        }
-        if let spec = try? Data(
-            contentsOf: coreMLURL.appending(path: "model.mlmodel", directoryHint: .notDirectory)
-        ) {
-            mix(spec)
-        }
-        let weightsURL = coreMLURL
-            .appending(path: "weights", directoryHint: .isDirectory)
-            .appending(path: "weight.bin", directoryHint: .notDirectory)
-        let weightsSize: Int64 = {
-            guard let attributes = try? FileManager.default.attributesOfItem(atPath: weightsURL.path),
-                  let number = attributes[.size] as? NSNumber else { return 0 }
-            return number.int64Value
-        }()
-        mix(Data(String(weightsSize).utf8))
-        return String(hash, radix: 16)
+            ?? Bundle.main.url(forResource: "BeatNetBDA", withExtension: "mlmodelc")
     }
 
     private func loadModel() throws -> MLModel {
