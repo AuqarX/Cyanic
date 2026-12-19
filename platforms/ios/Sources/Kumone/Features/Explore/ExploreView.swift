@@ -1793,7 +1793,7 @@ struct DiscoverView: View {
         let generation = dynamicsGeneration
         async let netEaseAlbumsTask: [AlbumSummary]? = try? await LXCatalogService.newAlbums(platform: .wy, limit: 8, offset: 0)
         async let netEaseSongsTask: [Track]? = try? await LXCatalogService.personalizedNewSongs(platform: .wy, limit: 8)
-        async let qqAlbumsTask = LXCatalogService.newAlbums(platform: .tx, limit: 8)
+        async let qqAlbumsTask = LXCatalogService.newAlbums(platform: .tx, limit: 8, generation: 0)
         async let qqSongsTask = Self.newChartSongs(platform: .tx)
         let netEaseAlbumsResult = await netEaseAlbumsTask
         let netEaseSongsResult = await netEaseSongsTask
