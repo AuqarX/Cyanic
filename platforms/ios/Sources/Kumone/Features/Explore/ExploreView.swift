@@ -1380,9 +1380,23 @@ struct DiscoverView: View {
             || home.corePending || home.deferredPending
     }
 
-    private var chartsPending: Bool { !sectionsMounted || homeDataPending }
-    private var newReleasesPending: Bool { !sectionsMounted || homeDataPending }
-    private var hotArtistsPending: Bool { !sectionsMounted || homeDataPending }
+    // 分区级占位判据：各板块只等自己分区的 pending，
+    // 已落地分区不再陪最慢分区一起骨架（整页
+    // homeDataPending 保留给整页语义处）。
+    private var chartsPending: Bool {
+        !sectionsMounted || home.isPending(.toplists) || home.isPending(.chartPreviews)
+    }
+
+    private var newReleasesPending: Bool {
+        // 网易（含 LX 网易）新歌首发绑新碟分区；LX 非网易
+        // 新歌速递与排行榜预览同路产出，同绑 .chartPreviews。
+        !sectionsMounted
+            || (isNetEaseCharts ? home.isPending(.albums) : home.isPending(.chartPreviews))
+    }
+
+    private var hotArtistsPending: Bool {
+        !sectionsMounted || home.isPending(.artists)
+    }
 
     /// 与真实板块等高的占位（#123）：标题用真实文案，内容区
     /// 骨架高度与真实板块一致，数据落地原地替换不跳动。
@@ -1499,12 +1513,14 @@ struct DiscoverView: View {
         .tabRootHeader(title: "发现")
         .refreshable {
             // 三路并行（#137 A8）：广场/主页/动态同时启动，
-            // 转圈时长取三者最长而非串行之和。
+            // 转圈时长取三者最长而非串行之和；主页一路
+            // 改转圈解耦（核心齐或 2s 预算），转圈 =
+            // max(广场, 动态, 核心预算)，慢分区后台续跑。
             async let plaza: Void = model.refresh()
             async let dynamics: Void = loadDynamics(force: true)
-            await home.reload(loggedIn: account.isLoggedIn,
-                              mode: settings.homeRecommendationMode,
-                              platform: settings.homeRecommendationPlatform)
+            await home.reloadForRefresh(loggedIn: account.isLoggedIn,
+                                        mode: settings.homeRecommendationMode,
+                                        platform: settings.homeRecommendationPlatform)
             await plaza
             await dynamics
         }
@@ -1892,7 +1908,11 @@ struct DiscoverView: View {
             }
             return
         }
-        dynamics = merged
+        // 按 id 去重保首现（build-165 崩溃修复）：四路
+        // 来源均未去重，插件重复条目会让同一动态 id
+        // 双现进 ForEach。
+        var seenDynamicIDs = Set<String>()
+        dynamics = merged.filter { seenDynamicIDs.insert($0.id).inserted }
         dynamicsLoaded = true
         if force, hadDynamics, !retainedPlatforms.isEmpty {
             FeedbackCenter.shared.show("部分平台动态刷新失败，已保留原动态", kind: .info)
@@ -1959,7 +1979,7 @@ struct DiscoverView: View {
                     netEaseChartCard(chart, width: columnWidth)
                 }
             } else {
-                ForEach(lxCharts) { chart in
+                ForEach(lxCharts, id: \.compositeKey) { chart in
                     lxChartCard(chart, width: columnWidth)
                 }
             }
@@ -1989,7 +2009,7 @@ struct DiscoverView: View {
             .collectionContextMenu(.toplist(chart))
             let currentKey = player.currentTrack?.playbackKey
             ForEach(Array((home.chartPreviews[chart.id] ?? []).prefix(3).enumerated()),
-                    id: \.element.playbackKey) { index, track in
+                    id: \.offset) { index, track in
                 RankedTrackRow(
                     track: track, rank: index + 1, coverSize: 48,
                     isCurrent: track.playbackKey == currentKey,
@@ -2024,7 +2044,7 @@ struct DiscoverView: View {
             .collectionContextMenu(.lxPlaylist(chart))
             let currentKey = player.currentTrack?.playbackKey
             ForEach(Array((home.lxChartPreviews[chart.id] ?? []).prefix(3).enumerated()),
-                    id: \.element.playbackKey) { index, track in
+                    id: \.offset) { index, track in
                 RankedTrackRow(
                     track: track, rank: index + 1, coverSize: 48,
                     isCurrent: track.playbackKey == currentKey,
@@ -2142,7 +2162,7 @@ struct DiscoverView: View {
                             .onAppear { prefetchNewReleaseWindow(from: index) }
                     }
                 } else {
-                    ForEach(Array(filteredLXNewSongs.enumerated()), id: \.element.playbackKey) { index, track in
+                    ForEach(Array(filteredLXNewSongs.enumerated()), id: \.offset) { index, track in
                         lxNewSongCard(track)
                             .onAppear { prefetchNewReleaseWindow(from: index) }
                     }

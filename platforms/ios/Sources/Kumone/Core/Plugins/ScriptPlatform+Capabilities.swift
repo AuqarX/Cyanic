@@ -606,10 +606,10 @@ extension ScriptPlatform {
             }
     }
 
-    func toplistPreview(id: Int) async throws -> PluginToplistPreview? {
+    func toplistPreview(id: Int, timeout: TimeInterval?) async throws -> PluginToplistPreview? {
         guard has("coda.charts@1", "getToplistPreview") else { return nil }
         let value = try await call(
-            "coda.charts@1", "getToplistPreview", bridge.json(playlistID: id))
+            "coda.charts@1", "getToplistPreview", bridge.json(playlistID: id), timeout: timeout)
         var songs: [Track] = []
         var previousRanks: [Int: Int] = [:]
         var growthRatios: [Int: Double] = [:]
@@ -626,6 +626,13 @@ extension ScriptPlatform {
 
     /// Cyanic's chart row model, built from a chart summary and its
     /// preview (stage 3's chart page consumes `ToplistItem`).
+    /// 批量映射榜单摘要（纯本地转换、无 invoke）：在一次
+    /// 隔离跳变内完成全部映射，预览行改由按需批量拉取
+    /// 回填，不再逐张串行 invoke。
+    func toplistItems(summaries: [PlaylistSummary]) -> [ToplistItem] {
+        summaries.map { toplistItem(summary: $0, preview: nil) }
+    }
+
     func toplistItem(summary: PlaylistSummary, preview: PluginToplistPreview?) -> ToplistItem {
         ToplistItem(
             id: summary.id,

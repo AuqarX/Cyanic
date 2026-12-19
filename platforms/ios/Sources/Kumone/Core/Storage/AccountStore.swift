@@ -356,6 +356,14 @@ final class AccountStore {
         await performRefreshLibraryBuiltin()
     }
 
+    /// 按 id 去重保首现（build-165 崩溃修复）：插件/官方
+    /// 两路歌单列表直赋进 List，重复 id 会让 diffable
+    /// 数据源撞标识符。
+    private static func dedupedPlaylists(_ playlists: [PlaylistSummary]) -> [PlaylistSummary] {
+        var seen = Set<Int>()
+        return playlists.filter { seen.insert($0.id).inserted }
+    }
+
     /// Plugin library refresh: playlists and liked songs from
     /// the plugin, published in the same order as the built-in
     /// path. Returns false on a plugin read failure so the
@@ -368,7 +376,7 @@ final class AccountStore {
             async let playlists = plugin.userPlaylists()
             async let liked = plugin.likedSongs()
             let fetchedPlaylists = try await playlists
-            userPlaylists = fetchedPlaylists
+            userPlaylists = Self.dedupedPlaylists(fetchedPlaylists)
             PlaylistLoadTiming.log(
                 category: "我的页分区", message: "网易云歌单列表已发布",
                 detail: "歌单数：\(fetchedPlaylists.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
@@ -435,7 +443,7 @@ final class AccountStore {
             }
         }
         if let fetchedPlaylists {
-            userPlaylists = fetchedPlaylists
+            userPlaylists = Self.dedupedPlaylists(fetchedPlaylists)
             PlaylistLoadTiming.log(
                 category: "我的页分区", message: "网易云歌单列表已发布",
                 detail: "歌单数：\(fetchedPlaylists.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")

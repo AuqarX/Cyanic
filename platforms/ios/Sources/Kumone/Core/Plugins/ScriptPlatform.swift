@@ -498,7 +498,7 @@ protocol PluginPlatform: AnyObject {
 
     // coda.charts@1
     func toplists() async throws -> [PlaylistSummary]
-    func toplistPreview(id: Int) async throws -> PluginToplistPreview?
+    func toplistPreview(id: Int, timeout: TimeInterval?) async throws -> PluginToplistPreview?
 
     // coda.browse@1
     func newAlbums(limit: Int, offset: Int) async throws -> [AlbumSummary]
@@ -531,6 +531,15 @@ protocol PluginPlatform: AnyObject {
     /// of counting it as reported.
     func reportPlayback(_ event: PluginPlaybackEvent) async -> Bool
     func recentPlay(_ track: Track) async
+}
+
+extension PluginPlatform {
+    /// 无参便利转发：协议见证不认实现侧默认值，带参
+    /// 要求为正式见证，无参调用点经此转发（timeout
+    /// 为 nil 时走插件运行时默认超时）。
+    func toplistPreview(id: Int) async throws -> PluginToplistPreview? {
+        try await toplistPreview(id: id, timeout: nil)
+    }
 }
 
 // MARK: - Model bridge

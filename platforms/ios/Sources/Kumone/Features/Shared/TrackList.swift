@@ -1352,6 +1352,11 @@ struct TrackListView: View {
                 var field = track.id &* 31
                 field &+= track.name.utf8.count &* 7
                 field &+= track.artists.count &* 13
+                // 歌手名进混合（build-165）：非探针位曲目
+                // 仅歌手名变化时版本键也须移动，否则
+                // rowKeys 残留旧 playbackKey、高亮错位。
+                field &+= (track.artists.first?.name.hashValue ?? 0) &* 71
+                field &+= track.artists.reduce(0) { $0 &+ $1.name.hashValue } &* 73
                 field &+= track.album.id &* 17
                 field &+= track.fee &* 19
                 field &+= track.trackNo &* 23

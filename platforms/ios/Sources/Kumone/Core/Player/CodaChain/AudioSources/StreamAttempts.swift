@@ -135,12 +135,16 @@ final class StreamAttempts {
     /// failures, or for any other source, the whole source is
     /// excluded.
     func streamFailed(_ source: AudioSourceID, pin: CustomSourcePin?,
-                      track: Track, error: Error?) async {
+                      track: Track, error: Error?, host: String? = nil) async {
         if source == .custom, let pin, customRetries < Self.customRetryLimit {
             customRetries += 1
             let key = "\(pin.sourceID)|\(pin.platform)|\(pin.token)"
             let query = AudioSourceQuery(track: track)
-            if Self.asksAgain(error), askedAgain.insert(key).inserted {
+            // A cooling host is not asked again at the same
+            // tier: the re-ask would re-probe the dead host
+            // (fix165). It falls through to markUnplayable.
+            if Self.asksAgain(error), !CodaChainHostCooldown.shared.isCooling(host: host),
+               askedAgain.insert(key).inserted {
                 // The address itself expired: the same tier is asked for again.
                 await CodaChainCustomSourceResults.shared.invalidate(query, pin)
                 DiagnosticLogStore.shared.append(

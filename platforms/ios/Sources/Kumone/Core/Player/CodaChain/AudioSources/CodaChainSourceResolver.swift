@@ -384,8 +384,12 @@ final class CodaChainSourceResolver {
     /// The playing stream failed: bookkeep the exclusion / pin
     /// retry so the next `resolve` steps to another candidate.
     func streamFailed(_ source: ResolvedSource, track: Track, error: Error?) async {
+        if CodaChainHostCooldown.isTransportFailure(error) {
+            CodaChainHostCooldown.shared.noteFailure(host: source.url.host)
+        }
         await streamAttempts.streamFailed(
-            source.sourceID, pin: source.pin, track: track, error: error)
+            source.sourceID, pin: source.pin, track: track, error: error,
+            host: source.url.host)
     }
 
     /// A new song starts with every source available.

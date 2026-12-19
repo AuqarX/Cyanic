@@ -69,16 +69,97 @@ enum CodaChainPlaybackFormat {
         )
     }
 
+    /// Successful format reads by host+path (signed URLs for
+    /// one file differ only in the query) and in-flight
+    /// probes, so twin/standby decks and re-loads of one
+    /// address probe it once (fix165).
+    private static let formatCache = FormatCache()
+
+    private final class FormatCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var formats: [String: AVAudioFormat] = [:]
+        private var order: [String] = []
+        private var flights: [String: Task<AVAudioFormat?, Never>] = [:]
+        private static let capacity = 64
+
+        func format(for key: String) -> AVAudioFormat? {
+            lock.lock()
+            defer { lock.unlock() }
+            return formats[key]
+        }
+
+        func store(_ format: AVAudioFormat, for key: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            if formats[key] == nil { order.append(key) }
+            formats[key] = format
+            while order.count > Self.capacity {
+                formats[order.removeFirst()] = nil
+            }
+        }
+
+        func run(key: String, work: @escaping @Sendable () async -> AVAudioFormat?) async -> AVAudioFormat? {
+            lock.lock()
+            if let flight = flights[key] {
+                lock.unlock()
+                return await flight.value
+            }
+            let flight = Task { await work() }
+            flights[key] = flight
+            lock.unlock()
+            let result = await flight.value
+            lock.lock()
+            flights[key] = nil
+            lock.unlock()
+            return result
+        }
+    }
+
+    private static func cacheKey(for url: URL) -> String {
+        "\(url.host?.lowercased() ?? "")\(url.path)"
+    }
+
     /// One probe attempt, plus exactly one retry on a fresh asset
     /// (new connection) when the first attempt cannot read the
     /// track. A surround or rate-less description is a *result*,
     /// not a failure, and is not retried.
     private static func probeRemoteFormat(url: URL, headers: [String: String]) async -> AVAudioFormat? {
-        for attempt in 0..<2 {
+        let key = cacheKey(for: url)
+        if let cached = formatCache.format(for: key) { return cached }
+        return await formatCache.run(key: key) {
+            await probeRemoteFormatOnce(url: url, headers: headers, key: key)
+        }
+    }
+
+    private static func probeRemoteFormatOnce(url: URL, headers: [String: String],
+                                              key: String) async -> AVAudioFormat? {
+        // A cooling host gets one attempt, not two: the fresh
+        // connection retry exists for a dropped idle
+        // connection, not for a host that just failed twice.
+        let attempts = CodaChainHostCooldown.shared.isCooling(host: url.host) ? 1 : 2
+        for attempt in 0..<attempts {
             let asset = AVURLAsset(url: url, options: assetOptions(headers: headers))
-            guard let track = try? await asset.loadTracks(withMediaType: .audio).first,
-                  let description = try? await track.load(.formatDescriptions).first else {
-                if attempt == 0 {
+            let loaded: (track: AVAssetTrack, description: CMFormatDescription)?
+            do {
+                if let track = try await asset.loadTracks(withMediaType: .audio).first,
+                   let description = try await track.load(.formatDescriptions).first {
+                    loaded = (track, description)
+                } else {
+                    loaded = nil
+                }
+            } catch {
+                // Only transport failures arm the cooldown
+                // (fix165 review): a cancelled load (track
+                // switch) or an address-level refusal must
+                // not count against a healthy host.
+                if attempt == 0, attempts == 2, !Task.isCancelled,
+                   CodaChainHostCooldown.isTransportFailure(error) {
+                    CodaChainHostCooldown.shared.noteFailure(host: url.host)
+                }
+                loaded = nil
+            }
+            guard let loaded else {
+                if attempt == 0, attempts == 2 {
                     CodaChainLog.warning(
                         category: CodaChainLog.networkCategory,
                         message: "格式探测失败，新建连接重试一次",
@@ -86,14 +167,25 @@ enum CodaChainPlaybackFormat {
                         runCategory: .network)
                     continue
                 }
+                if attempts == 1 {
+                    CodaChainLog.warning(
+                        category: CodaChainLog.networkCategory,
+                        message: "格式探测失败（主机冷却中，不再重试）",
+                        detail: url.host ?? "remote",
+                        runCategory: .network)
+                }
                 return nil
             }
+            let description = loaded.description
             // Surround files (QQ Music and KuGou atmos tiers) crash the
             // conversion below; the player's default stereo output plays
             // them, downmixed by its converter.
             guard let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
                   basic.mSampleRate > 0, (1...2).contains(basic.mChannelsPerFrame) else { return nil }
-            return AVAudioFormat(cmAudioFormatDescription: description)
+            let format = AVAudioFormat(cmAudioFormatDescription: description)
+            CodaChainHostCooldown.shared.noteSuccess(host: url.host)
+            formatCache.store(format, for: key)
+            return format
         }
         return nil
     }
@@ -122,9 +214,27 @@ enum CodaChainPlaybackFormat {
             request.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
             for (field, value) in resolution.headers { request.setValue(value, forHTTPHeaderField: field) }
             for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
-            guard let (data, response) = try? await URLSession.shared.data(for: request),
-                  let http = response as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode), !data.isEmpty else { return nil }
+            let fetched: (Data, URLResponse)
+            do {
+                fetched = try await URLSession.shared.data(for: request)
+            } catch {
+                if CodaChainHostCooldown.isTransportFailure(error) {
+                    CodaChainHostCooldown.shared.noteFailure(host: resolution.cleanURL.host)
+                }
+                return nil
+            }
+            let (data, response) = fetched
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode), !data.isEmpty else {
+                // Address-level refusals (403/404…) do not arm
+                // the host cooldown; 408/429/5xx do (fix165).
+                if let http = response as? HTTPURLResponse,
+                   http.statusCode == 408 || http.statusCode == 429 || http.statusCode >= 500 {
+                    CodaChainHostCooldown.shared.noteFailure(host: resolution.cleanURL.host)
+                }
+                return nil
+            }
+            CodaChainHostCooldown.shared.noteSuccess(host: resolution.cleanURL.host)
             head = resolution.decryptor.decrypt(data, offset: 0)
         }
         guard let info = flacStreamInfo(from: head),

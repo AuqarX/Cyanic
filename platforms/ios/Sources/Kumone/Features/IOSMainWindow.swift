@@ -241,23 +241,44 @@ public struct IOSMainWindow: View {
         let settings = SettingsManager.shared
 
         Task { @MainActor in
-            // Plugin host first (Coda startup order): enabled plugins
-            // register their platforms before the account bootstrap
-            // reads platform state. The account bridge installs its
-            // arrival hook before bootstrap, which triggers arrivals
-            // synchronously while plugins start.
+            // 首帧先出：JSContext 构建与会话恢复链不与首帧
+            // 布局抢主线程；首页快照已在 init 上屏，串行化
+            // 不推迟可见内容。Plugin host first (Coda
+            // startup order): enabled plugins register their
+            // platforms before the account bootstrap reads
+            // platform state; the account bridge installs
+            // its arrival hook before bootstrap, which
+            // triggers arrivals synchronously while plugins
+            // start.
+            await StartupTiming.waitForFirstFrame()
             PluginAccountBridge.shared.install()
             await PluginManager.shared.bootstrap()
-            await account.bootstrap()
-        }
-
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(200))
+            StartupTiming.markPluginReady()
+            // AccountStore.bootstrap 非幂等（完成即清
+            // task）：HomeView 的双门可能已先行完成，
+            // 此处守卫防冷启动内重复全量恢复。
+            if !account.isBootstrapped {
+                await account.bootstrap()
+            }
+            StartupTiming.markAccountReady()
+            // 插件与账号都落定后再触发首页加载：登录态与
+            // 插件路由一次到位，不再跑「内置轮 + 插件轮」
+            // 两轮（键翻转触发的第二轮曾与会话恢复链抢
+            // 同一条 JS 队列）。account.isLoggedIn 在
+            // bootstrap 后读取，首轮即为最终键。
             await HomeViewModel.shared.load(
                 loggedIn: account.isLoggedIn,
                 mode: settings.homeRecommendationMode,
                 platform: settings.homeRecommendationPlatform
             )
+            // LX 宿主预热改插件就绪后 +600ms：避免与两个
+            // 插件 JSContext 构建同窗叠加（原独立 1200ms
+            // 任务删除）；预热落地前点播由解析路径的宿主
+            // 就绪门兜底。
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(600))
+                LXHostCoordinator.shared.warmUp()
+            }
         }
 
         Task { @MainActor in
@@ -278,11 +299,6 @@ public struct IOSMainWindow: View {
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(1000))
             await CloudFavoriteStore.shared.refreshIfNeeded()
-        }
-
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(1200))
-            LXHostCoordinator.shared.warmUp()
         }
 
         Task { @MainActor in

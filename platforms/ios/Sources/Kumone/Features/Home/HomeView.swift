@@ -129,7 +129,12 @@ final class HomeViewModel {
             apply(snapshot)
             lastLoadedAt = snapshot.savedAt
             StartupTiming.mark("缓存快照上屏")
-            prefetchHomeCovers()
+            // 封面预取改首帧后入队：init 只做快照解码+
+            // apply 这一件首帧必需事，预取不占首帧前主线程。
+            Task { @MainActor [weak self] in
+                await StartupTiming.waitForFirstFrame()
+                self?.prefetchHomeCovers()
+            }
         }
     }
 
@@ -150,11 +155,196 @@ final class HomeViewModel {
             || !topArtists.isEmpty
     }
 
-    /// 核心区/补充区是否仍在落地（#123）：视图据此给未
-    /// 落地板块留等高占位，数据到了原地替换、不顶开
-    /// 下方内容。
-    private(set) var corePending = false
-    private(set) var deferredPending = false
+    /// 首页分区（pending 按分区拆分）：核心五区与补充
+    /// 四区各自落地各自收起占位，最慢分区不再拖住
+    /// 已落地分区的占位判定。
+    enum HomeSection: Hashable {
+        case playlists, tracks, toplists, albums, artists
+        case chartPreviews, daily, radar, likedSimilar
+    }
+
+    /// 仍在落地的分区集合（#123 等高占位的分区级判据）：
+    /// 视图据此给未落地板块留等高占位，数据到了原地
+    /// 替换、不顶开下方内容。
+    private(set) var pendingSections: Set<HomeSection> = []
+
+    /// 整页核心/补充 pending（计算属性，兼容整页语义
+    /// 消费点）：由分区集合派生，不再单独存储。
+    var corePending: Bool {
+        !pendingSections.isDisjoint(
+            with: [.playlists, .tracks, .toplists, .albums, .artists])
+    }
+
+    var deferredPending: Bool {
+        !pendingSections.isDisjoint(
+            with: [.chartPreviews, .daily, .radar, .likedSimilar])
+    }
+
+    func isPending(_ section: HomeSection) -> Bool {
+        pendingSections.contains(section)
+    }
+
+    /// 本轮最近一次核心分区实际发布的代次（转圈预算
+    /// 判据绑定它，不凭 hasCoreContent——旧内容上屏时
+    /// 后者恒真）。
+    @ObservationIgnored private var lastCorePublishGeneration = 0
+
+    private struct CoreSettleWaiter {
+        let afterGeneration: Int
+        let continuation: CheckedContinuation<Void, Never>
+        var budgetExpired: Bool
+    }
+
+    @ObservationIgnored private var coreSettleWaiters: [CoreSettleWaiter] = []
+    @ObservationIgnored private var backfillTask: Task<Void, Never>?
+    @ObservationIgnored private var backfillGeneration = 0
+    @ObservationIgnored private var lxToplistsLandedGeneration = 0
+    @ObservationIgnored private var lxToplistsWaiters: [(generation: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    /// 分区落地结算：代次守卫防旧轮次误清新轮次
+    /// pending；结算后检查转圈等待恢复条件。
+    private func removePending(_ section: HomeSection, generation: Int) {
+        guard generation == loadGeneration else { return }
+        pendingSections.remove(section)
+        resumeCoreSettleWaitersIfCoreSettled()
+    }
+
+    /// 核心集合清空时恢复转圈等待（慢分区已全部落地，
+    /// 转圈按核心齐停）。
+    private func resumeCoreSettleWaitersIfCoreSettled() {
+        guard !corePending else { return }
+        var resumed: [CheckedContinuation<Void, Never>] = []
+        coreSettleWaiters.removeAll { waiter in
+            guard loadGeneration > waiter.afterGeneration else { return false }
+            resumed.append(waiter.continuation)
+            return true
+        }
+        for continuation in resumed {
+            continuation.resume()
+        }
+    }
+
+    /// 预算到期且本轮已有核心发布时恢复转圈等待；
+    /// 预算先到期、发布后到时由 markCoreReadyIfNeeded
+    /// 再次调用本函数恢复（budgetExpired 标记防提前停）。
+    private func resumeCoreSettleWaitersAfterPublish() {
+        var resumed: [CheckedContinuation<Void, Never>] = []
+        coreSettleWaiters.removeAll { waiter in
+            guard waiter.budgetExpired,
+                  lastCorePublishGeneration > waiter.afterGeneration else { return false }
+            resumed.append(waiter.continuation)
+            return true
+        }
+        for continuation in resumed {
+            continuation.resume()
+        }
+    }
+
+    private func expireCoreSettleBudget(afterGeneration: Int) {
+        for index in coreSettleWaiters.indices
+        where coreSettleWaiters[index].afterGeneration == afterGeneration {
+            coreSettleWaiters[index].budgetExpired = true
+        }
+        resumeCoreSettleWaitersAfterPublish()
+        resumeCoreSettleWaitersIfCoreSettled()
+    }
+
+    // 转圈等待的恢复只有两路：核心集合清空
+    // （resumeCoreSettleWaitersIfCoreSettled）与预算
+    // 到期后本轮发布（resumeCoreSettleWaitersAfterPublish）；
+    // 两路都经 removeAll 摘除后恢复，CheckedContinuation
+    // 只恢复一次。新一轮加载 supersede 旧等待时，旧
+    // 等待由新轮次的发布/结算条件自然恢复
+    // （判据均为 loadGeneration > afterGeneration），
+    // 不在 load/reload 入口全量恢复——那会误恢复本轮
+    // reloadForRefresh 自己的等待。
+
+    private func resumeAllLXToplistsWaiters() {
+        let waiters = lxToplistsWaiters
+        lxToplistsWaiters = []
+        for waiter in waiters {
+            waiter.continuation.resume()
+        }
+    }
+
+    /// LX 排行榜预览等榜单分区落地信号（核心 .toplists
+    /// 落地处触发，见 loadLXChartExtrasGated）。
+    private func waitForLXToplists(generation: Int) async {
+        if lxToplistsLandedGeneration == generation { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            lxToplistsWaiters.append((generation: generation, continuation: continuation))
+        }
+    }
+
+    private func signalLXToplistsLanded(generation: Int) {
+        lxToplistsLandedGeneration = generation
+        var resumed: [CheckedContinuation<Void, Never>] = []
+        lxToplistsWaiters.removeAll { waiter in
+            guard waiter.generation == generation else { return false }
+            resumed.append(waiter.continuation)
+            return true
+        }
+        for continuation in resumed {
+            continuation.resume()
+        }
+    }
+
+    /// 分区齐结算：核心与补充全部分区落地后打点并
+    /// 启动榜单预览行后台补齐（同代次只启动一次）。
+    private func finishSectionsIfSettled(generation: Int) {
+        guard generation == loadGeneration, pendingSections.isEmpty else { return }
+        StartupTiming.markSectionsReady()
+        startBackfillToplistPreviewRows(generation: generation)
+    }
+
+    private func startBackfillToplistPreviewRows(generation: Int) {
+        guard backfillGeneration != generation else { return }
+        backfillGeneration = generation
+        backfillTask?.cancel()
+        backfillTask = Task(priority: .utility) { @MainActor [weak self] in
+            await self?.backfillToplistPreviewRows(generation: generation)
+        }
+    }
+
+    /// 其余榜单预览行后台补齐（列表页前三行小字，非
+    /// 关键路径）：对 tracks 为空的榜分批（每批 8 张、
+    /// toplistPreviews 有界并发 4）补齐并逐批发布，
+    /// 代次守卫防旧数据落地；补齐完成时再存快照。
+    private func backfillToplistPreviewRows(generation: Int) async {
+        guard generation == loadGeneration else { return }
+        let missingIDs = toplists.filter { $0.tracks.isEmpty }.map(\.id)
+        guard !missingIDs.isEmpty else { return }
+        var index = 0
+        while index < missingIDs.count {
+            guard generation == loadGeneration, !Task.isCancelled else { return }
+            let batch = Array(missingIDs[index..<min(index + 8, missingIDs.count)])
+            index += batch.count
+            let fetched = await LXCatalogService.toplistPreviews(ids: batch)
+            guard generation == loadGeneration, !Task.isCancelled else { return }
+            guard !fetched.isEmpty else { continue }
+            let previews = fetched.mapValues { Array($0.prefix(3)) }
+            toplists = applyPreviewRows(toplists, previews: previews, overwrite: true)
+        }
+        guard generation == loadGeneration else { return }
+        saveSnapshot()
+    }
+
+    /// 把预览真实曲目回填为榜单行前三小字（ToplistItem
+    /// .tracks 为 let，走显式 init 构造式重建；构造
+    /// 口径与 ScriptPlatform toplistItem 一致）。
+    private func applyPreviewRows(
+        _ items: [ToplistItem], previews: [Int: [Track]], overwrite: Bool
+    ) -> [ToplistItem] {
+        items.map { item in
+            guard let tracks = previews[item.id], !tracks.isEmpty else { return item }
+            guard overwrite || item.tracks.isEmpty else { return item }
+            return ToplistItem(
+                id: item.id, name: item.name, coverImgUrl: item.coverImgUrl,
+                updateFrequency: item.updateFrequency,
+                tracks: tracks.map { ToplistTrackPreview(first: $0.name, second: $0.artistNames) },
+                playCount: item.playCount)
+        }
+    }
 
     /// 本轮刷新是否有分区取到空结果而保留了旧内容。
     @ObservationIgnored private var refreshPartialFailure = false
@@ -170,6 +360,20 @@ final class HomeViewModel {
         return new
     }
 
+    /// 按 id 去重保首现（build-165 崩溃修复）：插件供数
+    /// 可在同一列表返回同 id 双条目，重复 id 进单个
+    /// ForEach 会在懒加载容器图更新期撞身份。各分区
+    /// 数组赋值处统一过此口径，官方数据无重复时为
+    /// 恒等变换，顺序与条目数不变。
+    nonisolated static func deduped<T, K: Hashable>(_ items: [T], by key: KeyPath<T, K>) -> [T] {
+        var seen = Set<K>()
+        return items.filter { seen.insert($0[keyPath: key]).inserted }
+    }
+
+    nonisolated static func dedupedByID<T: Identifiable>(_ items: [T]) -> [T] {
+        deduped(items, by: \.id)
+    }
+
     /// 部分失败提示：整轮全失败的回滚提示优先（已置位
     /// 时不覆盖）。
     private func surfacePartialFailureIfNeeded() {
@@ -181,8 +385,15 @@ final class HomeViewModel {
     /// 首个核心分区落地即上屏：骨架只等最快的一路，
     /// 其余分区到了再逐区出现。
     private func markCoreReadyIfNeeded() {
-        if case .loaded = state { return }
         guard hasCoreContent else { return }
+        // 本轮核心发布记录：调用点均在分区赋值之后，
+        // 赋值即本轮一次实际发布（刷新时 state 已是
+        // .loaded 也要记，转圈预算判据靠它）。
+        if lastCorePublishGeneration != loadGeneration {
+            lastCorePublishGeneration = loadGeneration
+            resumeCoreSettleWaitersAfterPublish()
+        }
+        if case .loaded = state { return }
         state = .loaded
         StartupTiming.markHomeDataReady()
         if let loadStartedAt {
@@ -272,27 +483,29 @@ final class HomeViewModel {
     }
 
     private func apply(_ snapshot: HomeRecommendationCache.Snapshot) {
-        recommendPlaylists = snapshot.recommendPlaylists
-        radarPlaylists = snapshot.radarPlaylists
-        toplists = snapshot.toplists
-        newAlbums = snapshot.newAlbums
-        topArtists = snapshot.topArtists
+        // 旧版快照可能带重复 id（fix165 修复前落盘）：
+        // 上屏前按现行口径去重，首帧不撞 ForEach 身份。
+        recommendPlaylists = Self.dedupedByID(snapshot.recommendPlaylists)
+        radarPlaylists = Self.dedupedByID(snapshot.radarPlaylists)
+        toplists = Self.dedupedByID(snapshot.toplists)
+        newAlbums = Self.dedupedByID(snapshot.newAlbums)
+        topArtists = Self.dedupedByID(snapshot.topArtists)
         dailyFirstCover = snapshot.dailyFirstCover
         // Snapshots carry no daily track list or seed attribution;
         // both are refetched by the load that follows.
         dailyTracks = []
         likedSimilarSeedNames = [:]
         recommendTracks = snapshot.recommendTracks
-        lxRecommendPlaylists = snapshot.lxRecommendPlaylists
-        lxToplists = snapshot.lxToplists ?? []
+        lxRecommendPlaylists = Self.deduped(snapshot.lxRecommendPlaylists, by: \.compositeKey)
+        lxToplists = Self.deduped(snapshot.lxToplists ?? [], by: \.compositeKey)
         chartPreviews = snapshot.chartPreviews
         likedSimilarTracks = snapshot.likedSimilarTracks
         lxChartPreviews = snapshot.lxChartPreviews
-        lxHotPlaylists = snapshot.lxHotPlaylists
-        lxNewAlbums = snapshot.lxNewAlbums
+        lxHotPlaylists = Self.deduped(snapshot.lxHotPlaylists, by: \.compositeKey)
+        lxNewAlbums = Self.dedupedByID(snapshot.lxNewAlbums)
         lxNewSongs = snapshot.lxNewSongs
         lxNewSongsFromChart = snapshot.lxNewSongsFromChart
-        lxHotArtists = snapshot.lxHotArtists
+        lxHotArtists = Self.dedupedByID(snapshot.lxHotArtists)
         lxLikedSimilarTracks = snapshot.lxLikedSimilarTracks
         lxSectionError = nil
         state = snapshot.hasContent ? .loaded : .idle
@@ -367,6 +580,9 @@ final class HomeViewModel {
                         level: .info, category: "推荐加载",
                         message: "缓存命中·跳过拉取",
                         detail: "ageSec=\(Int(Date().timeIntervalSince(lastLoadedAt)))", runCategory: .interface)
+                    // 快照即全量分区，冷启动汇总的分区齐段
+                    // 在此落定，否则汇总行永不发出。
+                    StartupTiming.markSectionsReady()
                     return
                 }
             case .loading, .error:
@@ -387,6 +603,9 @@ final class HomeViewModel {
         loadTask?.cancel()
         deferredExtrasTask?.cancel()
         deferredExtrasTask = nil
+        backfillTask?.cancel()
+        backfillTask = nil
+        resumeAllLXToplistsWaiters()
         activeRequest = request
 
         // A clean install gets a small, bounded warm-up retry because the
@@ -438,6 +657,11 @@ final class HomeViewModel {
         }
         if generation == loadGeneration {
             loadTask = nil
+            // 整页失败收尾也落冷启动 home 段：失败启动
+            // 正是最需要分段汇总的场景（fix165 复核建议 4）。
+            if case .error = state {
+                StartupTiming.markHomeDataFailed()
+            }
         }
     }
 
@@ -448,8 +672,7 @@ final class HomeViewModel {
         wantsVariety = false
         refreshPartialFailure = false
         lxSectionError = nil
-        corePending = true
-        deferredPending = false
+        backfillGeneration = 0
         activeMode = mode
         activePlatform = mode == .netease ? .wy : platform
         let hasExistingContent = !recommendTracks.isEmpty || !recommendPlaylists.isEmpty
@@ -466,6 +689,28 @@ final class HomeViewModel {
             // still the only component allowed to resolve audio on iOS.
             // 三路核心请求并发，谁先回来谁先上屏：首屏不再等最慢
             // 的一路跑完才出现（原先三路全齐才置 loaded）。
+            // 分区 pending：核心三路映射 toplists→.toplists、
+            // content→.playlists+.tracks、live→.tracks。
+            pendingSections = [.playlists, .tracks, .toplists]
+            // 补充区与核心区并行启动：网易分支六路与 LX
+            // 核心无数据依赖；非网易分支排行榜预览一路
+            // 等榜单分区落地信号（loadLXChartExtrasGated），
+            // 其余三路直接并行。不再等核心排空才启动。
+            scheduleDeferredExtras(
+                generation: generation,
+                sections: platform == .wy
+                    ? [.chartPreviews, .daily, .radar, .likedSimilar, .albums, .artists]
+                    : [.chartPreviews, .radar, .likedSimilar, .albums, .artists]
+            ) { [weak self] in
+                guard let self else { return }
+                if platform == .wy {
+                    await self.loadNetEaseHomeExtras(loggedIn: loggedIn, variety: variety,
+                                                     rotation: rotation, generation: generation)
+                } else {
+                    await self.loadLXHomeExtras(platform: platform, variety: variety,
+                                                rotation: rotation, generation: generation)
+                }
+            }
             enum LXCoreSection {
                 case toplists([LXPlaylistSummary])
                 case content(playlists: [LXPlaylistSummary], tracks: [Track])
@@ -501,6 +746,9 @@ final class HomeViewModel {
                     NotInterestedStore.shared.filterTracks(tracks), recommendTracks)
                 dailyFirstCover = recommendTracks.first?.album.picUrl
                     ?? contentPlaylists.first?.coverURL
+                // .tracks 在真正赋值后才结算（content+live
+                // 双路汇合语义不变）。
+                removePending(.tracks, generation: generation)
                 markCoreReadyIfNeeded()
             }
 
@@ -548,15 +796,20 @@ final class HomeViewModel {
                     }
                     switch section {
                     case .toplists(let charts):
-                        lxToplists = keptIfEmpty(charts, lxToplists)
+                        lxToplists = keptIfEmpty(Self.deduped(charts, by: \.compositeKey), lxToplists)
+                        removePending(.toplists, generation: generation)
+                        // 榜单落地即触发排行榜预览一路（非网易
+                        // 分支的 loadLXChartExtras 在此信号后跑）。
+                        signalLXToplistsLanded(generation: generation)
                     case .content(let playlists, let tracks):
                         contentPlaylists = playlists
                         contentTracks = tracks
                         contentSettled = true
-                        lxRecommendPlaylists = keptIfEmpty(playlists.filter {
+                        lxRecommendPlaylists = keptIfEmpty(Self.deduped(playlists.filter {
                             !NotInterestedStore.shared.isPlaylistFiltered(
                                 platform: $0.source, id: $0.id)
-                        }, lxRecommendPlaylists)
+                        }, by: \.compositeKey), lxRecommendPlaylists)
+                        removePending(.playlists, generation: generation)
                     case .liveTracks(let tracks):
                         liveTracks = tracks
                         liveSettled = true
@@ -566,39 +819,28 @@ final class HomeViewModel {
                 }
             }
             guard generation == loadGeneration else { return }
+            // 核心组排空兜底信号：.toplists 未落地（取消
+            // 等异常路径）时也恢复预览等待，等待方靠代次
+            // 守卫退出，不悬挂。
+            signalLXToplistsLanded(generation: generation)
 
-            corePending = false
             let coreHasContent = !recommendTracks.isEmpty
                 || !lxRecommendPlaylists.isEmpty || !lxToplists.isEmpty
             if coreHasContent {
                 // 首帧先出：功能卡、推荐歌单、推荐歌曲已齐，立刻上屏；
-                // 网易的同款新分区（官方排行榜分页、推荐歌单、雷达、
-                // 红心相似推荐）与其余平台的网易式分区转入后台并行
-                // 补齐，到了再逐区出现，不再让整页骨架等最慢的分区。
+                // 补充区已在核心组之前并行启动（网易同款分区与其余
+                // 平台网易式分区），到了再逐区出现，不再让整页骨架
+                // 等最慢的分区。
                 saveSnapshot()
                 state = .loaded
-                scheduleDeferredExtras(generation: generation) { [weak self] in
-                    guard let self else { return }
-                    if platform == .wy {
-                        await self.loadNetEaseHomeExtras(loggedIn: loggedIn, variety: variety,
-                                                         rotation: rotation, generation: generation)
-                    } else {
-                        await self.loadLXHomeExtras(platform: platform, variety: variety,
-                                                    rotation: rotation, generation: generation)
-                    }
-                }
+                finishSectionsIfSettled(generation: generation)
                 return
             }
 
             // 核心分区全空时保持原口径：等补充区也跑完再判定整页
             // 错误，避免把「补充区能救回来的页面」误判为不可用。
-            if platform == .wy {
-                await loadNetEaseHomeExtras(loggedIn: loggedIn, variety: variety,
-                                            rotation: rotation, generation: generation)
-            } else {
-                await loadLXHomeExtras(platform: platform, variety: variety,
-                                       rotation: rotation, generation: generation)
-            }
+            // 补充区已在跑，等它落地再判定，语义不变。
+            await deferredExtrasTask?.value
             guard generation == loadGeneration else { return }
             let lxAllEmpty = recommendTracks.isEmpty && lxRecommendPlaylists.isEmpty && lxToplists.isEmpty
                 && toplists.isEmpty && recommendPlaylists.isEmpty
@@ -608,6 +850,7 @@ final class HomeViewModel {
                 apply(refreshFallback)
                 lxSectionError = "刷新失败，已保留上次内容"
                 state = .loaded
+                finishSectionsIfSettled(generation: generation)
                 return
             }
             surfacePartialFailureIfNeeded()
@@ -615,6 +858,7 @@ final class HomeViewModel {
             state = lxAllEmpty
                 ? .error("LX 暂无推荐结果，请检查网络或切换推荐平台")
                 : .loaded
+            finishSectionsIfSettled(generation: generation)
             return
         }
 
@@ -626,6 +870,20 @@ final class HomeViewModel {
         // 歌手榜窗口、榜单列表绕缓存。
         // 五路核心请求并发，谁先回来谁先上屏：首屏只等最快
         // 的一路，不再五路全齐才置 loaded（原先骨架等最慢分区）。
+        pendingSections = [.playlists, .tracks, .toplists, .albums, .artists]
+        // 补充区与核心区并行：四路均不依赖核心数据（预览
+        // 依赖常量四榜 ID、每日/雷达只依赖 loggedIn、红心
+        // 相似只依赖红心种子），逐路落地即发布，不再等
+        // 核心排空才启动（排行榜预览曾被最慢核心分区
+        // 挡住起点）。
+        scheduleDeferredExtras(
+            generation: generation,
+            sections: [.chartPreviews, .daily, .radar, .likedSimilar]
+        ) { [weak self] in
+            guard let self else { return }
+            await self.loadNetEaseDeferredExtras(loggedIn: loggedIn, variety: variety,
+                                                 rotation: rotation, generation: generation)
+        }
         enum NetEaseCoreSection {
             case playlists([PlaylistSummary])
             case tracks([Track])
@@ -674,10 +932,11 @@ final class HomeViewModel {
                 }
                 switch section {
                 case .playlists(let playlists):
-                    recommendPlaylists = keptIfEmpty(playlists.filter {
+                    recommendPlaylists = keptIfEmpty(Self.dedupedByID(playlists.filter {
                         !NotInterestedStore.shared.isPlaylistFiltered(
                             platform: .wy, id: String($0.id))
-                    }, recommendPlaylists)
+                    }), recommendPlaylists)
+                    removePending(.playlists, generation: generation)
                 case .tracks(let tracks):
                     // Never replace a live recommendation feed with a fixed keyword
                     // search. An empty response is shown as an empty state and can be
@@ -687,44 +946,47 @@ final class HomeViewModel {
                     LXCatalogService.logSection(.wy, page: "推荐", section: "推荐歌曲",
                         endpoint: "/api/v6/playlist/detail(热歌榜3778678,offset=\(rotation * 30))",
                         count: recommendTracks.count)
+                    removePending(.tracks, generation: generation)
                 case .toplists(let charts):
-                    toplists = keptIfEmpty(charts, toplists)
+                    // 预览先落地时榜单行小字在此补齐（并行
+                    // 启动后两路到达次序不定）。
+                    toplists = keptIfEmpty(
+                        applyPreviewRows(Self.dedupedByID(charts), previews: chartPreviews, overwrite: false),
+                        toplists)
                     LXCatalogService.logSection(.wy, page: "推荐", section: "官方排行榜",
                         endpoint: "/api/toplist", count: toplists.count)
+                    removePending(.toplists, generation: generation)
                 case .albums(let albums):
-                    newAlbums = keptIfEmpty(albums, newAlbums)
+                    newAlbums = keptIfEmpty(Self.dedupedByID(albums), newAlbums)
                     LXCatalogService.logSection(.wy, page: "推荐", section: "新碟上架",
                         endpoint: "/api/album/new(offset=\(variety ? (rotation * 20) % 40 : 0))",
                         count: newAlbums.count)
+                    removePending(.albums, generation: generation)
                 case .artists(let artists):
-                    topArtists = keptIfEmpty(artists, topArtists)
+                    topArtists = keptIfEmpty(Self.dedupedByID(artists), topArtists)
                     LXCatalogService.logSection(.wy, page: "推荐", section: "推荐歌手",
                         endpoint: "/api/toplist/artist", count: topArtists.count)
+                    removePending(.artists, generation: generation)
                 }
                 markCoreReadyIfNeeded()
             }
         }
-        corePending = false
         guard generation == loadGeneration else { return }
         let coreHasContent = !recommendPlaylists.isEmpty || !recommendTracks.isEmpty
             || !newAlbums.isEmpty || !toplists.isEmpty || !topArtists.isEmpty
         if coreHasContent {
             // 首帧先出：功能卡、推荐歌单、新碟、歌手已齐，立刻上屏；
-            // 排行榜预览、每日推荐封面、雷达、红心相似这几个下方
-            // 分区转入后台并行补齐，到了再逐区出现，不再让整页
-            // 骨架等最慢的分区串行跑完。
+            // 补充区（排行榜预览、每日推荐封面、雷达、红心相似）已在
+            // 核心组之前并行启动，到了再逐区出现，不再让整页骨架
+            // 等最慢的分区串行跑完。
             saveSnapshot()
             state = .loaded
-            scheduleDeferredExtras(generation: generation) { [weak self] in
-                guard let self else { return }
-                await self.loadNetEaseDeferredExtras(loggedIn: loggedIn, variety: variety,
-                                                     rotation: rotation, generation: generation)
-            }
+            finishSectionsIfSettled(generation: generation)
             return
         }
         // 核心分区全空时保持原口径：等补充区也跑完再判定整页错误。
-        await loadNetEaseDeferredExtras(loggedIn: loggedIn, variety: variety,
-                                        rotation: rotation, generation: generation)
+        // 补充区已在跑，等它落地再判定，语义不变。
+        await deferredExtrasTask?.value
         guard generation == loadGeneration else { return }
         let netEaseAllEmpty = recommendPlaylists.isEmpty && recommendTracks.isEmpty
             && newAlbums.isEmpty && toplists.isEmpty && topArtists.isEmpty
@@ -733,6 +995,7 @@ final class HomeViewModel {
             apply(refreshFallback)
             lxSectionError = "刷新失败，已保留上次内容"
             state = .loaded
+            finishSectionsIfSettled(generation: generation)
             return
         }
         surfacePartialFailureIfNeeded()
@@ -740,6 +1003,7 @@ final class HomeViewModel {
         state = netEaseAllEmpty
             ? .error("网易云推荐暂时不可用，请检查网络后重试")
             : .loaded
+        finishSectionsIfSettled(generation: generation)
     }
 
     /// 等后台补充区全部落地（没有在跑的补充区时立即返回）。
@@ -752,17 +1016,21 @@ final class HomeViewModel {
     /// 首屏核心分区上屏后，后台并行补齐下方分区；全部落地后
     /// 再存一份完整快照。代次变化（切平台/刷新）时旧任务被取消，
     /// 各分区赋值前的代次守卫兜底。
-    private func scheduleDeferredExtras(generation: Int,
+    private func scheduleDeferredExtras(generation: Int, sections: Set<HomeSection>,
                                         _ work: @escaping @MainActor () async -> Void) {
         deferredExtrasTask?.cancel()
-        deferredPending = true
+        // 补充区启动时插入其分区 pending，各路落地时
+        // 自行结算（removePending），不再整页二值。
+        pendingSections.formUnion(sections)
         deferredExtrasTask = Task { @MainActor [weak self] in
             await work()
             guard let self, generation == self.loadGeneration else { return }
-            self.deferredPending = false
             self.surfacePartialFailureIfNeeded()
-            self.saveSnapshot()
-            self.prefetchHomeCovers()
+            if self.pendingSections.isEmpty {
+                self.saveSnapshot()
+                self.prefetchHomeCovers()
+                self.finishSectionsIfSettled(generation: generation)
+            }
             self.deferredExtrasTask = nil
         }
     }
@@ -783,6 +1051,7 @@ final class HomeViewModel {
     /// 每日推荐卡封面：登录时拉每日推荐第一首的封面。
     /// 刷新时传 afresh，让官方按新一轮口味重算。
     private func loadDailyFirstCover(loggedIn: Bool, variety: Bool, generation: Int) async {
+        defer { removePending(.daily, generation: generation) }
         guard loggedIn else { return }
         guard let daily = try? await LXCatalogService.dailyRecommendSongs(platform: .wy, afresh: variety) else { return }
         guard generation == loadGeneration else { return }
@@ -809,11 +1078,13 @@ final class HomeViewModel {
     }
 
     private func loadRadarIfLoggedIn(loggedIn: Bool, generation: Int) async {
+        defer { removePending(.radar, generation: generation) }
         guard loggedIn else { return }
         await loadRadarPlaylists(generation: generation)
     }
 
     private func loadLikedSimilarIfLoggedIn(loggedIn: Bool, rotation: Int, generation: Int) async {
+        defer { removePending(.likedSimilar, generation: generation) }
         guard loggedIn else { return }
         await loadLikedSimilarTracks(rotation: rotation, generation: generation)
     }
@@ -847,6 +1118,9 @@ final class HomeViewModel {
         loadTask = nil
         deferredExtrasTask?.cancel()
         deferredExtrasTask = nil
+        backfillTask?.cancel()
+        backfillTask = nil
+        resumeAllLXToplistsWaiters()
         wantsVariety = true
         refreshGeneration += 1
         // 下拉刷新不清空页面：旧内容保持上屏，新数据逐区落地
@@ -863,6 +1137,32 @@ final class HomeViewModel {
         }
         lastLoadedAt = nil
         await load(loggedIn: loggedIn, mode: mode, platform: platform)
+    }
+
+    /// 下拉刷新专用：启动一轮 reload，转圈等核心分区
+    /// 齐或 2s 预算（本轮已有核心分区发布时）；慢分区
+    /// 不取消，继续后台落地逐区替换占位。
+    func reloadForRefresh(loggedIn: Bool, mode: HomeRecommendationMode,
+                          platform: LXCatalogPlatform) async {
+        let generationBefore = loadGeneration
+        let task = Task { @MainActor [weak self] in
+            await self?.reload(loggedIn: loggedIn, mode: mode, platform: platform)
+        }
+        await waitForCoreSettled(afterGeneration: generationBefore, budget: .seconds(2))
+        _ = task  // 不取消：慢分区后台继续
+    }
+
+    private func waitForCoreSettled(afterGeneration: Int, budget: Duration) async {
+        if loadGeneration > afterGeneration, !corePending { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            coreSettleWaiters.append(CoreSettleWaiter(
+                afterGeneration: afterGeneration,
+                continuation: continuation, budgetExpired: false))
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: budget)
+                self?.expireCoreSettleBudget(afterGeneration: afterGeneration)
+            }
+        }
     }
 
     private func loadRadarPlaylists(generation: Int) async {
@@ -882,7 +1182,7 @@ final class HomeViewModel {
             return RadarPlaylist(id: item.id, title: item.title,
                                  subtitle: item.subtitle, coverURL: item.coverURL)
         }
-        radarPlaylists = keptIfEmpty(freshRadar, radarPlaylists)
+        radarPlaylists = keptIfEmpty(Self.dedupedByID(freshRadar), radarPlaylists)
         LXCatalogService.logSection(.wy, page: "推荐", section: "雷达歌单",
             endpoint: "/api/v6/playlist/detail(官方雷达歌单id)", count: radarPlaylists.count)
     }
@@ -895,7 +1195,7 @@ final class HomeViewModel {
     /// 隔离调用 MainActor 静态方法）。
     nonisolated static func orderedToplists(_ all: [ToplistItem]) -> [ToplistItem] {
         let official = officialChartIDs.compactMap { id in all.first { $0.id == id } }
-        let rest = all.filter { !officialChartIDs.contains($0.id) }
+        let rest = dedupedByID(all.filter { !officialChartIDs.contains($0.id) })
         return Array((official + rest).prefix(12))
     }
 
@@ -903,6 +1203,19 @@ final class HomeViewModel {
     /// 预览、推荐歌单、雷达歌单、红心相似推荐。
     private func loadNetEaseHomeExtras(loggedIn: Bool, variety: Bool, rotation: Int,
                                        generation: Int) async {
+        // 六路补充（预览/雷达/红心/每日/新碟/歌手）与
+        // 歌单/榜单组并行：async let 在组之前启动，组
+        // 排空后统一 await，不再等歌单/榜单回来才启动。
+        async let previews: Void = loadChartPreviews(generation: generation)
+        async let radar: Void = loadRadarIfLoggedIn(loggedIn: loggedIn, generation: generation)
+        async let liked: Void = loadLikedSimilarIfLoggedIn(loggedIn: loggedIn, rotation: rotation,
+                                                           generation: generation)
+        async let daily: Void = loadDailyFirstCover(loggedIn: loggedIn, variety: variety,
+                                                    generation: generation)
+        async let albums: Void = loadNewAlbumsExtra(variety: variety, rotation: rotation,
+                                                    generation: generation)
+        async let artists: Void = loadTopArtistsExtra(variety: variety, rotation: rotation,
+                                                      generation: generation)
         // 推荐歌单与榜单并发、逐区落地，不再等歌单回来才赋榜单。
         enum ExtrasSection {
             case playlists([PlaylistSummary])
@@ -929,47 +1242,43 @@ final class HomeViewModel {
                 }
                 switch section {
                 case .playlists(let playlists):
-                    recommendPlaylists = keptIfEmpty(playlists.filter {
+                    recommendPlaylists = keptIfEmpty(Self.dedupedByID(playlists.filter {
                         !NotInterestedStore.shared.isPlaylistFiltered(
                             platform: .wy, id: String($0.id))
-                    }, recommendPlaylists)
+                    }), recommendPlaylists)
+                    removePending(.playlists, generation: generation)
                 case .toplists(let charts):
-                    toplists = keptIfEmpty(charts, toplists)
+                    toplists = keptIfEmpty(
+                        applyPreviewRows(Self.dedupedByID(charts), previews: chartPreviews, overwrite: false),
+                        toplists)
                     LXCatalogService.logSection(.wy, page: "推荐", section: "官方排行榜",
                         endpoint: "/api/toplist", count: toplists.count)
+                    removePending(.toplists, generation: generation)
                 }
                 markCoreReadyIfNeeded()
             }
         }
         guard generation == loadGeneration else { return }
-        // 排行榜预览、雷达、红心相似互不依赖，并行补齐；
-        // 各路落地即赋值上屏，不再串行排队。
-        async let previews: Void = loadChartPreviews(generation: generation)
-        async let radar: Void = loadRadarIfLoggedIn(loggedIn: loggedIn, generation: generation)
-        async let liked: Void = loadLikedSimilarIfLoggedIn(loggedIn: loggedIn, rotation: rotation,
-                                                           generation: generation)
-        // LX 网易分支与网易模式同口径：每日推荐、新碟上架与
-        // 热门歌手一并补齐（发现页三区靠它们供数）。
-        async let daily: Void = loadDailyFirstCover(loggedIn: loggedIn, variety: variety,
-                                                    generation: generation)
-        async let albums: Void = loadNewAlbumsExtra(variety: variety, rotation: rotation,
-                                                    generation: generation)
-        async let artists: Void = loadTopArtistsExtra(variety: variety, rotation: rotation,
-                                                      generation: generation)
+        // 六路已在组之前启动，此处统一 await 收尾；各路
+        // 落地即赋值上屏，不再串行排队。LX 网易分支与
+        // 网易模式同口径：每日推荐、新碟上架与热门歌手
+        // 一并补齐（发现页三区靠它们供数）。
         _ = await (previews, radar, liked, daily, albums, artists)
     }
 
     private func loadNewAlbumsExtra(variety: Bool, rotation: Int, generation: Int) async {
+        defer { removePending(.albums, generation: generation) }
         let albums = await fetchNewAlbums(variety: variety, rotation: rotation)
         guard generation == loadGeneration else { return }
-        newAlbums = keptIfEmpty(albums, newAlbums)
+        newAlbums = keptIfEmpty(Self.dedupedByID(albums), newAlbums)
     }
 
     private func loadTopArtistsExtra(variety: Bool, rotation: Int, generation: Int) async {
+        defer { removePending(.artists, generation: generation) }
         let artists = (try? await LXCatalogService.topArtists(platform: .wy, limit: 30)) ?? []
         guard generation == loadGeneration else { return }
         topArtists = keptIfEmpty(
-            LXCatalogService.rotatedWindow(artists, start: rotation * 10, take: 15), topArtists)
+            Self.dedupedByID(LXCatalogService.rotatedWindow(artists, start: rotation * 10, take: 15)), topArtists)
     }
 
     /// 非网易 LX 平台的网易式分区数据：官方排行榜前 3 首预览、
@@ -982,8 +1291,8 @@ final class HomeViewModel {
         // 四个下方分区互不依赖，并行补齐：排行榜预览/新歌速递、
         // 最新歌单、新碟+推荐歌手、红心相似。各路落地即赋值上屏，
         // 不再串行排队等前一路跑完。
-        async let chartFailures = loadLXChartExtras(platform: platform, rotation: rotation,
-                                                    generation: generation)
+        async let chartFailures = loadLXChartExtrasGated(platform: platform, rotation: rotation,
+                                                         generation: generation)
         async let hotFailures = loadLXHotPlaylists(platform: platform, rotation: rotation,
                                                    generation: generation)
         async let albumsArtists: Void = loadLXAlbumsAndArtists(platform: platform,
@@ -1004,6 +1313,21 @@ final class HomeViewModel {
         }
     }
 
+    /// 排行榜预览一路依赖 lxToplists：等核心 .toplists
+    /// 落地信号后才跑（信号在核心组 .toplists 落地处
+    /// 触发）；其余三路无依赖、已在 loadLXHomeExtras
+    /// 内直接并行。
+    private func loadLXChartExtrasGated(platform: LXCatalogPlatform, rotation: Int,
+                                        generation: Int) async -> Int {
+        await waitForLXToplists(generation: generation)
+        guard generation == loadGeneration else {
+            removePending(.chartPreviews, generation: generation)
+            return 0
+        }
+        return await loadLXChartExtras(platform: platform, rotation: rotation,
+                                       generation: generation)
+    }
+
     /// 官方排行榜预览 + 新歌速递：取前 5 个官方榜，并确保
     /// 「新歌」榜在拉取集合里（新歌速递靠它供数，榜单排序
     /// 不保证它在前 6）。预览取前 3 首；新歌速递刷新时在
@@ -1011,6 +1335,7 @@ final class HomeViewModel {
     /// 返回失败计数（0/1），供整页分区失败提示汇总。
     private func loadLXChartExtras(platform: LXCatalogPlatform, rotation: Int,
                                    generation: Int) async -> Int {
+        defer { removePending(.chartPreviews, generation: generation) }
         var charts = Array(lxToplists.prefix(5))
         if let newSongChart = lxToplists.first(where: { $0.name.contains("新歌") }),
            !charts.contains(where: { $0.id == newSongChart.id }) {
@@ -1071,6 +1396,7 @@ final class HomeViewModel {
     /// 返回失败计数（0/1），供整页分区失败提示汇总。
     private func loadLXHotPlaylists(platform: LXCatalogPlatform, rotation: Int,
                                     generation: Int) async -> Int {
+        defer { removePending(.radar, generation: generation) }
         let hotPage = 1 + (rotation % 5)
         var failures = 0
         var playlists: [LXPlaylistSummary] = []
@@ -1081,9 +1407,9 @@ final class HomeViewModel {
             failures = 1
         }
         guard generation == loadGeneration else { return 0 }
-        lxHotPlaylists = keptIfEmpty(playlists.filter {
+        lxHotPlaylists = keptIfEmpty(Self.deduped(playlists.filter {
             !NotInterestedStore.shared.isPlaylistFiltered(platform: $0.source, id: $0.id)
-        }, lxHotPlaylists)
+        }, by: \.compositeKey), lxHotPlaylists)
         LXCatalogService.logSection(platform, page: "推荐", section: "最新歌单",
             endpoint: "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=\(hotPage))",
             count: lxHotPlaylists.count)
@@ -1094,6 +1420,10 @@ final class HomeViewModel {
     /// （官方歌手列表，sin/窗口轮换）并行拉。
     private func loadLXAlbumsAndArtists(platform: LXCatalogPlatform, rotation: Int,
                                         generation: Int) async {
+        defer {
+            removePending(.albums, generation: generation)
+            removePending(.artists, generation: generation)
+        }
         async let albumsTask = LXCatalogService.newAlbums(
             platform: platform, limit: 12, generation: rotation)
         async let artistsTask = LXCatalogService.hotArtists(
@@ -1101,7 +1431,7 @@ final class HomeViewModel {
         let albums = await albumsTask
         var artists = await artistsTask
         guard generation == loadGeneration else { return }
-        lxNewAlbums = keptIfEmpty(albums, lxNewAlbums)
+        lxNewAlbums = keptIfEmpty(Self.dedupedByID(albums), lxNewAlbums)
         if artists.isEmpty {
             // 官方歌手列表为空时：从本轮官方推荐歌曲的
             // 歌手派生，数据仍是该平台真实目录。
@@ -1109,13 +1439,14 @@ final class HomeViewModel {
             LXCatalogService.logSection(platform, page: "推荐", section: "推荐歌手",
                 endpoint: "无官方接口,派生自官方推荐歌曲歌手", count: artists.count)
         }
-        lxHotArtists = keptIfEmpty(artists, lxHotArtists)
+        lxHotArtists = keptIfEmpty(Self.dedupedByID(artists), lxHotArtists)
     }
 
     /// 红心相似推荐：本地红心歌曲（该平台）的歌手种子搜索汇总，
     /// 刷新时轮换种子与搜索页码（见 LXCatalogService）。
     private func loadLXLikedSimilar(platform: LXCatalogPlatform, rotation: Int,
                                     generation: Int) async {
+        defer { removePending(.likedSimilar, generation: generation) }
         let seeds = FavoritesStore.shared.tracks.filter { ($0.source ?? "") == platform.rawValue }
         let tracks = seeds.isEmpty
             ? []
@@ -1163,31 +1494,44 @@ final class HomeViewModel {
     /// 官方四榜各拉前 3 首真实歌曲（ToplistItem 自带的预览
     /// 只有歌名/歌手字符串，没有封面也不能播）。
     private func loadChartPreviews(generation: Int) async {
-        let ids = Self.officialChartIDs.filter { id in
-            toplists.contains { $0.id == id }
-        }
-        guard !ids.isEmpty else { return }
-        let previews = await withTaskGroup(of: (Int, [Track]).self) { group in
-            for id in ids {
-                group.addTask {
-                    (id, (try? await LXCatalogService.playlistPreview(platform: .wy, id: id, limit: 3)) ?? [])
+        defer { removePending(.chartPreviews, generation: generation) }
+        // 四榜 ID 为常量，预览与榜单列表无数据依赖：与
+        // 核心区并行拉取，不等 toplists 落地（原实现
+        // 过滤 toplists.contains 使预览起点被最慢核心
+        // 分区挡住）。
+        let ids = Self.officialChartIDs
+        var fetched = await LXCatalogService.toplistPreviews(ids: ids)
+        if fetched.isEmpty {
+            // 插件无 getToplistPreview 能力：回退全量
+            // 详情截取路（原 TaskGroup 代码保留作回退）。
+            fetched = await withTaskGroup(of: (Int, [Track]).self) { group in
+                for id in ids {
+                    group.addTask {
+                        (id, (try? await LXCatalogService.playlistPreview(platform: .wy, id: id, limit: 3)) ?? [])
+                    }
                 }
+                var byID: [Int: [Track]] = [:]
+                for await (id, tracks) in group where !tracks.isEmpty {
+                    byID[id] = tracks
+                }
+                return byID
             }
-            var byID: [Int: [Track]] = [:]
-            for await (id, tracks) in group where !tracks.isEmpty {
-                byID[id] = tracks
-            }
-            return byID
         }
         guard generation == loadGeneration else { return }
+        let previews = fetched.mapValues { Array($0.prefix(3)) }
         if previews.isEmpty, !chartPreviews.isEmpty {
             refreshPartialFailure = true
         } else {
             // 逐榜合并：本轮缺失的榜保留旧预览。
             chartPreviews = chartPreviews.merging(previews) { _, new in new }
+            // 同步回填榜单列表页的前三行小字（与内置路
+            // /api/toplist 自带预览行同口径），其余榜单
+            // 的预览行由 backfillToplistPreviewRows
+            // 后台补齐；榜单后落地时在赋值处同样回填。
+            toplists = applyPreviewRows(toplists, previews: previews, overwrite: true)
         }
         LXCatalogService.logSection(.wy, page: "推荐", section: "排行榜预览",
-            endpoint: "/api/v6/playlist/detail(官方四榜前3首)",
+            endpoint: "coda.charts@1/getToplistPreview(官方四榜)",
             count: previews.values.reduce(0) { $0 + $1.count })
     }
 
@@ -1278,13 +1622,39 @@ final class HomeViewModel {
         }
         let pool = (try? await LXCatalogService.personalizedPlaylists(
             platform: .wy, limit: poolLimit, bypassCache: variety)) ?? []
-        let result = variety
+        let result = Self.dedupedByID(variety
             ? LXCatalogService.rotatedWindow(pool, start: rotation * 12, take: 30)
-            : pool
+            : pool)
         LXCatalogService.logSection(.wy, page: "推荐", section: "推荐歌单",
             endpoint: "/api/personalized/playlist", count: result.count)
         return result
     }
+}
+
+/// 推荐歌单货架条目（build-165 崩溃修复）：雷达与
+/// 推荐合并为单个命名空间枚举 ForEach，推荐侧剔除
+/// 雷达 id——同歌单不再双卡，身份不依赖 sibling
+/// ForEach 的结构隔离。卡片类型、顺序与导航目标
+/// 与改造前一致，仅去掉重复卡。
+private enum RecommendShelfItem: Identifiable {
+    case radar(HomeViewModel.RadarPlaylist)
+    case playlist(PlaylistSummary)
+
+    var id: String {
+        switch self {
+        case .radar(let radar): return "radar#\(radar.id)"
+        case .playlist(let playlist): return "rec#\(playlist.id)"
+        }
+    }
+}
+
+private func recommendShelfItems(radar: [HomeViewModel.RadarPlaylist],
+                                 recommend: [PlaylistSummary],
+                                 limit: Int?) -> [RecommendShelfItem] {
+    let radarIDs = Set(radar.map(\.id))
+    let rest = recommend.filter { !radarIDs.contains($0.id) }
+    let capped = limit.map { Array(rest.prefix(max(0, $0 - radar.count))) } ?? rest
+    return radar.map(RecommendShelfItem.radar) + capped.map(RecommendShelfItem.playlist)
 }
 
 struct HomeView: View {
@@ -1355,12 +1725,10 @@ struct HomeView: View {
             // 执行（perf fix 2.14）。
         }
         .refreshable {
-            await loadCurrentHome(force: true)
-            // 转圈待补充区落地再停（#137 A22）：核心分区
-            // 先行上屏，补充区（榜单预览/每日封面/雷达/
-            // 红心相似）全部落地后转圈才结束，不再转圈
-            // 停后分区跳变。
-            await model.awaitDeferredExtras()
+            // 转圈与分区完成解耦：核心分区齐或 2s 预算
+            // 即停，慢分区后台落地逐区替换等高占位，
+            // 不再等补充区全部落地才停转圈。
+            await loadCurrentHome(force: true, forRefresh: true)
         }
         .onChange(of: lxShelfCacheKey) { _, _ in refreshLXShelfPlaylists() }
         .onChange(of: notInterested.playlistKeys) { _, _ in refreshLXShelfPlaylists() }
@@ -1386,8 +1754,14 @@ struct HomeView: View {
     }
 
     @MainActor
-    private func loadCurrentHome(force: Bool = false) async {
-        if force {
+    private func loadCurrentHome(force: Bool = false, forRefresh: Bool = false) async {
+        if force, forRefresh {
+            // 下拉刷新转圈解耦：核心分区齐或 2s 预算即
+            // 停转圈，慢分区后台续跑逐区替换占位。
+            await model.reloadForRefresh(loggedIn: account.isLoggedIn,
+                                         mode: settings.homeRecommendationMode,
+                                         platform: settings.homeRecommendationPlatform)
+        } else if force {
             await model.reload(loggedIn: account.isLoggedIn,
                                mode: settings.homeRecommendationMode,
                                platform: settings.homeRecommendationPlatform)
@@ -1396,6 +1770,19 @@ struct HomeView: View {
             // 首帧只渲染骨架与缓存数据，刷新在帧后异步进行。
             // 下拉刷新（force）是用户主动触发，不延后。
             await StartupTiming.waitForFirstFrame()
+            // 与 IOSMainWindow 启动链汇合：等插件与账号
+            // 落定再按最终键加载，避免登录态翻转触发
+            // 第二轮。PluginManager.bootstrap 为共享任务
+            // 真幂等；AccountStore.bootstrap 完成即清
+            // task、非幂等，须以 isBootstrapped 守卫，
+            // 否则切 tab 回首页每次全量重跑账号恢复
+            // （fix165 复核必挂 1）。account.isLoggedIn
+            // 在 bootstrap 后读取，homeTaskID 首轮即为
+            // 最终键。
+            await PluginManager.shared.bootstrap()
+            if !AccountStore.shared.isBootstrapped {
+                await AccountStore.shared.bootstrap()
+            }
             await model.load(loggedIn: account.isLoggedIn,
                              mode: settings.homeRecommendationMode,
                              platform: settings.homeRecommendationPlatform)
@@ -1554,12 +1941,13 @@ struct HomeView: View {
     }
 
     private var likedSectionPending: Bool {
-        likedSectionApplicable
-            && (model.state != .loaded || model.corePending || model.deferredPending)
+        likedSectionApplicable && model.isPending(.likedSimilar)
     }
 
     private var playlistsSectionPending: Bool {
-        model.state != .loaded || model.corePending || model.deferredPending
+        // 货架合并雷达卡：雷达后到会前插横移，占位
+        // 判据一并等 .radar（fix165 复核建议 5）。
+        model.isPending(.playlists) || model.isPending(.radar)
     }
 
     private var likedSectionPlaceholder: some View {
@@ -1866,11 +2254,15 @@ struct HomeView: View {
             }
             HorizontalShelfRow(rowHeight: 196) {
                 if isNetEaseHome {
-                    ForEach(filteredRadarPlaylists) { radar in
-                        RadarPlaylistCard(radar: radar).equatable()
-                    }
-                    ForEach(Array(filteredRecommendPlaylists.prefix(max(0, 16 - filteredRadarPlaylists.count)))) { playlist in
-                        NetEasePlaylistCard(playlist: playlist).equatable()
+                    ForEach(recommendShelfItems(radar: filteredRadarPlaylists,
+                                                recommend: filteredRecommendPlaylists,
+                                                limit: 16)) { item in
+                        switch item {
+                        case .radar(let radar):
+                            RadarPlaylistCard(radar: radar).equatable()
+                        case .playlist(let playlist):
+                            NetEasePlaylistCard(playlist: playlist).equatable()
+                        }
                     }
                 } else {
                     ForEach(lxShelfPlaylists) { playlist in
@@ -2630,7 +3022,7 @@ struct LikedSimilarAllView: View {
     /// 首页尚未启动加载，同样按加载中呈现。
     private var isLoading: Bool {
         model.state == .idle || model.state == .loading
-            || model.corePending || model.deferredPending
+            || model.isPending(.likedSimilar)
     }
 
     private var errorMessage: String? {
@@ -2846,7 +3238,8 @@ struct HomePlaylistsAllView: View {
     /// （#137 A4）。idle 为首页尚未启动加载，
     /// 同样按加载中呈现。
     private var isLoading: Bool {
-        model.state == .idle || model.state == .loading || model.corePending
+        model.state == .idle || model.state == .loading
+            || model.isPending(.playlists) || model.isPending(.radar)
     }
 
     private var errorMessage: String? {
@@ -2860,11 +3253,15 @@ struct HomePlaylistsAllView: View {
                 if hasPlaylists {
                     if isNetEaseHome {
                         CardGrid {
-                            ForEach(visibleRadarPlaylists) { radar in
-                                RadarPlaylistCard(radar: radar).equatable()
-                            }
-                            ForEach(visibleRecommendPlaylists) { playlist in
-                                NetEasePlaylistCard(playlist: playlist).equatable()
+                            ForEach(recommendShelfItems(radar: visibleRadarPlaylists,
+                                                        recommend: visibleRecommendPlaylists,
+                                                        limit: nil)) { item in
+                                switch item {
+                                case .radar(let radar):
+                                    RadarPlaylistCard(radar: radar).equatable()
+                                case .playlist(let playlist):
+                                    NetEasePlaylistCard(playlist: playlist).equatable()
+                                }
                             }
                         }
                     } else {

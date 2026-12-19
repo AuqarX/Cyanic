@@ -140,21 +140,74 @@ final class LXHostCoordinator {
     }
 
     /// What one entry has learned so far in one resolve. Its
-    /// rounds run one after another, never at once.
+    /// rounds run one after another, never at once. Every
+    /// mutable field is lock-guarded (build-165 crash fix):
+    /// answers write from race child tasks on the global
+    /// executor while the coordinator reads between rounds,
+    /// and build-164 left a torn-field deinit signature —
+    /// an `Error` existential or the `unchecked` tuple
+    /// written on one thread and released on another must
+    /// never tear.
     private final class EntryState: @unchecked Sendable {
         let entry: Entry
-        var runtime: LXScriptRuntime?
+        private let lock = NSLock()
+        private var _runtime: LXScriptRuntime?
         /// The tokens to ask, from the wanted tier down.
-        var tokens: [String] = []
-        var info: [String: Any]?
-        var firstError: Error?
+        private var _tokens: [String] = []
+        private var _info: [String: Any]?
+        private var _firstError: Error?
         /// An address the server did not answer the check for,
         /// used only when no tier could be checked.
-        var unchecked: (AudioSourceStream, String)?
+        private var _unchecked: (AudioSourceStream, String)?
         /// The entry will not answer at any lower tier.
-        var done = false
+        private var _done = false
 
         init(_ entry: Entry) { self.entry = entry }
+
+        var runtime: LXScriptRuntime? {
+            get { lock.lock(); defer { lock.unlock() }; return _runtime }
+            set { lock.lock(); _runtime = newValue; lock.unlock() }
+        }
+
+        var tokens: [String] {
+            get { lock.lock(); defer { lock.unlock() }; return _tokens }
+            set { lock.lock(); _tokens = newValue; lock.unlock() }
+        }
+
+        var info: [String: Any]? {
+            get { lock.lock(); defer { lock.unlock() }; return _info }
+            set { lock.lock(); _info = newValue; lock.unlock() }
+        }
+
+        var firstError: Error? {
+            get { lock.lock(); defer { lock.unlock() }; return _firstError }
+            set { lock.lock(); _firstError = newValue; lock.unlock() }
+        }
+
+        /// Records the first failure only; later ones never
+        /// replace it (atomic read-modify-write).
+        func noteError(_ error: Error) {
+            lock.lock()
+            if _firstError == nil { _firstError = error }
+            lock.unlock()
+        }
+
+        var unchecked: (AudioSourceStream, String)? {
+            get { lock.lock(); defer { lock.unlock() }; return _unchecked }
+            set { lock.lock(); _unchecked = newValue; lock.unlock() }
+        }
+
+        /// Keeps the first unchecked address only.
+        func noteUnchecked(_ stream: AudioSourceStream, token: String) {
+            lock.lock()
+            if _unchecked == nil { _unchecked = (stream, token) }
+            lock.unlock()
+        }
+
+        var done: Bool {
+            get { lock.lock(); defer { lock.unlock() }; return _done }
+            set { lock.lock(); _done = newValue; lock.unlock() }
+        }
 
         var reason: String? {
             firstError.map { "\(CustomSourcePin.platformName(entry.platform)) \(PlaybackFailure.describe($0))" }
@@ -162,7 +215,9 @@ final class LXHostCoordinator {
 
         /// Whether a round below `round` still has a tier to ask.
         func asks(below round: Int) -> Bool {
-            !done && tokens.contains { LXHostCoordinator.round(of: $0) < round }
+            lock.lock()
+            defer { lock.unlock() }
+            return !_done && _tokens.contains { LXHostCoordinator.round(of: $0) < round }
         }
     }
 
@@ -324,16 +379,16 @@ final class LXHostCoordinator {
                  CodaChainCustomSourceStats.shared.neverServes(script.id, platform: platform, token: token))
             }
             if failedPlaying {
-                state.firstError = state.firstError ?? AudioSourceMiss.noStream("该音质刚才无法播放")
+                state.noteError(AudioSourceMiss.noStream("该音质刚才无法播放"))
                 continue
             }
             switch known {
             case .found(let result)?:
                 if result.stream.quality != nil { return found(result.stream, token) }
-                state.unchecked = state.unchecked ?? (result.stream, token)
+                state.noteUnchecked(result.stream, token: token)
                 continue
             case .failed(let reason)?:
-                state.firstError = state.firstError ?? AudioSourceMiss.noStream(reason)
+                state.noteError(AudioSourceMiss.noStream(reason))
                 continue
             case nil:
                 break
@@ -343,25 +398,27 @@ final class LXHostCoordinator {
                 continue
             }
             do {
-                if state.info == nil {
-                    guard let info = try await musicInfo(platform: platform, query: query) else {
+                var info = state.info
+                if info == nil {
+                    guard let fetched = try await musicInfo(platform: platform, query: query) else {
                         throw AudioSourceMiss.noMatch
                     }
-                    state.info = info
+                    state.info = fetched
+                    info = fetched
                 }
-                guard let runtime = state.runtime, let info = state.info else { break }
+                guard let runtime = state.runtime, let info else { break }
                 let result = try await ask(pin, info: info, runtime: runtime, query: query).stream
                 // The server did not answer the check: a lower tier may.
                 if result.quality == nil {
-                    state.unchecked = state.unchecked ?? (result, token)
-                    state.firstError = state.firstError ?? AudioSourceMiss.noStream("播放地址无法连接")
+                    state.noteUnchecked(result, token: token)
+                    state.noteError(AudioSourceMiss.noStream("播放地址无法连接"))
                     continue
                 }
                 return found(result, token)
             } catch is CancellationError {
                 return .failed(PlaybackFailure.describe(CancellationError()), nil)
             } catch {
-                state.firstError = state.firstError ?? error
+                state.noteError(error)
                 // No copy of the song on this platform, or a
                 // server that does not answer: no lower tier
                 // will do better.
@@ -475,6 +532,15 @@ final class LXHostCoordinator {
         let url = keyed?.url ?? parsed
         let found = try await CodaChainAudioQualityCheck.checked(
             url: url, durationMS: durationMS, token: pin.token, decryptor: keyed?.decryptor)
+        // Second consecutive transport failure on this host:
+        // decking the address unchecked is what froze playback
+        // at 0.0–0.4 s (fix165). Drop the candidate so the
+        // race moves on; the first failure still plays
+        // unchecked, as Coda does.
+        if !found.reached,
+           CodaChainHostCooldown.shared.failureCount(host: url.host) >= 2 {
+            throw AudioSourceMiss.noStream("该音源主机暂时不可用，正在换源")
+        }
         let stream = AudioSourceStream(
             url: url, quality: found.quality, qualityToken: pin.token,
             bitrate: found.bitrate, title: found.title,

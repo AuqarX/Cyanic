@@ -8,12 +8,12 @@ import os
 /// `@MainActor` Task，不占用调用方的执行时间。真机对比时在
 /// Console / 诊断日志里过滤「启动耗时」即可读到三段耗时。
 ///
-/// t0 的锚点：`PlayerService.init` 在场景搭建期最早被触达（根视图的
-/// `@StateObject` 初始化），在那里调用 `anchorProcessStart()` 把
-/// systemUptime 记为进程启动时刻的近似值。dyld 与 SwiftUI 场景搭建
-/// 的前置时间不计入，但每次启动的锚点位置一致，分段值可横向对比。
+/// t0 的锚点：App 入口 `didFinishLaunching` 首行调用
+/// `anchorProcessStart()`（`PlayerService.init` 的调用保留、
+/// 幂等兜底），场景搭建与单例 init 段从此入账。dyld
+/// pre-main 段进程内仍不可测，不计入。
 @MainActor
-enum StartupTiming {
+public enum StartupTiming {
     private static let logger = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "Kumone",
         category: "StartupTiming")
@@ -22,10 +22,14 @@ enum StartupTiming {
     private static var processStartUptime: TimeInterval?
     private static var firstFrameUptime: TimeInterval?
     private static var homeDataReadyUptime: TimeInterval?
+    private static var pluginReadyUptime: TimeInterval?
+    private static var accountReadyUptime: TimeInterval?
+    private static var sectionsReadyUptime: TimeInterval?
+    private static var summaryEmitted = false
     private static var firstFrameWaiters: [CheckedContinuation<Void, Never>] = []
 
     /// 在最早的单例初始化处调用一次，落定 t0。重复调用无副作用。
-    static func anchorProcessStart() {
+    public static func anchorProcessStart() {
         guard processStartUptime == nil else { return }
         processStartUptime = ProcessInfo.processInfo.systemUptime
     }
@@ -52,6 +56,65 @@ enum StartupTiming {
         anchorProcessStart()
         homeDataReadyUptime = ProcessInfo.processInfo.systemUptime
         logSegment("首屏数据就绪", uptime: homeDataReadyUptime)
+        emitSummaryIfComplete()
+    }
+
+    /// 首屏数据整页失败收尾时调用：落 home 段使汇总行
+    /// 在失败启动时也能发出（fix165 复核建议 4）。
+    static func markHomeDataFailed() {
+        guard homeDataReadyUptime == nil else { return }
+        anchorProcessStart()
+        homeDataReadyUptime = ProcessInfo.processInfo.systemUptime
+        logSegment("首屏数据失败", uptime: homeDataReadyUptime)
+        emitSummaryIfComplete()
+    }
+
+    /// 插件宿主 bootstrap 落定（插件就绪）时调用，只记第一次。
+    static func markPluginReady() {
+        guard pluginReadyUptime == nil else { return }
+        anchorProcessStart()
+        pluginReadyUptime = ProcessInfo.processInfo.systemUptime
+        logSegment("插件就绪", uptime: pluginReadyUptime)
+        emitSummaryIfComplete()
+    }
+
+    /// 账号 bootstrap 落定（登录态恢复完成）时调用，只记第一次。
+    static func markAccountReady() {
+        guard accountReadyUptime == nil else { return }
+        anchorProcessStart()
+        accountReadyUptime = ProcessInfo.processInfo.systemUptime
+        logSegment("账号恢复完成", uptime: accountReadyUptime)
+        emitSummaryIfComplete()
+    }
+
+    /// 分区齐：核心与补充全部分区首次全部落地时调用，只记第一次。
+    static func markSectionsReady() {
+        guard sectionsReadyUptime == nil else { return }
+        anchorProcessStart()
+        sectionsReadyUptime = ProcessInfo.processInfo.systemUptime
+        logSegment("分区齐", uptime: sectionsReadyUptime)
+        emitSummaryIfComplete()
+    }
+
+    /// 六段齐全后落一行汇总（重要级，默认筛选可见）；
+    /// 任一 mark 后都尝试，分段到达次序颠倒时由守卫兜底。
+    private static func emitSummaryIfComplete() {
+        guard !summaryEmitted,
+              let t0 = processStartUptime, let frame = firstFrameUptime,
+              let plugin = pluginReadyUptime, let account = accountReadyUptime,
+              let home = homeDataReadyUptime, let sections = sectionsReadyUptime
+        else { return }
+        summaryEmitted = true
+        func ms(_ from: TimeInterval, _ to: TimeInterval) -> Int {
+            Int(((to - from) * 1000).rounded())
+        }
+        let detail = "锚点→首帧=\(ms(t0, frame))ms 首帧→插件就绪=\(ms(frame, plugin))ms "
+            + "插件→账号恢复=\(ms(plugin, account))ms 账号→首屏数据=\(ms(account, home))ms "
+            + "首屏→分区齐=\(ms(home, sections))ms 总计=\(ms(t0, sections))ms"
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "启动耗时",
+            message: "冷启动分段汇总", detail: detail,
+            runCategory: .system, importance: .important)
     }
 
     /// 通用分段打点（如续播状态恢复完成），每次调用都记一行。

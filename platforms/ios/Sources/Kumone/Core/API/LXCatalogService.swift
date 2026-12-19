@@ -155,6 +155,59 @@ enum LXCatalogService {
         return await MainActor.run { PluginManager.shared.platform(for: provider) }
     }
 
+    /// 插件榜单列表的短时缓存（fix165 性能 A1-4）：核心区
+    /// 榜单分区与 hotSongs 并发问同一张列表时合并为一次
+    /// invoke，60 秒内复用；按插件实例标识区分，插件
+    /// 启停/更换后不串旧实例的结果。读写只在 MainActor。
+    private struct PluginToplistsCacheEntry {
+        let pluginID: ObjectIdentifier
+        let token: UUID
+        let at: Date
+        let task: Task<[PlaylistSummary], Error>
+    }
+
+    @MainActor private static var pluginToplistsCache: PluginToplistsCacheEntry?
+
+    /// 插件榜单列表（in-flight 合并 + 60s TTL）。
+    /// `bypassCache` 时强制新拉并刷新缓存；失败清缓存，
+    /// 下一轮重试不吃失败结果。
+    private static func pluginToplists(_ plugin: ScriptPlatform,
+                                       bypassCache: Bool = false) async throws -> [PlaylistSummary] {
+        let entry: PluginToplistsCacheEntry = await MainActor.run {
+            if !bypassCache, let cached = pluginToplistsCache,
+               cached.pluginID == ObjectIdentifier(plugin),
+               Date().timeIntervalSince(cached.at) < 60 {
+                return cached
+            }
+            let fresh = PluginToplistsCacheEntry(
+                pluginID: ObjectIdentifier(plugin),
+                token: UUID(),
+                at: Date(),
+                task: Task { try await plugin.toplists() })
+            pluginToplistsCache = fresh
+            return fresh
+        }
+        do {
+            return try await entry.task.value
+        } catch is CancellationError {
+            // 插件自报 cancelled 也清缓存：否则 60s 内
+            // 后续调用吃同一失败 task（fix165 复核建议 3）。
+            await MainActor.run {
+                if pluginToplistsCache?.token == entry.token {
+                    pluginToplistsCache = nil
+                }
+            }
+            throw CancellationError()
+        } catch {
+            await MainActor.run {
+                if pluginToplistsCache?.token == entry.token {
+                    pluginToplistsCache = nil
+                }
+            }
+            throw error
+        }
+    }
+
     /// Read-path fallback journal: a plugin call threw, the
     /// same call retries on the built-in implementation once.
     /// One line per fallback, under the 插件 category.
@@ -1182,10 +1235,19 @@ enum LXCatalogService {
         }
         let dataKeys = (root["data"] as? [String: Any])?.keys.sorted().joined(separator: ",")
             ?? (root["data"] is [Any] ? "array" : "-")
+        // body 层分类的内层键（fix165）：rootKeys 只到分类名，
+        // 形状变化发生在分类内部时靠这一段定位。
+        let sectionKeys = ["singer", "album", "songlist", "song"].compactMap { key -> String? in
+            if let section = root[key] as? [String: Any] {
+                return "\(key)={\(section.keys.sorted().joined(separator: ","))}"
+            }
+            if let list = root[key] as? [Any] { return "\(key)=[\(list.count)]" }
+            return nil
+        }.joined(separator: " ")
         // detail 在隔离域外拼好：Task 只捕获 String，
         // 不把非 Sendable 的 [String: Any] 带进
         // @MainActor 闭包（Swift 6 并发检查）。
-        let detail = "interface=\(endpoint) keyword=\(keyword) rootKeys=\(root.keys.sorted().joined(separator: ",")) dataKeys=\(dataKeys)"
+        let detail = "interface=\(endpoint) keyword=\(keyword) rootKeys=\(root.keys.sorted().joined(separator: ",")) dataKeys=\(dataKeys) \(sectionKeys)"
         Task { @MainActor in
             DiagnosticLogStore.shared.append(
                 level: .warning, category: category,
@@ -2932,30 +2994,20 @@ extension LXCatalogService {
         return partials.count == 1 ? partials[0].id : nil
     }
 
-    /// QQ official singer search (desktop search_type=1). Parses
-    /// every singer-list envelope QQ has used for this route.
+    /// QQ official singer search (mobile search_type=1, the
+    /// signed route `searchQQWithTotal` uses; the desktop route
+    /// returns an empty shell, fix165). Parses every singer-list
+    /// envelope QQ has used for this route.
     private static func qqSingerSearchID(name: String) async -> String? {
-        let body = try? JSONSerialization.data(withJSONObject: [
-            "comm": ["ct": 24, "cv": 0],
-            "req": ["module": "music.search.SearchCgiService",
-                    "method": "DoSearchForQQMusicDesktop",
-                    "param": ["query": name, "search_type": 1, "num_per_page": 10,
-                              "page_num": 1] as [String: Any]],
-        ] as [String: Any])
-        guard let root = try? await fetchObject(URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!,
-                                                method: "POST", body: body,
-                                                headers: ["Content-Type": "application/json",
-                                                          "Referer": "https://y.qq.com/"]) as? [String: Any] else { return nil }
-        let req = root["req"] as? [String: Any] ?? [:]
-        guard int(req["code"]) == 0 || req["code"] == nil else { return nil }
-        let data = req["data"] as? [String: Any] ?? [:]
-        let bodyObject = data["body"] as? [String: Any] ?? [:]
+        guard let bodyObject = await qqMobileSearchBody(keyword: name, searchType: 1,
+                                                        limit: 10) else { return nil }
         let singer = bodyObject["singer"] as? [String: Any] ?? [:]
         var rows: [[String: Any]] = []
         rows += singer["list"] as? [[String: Any]] ?? []
         rows += singer["item_singer"] as? [[String: Any]] ?? []
         rows += bodyObject["item_singer"] as? [[String: Any]] ?? []
-        rows += (data["singer"] as? [String: Any])?["list"] as? [[String: Any]] ?? []
+        // 移动路歌手行直挂 body.singer 数组（fix165）。
+        rows += bodyObject["singer"] as? [[String: Any]] ?? []
         // 直达歌手（zhida）有时直接带单个歌手对象。
         if let zhidaSinger = (bodyObject["zhida"] as? [String: Any])?["singer"] as? [String: Any] {
             rows.append(zhidaSinger)
@@ -3017,13 +3069,15 @@ extension LXCatalogService {
         }
         switch platform {
         case .tx:
-            guard let body = await qqDesktopSearchBody(keyword: trimmed, searchType: 1,
-                                                       limit: limit) else { return ([], false) }
+            guard let body = await qqMobileSearchBody(keyword: trimmed, searchType: 1,
+                                                      limit: limit) else { return ([], false) }
             let singer = body["singer"] as? [String: Any] ?? [:]
             var rows: [[String: Any]] = []
             rows += singer["list"] as? [[String: Any]] ?? []
             rows += singer["item_singer"] as? [[String: Any]] ?? []
             rows += body["item_singer"] as? [[String: Any]] ?? []
+            // 移动路歌手行直挂 body.singer 数组（fix165）。
+            rows += body["singer"] as? [[String: Any]] ?? []
             if let zhidaSinger = (body["zhida"] as? [String: Any])?["singer"] as? [String: Any] {
                 rows.append(zhidaSinger)
             }
@@ -3040,7 +3094,7 @@ extension LXCatalogService {
                                     row["singername"]) ?? "QQ 歌手",
                     avatarURL: pic, source: .tx)
             }
-            if output.isEmpty {
+            if output.isEmpty, !rows.isEmpty {
                 logSearchParseMiss(platform: .tx, endpoint: "musicu search_type=1",
                                    root: body, keyword: trimmed)
             }
@@ -3124,7 +3178,7 @@ extension LXCatalogService {
         }
         switch platform {
         case .tx:
-            guard let result = await qqDesktopSearchBodyWithTotal(keyword: trimmed, searchType: 2,
+            guard let result = await qqMobileSearchBodyWithTotal(keyword: trimmed, searchType: 2,
                                                                   page: page,
                                                                   limit: limit) else { return ([], nil, false) }
             let body = result.body
@@ -3134,7 +3188,7 @@ extension LXCatalogService {
             rows += album["item_album"] as? [[String: Any]] ?? []
             rows += body["item_album"] as? [[String: Any]] ?? []
             let output = rows.compactMap { qqAlbum(from: $0) }
-            if output.isEmpty {
+            if output.isEmpty, !rows.isEmpty {
                 logSearchParseMiss(platform: .tx, endpoint: "musicu search_type=2",
                                    root: body, keyword: trimmed)
             }
@@ -3474,36 +3528,86 @@ extension LXCatalogService {
         return data
     }
 
-    /// QQ 桌面搜索 body（search_type 1=歌手 2=专辑 3=歌单）。
-    private static func qqDesktopSearchBody(keyword: String, searchType: Int,
-                                            limit: Int) async -> [String: Any]? {
-        await qqDesktopSearchBodyWithTotal(keyword: keyword, searchType: searchType, limit: limit)?.body
+    /// QQ 搜索 body（search_type 1=歌手 2=专辑），走与单曲
+    /// 搜索同一条移动端签名路（fix165）：桌面路
+    /// DoSearchForQQMusicDesktop 当前回 code=0 的空壳
+    /// （body 各分类 list 全空、meta.sum=0），歌手/专辑
+    /// 真搜索恒落空；移动路 body.singer 为数组直挂、
+    /// body.item_album 为专辑行、meta.sum 为官方总量。
+    private static func qqMobileSearchBody(keyword: String, searchType: Int,
+                                           limit: Int) async -> [String: Any]? {
+        await qqMobileSearchBodyWithTotal(keyword: keyword, searchType: searchType, limit: limit)?.body
     }
 
     /// 同上并带官方总量 data.meta.sum（build127）。
-    private static func qqDesktopSearchBodyWithTotal(keyword: String, searchType: Int,
-                                                     page: Int = 1,
-                                                     limit: Int)
+    /// 传输失败重试一次；code=0 的空结果是平台真无命中，
+    /// 不重试（与单曲路「空才重试」不同：歌手/专辑空
+    /// 结果合法且常见）。
+    private static func qqMobileSearchBodyWithTotal(keyword: String, searchType: Int,
+                                                    page: Int = 1,
+                                                    limit: Int)
         async -> (body: [String: Any], total: Int?)? {
-        let payload: [String: Any] = [
-            "comm": ["ct": 24, "cv": 0],
-            "req": ["module": "music.search.SearchCgiService",
-                    "method": "DoSearchForQQMusicDesktop",
-                    "param": ["query": keyword, "search_type": searchType,
-                              "num_per_page": min(limit, 100), "page_num": max(1, page)] as [String: Any]],
-        ]
-        guard let body = try? JSONSerialization.data(withJSONObject: payload),
-              let root = try? await fetchObject(
-                URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!,
-                method: "POST", body: body,
-                headers: ["Content-Type": "application/json",
-                          "Referer": "https://y.qq.com/"]) as? [String: Any] else { return nil }
-        let req = root["req"] as? [String: Any] ?? [:]
-        guard int(req["code"]) == 0 || req["code"] == nil else { return nil }
-        let data = req["data"] as? [String: Any] ?? [:]
-        let meta = data["meta"] as? [String: Any]
-        let total = int(meta?["sum"])
-        return (data["body"] as? [String: Any] ?? [:], (total ?? 0) > 0 ? total : nil)
+        for attempt in 0..<2 {
+            let searchID = (0..<16).map { _ in String(Int.random(in: 0...9)) }.joined()
+            let payload: [String: Any] = [
+                "comm": ["ct": "11", "cv": "14090508", "v": "14090508",
+                         "tmeAppID": "qqmusic", "phonetype": "EBG-AN10",
+                         "deviceScore": "553.47", "devicelevel": "50",
+                         "newdevicelevel": "20", "rom": "HuaWei/EMOTION/EmotionUI_14.2.0",
+                         "os_ver": "12", "OpenUDID": "0", "OpenUDID2": "0",
+                         "QIMEI36": "0", "udid": "0", "chid": "0", "aid": "0",
+                         "oaid": "0", "taid": "0", "tid": "0", "wid": "0",
+                         "uid": "0", "sid": "0", "modeSwitch": "6", "teenMode": "0",
+                         "ui_mode": "2", "nettype": "1020", "v4ip": ""],
+                "req": ["module": "music.search.SearchCgiService",
+                        "method": "DoSearchForQQMusicMobile",
+                        "param": ["search_type": searchType, "searchid": searchID,
+                                  "query": keyword, "page_num": max(1, page),
+                                  "num_per_page": min(limit, 50),
+                                  "highlight": 0, "nqc_flag": 0, "multi_zhida": 0,
+                                  "cat": 2, "grp": 0, "sin": 0, "sem": 0]],
+            ]
+            do {
+                let body = try JSONSerialization.data(withJSONObject: payload)
+                guard let sign = zzcSign(body) else { throw LXCatalogError.invalidResponse }
+                var urlComponents = URLComponents(string: "https://u.y.qq.com/cgi-bin/musics.fcg")!
+                urlComponents.queryItems = [URLQueryItem(name: "sign", value: sign)]
+                guard let url = urlComponents.url else { throw LXCatalogError.invalidResponse }
+                var requestObject = URLRequest(url: url)
+                requestObject.httpMethod = "POST"
+                requestObject.httpBody = body
+                requestObject.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                requestObject.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+                requestObject.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+                requestObject.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+                requestObject.setValue("QQMusic 14090508(android 12)", forHTTPHeaderField: "User-Agent")
+                let (data, response) = try await session.data(for: requestObject)
+                guard (response as? HTTPURLResponse)?.statusCode == 200,
+                      let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    throw LXCatalogError.invalidResponse
+                }
+                let req = root["req"] as? [String: Any] ?? [:]
+                // code!=0 多为确定性失败，但瞬时风控码
+                // 也在此列：与传输失败同路重试一次
+                // （新 searchid+签名，fix165 复核建议 8）。
+                guard int(req["code"]) == 0 || req["code"] == nil else {
+                    if attempt == 0 {
+                        try? await Task.sleep(for: .milliseconds(220))
+                        continue
+                    }
+                    return nil
+                }
+                let reqData = req["data"] as? [String: Any] ?? [:]
+                let meta = reqData["meta"] as? [String: Any]
+                let total = int(meta?["sum"])
+                return (reqData["body"] as? [String: Any] ?? [:], (total ?? 0) > 0 ? total : nil)
+            } catch is CancellationError {
+                return nil
+            } catch {
+                if attempt == 0 { try? await Task.sleep(for: .milliseconds(220)) }
+            }
+        }
+        return nil
     }
 
     private static func qqAlbum(from row: [String: Any]) -> LXArtistAlbum? {
@@ -4289,7 +4393,7 @@ extension LXCatalogService {
         if let plugin = await pluginPlatform(for: .wy) {
             do {
                 let bridge = await pluginBridge(plugin)
-                let charts = try await plugin.toplists()
+                let charts = try await pluginToplists(plugin)
                 let hot = charts.first {
                     bridge.playlistNativeID($0.id) == "3778678" || $0.name.contains("热歌")
                 }
@@ -4535,16 +4639,14 @@ extension LXCatalogService {
         return try await NeteaseAPI.playlistBrief(id: playlistID)
     }
 
-    /// 官方榜单（含前三预览行，页面现行 ToplistItem 口径）。
+    /// 官方榜单（页面现行 ToplistItem 口径）。插件路只拉榜单列表：
+    /// 预览行（前三歌名/歌手）改由 toplistPreviews 按需并行补齐，
+    /// 不再对全部榜单串行逐张 invoke（66 张 × 单次往返曾达 11s）。
     static func toplists(bypassCache: Bool = false) async throws -> [ToplistItem] {
         if let plugin = await pluginPlatform(for: .wy) {
             do {
-                let charts = try await plugin.toplists()
-                var items: [ToplistItem] = []
-                for chart in charts {
-                    let preview = try? await plugin.toplistPreview(id: chart.id)
-                    items.append(await plugin.toplistItem(summary: chart, preview: preview ?? nil))
-                }
+                let charts = try await pluginToplists(plugin, bypassCache: bypassCache)
+                let items = await plugin.toplistItems(summaries: charts)
                 if !items.isEmpty { return items }
                 throw LXCatalogError.invalidResponse
             } catch is CancellationError {
@@ -4554,6 +4656,40 @@ extension LXCatalogService {
             }
         }
         return try await NeteaseAPI.toplists(bypassCache: bypassCache)
+    }
+
+    /// 官方榜预览批量拉取：有界并发（上限 4，JS 队列串行执行 CPU
+    /// 切片、网络等待重叠），单张 4s 超时丢弃不拖整批；返回
+    /// id → 真实曲目（调用方取前 3 做分页预览、同步回填
+    /// ToplistItem.tracks 字符串行）。插件无 getToplistPreview
+    /// 能力时返回空字典，调用方回退 playlistPreview 全量详情路。
+    static func toplistPreviews(ids: [Int]) async -> [Int: [Track]] {
+        guard let plugin = await pluginPlatform(for: .wy), !ids.isEmpty else { return [:] }
+        let cap = 4
+        return await withTaskGroup(of: (Int, [Track]).self) { group in
+            var nextIndex = 0
+            for _ in 0..<min(cap, ids.count) {
+                let id = ids[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    let preview = try? await plugin.toplistPreview(id: id, timeout: 4)
+                    return (id, (preview ?? nil)?.songs ?? [])
+                }
+            }
+            var byID: [Int: [Track]] = [:]
+            for await (id, tracks) in group {
+                if !tracks.isEmpty { byID[id] = pluginTracks(tracks, platform: .wy) }
+                if nextIndex < ids.count {
+                    let nextID = ids[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        let preview = try? await plugin.toplistPreview(id: nextID, timeout: 4)
+                        return (nextID, (preview ?? nil)?.songs ?? [])
+                    }
+                }
+            }
+            return byID
+        }
     }
 
     /// 歌单广场分类分页。

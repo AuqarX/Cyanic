@@ -50,10 +50,25 @@ struct RecentsView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
+    /// 出现序行身份（build-165 崩溃修复）：最近播放
+    /// 天然含同曲多次出现，playbackKey 裸 id 会撞；
+    /// 与详情页 TrackList 同口径用「键#出现序」。
+    private static func occurrenceKeys(_ tracks: [Track]) -> [String] {
+        var counts: [String: Int] = [:]
+        return tracks.map { track in
+            let key = track.playbackKey
+            let ordinal = counts[key, default: 0]
+            counts[key] = ordinal + 1
+            return "\(key)#\(ordinal)"
+        }
+    }
+
     private var recordList: some View {
         LazyVStack(spacing: Theme.Spacing.micro) {
             let currentKey = player.currentTrack?.playbackKey
-            ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
+            ForEach(Array(zip(Self.occurrenceKeys(tracks), tracks).enumerated()),
+                    id: \.element.0) { index, pair in
+                let track = pair.1
                 let rowKey = track.playbackKey
                 let isCurrent = rowKey == currentKey
                 TrackRow(

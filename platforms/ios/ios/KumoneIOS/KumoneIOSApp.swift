@@ -24,6 +24,10 @@ final class MoumusicAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        // 冷启动 t0 锚点前移至 App 入口首行：场景搭建与
+        // 单例 init 段入账（didFinishLaunching 系统保证
+        // 主线程调用，assumeIsolated 安全）。
+        MainActor.assumeIsolated { StartupTiming.anchorProcessStart() }
         CrashCatcher.install()
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: Self.providerRefreshIdentifier,

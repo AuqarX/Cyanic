@@ -181,15 +181,17 @@ final class DiagnosticLogStore {
         var lastDate: Date
         /// 文本日志的合并汇总行是否已写出（写出后不再吸收新合并）。
         var mergeSummarized: Bool
+        /// 合并键（分类+级别+旧文本分类+归一化文案模板），
+        /// 写入时算一次存下：合并扫描只做字符串比较，
+        /// 不再对最近 40 条逐条重算模板（build-165 崩溃
+        /// 修复：164 的合并扫描在主线程对每条做 4 次 ICU
+        /// 正则替换，单次 append 最多约 164 次正则，解析
+        /// 风暴期主线程被日志合并饱和且 abort 落在正则内）。
+        let mergeKey: String
 
         enum CodingKeys: String, CodingKey {
             case id, date, level, category, message, detail
-            case runCategory, importance, repeatCount, lastDate, mergeSummarized
-        }
-
-        /// 合并键：分类+级别+旧文本分类+归一化文案模板。
-        var mergeKey: String {
-            Self.mergeKey(level: level, category: category, runCategory: runCategory, message: message)
+            case runCategory, importance, repeatCount, lastDate, mergeSummarized, mergeKey
         }
 
         static func mergeKey(level: Level, category: String,
@@ -199,21 +201,100 @@ final class DiagnosticLogStore {
 
         /// 文案归一化：书名号内容、长十六进制片段与数字
         /// 视为参数替换为 #，同模板仅参数不同的日志
-        /// 据此合并计数。
+        /// 据此合并计数。手动扫描实现，与旧四步正则
+        /// （《…》、「…」、[0-9a-fA-F]{8,}、
+        /// [0-9]+(?:[.,][0-9]+)*%?）逐字等价，但不走
+        /// ICU：164 五次崩溃中四次 abort 落在正则替换
+        /// 内部，日志路径不再引入正则引擎。
         static func normalizedTemplate(_ message: String) -> String {
-            var result = message
-            result = result.replacingOccurrences(
-                of: "《[^》]*》", with: "《#》", options: .regularExpression)
-            result = result.replacingOccurrences(
-                of: "「[^」]*」", with: "「#」", options: .regularExpression)
-            result = result.replacingOccurrences(
-                of: "[0-9a-fA-F]{8,}", with: "#", options: .regularExpression)
-            result = result.replacingOccurrences(
-                of: "[0-9]+(?:[.,][0-9]+)*%?", with: "#", options: .regularExpression)
+            var result = replacingBracketed(message, open: "《", close: "》", replacement: "《#》")
+            result = replacingBracketed(result, open: "「", close: "」", replacement: "「#」")
+            result = replacingHexRuns(result)
+            result = replacingNumberRuns(result)
             return result
+        }
+
+        private static func replacingBracketed(_ text: String, open: Character,
+                                               close: Character, replacement: String) -> String {
+            let chars = Array(text)
+            var output = ""
+            output.reserveCapacity(chars.count)
+            var index = 0
+            while index < chars.count {
+                if chars[index] == open,
+                   let end = chars[(index + 1)...].firstIndex(of: close) {
+                    output += replacement
+                    index = end + 1
+                } else {
+                    output.append(chars[index])
+                    index += 1
+                }
+            }
+            return output
+        }
+
+        private static func replacingHexRuns(_ text: String) -> String {
+            func isHex(_ character: Character) -> Bool {
+                ("0"..."9").contains(character) || ("a"..."f").contains(character)
+                    || ("A"..."F").contains(character)
+            }
+            let chars = Array(text)
+            var output = ""
+            output.reserveCapacity(chars.count)
+            var index = 0
+            while index < chars.count {
+                guard isHex(chars[index]) else {
+                    output.append(chars[index])
+                    index += 1
+                    continue
+                }
+                var end = index
+                while end < chars.count, isHex(chars[end]) { end += 1 }
+                if end - index >= 8 {
+                    output.append("#")
+                } else {
+                    output.append(contentsOf: chars[index..<end])
+                }
+                index = end
+            }
+            return output
+        }
+
+        private static func replacingNumberRuns(_ text: String) -> String {
+            func isDigit(_ character: Character) -> Bool { ("0"..."9").contains(character) }
+            let chars = Array(text)
+            var output = ""
+            output.reserveCapacity(chars.count)
+            var index = 0
+            while index < chars.count {
+                guard isDigit(chars[index]) else {
+                    output.append(chars[index])
+                    index += 1
+                    continue
+                }
+                var end = index
+                while end < chars.count, isDigit(chars[end]) { end += 1 }
+                // (?:[.,][0-9]+)*：分隔符后须跟数字才并入。
+                while end + 1 < chars.count,
+                      chars[end] == "." || chars[end] == ",",
+                      isDigit(chars[end + 1]) {
+                    end += 1
+                    while end < chars.count, isDigit(chars[end]) { end += 1 }
+                }
+                if end < chars.count, chars[end] == "%" { end += 1 }
+                output.append("#")
+                index = end
+            }
+            return output
         }
     }
 
+    /// 主线程发布镜像：视图观察此数组。真实存储在
+    /// `storage`（锁保护、任意线程可写），append 后
+    /// 以合并后的快照异步发布到这里，视图更新期
+    /// 不再被日志写入同步改动（build-165 崩溃修复：
+    /// 164 的 append 在主线程同步改 @Observable 数组，
+    /// 与 SwiftUI 图更新同栈交错）。
     private(set) var entries: [Entry] = []
 
     /// 含合并计数的总发生次数（设置页条数展示用）。
@@ -221,25 +302,46 @@ final class DiagnosticLogStore {
         entries.reduce(0) { $0 + $1.repeatCount }
     }
 
+    /// 锁保护的日志存储：条目、文本写缓冲与调度状态
+    /// 的唯一事实源。append 的调用方遍布解析竞速、
+    /// JS 回调与后台任务，全部在此锁内完成合并与
+    /// 入队，不再依赖调用线程。
+    private final class LogStorage: @unchecked Sendable {
+        struct State {
+            var entries: [Entry] = []
+            var pendingText: [Entry] = []
+            var publishScheduled = false
+            var inBackground = false
+            var persistWork: DispatchWorkItem?
+            var textFlushWork: DispatchWorkItem?
+        }
+
+        private let lock = NSLock()
+        private var state = State()
+
+        func withLock<T>(_ body: (inout State) -> T) -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return body(&state)
+        }
+    }
+
+    @ObservationIgnored nonisolated private let storage = LogStorage()
+
     @ObservationIgnored private let fileManager = FileManager.default
-    @ObservationIgnored private let maxEntries = 500
+    nonisolated private static let maxEntries = 500
     /// 重复合并窗口（秒）：同合并键的日志距末条在此
     /// 窗口内再次出现即合并计数（滑动窗口，末条
     /// 时间随合并推进），窗口外再现则另起一条。
-    @ObservationIgnored private let mergeWindow: TimeInterval = 180
+    nonisolated private static let mergeWindow: TimeInterval = 180
     /// 合并扫描范围：只在最近若干条里找同键条目，
     /// 交错出现的高频行也能合并，不全表扫描。
-    @ObservationIgnored private let mergeScanLimit = 40
+    nonisolated private static let mergeScanLimit = 40
     /// 文本日志的串行后台写队列（性能治理，审计 #8）：
     /// append 只攒行进缓冲，格式化与 FileHandle 写都在
     /// 后台批量执行，滚动路径不再同步写文件。分享取
     /// 文件前经 currentLogFileURL 同步刷盘，不丢行。
-    @ObservationIgnored private let textLogQueue = DispatchQueue(label: "moumusic.diagnostics.textlog", qos: .utility)
-    @ObservationIgnored private var pendingTextEntries: [Entry] = []
-    @ObservationIgnored private var textFlushTask: Task<Void, Never>?
-    /// JSON 全量落盘的合并任务：切歌突发十余次 append
-    /// 此前每次都编码最多 500 条全量原子写。
-    @ObservationIgnored private var persistTask: Task<Void, Never>?
+    nonisolated private static let textLogQueue = DispatchQueue(label: "moumusic.diagnostics.textlog", qos: .utility)
 
     /// 当前 tab 名（长时采样用）：由主窗口在切 tab
     /// 时写入，采样行据此标注退化发生时的页面；
@@ -252,11 +354,18 @@ final class DiagnosticLogStore {
     private init() {
         load()
         #if os(iOS)
-        // 进后台同步刷盘：后台被系统回收时缓冲行不丢。
+        // 进后台同步刷盘：后台被系统回收时缓冲行不丢；
+        // 前后台标记供落盘合并延迟取档（前台 3 秒、
+        // 后台 10 秒，发热治理 H27）。
         NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.flushTextLogSync() }
+            self?.handleDidEnterBackground()
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.storage.withLock { $0.inBackground = false }
         }
         // 内存警告采样（内存优化 A 组）：警告到达时记
         // 一行 phys_footprint，导出日志可对照警告前
@@ -264,7 +373,7 @@ final class DiagnosticLogStore {
         NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.recordMemorySample(scene: "内存警告") }
+            self?.recordMemorySample(scene: "内存警告")
         }
         #endif
         startLongRunSampling()
@@ -297,9 +406,14 @@ final class DiagnosticLogStore {
         }
     }
 
+    private nonisolated func handleDidEnterBackground() {
+        storage.withLock { $0.inBackground = true }
+        flushTextLogSync()
+    }
+
     private func recordStorageSnapshot(reason: String) {
         let tabName = currentTabName
-        let entryCount = entries.count
+        let entryCount = storage.withLock { $0.entries.count }
         let favoriteCount = FavoritesStore.shared.tracks.count
         let pendingCount = PendingFavoriteSyncStore.shared.entries.count
         let queueCount = PlayerService.shared.queue.count
@@ -318,11 +432,9 @@ final class DiagnosticLogStore {
             if reason == "启动" {
                 detail = Self.persistentStorageDetail()
             }
-            await MainActor.run {
-                self?.append(level: .info, category: "长时采样",
-                             message: "\(reason)：\(message)", detail: detail,
-                             runCategory: .energy)
-            }
+            self?.append(level: .info, category: "长时采样",
+                         message: "\(reason)：\(message)", detail: detail,
+                         runCategory: .energy)
         }
     }
 
@@ -338,7 +450,7 @@ final class DiagnosticLogStore {
     /// 有同模板合并计数（模板归一化把数值替换为 #，
     /// 场景名区分合并键，合并保留首条数值与末条时
     /// 间）。导出日志即可回看全天内存曲线。
-    func recordMemorySample(scene: String) {
+    nonisolated func recordMemorySample(scene: String) {
         let megabytes = Self.physFootprintMB()
         append(level: .info, category: "内存采样",
                message: "内存采样 \(String(format: "%.1f", megabytes)) MB（\(scene)）",
@@ -411,71 +523,84 @@ final class DiagnosticLogStore {
     /// 明细与末条时间，计数见 repeatCount，文本
     /// 日志在窗口关闭时补一行合并汇总（×N 与首末
     /// 时间），不丢计数。
-    /// 线程安全漏斗（build-164 崩溃修复）：append 的调用方遍布
-    /// 非隔离上下文（解析竞速、JS 回调、后台任务），Swift 5 语言
-    /// 模式下对 @MainActor 同步函数的直调不跳线程，entries 的
-    /// @Observable 变更会与主线程视图更新竞态并触发执行器断言
-    /// （build-163 七次 SIGABRT 的共同根因）。非主线程调用一律
-    /// 转投主线程执行，主线程调用保持同步语义不变。
+    /// 线程安全写入（build-165 崩溃修复）：合并与入队
+    /// 全在 `storage` 锁内完成，任意线程可直调；主线程
+    /// 镜像以合并快照异步发布，日志写入不再同步改动
+    /// @Observable 数组（164 的 assumeIsolated 同步路径
+    /// 会在视图更新/解析链同栈内改图，且合并扫描在主
+    /// 线程逐条重算正则模板）。合并键写入时算一次，
+    /// 扫描只做字符串比较。
     nonisolated func append(level: Level, category: String, message: String, detail: String? = nil,
-                runCategory: DiagnosticLogCategory = .system,
-                importance: DiagnosticLogImportance? = nil) {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                appendOnMain(level: level, category: category, message: message,
-                             detail: detail, runCategory: runCategory, importance: importance)
-            }
-        } else {
-            Task { @MainActor in
-                self.appendOnMain(level: level, category: category, message: message,
-                                  detail: detail, runCategory: runCategory, importance: importance)
-            }
-        }
-    }
-
-    private func appendOnMain(level: Level, category: String, message: String, detail: String? = nil,
                 runCategory: DiagnosticLogCategory = .system,
                 importance: DiagnosticLogImportance? = nil) {
         let now = Date()
         let resolvedImportance = importance ?? DiagnosticLogImportance.derived(
             level: level, runCategory: runCategory, category: category, message: message, legacy: false)
-        collectMergeSummaries(onlyExpired: true, now: now)
         let key = Entry.mergeKey(level: level, category: category, runCategory: runCategory, message: message)
-        if let index = entries.prefix(mergeScanLimit).firstIndex(where: {
-            !$0.mergeSummarized && $0.mergeKey == key
-                && now.timeIntervalSince($0.lastDate) <= mergeWindow
-        }) {
-            var merged = entries[index]
-            merged.repeatCount += 1
-            merged.lastDate = now
-            if resolvedImportance.severity > merged.importance.severity {
-                merged.importance = resolvedImportance
+        var flushImmediately = false
+        let shouldPublish = storage.withLock { state -> Bool in
+            Self.collectMergeSummaries(state: &state, onlyExpired: true, now: now)
+            if let index = state.entries.prefix(Self.mergeScanLimit).firstIndex(where: {
+                !$0.mergeSummarized && $0.mergeKey == key
+                    && now.timeIntervalSince($0.lastDate) <= Self.mergeWindow
+            }) {
+                var merged = state.entries[index]
+                merged.repeatCount += 1
+                merged.lastDate = now
+                if resolvedImportance.severity > merged.importance.severity {
+                    merged.importance = resolvedImportance
+                }
+                state.entries.remove(at: index)
+                state.entries.insert(merged, at: 0)
+            } else {
+                let safeDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let entry = Entry(
+                    id: UUID(),
+                    date: now,
+                    level: level,
+                    category: category,
+                    message: message,
+                    detail: safeDetail?.isEmpty == false ? safeDetail : nil,
+                    runCategory: runCategory,
+                    importance: resolvedImportance,
+                    repeatCount: 1,
+                    lastDate: now,
+                    mergeSummarized: false,
+                    mergeKey: key
+                )
+                state.entries.insert(entry, at: 0)
+                if state.entries.count > Self.maxEntries {
+                    state.entries.removeLast(state.entries.count - Self.maxEntries)
+                }
+                state.pendingText.append(entry)
+                // error 行多在崩溃/故障前出现：立即入队刷盘，
+                // 不等 1 秒合并窗口。
+                flushImmediately = entry.level == .error
             }
-            entries.remove(at: index)
-            entries.insert(merged, at: 0)
-            schedulePersist()
-            return
-        }
-        let safeDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let entry = Entry(
-            id: UUID(),
-            date: now,
-            level: level,
-            category: category,
-            message: message,
-            detail: safeDetail?.isEmpty == false ? safeDetail : nil,
-            runCategory: runCategory,
-            importance: resolvedImportance,
-            repeatCount: 1,
-            lastDate: now,
-            mergeSummarized: false
-        )
-        entries.insert(entry, at: 0)
-        if entries.count > maxEntries {
-            entries.removeLast(entries.count - maxEntries)
+            if state.publishScheduled { return false }
+            state.publishScheduled = true
+            return true
         }
         schedulePersist()
-        appendTextLog(entry)
+        if flushImmediately {
+            flushTextLog()
+        } else {
+            scheduleTextFlush()
+        }
+        if shouldPublish {
+            Task { @MainActor in self.publishSnapshot() }
+        }
+    }
+
+    /// 把锁内存储快照发布到主线程镜像。发布标记在
+    /// 取快照时先清：快照之后到达的 append 会再调度
+    /// 一次发布，不丢更新。
+    private func publishSnapshot() {
+        let snapshot = storage.withLock { state -> [Entry] in
+            state.publishScheduled = false
+            return state.entries
+        }
+        entries = snapshot
     }
 
     /// 关闭已到期的合并（或全部合并）：为 repeatCount>1
@@ -483,23 +608,19 @@ final class DiagnosticLogStore {
     /// 时间）排进文本写缓冲，并标记已汇总（此后同键
     /// 再现另起一条）。同步刷盘（分享/进后台）前以
     /// onlyExpired=false 调用，保证导出文件带计数。
-    private func collectMergeSummaries(onlyExpired: Bool, now: Date = Date()) {
-        var changed = false
-        for index in entries.indices
-        where entries[index].repeatCount > 1 && !entries[index].mergeSummarized {
-            if onlyExpired && now.timeIntervalSince(entries[index].lastDate) <= mergeWindow {
+    private nonisolated static func collectMergeSummaries(state: inout LogStorage.State,
+                                              onlyExpired: Bool, now: Date) {
+        for index in state.entries.indices
+        where state.entries[index].repeatCount > 1 && !state.entries[index].mergeSummarized {
+            if onlyExpired && now.timeIntervalSince(state.entries[index].lastDate) <= mergeWindow {
                 continue
             }
-            entries[index].mergeSummarized = true
-            changed = true
-            pendingTextEntries.append(Self.mergeSummaryEntry(for: entries[index]))
-        }
-        if changed {
-            schedulePersist()
+            state.entries[index].mergeSummarized = true
+            state.pendingText.append(mergeSummaryEntry(for: state.entries[index]))
         }
     }
 
-    private static func mergeSummaryEntry(for entry: Entry) -> Entry {
+    private nonisolated static func mergeSummaryEntry(for entry: Entry) -> Entry {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = .current
@@ -516,7 +637,8 @@ final class DiagnosticLogStore {
             importance: entry.importance,
             repeatCount: 1,
             lastDate: entry.lastDate,
-            mergeSummarized: true)
+            mergeSummarized: true,
+            mergeKey: entry.mergeKey)
     }
 
     /// JSON 落盘合并：前台 3 秒、后台 10 秒一次
@@ -525,32 +647,48 @@ final class DiagnosticLogStore {
     /// （导出走内存）；文本日志 1 秒合并批量写，error
     /// 级别与进后台时同步刷盘（崩溃前关键行不丢），
     /// 分享取文件前同步刷盘；目录修剪随合并落盘一起做。
-    private func schedulePersist() {
-        persistTask?.cancel()
-        #if os(iOS)
-        let inBackground =
-            UIApplication.shared.applicationState == .background
-        #else
-        let inBackground = false
-        #endif
-        persistTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(inBackground ? 10 : 3))
-            guard !Task.isCancelled, let self else { return }
-            self.save()
-            self.trimTextLogs()
+    private nonisolated func schedulePersist() {
+        let scheduled = storage.withLock { state -> (DispatchWorkItem, TimeInterval) in
+            state.persistWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.persistNow() }
+            state.persistWork = work
+            return (work, state.inBackground ? 10 : 3)
         }
+        Self.textLogQueue.asyncAfter(deadline: .now() + scheduled.1, execute: scheduled.0)
+    }
+
+    /// 在文本写队列上执行：编码锁内快照全量原子写，
+    /// 随即修剪文本日志（与写文件同序）。
+    private nonisolated func persistNow() {
+        let snapshot = storage.withLock { $0.entries }
+        let url = fileURL
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(snapshot) {
+            // fileURL 的父目录同样只在首次解析时创建，
+            // 写前确保存在，避免同类静默丢盘。
+            try? FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+        }
+        Self.trimTextLogs(in: logsDirectory)
     }
 
     func clear() {
-        persistTask?.cancel()
-        persistTask = nil
-        textFlushTask?.cancel()
-        textFlushTask = nil
-        pendingTextEntries.removeAll()
+        storage.withLock { state in
+            state.persistWork?.cancel()
+            state.persistWork = nil
+            state.textFlushWork?.cancel()
+            state.textFlushWork = nil
+            state.pendingText.removeAll()
+            state.entries.removeAll(keepingCapacity: false)
+            state.publishScheduled = false
+        }
         entries.removeAll(keepingCapacity: false)
         let jsonURL = fileURL
         let directory = logsDirectory
-        textLogQueue.sync {
+        Self.textLogQueue.sync {
             let fileManager = FileManager.default
             try? fileManager.removeItem(at: jsonURL)
             // 只删目录内文件、不删目录本身：logsDirectory
@@ -570,16 +708,18 @@ final class DiagnosticLogStore {
     /// 落盘目录：App 的 Documents/EchoLogs。Info.plist 已开启
     /// `UIFileSharingEnabled`，用户可以在 iPhone「文件」App →
     /// 我的 iPhone → Echo Music → EchoLogs 里直接拿到日志文件转发。
-    /// 目录只解析一次：旧实现每次取用都在主线程跑
-    /// createDirectory，主 actor 同步路径上不该有文件 IO。
-    @ObservationIgnored private lazy var cachedLogsDirectory: URL = {
+    /// 目录只解析一次（静态一次性初始化，任意线程可读）：
+    /// 旧实现每次取用都在主线程跑 createDirectory，主
+    /// actor 同步路径上不该有文件 IO。
+    nonisolated private static let logsDirectoryURL: URL = {
+        let fileManager = FileManager.default
         let base = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let directory = base.appendingPathComponent("EchoLogs", isDirectory: true)
         try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }()
 
-    var logsDirectory: URL { cachedLogsDirectory }
+    nonisolated var logsDirectory: URL { Self.logsDirectoryURL }
 
     /// 日志文件名（build131）：Cyanic-年月日.log；
     /// 单文件超过 5MB 归档时加 8 位随机后缀区分
@@ -647,39 +787,38 @@ final class DiagnosticLogStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        return (try? encoder.encode(entries)) ?? Data("[]".utf8)
+        let snapshot = storage.withLock { $0.entries }
+        return (try? encoder.encode(snapshot)) ?? Data("[]".utf8)
     }
 
-    /// 把一条记录追加到当天的文本日志：主线程只攒缓冲，
-    /// 格式化与写文件在后台串行队列批量执行（1 秒合并
-    /// 窗口）；单文件超过 5MB 时换新文件，只保留最近
-    /// 7 天（修剪随 JSON 合并落盘执行）。
-    private func appendTextLog(_ entry: Entry) {
-        pendingTextEntries.append(entry)
-        // error 行多在崩溃/故障前出现：立即入队刷盘，
-        // 不等 1 秒合并窗口。入队是异步的：旧实现在此
-        // queue.sync 等后台写完，主线程被后台 IO 堵住
-        // 正是 build144 看门狗杀的同类隐患；异步入队
-        // 后写盘在毫秒级落地，进程被杀的丢行窗口可忽略。
-        if entry.level == .error {
-            flushTextLog()
-            return
+    /// 文本写缓冲的 1 秒合并调度：格式化与写文件在
+    /// 后台串行队列批量执行；error 行由 append 立即
+    /// 刷盘不等窗口。入队全异步，主线程不被后台 IO
+    /// 堵住（build144 看门狗杀的同类隐患）。
+    private nonisolated func scheduleTextFlush() {
+        let work = storage.withLock { state -> DispatchWorkItem? in
+            guard state.textFlushWork == nil else { return nil }
+            let item = DispatchWorkItem { [weak self] in
+                self?.storage.withLock { $0.textFlushWork = nil }
+                self?.flushTextLog()
+            }
+            state.textFlushWork = item
+            return item
         }
-        guard textFlushTask == nil else { return }
-        textFlushTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(1))
-            guard !Task.isCancelled, let self else { return }
-            self.textFlushTask = nil
-            self.flushTextLog()
+        if let work {
+            Self.textLogQueue.asyncAfter(deadline: .now() + 1, execute: work)
         }
     }
 
-    private func flushTextLog() {
-        guard !pendingTextEntries.isEmpty else { return }
-        let batch = pendingTextEntries
-        pendingTextEntries.removeAll()
+    private nonisolated func flushTextLog() {
+        let batch = storage.withLock { state -> [Entry] in
+            let drained = state.pendingText
+            state.pendingText.removeAll()
+            return drained
+        }
+        guard !batch.isEmpty else { return }
         let directory = logsDirectory
-        textLogQueue.async {
+        Self.textLogQueue.async {
             Self.writeTextEntries(batch, in: directory)
             // build130：修剪随刷盘执行（串行队列内
             // 与写文件同序），持续 append 也不会饿死。
@@ -687,16 +826,20 @@ final class DiagnosticLogStore {
         }
     }
 
-    private func flushTextLogSync() {
+    private nonisolated func flushTextLogSync() {
         // 同步刷盘（分享/进后台/取文件）前先关闭全部
         // 合并：汇总行（×N 与首末时间）随本次刷盘
         // 落文件，导出不丢计数。
-        collectMergeSummaries(onlyExpired: false)
-        guard !pendingTextEntries.isEmpty else { return }
-        let batch = pendingTextEntries
-        pendingTextEntries.removeAll()
+        let batch = storage.withLock { state -> [Entry] in
+            Self.collectMergeSummaries(state: &state, onlyExpired: false, now: Date())
+            let drained = state.pendingText
+            state.pendingText.removeAll()
+            return drained
+        }
+        schedulePersist()
+        guard !batch.isEmpty else { return }
         let directory = logsDirectory
-        textLogQueue.sync {
+        Self.textLogQueue.sync {
             Self.writeTextEntries(batch, in: directory)
         }
     }
@@ -745,15 +888,6 @@ final class DiagnosticLogStore {
         }
     }
 
-    /// 修剪与写文件同走串行队列：避免主线程删文件与
-    /// 后台归档/追加并发操作同一目录。
-    private func trimTextLogs() {
-        let directory = logsDirectory
-        textLogQueue.async {
-            Self.trimTextLogs(in: directory)
-        }
-    }
-
     /// build130：修剪改为按修改时间保留最近 7 天且
     /// 总量 ≤20MB（旧口径按文件名字典序留 7 个，
     /// 同日归档名含 UUID 顺序不严格）；修剪挂到每
@@ -788,37 +922,23 @@ final class DiagnosticLogStore {
         }
     }
 
-    @ObservationIgnored private lazy var cachedFileURL: URL = {
+    nonisolated private static let jsonFileURL: URL = {
+        let fileManager = FileManager.default
         let root = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("EchoMusic", isDirectory: true)
         try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
         return root.appendingPathComponent("diagnostic-logs.json")
     }()
 
-    private var fileURL: URL { cachedFileURL }
+    private nonisolated var fileURL: URL { Self.jsonFileURL }
 
     private func load() {
         guard let data = try? Data(contentsOf: fileURL) else { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        entries = Array((try? decoder.decode([Entry].self, from: data))?.prefix(maxEntries) ?? [])
-    }
-
-    private func save() {
-        // 编码与写文件移出主线程（条目为 Sendable 值拷贝）。
-        let snapshot = entries
-        let url = fileURL
-        textLogQueue.async {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            guard let data = try? encoder.encode(snapshot) else { return }
-            // fileURL 的父目录同样只在首次解析时创建，
-            // 写前确保存在，避免同类静默丢盘。
-            try? FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true)
-            try? data.write(to: url, options: .atomic)
-        }
+        let loaded = Array((try? decoder.decode([Entry].self, from: data))?.prefix(Self.maxEntries) ?? [])
+        storage.withLock { $0.entries = loaded }
+        entries = loaded
     }
 }
 
@@ -851,5 +971,7 @@ extension DiagnosticLogStore.Entry {
         repeatCount = max(1, try container.decodeIfPresent(Int.self, forKey: .repeatCount) ?? 1)
         lastDate = try container.decodeIfPresent(Date.self, forKey: .lastDate) ?? date
         mergeSummarized = try container.decodeIfPresent(Bool.self, forKey: .mergeSummarized) ?? false
+        mergeKey = try container.decodeIfPresent(String.self, forKey: .mergeKey)
+            ?? Self.mergeKey(level: level, category: category, runCategory: runCategory, message: message)
     }
 }

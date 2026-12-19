@@ -1141,14 +1141,20 @@ final class PlayerService {
         bindChainEvents()
         _ = autoMixCoordinator
         startPositionTicker()
-        let check = AutoMix017SelfChecks.runSelfChecks()
-        DiagnosticLogStore.shared.append(
-            level: check.passed == check.total ? .info : .warning,
-            category: "自动过渡",
-            message: "AutoMix017 自检 \(check.passed)/\(check.total) 通过",
-            detail: check.failures.isEmpty
-                ? "Coda 0.1.7 规划器/过渡控制器/协调器 15 项等价物自检"
-                : "未通过：\(check.failures.joined(separator: "；"))", runCategory: .playback)
+        // 自检是纯计算+日志，不占首帧后主线程（fix165
+        // 性能 B1-3）：首帧后后台跑，日志走线程安全的
+        // DiagnosticLogStore.append。
+        Task.detached(priority: .utility) {
+            await StartupTiming.waitForFirstFrame()
+            let check = AutoMix017SelfChecks.runSelfChecks()
+            DiagnosticLogStore.shared.append(
+                level: check.passed == check.total ? .info : .warning,
+                category: "自动过渡",
+                message: "AutoMix017 自检 \(check.passed)/\(check.total) 通过",
+                detail: check.failures.isEmpty
+                    ? "Coda 0.1.7 规划器/过渡控制器/协调器 15 项等价物自检"
+                    : "未通过：\(check.failures.joined(separator: "；"))", runCategory: .playback)
+        }
         DiagnosticLogStore.shared.append(
             level: .info, category: "播放链",
             message: "CodaChain 播放链已加载",
@@ -1545,6 +1551,15 @@ final class PlayerService {
         if started {
             currentLoadedSource = loaded
             currentResolvedURL = loaded.url
+#if os(iOS)
+            CodaChainHostCooldown.shared.noteSuccess(host: loaded.url.host)
+#endif
+            // The re-resolve landed: the next freeze is a new
+            // stall, not the tail of the suppressed one
+            // (fix165; the flat 20 s window delayed round two
+            // to exactly +20 s).
+            stallRecoverySuppressedUntil = .distantPast
+            stallAnchorWall = nil
 #if os(iOS)
             if let resolved {
                 currentResolvedSource = resolved
@@ -2857,13 +2872,19 @@ final class PlayerService {
         // CodaChain 播放链（Coda 0.1.7 整链）：引擎/音源/
         // AutoMix017 接线、自检与 LX 宿主预热都在 setupChain。
         setupChain()
-        let queueCheck = PlaybackQueuePlan.runSelfChecks()
-        DiagnosticLogStore.shared.append(
-            level: queueCheck.passed == queueCheck.total ? .info : .warning,
-            category: "队列规则自检",
-            message: "队列规则自检 \(queueCheck.passed)/\(queueCheck.total) 通过",
-            detail: "Play Next 插入/移动、拖动、跳播、修剪、删除重映射、追加、周期、推进决策九组规则", runCategory: .playback)
-        // AutoMix017 自检在 setupChain 内执行并记诊断日志。
+        // 队列规则自检同为纯计算+日志，移出同步段
+        // （fix165 性能 B1-3）；音频会话激活与引擎接线
+        // 保留同步（续播恢复依赖）。
+        Task.detached(priority: .utility) {
+            await StartupTiming.waitForFirstFrame()
+            let queueCheck = PlaybackQueuePlan.runSelfChecks()
+            DiagnosticLogStore.shared.append(
+                level: queueCheck.passed == queueCheck.total ? .info : .warning,
+                category: "队列规则自检",
+                message: "队列规则自检 \(queueCheck.passed)/\(queueCheck.total) 通过",
+                detail: "Play Next 插入/移动、拖动、跳播、修剪、删除重映射、追加、周期、推进决策九组规则", runCategory: .playback)
+        }
+        // AutoMix017 自检在 setupChain 内后台执行并记诊断日志。
         do {
             let mixOptions: AVAudioSession.CategoryOptions = UserDefaults.standard.bool(forKey: "moumusic.mixWithOthers") ? [.mixWithOthers] : []
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: Self.audioSessionMode, policy: Self.audioSessionPolicy(mixing: !mixOptions.isEmpty), options: mixOptions)
@@ -5245,12 +5266,15 @@ final class PlayerService {
     /// the stream failed, re-resolve, resume at the frozen
     /// position, ≤4 rounds then skip/stop with reason).
     /// Suppressed for 20 s after each trigger so the re-resolve
-    /// gets room to land.
+    /// gets room to land; a successful re-load clears the
+    /// suppression (fix165). Start-of-track freezes (anchor and
+    /// position both <2 s, buffering) decide in 4 s, and an
+    /// unknown duration no longer disarms the watchdog.
     fileprivate func updateStallRecovery(position: TimeInterval) {
         let now = Date()
         guard isPlaying, backendHasItem, let track = currentTrack,
               lyricSeekTarget == nil, !isRestoringSeek, !isScrubbing,
-              duration > 0, position < duration - 2 else {
+              position.isFinite, duration <= 0 || position < duration - 2 else {
             stallAnchorWall = nil
             stallAnchorPosition = position
             return
@@ -5268,7 +5292,10 @@ final class PlayerService {
         let wallDelta = now.timeIntervalSince(anchorWall)
         let advanced = position - stallAnchorPosition
         let expected = wallDelta * Double(max(playbackRate, 0.5))
-        if advanced < 0 || advanced >= expected * 0.5 {
+        // A small backward jitter (deck re-reporting around a
+        // frozen sample) is still a freeze; only a real seek
+        // (>2 s back, already guarded above) re-anchors.
+        if advanced < -2 || advanced >= expected * 0.5 {
             // 健康推进累计满 15 秒：卡住换源轮次清零
             // （复核 M2/N1；位置倒退视为新语境，累计归零）。
             if advanced > 0 {
@@ -5284,7 +5311,12 @@ final class PlayerService {
             stallAnchorPosition = position
             return
         }
-        guard wallDelta >= 8 else { return }
+        // Start-of-track fast lane: a track that never got
+        // past 2 s and is buffering is a dead link, not a slow
+        // one — 4 s of freeze decides it, ahead of the deck's
+        // 12 s start deadline. Mid-track freezes keep 8 s.
+        let startStall = stallAnchorPosition < 2 && position < 2 && isBuffering
+        guard wallDelta >= (startStall ? 4 : 8) else { return }
         guard now >= stallRecoverySuppressedUntil else { return }
         stallHealthyAdvance = 0
         stallAnchorWall = nil
@@ -5294,8 +5326,8 @@ final class PlayerService {
             message: "《\(track.name)》播放卡住，自动换源续播",
             detail: [
                 String(format: "卡住位置 %.1f / %.1f 秒", position, duration),
-                String(format: "墙钟判据：8 秒内位置推进 %.2f 秒（倍速 %.2f×，阈值 50%%）",
-                       advanced, Double(playbackRate)),
+                String(format: "墙钟判据：%.0f 秒内位置推进 %.2f 秒（倍速 %.2f×，阈值 50%%）",
+                       startStall ? 4.0 : 8.0, advanced, Double(playbackRate)),
                 "播放链：CodaChain",
                 "地址主机：\(currentResolvedURL?.host ?? "-")",
                 "处理：拒绝当前地址、重新解析并从卡住位置续播（上限四轮）",
@@ -5306,7 +5338,9 @@ final class PlayerService {
     /// 卡住恢复（build-164）：handleChainFailure 在
     /// chainLoadInFlight 时直接返回，卡住恢复曾被静默吞掉
     /// （23:30:35 看门狗触发后无换源日志、38 秒后用户重开
-    /// App）。装载中则每 3 秒重试、最多 5 次，装载结束仍
+    /// App）。装载中则每 2 秒重试、最多 4 次（fix165：
+    /// 触发时距装载开始至少 4–8 秒，deck 起播截止 12 秒，
+    /// 等 8 秒后装载仍未结束即可强制换源），装载结束仍
     /// 卡住才真正换源；位置已推进或已切歌则放弃。
     private func recoverFromStall(trackKey: String, position: TimeInterval, attempt: Int = 0) {
         guard currentTrack?.playbackKey == trackKey else { return }
@@ -5320,7 +5354,7 @@ final class PlayerService {
             return
         }
         if chainLoadInFlight {
-            guard attempt < 5 else {
+            guard attempt < 4 else {
                 if backendPosition > position + 2 {
                     DiagnosticLogStore.shared.append(
                         level: .info, category: "播放卡住",
@@ -5331,12 +5365,12 @@ final class PlayerService {
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "播放卡住",
                     message: "卡住恢复等待装载超时，强制换源",
-                    detail: "等待 \(attempt * 3) 秒后装载仍未结束", runCategory: .playback)
+                    detail: "等待 \(attempt * 2) 秒后装载仍未结束", runCategory: .playback)
                 stallSwitchSource(forceDuringLoad: true)
                 return
             }
             Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(3))
+                try? await Task.sleep(for: .seconds(2))
                 guard let self, !Task.isCancelled else { return }
                 self.recoverFromStall(trackKey: trackKey, position: position, attempt: attempt + 1)
             }

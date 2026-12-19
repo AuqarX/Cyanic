@@ -1,6 +1,145 @@
+import Foundation
+
+/// Per-host transport-failure cooldown shared by the quality
+/// probe, the playback-format probe and deck start failures
+/// (fix165): a host that just timed out or refused with
+/// 408/429/5xx is not re-probed for a short window, so a dead
+/// CDN address stops costing a probe (or two) on every
+/// re-ask. The window doubles per consecutive failure
+/// (20/40/80 s, capped at 120 s) and any success clears it.
+/// Address-level refusals (403/404…) are not recorded: the
+/// address died, not the host.
+final class CodaChainHostCooldown: @unchecked Sendable {
+    static let shared = CodaChainHostCooldown()
+
+    private struct Entry {
+        var failures: Int
+        var until: Date
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+    private static let ladder: [TimeInterval] = [20, 40, 80, 120]
+    private static let capacity = 64
+
+    private init() {}
+
+    private static func key(_ host: String?) -> String? {
+        guard let host = host?.lowercased(), !host.isEmpty else { return nil }
+        return host
+    }
+
+    func isCooling(host: String?) -> Bool {
+        failureCount(host: host) > 0 && remaining(host: host) > 0
+    }
+
+    func failureCount(host: String?) -> Int {
+        guard let key = Self.key(host) else { return 0 }
+        lock.lock()
+        defer { lock.unlock() }
+        // An expired window reads as zero: the candidate-drop
+        // gate must not act on a stale count (fix165 review).
+        guard let entry = entries[key], entry.until > Date() else { return 0 }
+        return entry.failures
+    }
+
+    func remaining(host: String?) -> TimeInterval {
+        guard let key = Self.key(host) else { return 0 }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[key] else { return 0 }
+        return max(entry.until.timeIntervalSinceNow, 0)
+    }
+
+    /// Records one transport failure; returns true when this
+    /// failure (re)armed the cooldown, so callers can log the
+    /// transition once instead of per attempt.
+    @discardableResult
+    func noteFailure(host: String?) -> Bool {
+        guard let key = Self.key(host) else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        let failures = (entries[key]?.failures ?? 0) + 1
+        let ttl = Self.ladder[min(failures - 1, Self.ladder.count - 1)]
+        entries[key] = Entry(failures: failures, until: Date().addingTimeInterval(ttl))
+        if entries.count > Self.capacity {
+            let now = Date()
+            entries = entries.filter { $0.value.until > now }
+        }
+        return true
+    }
+
+    func noteSuccess(host: String?) {
+        guard let key = Self.key(host) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        entries[key] = nil
+    }
+
+    /// The HTTP status an error tree carries, when it has one
+    /// (a status in userInfo, or an HTTP-shaped URLError).
+    /// Local copy of `StreamAttempts.refusalStatus`'s
+    /// extraction: that type is iOS-only, this cooldown is
+    /// shared with the cross-platform format probe.
+    private static func refusalStatus(_ error: Error?) -> Int? {
+        guard let error else { return nil }
+        var queue = [error as NSError]
+        var visited = 0
+        while !queue.isEmpty, visited < 16 {
+            let current = queue.removeFirst()
+            visited += 1
+            for key in ["HTTPStatusCode", "statusCode", "StatusCode"] {
+                if let status = current.userInfo[key] as? Int, (100...599).contains(status) {
+                    return status
+                }
+            }
+            if current.domain == NSURLErrorDomain {
+                switch current.code {
+                case NSURLErrorBadServerResponse: return 502
+                case NSURLErrorUserAuthenticationRequired: return 401
+                default: break
+                }
+            }
+            if let underlying = current.userInfo[NSUnderlyingErrorKey] as? NSError {
+                queue.append(underlying)
+            }
+            if let several = current.userInfo[NSMultipleUnderlyingErrorsKey] as? [NSError] {
+                queue.append(contentsOf: several)
+            }
+        }
+        return nil
+    }
+
+    /// Whether an error is a host-transport failure worth a
+    /// cooldown (timeout / unreachable / 408 / 429 / 5xx).
+    static func isTransportFailure(_ error: Error?) -> Bool {
+        if let status = refusalStatus(error) {
+            return status == 408 || status == 429 || status >= 500
+        }
+        var queue = [error as NSError?].compactMap { $0 }
+        var visited = 0
+        while !queue.isEmpty, visited < 16 {
+            let current = queue.removeFirst()
+            visited += 1
+            if current.domain == NSURLErrorDomain,
+               [NSURLErrorTimedOut, NSURLErrorCannotConnectToHost,
+                NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet,
+                NSURLErrorDNSLookupFailed, NSURLErrorCannotFindHost].contains(current.code) {
+                return true
+            }
+            if let underlying = current.userInfo[NSUnderlyingErrorKey] as? NSError {
+                queue.append(underlying)
+            }
+            if let several = current.userInfo[NSMultipleUnderlyingErrorsKey] as? [NSError] {
+                queue.append(contentsOf: several)
+            }
+        }
+        return false
+    }
+}
+
 #if os(iOS)
 import AudioToolbox
-import Foundation
 
 // CodaChain port for Cyanic — adapted from Coda 0.1.7
 // (Wow-CaiCai/Coda, AGPL-3.0; see COPYING in the Coda
@@ -282,7 +421,11 @@ enum CodaChainAudioQualityCheck {
     /// and completeness is judged after the transfer.
     static func downloadProbe(url: URL, decryptor: CodaChainQMCDecryptor? = nil) async throws -> Checked {
         var result = await probe(url, ranged: true, decryptor: decryptor)
-        if case .refused = result { result = await probe(url, ranged: false, decryptor: decryptor) }
+        // A 408/429 refusal just armed the host cooldown:
+        // the unranged retry would hit the same dead host.
+        if case .refused = result, !CodaChainHostCooldown.shared.isCooling(host: url.host) {
+            result = await probe(url, ranged: false, decryptor: decryptor)
+        }
         switch result {
         case .file(let file):
             guard let size = file.byteCount, size > 0 else {
@@ -306,8 +449,12 @@ enum CodaChainAudioQualityCheck {
     private static func audioFile(at url: URL, durationMS: Int,
                                   decryptor: CodaChainQMCDecryptor? = nil) async throws -> (file: Probe, bitrate: Double?)? {
         var result = await probe(url, ranged: true, decryptor: decryptor)
-        // Some servers refuse a range but serve the file.
-        if case .refused = result { result = await probe(url, ranged: false, decryptor: decryptor) }
+        // Some servers refuse a range but serve the file. A
+        // 408/429 refusal just armed the host cooldown: the
+        // unranged retry would hit the same dead host.
+        if case .refused = result, !CodaChainHostCooldown.shared.isCooling(host: url.host) {
+            result = await probe(url, ranged: false, decryptor: decryptor)
+        }
         let file: Probe
         switch result {
         case .file(let found): file = found
@@ -327,17 +474,58 @@ enum CodaChainAudioQualityCheck {
         return (file, bitrate)
     }
 
-    private enum ProbeResult { case file(Probe), refused(Int), notAudio, unknown }
+    private enum ProbeResult: Sendable { case file(Probe), refused(Int), notAudio, unknown }
 
-    private struct Probe {
+    private struct Probe: Sendable {
         let header: Data
         let byteCount: Double?
         /// AAC and Ogg sound full at rates where an MP3 could only be a preview.
         var isCompact: Bool { [.m4a, .aac, .ogg].contains(CodaChainAudioContainer.sniff(header)) }
     }
 
+    /// In-flight probes by URL+ranged, so a race asking the
+    /// same address from several pins probes it once.
+    private static let probeFlights = ProbeFlights()
+
+    private final class ProbeFlights: @unchecked Sendable {
+        private let lock = NSLock()
+        private var flights: [String: Task<ProbeResult, Never>] = [:]
+
+        func run(key: String, work: @escaping @Sendable () async -> ProbeResult) async -> ProbeResult {
+            lock.lock()
+            if let flight = flights[key] {
+                lock.unlock()
+                return await flight.value
+            }
+            let flight = Task { await work() }
+            flights[key] = flight
+            lock.unlock()
+            let result = await flight.value
+            lock.lock()
+            flights[key] = nil
+            lock.unlock()
+            return result
+        }
+    }
+
     private static func probe(_ url: URL, ranged: Bool,
                               decryptor: CodaChainQMCDecryptor? = nil) async -> ProbeResult {
+        // A host in cooldown answers .unknown at once: the
+        // caller keeps its unchecked-playback semantics, the
+        // 8 s × 2 probe cost does not repeat (fix165).
+        if CodaChainHostCooldown.shared.isCooling(host: url.host) { return .unknown }
+        // Decrypted probes read different bytes per key; only
+        // plain probes coalesce.
+        guard decryptor == nil else {
+            return await probeOnce(url, ranged: ranged, decryptor: decryptor)
+        }
+        return await probeFlights.run(key: "\(ranged)|\(url.absoluteString)") {
+            await probeOnce(url, ranged: ranged, decryptor: nil)
+        }
+    }
+
+    private static func probeOnce(_ url: URL, ranged: Bool,
+                                  decryptor: CodaChainQMCDecryptor? = nil) async -> ProbeResult {
         // Some servers take several seconds to send the first
         // bytes of a large lossless file (8 s budget, as Coda).
         // An encrypted file is judged by its decrypted bytes:
@@ -346,9 +534,21 @@ enum CodaChainAudioQualityCheck {
             url: CodaChainEncryptedAudio.remote(url), timeoutInterval: 8)
         if ranged { request.setValue("bytes=0-41", forHTTPHeaderField: "Range") }
         request.setValue(LXQualityToken.lxUserAgent, forHTTPHeaderField: "User-Agent")
-        guard let (bytes, response) = try? await probeSession.bytes(for: request),
-              let http = response as? HTTPURLResponse else { return .unknown }
+        let fetched: (URLSession.AsyncBytes, URLResponse)
+        do {
+            fetched = try await probeSession.bytes(for: request)
+        } catch {
+            if CodaChainHostCooldown.isTransportFailure(error) {
+                CodaChainHostCooldown.shared.noteFailure(host: url.host)
+            }
+            return .unknown
+        }
+        let (bytes, response) = fetched
+        guard let http = response as? HTTPURLResponse else { return .unknown }
         guard (200...299).contains(http.statusCode) else {
+            if http.statusCode == 408 || http.statusCode == 429 || http.statusCode >= 500 {
+                CodaChainHostCooldown.shared.noteFailure(host: url.host)
+            }
             return (400...499).contains(http.statusCode) ? .refused(http.statusCode) : .unknown
         }
         let type = http.mimeType?.lowercased() ?? ""
@@ -359,7 +559,15 @@ enum CodaChainAudioQualityCheck {
                 header.append(byte)
                 if header.count == 42 { break }
             }
-        } catch { return .unknown }
+        } catch {
+            // A stream that breaks mid-header is a transport
+            // failure on this host (fix165); cancellation is
+            // not (fix165 review).
+            if CodaChainHostCooldown.isTransportFailure(error) {
+                CodaChainHostCooldown.shared.noteFailure(host: url.host)
+            }
+            return .unknown
+        }
         if let decryptor { header = decryptor.decrypt(header, offset: 0) }
         // An ID3 tag in front (QQ Music puts one on FLAC too)
         // hides the audio's own header: read the bytes past it.
@@ -385,6 +593,7 @@ enum CodaChainAudioQualityCheck {
         } else {
             total = nil
         }
+        CodaChainHostCooldown.shared.noteSuccess(host: url.host)
         return .file(Probe(header: header, byteCount: total))
     }
 
