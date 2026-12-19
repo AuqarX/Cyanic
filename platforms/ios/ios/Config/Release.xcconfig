@@ -6,9 +6,10 @@
 
 // IPA slimming (2026-12-19): dSYM for CI strip + size-optimized
 // code generation. -Osize/ThinLTO here cover the app shell target;
-// the SwiftPM targets (KumoneCore/KumoneIOSFeature) get -Osize via
-// Package.swift unsafeFlags because packages do not inherit
-// xcconfig settings. Frame rate / power impact is verified on
+// SwiftPM targets do not inherit xcconfig settings, so they set
+// their levels via Package.swift unsafeFlags: KumoneIOSFeature
+// -Osize, KumoneCore (playback/AutoMix chain) -O for realtime
+// headroom. Frame rate / power impact is verified on
 // device per release.
 DEBUG_INFORMATION_FORMAT = dwarf-with-dsym
 SWIFT_OPTIMIZATION_LEVEL = -Osize

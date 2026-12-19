@@ -30,11 +30,17 @@ let package = Package(
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v5),
-                // IPA slimming (2026-12-19): SwiftPM targets do not
-                // inherit the app xcconfig, so -Osize rides here.
-                // unsafeFlags is permitted because this package is
-                // consumed as a local path dependency.
-                .unsafeFlags(["-Osize"], .when(configuration: .release)),
+                // AutoMix chain stays at -O (2026-12-19): KumoneCore
+                // hosts the whole Coda playback chain (BeatNet
+                // analysis, transition planning, deck rendering).
+                // -Osize slowed its pure-Swift hot loops enough to
+                // miss prepare windows and fall back to fixed fades
+                // (build-157 device report), so this target returns
+                // to -O, matching Coda 0.1.7's Release setting.
+                // The app shell, Widget and KumoneIOSFeature keep
+                // -Osize + ThinLTO. unsafeFlags is permitted
+                // because this package is a local path dependency.
+                .unsafeFlags(["-O"], .when(configuration: .release)),
             ]
         ),
         .testTarget(

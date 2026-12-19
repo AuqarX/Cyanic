@@ -22,7 +22,8 @@ let package = Package(
             ],
             path: "Sources/KumoneIOSFeature",
             swiftSettings: [
-                // IPA slimming (2026-12-19): match KumoneCore -Osize.
+                // IPA slimming (2026-12-19): -Osize for this UI feature
+                // target. KumoneCore (playback/AutoMix chain) stays -O.
                 .unsafeFlags(["-Osize"], .when(configuration: .release)),
             ]
         ),
