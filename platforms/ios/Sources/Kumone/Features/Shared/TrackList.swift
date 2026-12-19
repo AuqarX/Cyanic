@@ -1,3 +1,4 @@
+successfully downloaded text file (SHA: 3e99a3afa7bb4174f7fc3602c4d47dc9ca262c20)
 import SwiftUI
 #if os(iOS)
 import UIKit
@@ -16,9 +17,11 @@ enum TrackRowStyle: Equatable {
     /// Playlist/album detail rows: index or playing state, 50pt artwork,
     /// artist subtitle, visible … menu, current-track highlight.
     case playlist
-    /// Search result rows (Apple Music search shape): 50pt artwork,
-    /// title with VIP/SVIP badge, artist below, trailing … menu,
-    /// hairline divider between rows.
+    /// Search result rows (Apple Music search shape): 50pt artwork
+    /// at the page leading edge (no leading indicator slot; the
+    /// playing waveform overlays the artwork's bottom-trailing
+    /// corner), title with VIP/SVIP badge, artist below,
+    /// trailing … menu, hairline divider between rows.
     case search
 }
 
@@ -322,9 +325,12 @@ struct TrackRow: View, Equatable {
                 .frame(width: 36)
             } else if !hidesLeadingIndex {
                 leadingIndicator
-            } else {
-                // 无序号行（搜索/紧凑）：声波占行首槽位，
+            } else if style != .search {
+                // 无序号行（紧凑）：声波占行首槽位，
                 // 槽位恒定宽，非当前行留空，行高与对齐不变。
+                // 搜索行不设行首槽位（2026-12-19 用户定版）：
+                // 封面贴回页面标准左边缘，正在播放声波改
+                // 叠在封面右下角（见 artwork）。
                 ZStack {
                     if isCurrent {
                         PlayingIndicator(animating: isPlayingCurrent)
@@ -477,7 +483,30 @@ struct TrackRow: View, Equatable {
 
     @ViewBuilder
     private var artwork: some View {
-        if style == .artist || style == .playlist || style == .search {
+        if style == .search {
+            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false, maxPixelSize: 160)
+                .frame(width: 50, height: 50)
+                .compositingGroup()
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+                // 搜索行正在播放指示（2026-12-19 用户定版）：
+                // 声波叠封面右下角，深色半透明衬底保亮色
+                // 封面下可读；播放动画/暂停静态/减少动态
+                // 效果口径与行首槽位版一致（同一
+                // PlayingIndicator）。非当前行无叠加。
+                .overlay(alignment: .bottomTrailing) {
+                    if isCurrent {
+                        PlayingIndicator(animating: isPlayingCurrent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 3)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.black.opacity(0.45)))
+                            .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+                            .padding(3)
+                            .accessibilityLabel(isPlayingCurrent ? "正在播放" : "当前歌曲已暂停")
+                    }
+                }
+        } else if style == .artist || style == .playlist {
             CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false, maxPixelSize: 160)
                 .frame(width: 50, height: 50)
                 // 正在播放指示统一在行首槽位，封面不压徽标。
@@ -1693,7 +1722,9 @@ struct TrackListView: View {
                    index < visibleTracks.count - 1 {
                     // 分隔线左缩进对齐歌名起始：行内距 10 +
                     // 序号区 36 + 间距 12 = 58（专辑行无
-                    // 封面）；歌单行再加封面 50 + 间距 12。
+                    // 封面）；歌单行再加封面 50 + 间距 12；
+                    // 搜索行无序号区：行内距 10 + 封面 50 +
+                    // 间距 12 = 72，与歌名起始对齐。
                     Divider()
                         .padding(.leading, style == .search ? 72 : (style == .albumTrack ? 58 : 120))
                         .padding(.trailing, Theme.Spacing.page)
