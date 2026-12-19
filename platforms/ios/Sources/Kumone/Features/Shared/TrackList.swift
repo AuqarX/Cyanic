@@ -1,4 +1,3 @@
-successfully downloaded text file (SHA: 3e99a3afa7bb4174f7fc3602c4d47dc9ca262c20)
 import SwiftUI
 #if os(iOS)
 import UIKit
