@@ -14,5 +14,11 @@
 DEBUG_INFORMATION_FORMAT = dwarf-with-dsym
 SWIFT_OPTIMIZATION_LEVEL = -Osize
 GCC_OPTIMIZATION_LEVEL = s
-LLVM_LTO = YES_THIN
-SWIFT_LTO = YES_THIN
+// Coda 0.1.7 alignment (2026-12-19): no LTO in the app
+// link unit. ThinLTO ran the LLVM backend at the link
+// line's size level for every module, so KumoneCore's
+// -O frontend still produced size-tuned machine code
+// and AutoMix analysis missed its prepare windows on
+// device (build-157/158). Coda ships -O with no LTO;
+// the shell keeps -Osize at the frontend and strip
+// keeps the size win.

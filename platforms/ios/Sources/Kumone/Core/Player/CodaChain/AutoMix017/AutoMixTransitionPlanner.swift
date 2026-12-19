@@ -67,25 +67,13 @@ enum AutoMixTransitionPlanner {
                    incomingDuration,
                analysis: analysis
            ) {
-            // Item ⑦: the review runs *after* the settings
-            // adjustments (tail cut, bar count, force overrides —
-            // all folded into `configuration` by
-            // `plannerReady`), so the aim the scorer chose and
-            // the geometry the review judges are the same numbers.
-            // A plan the review rejects degrades to the fallback
-            // below with its reason journalled, never silently.
-            if let rejection = review(
-                plan: smartPlan,
-                configuration: configuration,
-                outgoingDuration: outgoingDuration,
-                incomingDuration: incomingDuration,
-                analysis: analysis) {
-                PlaybackJournal.note(
-                    "automix017 plan review rejected: \(rejection)")
-            } else {
-                return standDownIfClashing(
-                    plan: smartPlan, analysis: analysis)
-            }
+            // Coda 0.1.7 alignment (2026-12-19): the smart
+            // plan returns directly, as in Coda. The Cyanic
+            // review() rejection layer and the standDown
+            // energy halving shifted the seam start by
+            // duration/2 and broke the scorer's beat/phase
+            // alignment (device-measured ~5 s late seams).
+            return smartPlan
         }
 
         switch configuration.fallbackBehavior {
@@ -367,81 +355,6 @@ enum AutoMixTransitionPlanner {
         )
     }
 
-    /// Post-adjustment plan review (item ⑦). Returns a rejection
-    /// reason, or nil when the plan is geometrically sound:
-    /// the overlap must land inside both tracks under the
-    /// plan's own tempo rates, respect the tail-cut end the
-    /// scorer aimed at, and carry the confidence the settings
-    /// demand.
-    private static func review(
-        plan: AutoMixTransitionPlan,
-        configuration: AutoMix017Configuration,
-        outgoingDuration: TimeInterval,
-        incomingDuration: TimeInterval,
-        analysis: AutoMix017PairAnalysis
-    ) -> String? {
-        guard plan.duration >= 1 else { return "duration<1s" }
-        guard plan.outgoingStartTime >= 0,
-              plan.incomingStartTime >= 0 else { return "negative start" }
-        let outgoingContent = AutoMixTempoEnvelope.contentDuration(
-            wallClockDuration: plan.duration,
-            startRate: 1, endRate: plan.outgoingEndPlaybackRate)
-        let incomingContent = AutoMixTempoEnvelope.contentDuration(
-            wallClockDuration: plan.duration,
-            startRate: plan.incomingStartPlaybackRate, endRate: 1)
-        if plan.outgoingStartTime + outgoingContent > outgoingDuration + 0.05 {
-            return "outgoing overrun"
-        }
-        if plan.incomingStartTime + incomingContent > incomingDuration + 0.05 {
-            return "incoming overrun"
-        }
-        let secondsPerBar = 240 / max(analysis.outgoing.bpm, 1)
-        let desiredEnd = outgoingDuration
-            - Double(configuration.tailCutBars) * secondsPerBar
-        if plan.outgoingStartTime + outgoingContent > desiredEnd + secondsPerBar {
-            return "aim missed tail-cut end by >1 bar"
-        }
-        if let confidence = plan.confidence,
-           confidence < configuration.minimumAnalysisConfidence {
-            return "confidence below threshold"
-        }
-        return nil
-    }
-
-    /// Intent stand-down (item ①'s intent equivalent): when both
-    /// sides of the seam are at full energy — a loud outgoing
-    /// tail meeting a loud incoming head — a long overlap stacks
-    /// two climaxes. The shipped intent layer stood down to a
-    /// shorter, restrained blend; here the overlap is halved
-    /// (floor 3 s) and the incoming entry stays on its planned
-    /// phrase point.
-    private static func standDownIfClashing(
-        plan: AutoMixTransitionPlan,
-        analysis: AutoMix017PairAnalysis
-    ) -> AutoMixTransitionPlan {
-        let outTail = AutoMixTransitionSignalMetrics.meanEnergy(
-            from: plan.outgoingStartTime,
-            duration: plan.duration,
-            analysis: analysis.outgoing)
-        let inHead = AutoMixTransitionSignalMetrics.meanEnergy(
-            from: plan.incomingStartTime,
-            duration: plan.duration,
-            analysis: analysis.incoming)
-        guard outTail > 0.75, inHead > 0.75, plan.duration > 3 else {
-            return plan
-        }
-        PlaybackJournal.note(
-            "automix017 stand-down: seam energy clash, overlap halved")
-        return AutoMixTransitionPlan(
-            kind: plan.kind,
-            outgoingStartTime: plan.outgoingStartTime + plan.duration / 2,
-            duration: max(plan.duration / 2, 3),
-            incomingStartTime: plan.incomingStartTime,
-            outgoingEndPlaybackRate: plan.outgoingEndPlaybackRate,
-            incomingStartPlaybackRate: plan.incomingStartPlaybackRate,
-            fadeCurve: plan.fadeCurve,
-            confidence: plan.confidence)
-    }
 
     private static func estimatedTailCutDuration(
         bars: Int

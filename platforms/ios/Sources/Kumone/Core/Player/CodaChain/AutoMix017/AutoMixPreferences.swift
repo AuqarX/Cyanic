@@ -172,26 +172,19 @@ struct AutoMix017Configuration: Equatable, Sendable {
         masterEnabled && (transitionsEnabled || orderEnabled || loudnessCompensationEnabled)
     }
 
-    /// The configuration the planner actually runs: settings
-    /// adjustments folded in *before* planning, so the post-plan
-    /// review (item ⑦) judges the same numbers the scorer aimed
-    /// at. Force overrides widen admission gates here, in one
-    /// place, rather than at every gate.
+    /// The configuration the planner actually runs. Coda
+    /// 0.1.7 alignment: unchanged pass-through (see body).
     func plannerReady(feedbackBias: Double = 0) -> AutoMix017Configuration {
-        var config = self
-        if !scoreEnabled { config.mode = .fixed }
-        config.minimumAnalysisConfidence = AutoMix017Feedback
-            .effectiveMinimumConfidence(base: minimumAnalysisConfidence, bias: feedbackBias)
-        if forceBeatMatch {
-            config.minimumAnalysisConfidence = 0
-            if tempoMatchingEnabled {
-                config.maximumTempoAdjustmentPercent = max(maximumTempoAdjustmentPercent, 8)
-            }
-        }
-        if disableTempoRamp {
-            config.tempoMatchingEnabled = false
-        }
-        return config
+        // Coda 0.1.7 alignment (2026-12-19): the planner
+        // receives the configuration unchanged, as in Coda.
+        // The former transform layer (feedback-bias drift of
+        // the confidence gate, scoreEnabled forcing .fixed,
+        // force overrides widening gates) moved plan tiers
+        // away from Coda under identical settings. Feedback
+        // marks are still recorded; they no longer rewrite
+        // the planner's gates.
+        _ = feedbackBias
+        return self
     }
 }
 

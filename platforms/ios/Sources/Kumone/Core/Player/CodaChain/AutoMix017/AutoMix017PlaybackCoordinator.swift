@@ -98,9 +98,6 @@ final class AutoMix017PlaybackCoordinator {
     /// Item ②: one fresh-URL retry per attempt on decoder-class
     /// preparation failures.
     private var decodeRetryUsed = false
-    /// Item ⑥: measured cost of the last preparation (resolve +
-    /// analysis + plan), the dynamic base of the prepare window.
-    private var measuredPreparationCost: TimeInterval = 40
     /// The last seam that ran (or is armed), for feedback marks.
     private(set) var lastSeam: AutoMix017Feedback.SeamRecord?
     /// Feedback bias, refreshed when a mark lands (item ⑫).
@@ -142,16 +139,16 @@ final class AutoMix017PlaybackCoordinator {
         incoming: Track?,
         configuration: AutoMix017Configuration
     ) {
-        // Item ⑭: transitions off → order/loudness still run
-        // (their own APIs below), but no seam is prepared.
-        guard configuration.transitionsWanted(masterEnabled: isEnabled),
+        // Coda 0.1.7 alignment (2026-12-19): the prepare
+        // entry is gated by the master switch only, as in
+        // Coda, and album-order playback transitions like
+        // any other sequence. The former transitionsEnabled
+        // gate and album-order short-circuit suppressed
+        // seams Coda would have prepared.
+        guard isEnabled,
               isPlaying, !repeatsCurrentSong, !transitionHasBegun,
               let outgoing, let outgoingSource, let incoming,
               incoming.playbackKey != outgoing.playbackKey else {
-            return
-        }
-        // Album-order playback keeps the artist's sequencing.
-        if isAlbumOrderContinuation && configuration.albumOrderNoTransition {
             return
         }
         let configuration = configuration.plannerReady(feedbackBias: feedbackBias)
@@ -173,11 +170,11 @@ final class AutoMix017PlaybackCoordinator {
         guard planningTask == nil, deckPreparationTask == nil, preparedContext == nil,
               !engine.hasPreparedAutoMix, attempt != nextAttempt else { return }
 
-        // Item ⑥: the prepare window is the wider of the measured
-        // dynamic base and the user's lead — no fixed 60/65 s
-        // floor, so the slider's low档 stays distinguishable.
+        // Coda 0.1.7 alignment (2026-12-19): smart mode
+        // keeps Coda's 60 s prepare-window floor so analysis
+        // always has the same budget Coda gives it.
         let leadTime = configuration.mode == .smart
-            ? max(measuredPreparationCost, configuration.preloadLeadTime)
+            ? max(configuration.preloadLeadTime, 60)
             : configuration.preloadLeadTime
         if remaining > leadTime { return }
 
@@ -203,7 +200,7 @@ final class AutoMix017PlaybackCoordinator {
         incoming: Track?,
         configuration: AutoMix017Configuration
     ) {
-        guard configuration.transitionsWanted(masterEnabled: isEnabled),
+        guard isEnabled,
               configuration.analysisWanted(masterEnabled: isEnabled),
               let incoming, incoming.playbackKey != outgoing.playbackKey,
               planningTask == nil, preparedContext == nil,
@@ -236,7 +233,6 @@ final class AutoMix017PlaybackCoordinator {
         decodeRetryUsed = false
         preparationGeneration += 1
         let generation = preparationGeneration
-        let startedAt = Date()
         planningTask = Task(priority: .utility) { @MainActor [weak self] in
             guard let self else { return }
             defer { if generation == self.preparationGeneration { self.planningTask = nil } }
@@ -271,15 +267,15 @@ final class AutoMix017PlaybackCoordinator {
                     self.discard(incomingSource)
                     return
                 }
-                // Item ⑥: fold this preparation's measured cost
-                // into the dynamic base (EMA, floor 40 s).
-                let cost = Date().timeIntervalSince(startedAt)
-                self.measuredPreparationCost = max(
-                    40, self.measuredPreparationCost * 0.7 + cost * 0.3)
+                // Coda 0.1.7 alignment (2026-12-19): no
+                // loudness trim/ride staging reaches the
+                // decks; Coda applies base volume x deck
+                // gains only (staging returns .unity, so the
+                // journal line reports neutral trims).
                 let staging = AutoMix017Loudness.staging(
                     outgoing: analysis?.outgoing, incoming: analysis?.incoming,
                     plan: plan,
-                    loudnessEnabled: configuration.loudnessCompensationEnabled)
+                    loudnessEnabled: false)
                 PlaybackJournal.note(
                     "automix017 plan \(outgoing.playbackKey)->\(incoming.playbackKey) \(plan.kind.rawValue) "
                     + "out=\(Int(plan.outgoingStartTime)) in=\(Int(plan.incomingStartTime)) "
@@ -333,10 +329,12 @@ final class AutoMix017PlaybackCoordinator {
         preparedContext = plannedTransition.context
         let generation = preparationGeneration
         let incoming = plannedTransition.context.source
-        let seamCompensation = AutoMix017SeamCalibrationStore.shared
-            .headCompensationSeconds(
-                forRoute: routeMonitor.currentSignature,
-                pinMilliseconds: lastConfiguration?.headLatencyPinMS)
+        // Coda 0.1.7 alignment (2026-12-19): the seam
+        // starts exactly at plan.outgoingStartTime, as in
+        // Coda; the learned route compensation no longer
+        // shifts the start point. Calibration recording
+        // continues for the journal.
+        let seamCompensation: TimeInterval = 0
         deckPreparationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { if generation == self.preparationGeneration { self.deckPreparationTask = nil } }
@@ -346,7 +344,7 @@ final class AutoMix017PlaybackCoordinator {
                 plan: plannedTransition.context.plan,
                 staging: plannedTransition.staging,
                 seamCompensation: seamCompensation,
-                eqEnabled: !(self.lastConfiguration?.disableEQEnvelope ?? false))
+                eqEnabled: true)
             if Task.isCancelled { return }
             guard generation == self.preparationGeneration else { return }
             if !self.engine.hasPreparedAutoMix, !self.transitionHasBegun {
@@ -504,8 +502,11 @@ final class AutoMix017PlaybackCoordinator {
     /// (item ④) — available with transitions off (item ⑭).
     func loudnessTrimDB(for analysis: AutoMix017TrackAnalysis?,
                         configuration: AutoMix017Configuration) -> Double {
+        // Coda 0.1.7 alignment (2026-12-19): whole-track
+        // loudness trim stays neutral; Coda deck gain is
+        // base volume x fade gains only.
         AutoMix017Loudness.trimDB(
-            for: analysis, enabled: configuration.loudnessCompensationEnabled)
+            for: analysis, enabled: false)
     }
 
     /// Analysis for one track (disk cache → analyzer), for the
@@ -631,7 +632,7 @@ final class AutoMix017PlaybackCoordinator {
             // Item ⑤: the plan survives the deck failure — fade
             // the active deck and advance at the plan's entry
             // point instead of a hard cut at 0 s.
-            if self.lastConfiguration?.transitionsWanted(masterEnabled: true) ?? true {
+            if self.lastConfiguration != nil {
                 PlaybackJournal.note("automix017 single-deck fallback: inPoint=\(Int(context.plan.incomingStartTime))")
                 if var seam = self.lastSeam { seam.path = "singleDeckFade"; self.lastSeam = seam }
                 self.onSingleDeckFallback?(context)
@@ -678,16 +679,15 @@ final class AutoMix017PlaybackCoordinator {
                     source: fresh, plan: context.plan, staging: context.staging)
                 self.preparedContext = freshContext
                 self.plannedTransition = nil
-                let seamCompensation = AutoMix017SeamCalibrationStore.shared
-                    .headCompensationSeconds(
-                        forRoute: self.routeMonitor.currentSignature,
-                        pinMilliseconds: self.lastConfiguration?.headLatencyPinMS)
+                // Coda alignment: retry path also starts the
+                // seam exactly at the plan point (compensation 0).
+                let seamCompensation: TimeInterval = 0
                 await self.engine.prepareAutoMix(
                     fresh.source, identifier: context.incoming.playbackKey,
                     plan: context.plan,
                     staging: context.staging,
                     seamCompensation: seamCompensation,
-                    eqEnabled: !(self.lastConfiguration?.disableEQEnvelope ?? false))
+                    eqEnabled: true)
                 if !self.engine.hasPreparedAutoMix, !self.transitionHasBegun {
                     self.preparedContext = nil
                     self.discard(fresh)

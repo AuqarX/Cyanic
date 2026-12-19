@@ -59,13 +59,16 @@ enum AutoMix017SelfChecks {
             check("planner.default.ratesBent", false)
         }
 
-        // Score off must be an explicit dark state, not an accident.
+        // Coda alignment: plannerReady passes the
+        // configuration through unchanged; scoreEnabled no
+        // longer forces a fixed plan (Coda has no such
+        // transform), so the smart plan stands.
         var darkConfig = AutoMix017Configuration()
         darkConfig.scoreEnabled = false
         let darkPlan = AutoMixTransitionPlanner.makePlan(
             configuration: darkConfig.plannerReady(), outgoingDuration: 240,
             incomingDuration: 210, analysis: pair)
-        check("planner.scoreOff.fixed", darkPlan?.kind == .fixed)
+        check("planner.scoreOff.aligned", darkPlan?.kind == .smart)
 
         // MARK: Fallback semantics (item ⑧)
 
@@ -187,7 +190,7 @@ enum AutoMix017SelfChecks {
                   appliedCompensationSeconds: 0.019, errorSeconds: -0.004,
                   planConfidence: 0.9) ?? 0, 23))
 
-        // MARK: Prepare window (item ⑥) — no fixed floor
+        // MARK: Prepare window — Coda 60 s floor
 
         let window30 = prepareWindow(dynamicBase: 40, lead: 30)
         let window65 = prepareWindow(dynamicBase: 40, lead: 65)
@@ -245,25 +248,31 @@ enum AutoMix017SelfChecks {
 
         // MARK: Force overrides (item ⑬)
 
+        // Coda alignment: force overrides no longer widen
+        // planner gates; plannerReady is a pass-through.
         var forced = AutoMix017Configuration()
         forced.forceBeatMatch = true
         let forcedReady = forced.plannerReady()
-        check("overrides.forceBeatMatch",
-              forcedReady.minimumAnalysisConfidence == 0
-              && forcedReady.maximumTempoAdjustmentPercent == 8)
+        check("overrides.forceBeatMatch.aligned",
+              forcedReady.minimumAnalysisConfidence
+                  == forced.minimumAnalysisConfidence
+              && forcedReady.maximumTempoAdjustmentPercent
+                  == forced.maximumTempoAdjustmentPercent)
         check("overrides.pinDefaultNil", AutoMix017Configuration().headLatencyPinMS == nil)
 
         return Result(passed: passed, total: total, failures: failures)
     }
 
-    /// The prepare window formula the coordinator runs (item ⑥),
-    /// mirrored here so the floor behaviour is checkable: wider
-    /// of dynamic base and user lead, never narrower than the
-    /// plan's trigger remaining plus the deck allowance.
+    /// The prepare window formula the coordinator runs,
+    /// mirrored here so the floor behaviour is checkable:
+    /// Coda's 60 s floor under the user's lead, never
+    /// narrower than the plan's trigger remaining plus
+    /// the deck allowance.
     private static func prepareWindow(dynamicBase: TimeInterval,
                                       lead: TimeInterval,
                                       triggerRemaining: TimeInterval? = nil) -> TimeInterval {
-        max(max(dynamicBase, lead), (triggerRemaining ?? 0) + 12)
+        _ = dynamicBase
+        return max(max(lead, 60), (triggerRemaining ?? 0) + 12)
     }
 
     // MARK: - Synthetic fixtures

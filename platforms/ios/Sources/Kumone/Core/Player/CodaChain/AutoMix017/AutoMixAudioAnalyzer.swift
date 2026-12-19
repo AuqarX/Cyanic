@@ -189,16 +189,8 @@ nonisolated enum AutoMix017AnalysisError: LocalizedError {
     case invalidAudioBuffer
     case invalidModelOutput
     case invalidRemoteResponse
-    /// Heat fix H21: analysis deferred while the
-    /// device is thermally throttled or in Low Power
-    /// Mode; the planner's fixed-crossfade fallback
-    /// covers this track.
-    case deferredForEnergyState
-
     var errorDescription: String? {
         switch self {
-        case .deferredForEnergyState:
-            String(localized: "设备发热或低电量，歌曲分析已延后。")
         case .modelMissing:
             String(localized: "BeatNet Core ML 模型未包含在应用中。")
         case .audioTrackMissing:
@@ -235,9 +227,9 @@ actor AutoMix017AudioAnalyzer {
     /// pass (the merge reads the pass's local array, and a
     /// finished track's segments are dropped below), so this
     /// cap bounds resume-after-cancel reuse, not planning
-    /// coverage: 24 segments hold two concurrent pair
+    /// coverage: 64 segments hold the in-flight segment results (Coda parity).
     /// analyses of typical-length tracks outright.
-    private static let maximumCachedSegments = 24
+    private static let maximumCachedSegments = 64
 
     private var cachedAnalyses: [CacheKey: AutoMix017TrackAnalysis] = [:]
     private var cachedAnalysisOrder: [CacheKey] = []
@@ -338,21 +330,19 @@ actor AutoMix017AudioAnalyzer {
             cachedFullTrackAnalyses[request.trackKey] = stored
             cachedFullTrackOrder.removeAll { $0 == request.trackKey }
             cachedFullTrackOrder.append(request.trackKey)
+            // Coda alignment fix: enforce the same full-track
+            // cap on the disk-hit path as on the fresh path.
+            while cachedFullTrackOrder.count > Self.maximumCachedFullTracks {
+                let evicted = cachedFullTrackOrder.removeFirst()
+                cachedFullTrackAnalyses.removeValue(forKey: evicted)
+            }
             return stored
         }
 
-        // Heat fix H21: a cache miss under a serious/
-        // critical thermal state or Low Power Mode
-        // defers the decode + CoreML pass (and the
-        // staged download ahead of it); the planner
-        // falls back to the fixed crossfade for this
-        // track. Cache hits above stay free.
-        let processInfo = ProcessInfo.processInfo
-        if processInfo.isLowPowerModeEnabled
-            || processInfo.thermalState == .serious
-            || processInfo.thermalState == .critical {
-            throw AutoMix017AnalysisError.deferredForEnergyState
-        }
+        // Coda 0.1.7 alignment (2026-12-19): no thermal /
+        // low-power deferral gate; analysis always runs,
+        // as in Coda. The former H21 gate silently routed
+        // uncached tracks to the fixed-crossfade fallback.
 
         if !request.source.url.isFileURL {
             _ = try await stagedSourceURL(
