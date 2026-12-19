@@ -264,6 +264,13 @@ final class LXHostCoordinator {
             within: deadline)
         let rounds = Set(states.filter { !$0.done }.flatMap { $0.tokens.map(Self.round) }).sorted(by: >)
         var best: (stream: AudioSourceStream, score: Int)?
+        // Prefetch and background resolves (next-track
+        // preparation) skip the rounds and go straight to
+        // the ladder probe below: it verifies each tier's
+        // real address and locks the highest playable one,
+        // so the transition starts on the prepared result
+        // instead of re-racing at the seam (fix166b).
+        if priority == .user {
         for (index, round) in rounds.enumerated() {
             let active = states.filter { state in !state.done && state.tokens.contains { Self.round(of: $0) == round } }
             guard !active.isEmpty else { continue }
@@ -299,6 +306,29 @@ final class LXHostCoordinator {
             guard let next else { break }
             if (found.stream.quality.map { AudioSourceTiers.rank($0) * 10 } ?? -1) >= next { break }
         }
+        }
+        if best == nil {
+            // The rounds produced nothing. When no entry
+            // recorded a real refusal either, the rounds
+            // never actually asked the script (the build-165
+            // instant-failure signature: 0.0s, unnamed) —
+            // say so in the log, then probe the ladder
+            // pin by pin, the path the panel pick uses.
+            if priority == .user, states.allSatisfy({ $0.firstError == nil }) {
+                DiagnosticLogStore.shared.append(
+                    level: .warning, category: "音源解析",
+                    message: "竞速轮次未实际提问，转阶梯预解析",
+                    detail: "《\(query.track.name)》条目 \(states.count) 个，已停 \(states.filter { $0.done }.count) 个，档位表 \(states.map { "\($0.entry.platform):\($0.tokens.count)" }.joined(separator: "、"))",
+                    runCategory: .source)
+            }
+            if let probed = await ladderProbe(
+                query: query, goal: goal, states: states,
+                deadline: deadline ?? raceDeadline, priority: priority) {
+                let slow = Self.requiresWholeFileDecryption(probed.url)
+                best = (probed, Self.score(probed.quality, slow: slow, goal: goal))
+            }
+            try Task.checkCancellation()
+        }
         if let stream = best?.stream {
             prefetchFailures[failureKey] = nil
             if let pin = stream.pin { CodaChainCustomSourceResults.shared.choose(query, pin) }
@@ -333,6 +363,92 @@ final class LXHostCoordinator {
             .init(source: .custom, kind: .noStream,
                   reason: reason.isEmpty ? "LX 音源没有返回可播放地址" : reason),
         ])
+    }
+
+    /// The quality ladder, probed pin by pin from the top
+    /// tier down (fix166b): every ask is a real request
+    /// whose address is format- and reachability-checked
+    /// by `ask`, so the locked tier is the highest one
+    /// this source can actually serve for this song, not
+    /// merely the highest it declares. Next-track
+    /// preparation runs this directly; a user tap runs it
+    /// when the rounds produced nothing. Pins the rounds
+    /// just asked and failed are not asked again — their
+    /// recorded reason is carried into the failure detail
+    /// instead, so a genuine no-copy still fails fast and
+    /// named. The first verified answer meeting the goal
+    /// wins at once; below-goal verified answers are kept
+    /// while higher rounds on other entries are probed.
+    private func ladderProbe(query: AudioSourceQuery, goal: QualityRace.Goal,
+                             states: [EntryState], deadline: QualityRace.Deadline,
+                             priority: CodaChainCustomSourcePriority) async -> AudioSourceStream? {
+        let rounds = Set(states.flatMap { $0.tokens.map(Self.round) }).sorted(by: >)
+        var best: (stream: AudioSourceStream, rank: Int)?
+        func consider(_ stream: AudioSourceStream, pin: CustomSourcePin) -> Bool {
+            var stream = stream
+            stream.pin = pin
+            let rank = stream.quality.map(AudioSourceTiers.fineRank) ?? -1
+            if best == nil || rank > best!.rank { best = (stream, rank) }
+            return goal.meets(stream.quality)
+        }
+        for round in rounds {
+            for state in states where !state.done {
+                guard ContinuousClock.now < deadline.instant, !Task.isCancelled else {
+                    if let best { logLadder(query: query, stream: best.stream, priority: priority) }
+                    return best?.stream
+                }
+                guard let token = state.tokens.first(where: { Self.round(of: $0) == round }) else { continue }
+                let pin = CustomSourcePin(
+                    sourceID: state.entry.scriptID, sourceName: state.entry.script,
+                    platform: state.entry.platform, token: token)
+                if let known = CodaChainCustomSourceResults.shared.outcome(
+                    query, pin, failureMaxAge: priority == .user ? 30 : .infinity) {
+                    switch known {
+                    case .found(let result):
+                        if consider(result.stream, pin: pin) {
+                            logLadder(query: query, stream: best!.stream, priority: priority)
+                            return best!.stream
+                        }
+                        continue
+                    case .failed(let reason):
+                        state.noteError(AudioSourceMiss.noStream(reason))
+                        continue
+                    }
+                }
+                switch await askPin(query: query, pin: pin) {
+                case .found(let found):
+                    if consider(found.stream, pin: pin) {
+                        logLadder(query: query, stream: best!.stream, priority: priority)
+                        return best!.stream
+                    }
+                case .notFound:
+                    state.noteError(AudioSourceMiss.noStream("未在该平台找到这首歌"))
+                    state.done = true
+                case .failed(let reason, _):
+                    state.noteError(AudioSourceMiss.noStream(reason))
+                case .cancelled:
+                    if let best { logLadder(query: query, stream: best.stream, priority: priority) }
+                    return best?.stream
+                }
+            }
+            if let best, goal.meets(best.stream.quality) { break }
+        }
+        if let best { logLadder(query: query, stream: best.stream, priority: priority) }
+        return best?.stream
+    }
+
+    /// One line per locked ladder result: which source,
+    /// platform and tier the preparation settled on, and
+    /// that its address passed the check.
+    private func logLadder(query: AudioSourceQuery, stream: AudioSourceStream,
+                           priority: CodaChainCustomSourcePriority) {
+        let pin = stream.pin
+        let served = stream.quality.map { String(describing: $0) } ?? "未测出"
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "音源解析",
+            message: priority == .user ? "阶梯选档" : "预备选档",
+            detail: "《\(query.track.name)》custom \(pin?.sourceName ?? "?")/\(pin?.platform ?? "?") \(pin?.token ?? "?") → \(served)，地址校验\(stream.quality == nil ? "未确认（兜底）" : "通过")",
+            runCategory: .source)
     }
 
     /// How an answer ranks against the other rounds': meeting
@@ -375,6 +491,10 @@ final class LXHostCoordinator {
                 state.firstError = error
                 state.done = true
             case nil:
+                // No load result at all: name it, or the entry
+                // fails silently and the whole resolve reports
+                // an unnamed no-address (fix166b).
+                state.firstError = AudioSourceMiss.noStream("音源运行时未就绪")
                 state.done = true
             }
         }
@@ -416,6 +536,7 @@ final class LXHostCoordinator {
             case .found(let result)?:
                 if result.stream.quality != nil { return found(result.stream, token) }
                 state.noteUnchecked(result.stream, token: token)
+                state.noteError(AudioSourceMiss.noStream("播放地址无法连接"))
                 continue
             case .failed(let reason)?:
                 state.noteError(AudioSourceMiss.noStream(reason))
@@ -436,7 +557,13 @@ final class LXHostCoordinator {
                     state.info = fetched
                     info = fetched
                 }
-                guard let runtime = state.runtime, let info else { break }
+                guard let runtime = state.runtime, let info else {
+                    // Never fail unnamed (fix166b): a missing
+                    // runtime here means prepare did not arm
+                    // this entry.
+                    state.noteError(AudioSourceMiss.noStream("音源运行时未就绪"))
+                    break
+                }
                 let result = try await ask(pin, info: info, runtime: runtime, query: query).stream
                 // The server did not answer the check: a lower tier may.
                 if result.quality == nil {
