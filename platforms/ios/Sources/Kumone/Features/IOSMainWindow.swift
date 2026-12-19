@@ -1388,11 +1388,12 @@ private struct RootWallpaperLayer: View {
 }
 
 /// 迷你栏 accessory（#138 P7 观察下沉）：详情页
-/// 沉浸明暗、「我的」页沉浸明暗与沉浸开关只在
-/// 本视图读取，墨色翻转只重算迷你栏。判定优先
-/// 级与原根实现一致（G6）：当前可见详情页沉浸
-/// 明暗最优先，无详情页时回落「我的」tab 沉浸
-/// 背景，再回落 App 外观。
+/// 沉浸明暗、报告页背景明暗、「我的」页沉浸明暗
+/// 与沉浸开关只在本视图读取，墨色翻转只重算迷你
+/// 栏。判定优先级（G6）：当前可见详情页沉浸明暗
+/// 最优先，其次报告页取色背景明暗（2026-12-19
+/// 迷你栏适配，报告页 push 详情时详情信号在上），
+/// 再回落「我的」tab 沉浸背景，最后回落 App 外观。
 private struct MiniPlayerAccessoryView: View {
     let selectedTab: IOSTab
     let resolvedColorScheme: ColorScheme
@@ -1405,6 +1406,13 @@ private struct MiniPlayerAccessoryView: View {
     /// 信号同步墨色。信号定义与发布见
     /// ArtistDetailStyle 的 DetailBackdropLightState。
     private var detailBackdrop = DetailBackdropLightState.shared
+    /// 听歌报告页取色背景明暗（2026-12-19）：报告页
+    /// 在 accessory 之外发布其背景底部区域明度，迷你
+    /// 栏在报告页可见时按报告页实际背景翻转墨色与
+    /// 玻璃外观，不再回落「我的」页封面信号。信号
+    /// 定义与发布见 ListeningReportPage 的
+    /// ReportBackdropLightState。
+    private var reportBackdrop = ReportBackdropLightState.shared
     /// 「我的」页沉浸背景明暗（与页面前景同源信号）：
     /// 迷你栏在 TabView 层不在页面环境子树内，靠它
     /// 在我的 tab + 沉浸开时同步翻转墨色（#125）。
@@ -1424,6 +1432,9 @@ private struct MiniPlayerAccessoryView: View {
         if let detailIsLight = detailBackdrop.topIsLight {
             return detailIsLight ? .light : .dark
         }
+        if let reportIsLight = reportBackdrop.topIsLight {
+            return reportIsLight ? .light : .dark
+        }
         return profileBackdropActive
             ? (profileBackdrop.isLight ? .light : .dark)
             : resolvedColorScheme
@@ -1432,6 +1443,9 @@ private struct MiniPlayerAccessoryView: View {
     private var miniPlayerInk: Color {
         if let detailIsLight = detailBackdrop.topIsLight {
             return detailIsLight ? .black : .white
+        }
+        if let reportIsLight = reportBackdrop.topIsLight {
+            return reportIsLight ? .black : .white
         }
         return profileBackdropActive
             ? (profileBackdrop.isLight ? .black : .white)

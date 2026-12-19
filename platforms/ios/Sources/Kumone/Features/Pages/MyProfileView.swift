@@ -867,49 +867,59 @@ struct MyProfileView: View {
 
     /// 入口卡右半耳机图片区（2026-12-19 用户定版：
     /// 占卡片右半区域、完整落在卡内不溢出；与报告页
-    /// 圆环共用 ReportEarphoneImageStore 同一张图，
-    /// 点按选图/更换、长按可删除；内层 Button 拦截
-    /// 点按，不误触发整卡进报告）。
+    /// 圆环共用 ReportEarphoneImageStore 同一张图；
+    /// 内层控件拦截点按，不误触发整卡进报告）。上传
+    /// 后图片直接呈现在卡片上：无底板方框、无描边、
+    /// 无圆角裁剪，透明底图主体浮在卡片底色上、不
+    /// 透明图按原图完整呈现（fit 不裁切）；未上传时
+    /// 保留底板占位形态，上传入口可辨识（10:56 定
+    /// 版）。交互（10:59 定版）：未上传点按直接选图；
+    /// 已上传点按在原地弹出系统液态玻璃菜单（上
+    /// 「更换图片」、下「删除图片」红色字），原长按
+    /// 菜单移除、统一为点按菜单。
+    @ViewBuilder
     private var earphoneImageArea: some View {
-        Button {
-            showEarphonePicker = true
-        } label: {
-            ZStack {
-                if let image = earphoneStore.image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    VStack(spacing: Theme.Spacing.xs) {
-                        Image(systemName: "headphones")
-                            .font(.system(size: 24, weight: .medium))
-                        Text("上传耳机图片")
-                            .font(AppFont.font(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(.secondary)
-                }
-            }
-            .frame(width: 132, height: 92)
-            .background(Color.primary.opacity(0.06))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .contextMenu {
-            if earphoneStore.image != nil {
+        if let image = earphoneStore.image {
+            Menu {
                 Button {
                     showEarphonePicker = true
                 } label: {
-                    Label("更换耳机图片", systemImage: "photo")
+                    Label("更换图片", systemImage: "photo")
                 }
                 Button(role: .destructive) {
                     earphoneStore.clear()
                 } label: {
-                    Label("删除耳机图片", systemImage: "trash")
+                    Label("删除图片", systemImage: "trash")
                 }
+            } label: {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 132, height: 92)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel(Text(verbatim: "更换耳机图片"))
+        } else {
+            Button {
+                showEarphonePicker = true
+            } label: {
+                VStack(spacing: Theme.Spacing.xs) {
+                    Image(systemName: "headphones")
+                        .font(.system(size: 24, weight: .medium))
+                    Text("上传耳机图片")
+                        .font(AppFont.font(size: 11, weight: .medium))
+                }
+                .foregroundStyle(.secondary)
+                .frame(width: 132, height: 92)
+                .background(
+                    Color.primary.opacity(0.06),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: "上传耳机图片"))
         }
-        .accessibilityLabel(Text(verbatim: earphoneStore.image == nil ? "上传耳机图片" : "更换耳机图片"))
     }
 
     @MainActor

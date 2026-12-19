@@ -1,5 +1,6 @@
 #if os(iOS)
 import CoreTransferable
+import Observation
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -69,6 +70,7 @@ struct ListeningReportPage: View {
         }
         .detailSoftTopScrollEdge()
         .background { pageBackground }
+        .publishReportBackdrop(isLight: reportBackdropIsLight)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .compatHiddenToolbarBackground()
@@ -382,15 +384,31 @@ struct ListeningReportPage: View {
     /// 页面底色；无本周数据（或封面取色失败）回退
     /// 默认底色，不编色。浅色用粉彩化取色、深色用
     /// 压暗取色，页面 primary 文字两模式均可读。
+    /// 整页背景渐变停靠点（不透明度、位置）：背景绘制
+    /// 与迷你栏墨色判定共用同一份停靠点，底部区域明度
+    /// 按迷你栏所在位置的实际混合色计算，不另写一份
+    /// 近似数值（2026-12-19 迷你栏报告页适配）。
+    private static let pageTintStops: [(opacity: Double, location: Double)] = [
+        (opacity: 0.85, location: 0),
+        (opacity: 0.35, location: 0.45),
+        (opacity: 0, location: 0.85)
+    ]
+
+    /// 渐变是否实际绘制（与原 pageBackground 同条件）。
+    private var pageTintActive: Bool {
+        weekCoverURL != nil && loadedWeekCoverURL == weekCoverURL && weekColors != .fallback
+    }
+
     private var pageBackground: some View {
         ZStack {
             Color(.systemBackground)
-            if weekCoverURL != nil, loadedWeekCoverURL == weekCoverURL, weekColors != .fallback {
-                LinearGradient(stops: [
-                    .init(color: weekTint.opacity(0.85), location: 0),
-                    .init(color: weekTint.opacity(0.35), location: 0.45),
-                    .init(color: weekTint.opacity(0), location: 0.85)
-                ], startPoint: .top, endPoint: .bottom)
+            if pageTintActive {
+                LinearGradient(
+                    stops: Self.pageTintStops.map {
+                        .init(color: weekTint.opacity($0.opacity),
+                              location: CGFloat($0.location))
+                    },
+                    startPoint: .top, endPoint: .bottom)
             }
         }
         .ignoresSafeArea()
@@ -398,15 +416,97 @@ struct ListeningReportPage: View {
                    value: loadedWeekCoverURL)
     }
 
-    private var weekTint: Color {
+    /// 本周取色 HSB（浅色粉彩、深色压暗）：weekTint
+    /// 绘制与底部明度计算共用同一组分量。
+    private var weekTintHSB: (hue: Double, saturation: Double, brightness: Double) {
         if colorScheme == .dark {
-            return Color(hue: weekColors.hue,
-                         saturation: min(weekColors.saturation * 0.9, 0.65),
-                         brightness: 0.30)
+            return (hue: weekColors.hue,
+                    saturation: min(weekColors.saturation * 0.9, 0.65),
+                    brightness: 0.30)
         }
-        return Color(hue: weekColors.hue,
-                     saturation: min(weekColors.saturation * 0.55, 0.42),
-                     brightness: 0.94)
+        return (hue: weekColors.hue,
+                saturation: min(weekColors.saturation * 0.55, 0.42),
+                brightness: 0.94)
+    }
+
+    private var weekTint: Color {
+        let hsb = weekTintHSB
+        return Color(hue: hsb.hue, saturation: hsb.saturation, brightness: hsb.brightness)
+    }
+
+    /// 迷你栏所在位置（整页高度约 90% 处）的背景是否
+    /// 浅色：渐变在该位置的不透明度（按 pageTintStops
+    /// 线性插值）把取色混合到系统底色上，再算混合色
+    /// 相对明度。渐变在底部已渐隐到 0，底部实际色由
+    /// 系统底色主导——浅色模式恒浅、深色模式恒深，封面
+    /// 取色落地前后判定一致，进页首帧即正确墨色、不闪
+    /// 错色；停靠点日后调整时判定随同一份停靠点跟随。
+    private var reportBackdropIsLight: Bool {
+        reportBackdropBottomLuminance > 0.55
+    }
+
+    private var reportBackdropBottomLuminance: Double {
+        let sampleLocation = 0.90
+        let bottomTintOpacity = pageTintActive
+            ? Self.tintOpacity(at: sampleLocation)
+            : 0
+        let tint = Self.rgbComponents(fromHSB: weekTintHSB)
+        let base: (red: Double, green: Double, blue: Double) =
+            colorScheme == .dark ? (red: 0, green: 0, blue: 0) : (red: 1, green: 1, blue: 1)
+        let red = tint.red * bottomTintOpacity + base.red * (1 - bottomTintOpacity)
+        let green = tint.green * bottomTintOpacity + base.green * (1 - bottomTintOpacity)
+        let blue = tint.blue * bottomTintOpacity + base.blue * (1 - bottomTintOpacity)
+        return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+    }
+
+    /// 渐变停靠点在给定位置的不透明度（分段线性插值，
+    /// 首停靠点之前取首值、末停靠点之后取末值）。
+    private static func tintOpacity(at location: Double) -> Double {
+        let stops = pageTintStops
+        guard let first = stops.first, let last = stops.last else { return 0 }
+        if location <= first.location { return first.opacity }
+        if location >= last.location { return last.opacity }
+        for index in 1..<stops.count {
+            let upper = stops[index]
+            let lower = stops[index - 1]
+            if location <= upper.location {
+                let span = upper.location - lower.location
+                guard span > 0 else { return upper.opacity }
+                let fraction = (location - lower.location) / span
+                return lower.opacity + (upper.opacity - lower.opacity) * fraction
+            }
+        }
+        return last.opacity
+    }
+
+    /// HSB 转 RGB 分量（相对明度计算用，sRGB 近似）。
+    private static func rgbComponents(
+        fromHSB hsb: (hue: Double, saturation: Double, brightness: Double)
+    ) -> (red: Double, green: Double, blue: Double) {
+        let wrappedHue = hsb.hue.truncatingRemainder(dividingBy: 1)
+        let normalizedHue = wrappedHue < 0 ? wrappedHue + 1 : wrappedHue
+        let chroma = hsb.brightness * hsb.saturation
+        let sector = normalizedHue * 6
+        let x = chroma * (1 - abs(sector.truncatingRemainder(dividingBy: 2) - 1))
+        let match = hsb.brightness - chroma
+        var components: (red: Double, green: Double, blue: Double) = (red: chroma, green: 0, blue: x)
+        switch Int(sector) % 6 {
+        case 0:
+            components = (red: chroma, green: x, blue: 0)
+        case 1:
+            components = (red: x, green: chroma, blue: 0)
+        case 2:
+            components = (red: 0, green: chroma, blue: x)
+        case 3:
+            components = (red: 0, green: x, blue: chroma)
+        case 4:
+            components = (red: x, green: 0, blue: chroma)
+        default:
+            components = (red: chroma, green: 0, blue: x)
+        }
+        return (red: components.red + match,
+                green: components.green + match,
+                blue: components.blue + match)
     }
 
     @MainActor
@@ -1637,16 +1737,40 @@ private struct ReportTodayRing: View {
         .gatedAnimation(Theme.Animation.smooth, value: today.totalMinutes)
     }
 
+    /// 圆环中心耳机图区：与入口卡同口径（2026-12-19
+    /// 10:57 定版）——上传后图片直接呈现在玻璃圆内，
+    /// 无底板方框、无描边、无裁剪，透明底主体浮现、
+    /// 不透明图按原样完整呈现；未上传时占位带底板
+    /// 方框，上传入口可辨识。交互（10:59 定版）：未
+    /// 上传点按直接选图；已上传点按在原地弹出系统
+    /// 液态玻璃菜单（上「更换图片」、下「删除图片」
+    /// 红色字），原长按菜单移除、统一为点按菜单。
+    @ViewBuilder
     private var earphoneArea: some View {
-        Button {
-            onPickEarphone()
-        } label: {
-            if let earphoneImage {
+        if let earphoneImage {
+            Menu {
+                Button {
+                    onPickEarphone()
+                } label: {
+                    Label("更换图片", systemImage: "photo")
+                }
+                Button(role: .destructive) {
+                    onDeleteEarphone()
+                } label: {
+                    Label("删除图片", systemImage: "trash")
+                }
+            } label: {
                 Image(uiImage: earphoneImage)
                     .resizable()
                     .scaledToFit()
-                    .frame(height: 72)
-            } else {
+                    .frame(maxWidth: 160, maxHeight: 72)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("更换耳机图片")
+        } else {
+            Button {
+                onPickEarphone()
+            } label: {
                 VStack(spacing: Theme.Spacing.xs) {
                     Image(systemName: "headphones")
                         .font(.system(size: 34, weight: .light))
@@ -1655,24 +1779,15 @@ private struct ReportTodayRing: View {
                         .font(AppFont.font(.caption2))
                         .foregroundStyle(.secondary)
                 }
-                .frame(height: 72)
+                .frame(width: 132, height: 72)
+                .background(
+                    Color.primary.opacity(0.06),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+                .contentShape(Rectangle())
             }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(earphoneImage == nil ? "上传耳机图片" : "更换耳机图片")
-        .contextMenu {
-            Button {
-                onPickEarphone()
-            } label: {
-                Label("更换图片", systemImage: "photo")
-            }
-            if earphoneImage != nil {
-                Button(role: .destructive) {
-                    onDeleteEarphone()
-                } label: {
-                    Label("删除图片", systemImage: "trash")
-                }
-            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("上传耳机图片")
         }
     }
 }
@@ -2124,6 +2239,84 @@ private struct ReportPlatformBar: View {
         }
         .frame(height: 14)
         .clipShape(Capsule())
+    }
+}
+
+/// 听歌报告页背景明暗的共享状态（2026-12-19 迷你栏
+/// 适配）：报告页出现时发布、消失时撤下，TabView 层
+/// 迷你栏读栈顶信号同步墨色（accessory 不在报告页
+/// 环境子树内，与详情页 DetailBackdropLightState 同一
+/// 路线）。报告页此前不在任何背景信号覆盖内，迷你栏
+/// 回落「我的」页封面信号，暗封面时白字压在报告页
+/// 浅色取色背景上看不清。栈按发布顺序维护：报告页
+/// push 详情页时报告页消失撤下、详情信号登顶，pop
+/// 后报告页重新发布；切 tab 时同理。栈空表示报告页
+/// 不可见，迷你栏回落原有判定（详情、「我的」沉浸、
+/// App 外观）。
+@MainActor
+@Observable
+final class ReportBackdropLightState {
+    static let shared = ReportBackdropLightState()
+    /// 栈顶（当前可见）报告页背景是否浅色；nil 为无报告页。
+    private(set) var topIsLight: Bool?
+    @ObservationIgnored private var stack: [(id: UUID, isLight: Bool)] = []
+
+    /// 页面出现：登顶发布（重复出现先撤旧位再登顶）。
+    func publish(id: UUID, isLight: Bool) {
+        stack.removeAll { $0.id == id }
+        stack.append((id: id, isLight: isLight))
+        refreshTop()
+    }
+
+    /// 页面背景明暗变化（取色落地或外观翻转）：原地
+    /// 更新，不改变栈序——被覆盖页的迟到翻转不抢栈顶。
+    func update(id: UUID, isLight: Bool) {
+        guard let index = stack.firstIndex(where: { $0.id == id }) else { return }
+        stack[index].isLight = isLight
+        refreshTop()
+    }
+
+    /// 页面消失：撤下其发布。
+    func remove(id: UUID) {
+        stack.removeAll { $0.id == id }
+        refreshTop()
+    }
+
+    private func refreshTop() {
+        let top = stack.last?.isLight
+        if topIsLight != top {
+            topIsLight = top
+        }
+    }
+}
+
+/// 报告页背景明暗发布：挂在报告页根部，只发布信号、
+/// 不改布局。出现发布、明暗变化更新、消失撤下。
+private struct ReportBackdropPublishModifier: ViewModifier {
+    let isLight: Bool
+    @State private var publishID = UUID()
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                ReportBackdropLightState.shared.publish(
+                    id: publishID, isLight: isLight
+                )
+            }
+            .onChange(of: isLight) { _, newValue in
+                ReportBackdropLightState.shared.update(
+                    id: publishID, isLight: newValue
+                )
+            }
+            .onDisappear {
+                ReportBackdropLightState.shared.remove(id: publishID)
+            }
+    }
+}
+
+extension View {
+    func publishReportBackdrop(isLight: Bool) -> some View {
+        modifier(ReportBackdropPublishModifier(isLight: isLight))
     }
 }
 #endif
