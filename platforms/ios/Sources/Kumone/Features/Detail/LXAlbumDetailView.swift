@@ -113,7 +113,7 @@ struct LXAlbumDetailView: View {
             // ignoresSafeArea）与滚动区帧（detailFullBleedScroll）
             // 延伸到屏幕边缘，顶栏与内容留在安全区内。
             ZStack(alignment: .top) {
-                ArtistFusedBackground(imageURL: backgroundURL, isLight: $immersiveIsLight, seamAnchored: true)
+                ArtistFusedBackground(imageURL: backgroundURL, isLight: $immersiveIsLight)
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
@@ -126,7 +126,7 @@ struct LXAlbumDetailView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
-                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, onPullSearch: { searchExpanded = true }, pullSearchPlaceholder: "在专辑中搜索") { progress in
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top) { progress in
 
                 ArtistTopBar(
                     searchQuery: $filter,

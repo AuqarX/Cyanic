@@ -126,27 +126,26 @@ extension View {
         modifier(DetailTopBarAnchorModifier(safeAreaTop: safeAreaTop))
     }
 
-    /// 详情页顶栏折叠宿主（性能治理，审计 #1）：折叠进度
-    /// 收进修饰符内部 @State 并由修饰符自己以 overlay 渲染
-    /// 顶栏，滚动每帧只重算顶栏子树，页面 body 与曲目列表
-    /// 不再随滚动帧整页重算。进度计算式（三层联动时序，
-    /// 官方录屏量测 2026-12-19）：以英雄标题顶边的静止
-    /// 屏幕位置为锚，标题顶边到达 112pt 后起、54pt 内
-    /// 渐完，与 DetailHeroTitleMorphModifier 的形变行程
-    /// 严格同式，任意滚动位置不出现双标题。挂在详情页
-    /// ScrollView 上，与 detailFullBleedScroll 叠加使用。
+    /// 详情页顶栏折叠宿主：折叠进度收进修饰符内部
+    /// @State 并由修饰符自己以 overlay 渲染顶栏，滚动
+    /// 每帧只重算顶栏子树，页面 body 与曲目列表不再随
+    /// 滚动帧整页重算。进度只驱动顶栏小标题与磨砂
+    /// 背板的渐入（系统大标题收进导航栏的同款行为）：
+    /// 英雄标题随内容正常滚出，顶边进入顶栏区后小
+    /// 标题在 60pt 行程内渐完。挂在详情页 ScrollView
+    /// 上，与 detailFullBleedScroll 叠加使用。
     /// positionsTopBar 为 true 时宿主负责顶栏定位：按
-    /// 全局坐标把顶栏钉在状态栏顶 +6、水平 16、页宽
-    /// （与 #120 前「安全区顶 +6 再锚定上移」的落点
-    /// 一致）；false 时顶栏构建方自理定位，宿主只把其
-    /// 上沿归零到屏幕上沿（每日推荐的渐隐背板）。
+    /// 全局坐标把顶栏钉在状态栏顶 +6、水平 16、页宽；
+    /// false 时顶栏构建方自理定位，宿主只把其上沿归
+    /// 零到屏幕上沿（每日推荐的渐隐背板）。heroTitleTop
+    /// 为英雄标题静止顶边的屏幕位置（进度锚）：封面页
+    /// 缺省取封面高 + 标题上边距，歌手页由页面按照片
+    /// 高传入。
     func detailTopBarCollapseHost<TopBar: View>(
         pageWidth: CGFloat,
         safeAreaTop: CGFloat,
         positionsTopBar: Bool = true,
         heroTitleTop: CGFloat? = nil,
-        onPullSearch: (() -> Void)? = nil,
-        pullSearchPlaceholder: String = "搜索",
         @ViewBuilder topBar: @escaping (CGFloat) -> TopBar
     ) -> some View {
         modifier(DetailTopBarHostModifier(
@@ -154,8 +153,6 @@ extension View {
             safeAreaTop: safeAreaTop,
             positionsTopBar: positionsTopBar,
             heroTitleTop: heroTitleTop,
-            onPullSearch: onPullSearch,
-            pullSearchPlaceholder: pullSearchPlaceholder,
             topBar: topBar))
     }
 
@@ -176,74 +173,21 @@ extension View {
     }
 }
 
-/// 英雄标题静止顶边实测值（#137 C2）：形变修饰符在
-/// 静止位量得标题顶边的全局 Y 后经 preference 上报，
-/// 折叠宿主以它为进度锚，替代歌手页写死常量
-/// （照片高 - 160）——标题顶边随名字行数/别名行
-/// 浮动 38–88pt，常量锚会让宿主进度与形变脱节。
-struct DetailHeroTitleRestingTopKey: PreferenceKey {
-    static var defaultValue: CGFloat? { nil }
-    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
-        if let next = nextValue() { value = next }
-    }
-}
-
-/// 顶栏折叠标题中心实测值（#137 C1）：折叠标题在
-/// 返回钮与右侧胶囊间的自由空间内居中，其中心与
-/// 屏幕中心差约 43pt；顶栏量出自身标题的全局中心
-/// 上报，宿主经环境注入滚动内容，英雄标题形变以
-/// 同一实测中心为落点，两标题同心交叉淡化。
-struct DetailCollapsedTitleCenterKey: PreferenceKey {
-    static var defaultValue: CGPoint? { nil }
-    static func reduce(value: inout CGPoint?, nextValue: () -> CGPoint?) {
-        if let next = nextValue() { value = next }
-    }
-}
-
-private struct DetailCollapsedTitleCenterEnvironmentKey: EnvironmentKey {
-    static let defaultValue: CGPoint? = nil
-}
-
-extension EnvironmentValues {
-    var detailCollapsedTitleCenter: CGPoint? {
-        get { self[DetailCollapsedTitleCenterEnvironmentKey.self] }
-        set { self[DetailCollapsedTitleCenterEnvironmentKey.self] = newValue }
-    }
-}
-
 private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
     let pageWidth: CGFloat
     let safeAreaTop: CGFloat
     let positionsTopBar: Bool
-    /// 英雄标题顶边的静止屏幕位置（三层联动时序，
-    /// 官方录屏量测 2026-12-19）：折叠进度以它为
-    /// 锚——标题顶边滚到 112pt 时进度起、54pt 内
-    /// 渐完，与标题形变修饰符同式，交叉淡化同心
-    /// 同位、任意位置不重影。优先级：显式传入 >
-    /// 形变修饰符实测上报（#137 C2）> 封面页兜底
-    /// min(pageWidth, 560) + 2（封面高 + 标题上边
-    /// 距，实测到位前的首帧用）。
+    /// 英雄标题顶边的静止屏幕位置：折叠进度以它为
+    /// 锚——标题顶边滚到 140pt 时进度起、60pt 内渐
+    /// 完（标题进入顶栏区后小标题接管）。缺省取封面
+    /// 页公式 min(pageWidth, 560) + 2（封面高 + 标题
+    /// 上边距）；歌手页由页面按照片高显式传入。
     let heroTitleTop: CGFloat?
-    /// 下拉露搜索（三层联动，官方录屏量测）：过冲
-    /// 0pt 起露、40pt 时全露，点按走页面既有搜索
-    /// 展开状态（与右上胶囊同一 searchExpanded）。
-    /// nil 时不露（每日推荐等无胶囊搜索的页面）。
-    let onPullSearch: (() -> Void)?
-    let pullSearchPlaceholder: String
     @ViewBuilder let topBar: (CGFloat) -> TopBar
 
     /// 折叠进度只活在宿主内部：滚动帧只失效顶栏子树。
     @State private var progress: CGFloat = 0
-    /// 下拉过冲量（pt，正值），驱动搜索条露出。
-    @State private var overscroll: CGFloat = 0
-    /// 英雄标题静止顶边实测值（#137 C2）：形变修饰符
-    /// 上报，变化时才写状态，不随滚动帧抖动。
-    @State private var measuredHeroTitleTop: CGFloat?
-    /// 折叠标题中心实测值（#137 C1）：顶栏上报后经
-    /// 环境注入滚动内容，形变以它为落点。
-    @State private var collapsedTitleCenter: CGPoint?
     @Environment(\.detailTopBarInset) private var statusBarInset
-    @Environment(\.detailInk) private var ink
 
     /// 顶栏目标行位（屏幕坐标）：状态栏顶 +6。注入值
     /// 缺失时以页面安全区顶减导航栏高 44 兜底（隐藏
@@ -253,11 +197,7 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        // 实测 preference 的接收点挂在 overlay 外层：
-        // 折叠标题中心由 overlay 内的顶栏上报，
-        // preference 只向祖先传播，挂在 overlay 内侧
-        // 收不到（#137 C1）。
-        scrollTracked(content.environment(\.detailCollapsedTitleCenter, collapsedTitleCenter))
+        scrollTracked(content)
             .overlay(alignment: .top) {
                 // 按全局坐标定位，不依赖 overlay 的安全区
                 // 语义：overlay 内容实际落点比滚动区帧上沿
@@ -268,20 +208,10 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
                 // 状态栏顶 +6。
                 GeometryReader { geometry in
                     if positionsTopBar {
-                        // 顶栏定位与 build128 逐项一致（同一
-                        // padding 表达式）；搜索条以独立
-                        // ZStack 层挂在栏体下方 8pt，不参与
-                        // 顶栏布局、不改变控件几何。
-                        ZStack(alignment: .topLeading) {
-                            topBar(progress)
-                                .padding(.top, targetTop - geometry.frame(in: .global).minY)
-                                .padding(.horizontal, Theme.Spacing.page)
-                                .frame(width: pageWidth)
-                            pullSearchBar
-                                .padding(.top, targetTop - geometry.frame(in: .global).minY + 52)
-                                .padding(.horizontal, Theme.Spacing.page)
-                                .frame(width: pageWidth)
-                        }
+                        topBar(progress)
+                            .padding(.top, targetTop - geometry.frame(in: .global).minY)
+                            .padding(.horizontal, Theme.Spacing.page)
+                            .frame(width: pageWidth)
                     } else {
                         // 背板类顶栏（每日推荐）：背板顶须贴
                         // 屏幕上沿，同样按全局坐标归零。
@@ -290,52 +220,6 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
                     }
                 }
             }
-            .onPreferenceChange(DetailHeroTitleRestingTopKey.self) { value in
-                guard let value else { return }
-                if measuredHeroTitleTop == nil || abs(measuredHeroTitleTop! - value) > 0.5 {
-                    measuredHeroTitleTop = value
-                }
-            }
-            .onPreferenceChange(DetailCollapsedTitleCenterKey.self) { value in
-                guard let value else { return }
-                if let current = collapsedTitleCenter,
-                   abs(current.x - value.x) <= 0.5, abs(current.y - value.y) <= 0.5 {
-                    return
-                }
-                collapsedTitleCenter = value
-            }
-    }
-
-    /// 下拉露出的搜索条：过冲 0pt 起露、40pt 全露
-    /// （Apple Music 官方录屏量测 2026-12-19：搜索条
-    /// 随过冲同步露出，过冲约 40pt 时全高 44pt 露出；
-    /// 静止位完全隐藏）。点按走页面既有搜索展开，与
-    /// 右上胶囊搜索同一状态、同一键盘路径。
-    @ViewBuilder
-    private var pullSearchBar: some View {
-        if let onPullSearch {
-            let reveal = min(max(overscroll / 40, 0), 1)
-            Button(action: onPullSearch) {
-                HStack(spacing: Theme.Spacing.md) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 15, weight: .medium))
-                    Text(pullSearchPlaceholder)
-                        .font(AppFont.font(size: 15))
-                    Spacer()
-                }
-                .foregroundStyle(ink.opacity(0.75))
-                .padding(.horizontal, Theme.Spacing.xxl)
-                .frame(height: 44)
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .artistGlass(interactive: true, in: Capsule())
-            .opacity(reveal)
-            .offset(y: -10 * (1 - reveal))
-            .allowsHitTesting(reveal > 0.6)
-            .accessibilityLabel(pullSearchPlaceholder)
-            .accessibilityHidden(reveal <= 0.6)
-        }
     }
 
     @ViewBuilder
@@ -344,27 +228,15 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
             content.onScrollGeometryChange(for: CGFloat.self, of: { geometry in
                 geometry.contentOffset.y + geometry.contentInsets.top
             }) { _, offset in
-                // 三层联动时序（Apple Music 官方录屏
-                // 量测 2026-12-19）：英雄标题全程以内容
-                // 速度 1:1 上移，顶边到达 112pt 后才在
-                // 54pt 行程内连续收进顶栏并交叉淡化，
-                // 与标题形变修饰符同式（形变行程
-                // 112→58pt），两标题同心同位、任意位置
-                // 不重影。旧口径（175pt 起、190pt 渐完）
-                // 让标题在屏幕中部就开始收缩，与官方
-                // 「贴近顶栏才形变」不符，已替换。
-                // #137 C2：锚点优先用形变修饰符实测的
-                // 静止顶边（随名字行数/别名浮动），
-                // 显式传入次之，封面页公式兜底首帧。
-                let titleTop = heroTitleTop ?? measuredHeroTitleTop ?? (min(pageWidth, 560) + 2)
-                let start = titleTop - 112
-                let value = min(max((offset - start) / 54, 0), 1)
+                // 英雄标题随内容 1:1 上移、滚出顶栏区后
+                // 由顶栏小标题接管：标题顶边到达 140pt
+                // 后起、60pt 行程内渐完，与系统大标题
+                // 收进导航栏的时序一致。
+                let titleTop = heroTitleTop ?? (min(pageWidth, 560) + 2)
+                let start = titleTop - 140
+                let value = min(max((offset - start) / 60, 0), 1)
                 if abs(progress - value) > 0.005 {
                     progress = value
-                }
-                let over = max(-offset, 0)
-                if abs(overscroll - over) > 0.5 {
-                    overscroll = over
                 }
             }
         } else {
@@ -396,837 +268,6 @@ private extension View {
             }
         } else {
             self
-        }
-    }
-}
-
-// MARK: - Detail artwork layer (two-part seam linkage)
-
-extension View {
-    /// 详情页封面图层（两段式交界模型，用户
-    /// 2026-12-19 06:29/06:51 定版）：背景上部是
-    /// 封面高清图、下部是封面取色渐变，分界在按钮
-    /// 行，交界处固定融合带渐隐模糊衔接（带掩码
-    /// 由调用方按交界几何构建）。本修饰符只管滚动
-    /// 联动：下拉过冲封面顶边钉定连续放大（静止时
-    /// 原大小）；上滑模糊由标题位置驱动——标题离开
-    /// 静止位上移后模糊渐重、标题贴近顶栏时全糊；
-    /// 封面底边升入顶栏区时溶入渐变，标题与封面
-    /// 都出视线后纯渐变主导。标题形变与按钮淡出
-    /// 在标题层独立运动，不参与本层变换。
-    /// 带模糊预烘焙（#138 P3 沿用）：封面就绪后后
-    /// 台预渲染半径 22 模糊变体并缓存，滚动帧只做
-    /// 清晰/模糊两层透明度交叉；blurredContent 收
-    /// 到预烘焙位图与当前模糊进度，须复刻清晰层构
-    /// 图（同帧、同压罩），并按进度构建融合带模糊
-    /// 掩码（带内先模糊再渐隐）。
-    func detailArtworkLayer<BlurredContent: View>(
-        coverURL: URL?,
-        titleRestingTop: CGFloat?,
-        seamBandStart: CGFloat? = nil,
-        @ViewBuilder blurredContent: @escaping (PlatformImage, CGFloat) -> BlurredContent
-    ) -> some View {
-        modifier(DetailArtworkLayerModifier(
-            coverURL: coverURL,
-            titleRestingTop: titleRestingTop,
-            seamBandStart: seamBandStart,
-            blurredContent: blurredContent))
-    }
-}
-
-/// 英雄区模糊预烘焙缓存（#138 P3）：按封面身份键
-/// （ImageCache 归一键）+ 渲染像素档缓存半径 22
-/// 模糊变体，NSCache 内存上限 48MB、最多 16 条，
-/// 内存压力下系统自动回收。渲染在 utility 后台
-/// 任务完成（Core Image 高斯模糊，等效显示半径
-/// 22pt），滚动路径只查缓存与调透明度。
-final class HeroBlurCache: @unchecked Sendable {
-    static let shared = HeroBlurCache()
-
-    /// #129 定版模糊半径（pt）：预烘焙按显示尺寸
-    /// 换算像素半径，交叉曲线不变。
-    static let blurRadius: CGFloat = 22
-
-    private let cache = NSCache<NSString, PlatformImage>()
-    private let lock = NSLock()
-    private var inflight: [String: Task<PlatformImage?, Never>] = [:]
-    private let context = CIContext(options: [.cacheIntermediates: false])
-
-    private init() {
-        cache.totalCostLimit = 48 * 1024 * 1024
-        cache.countLimit = 16
-    }
-
-    /// 缓存键：封面身份键 + 渲染长边像素档（64px
-    /// 取整封顶 1600），同封面同档只渲染一份。
-    func key(for url: URL, displaySize: CGSize, scale: CGFloat) -> String {
-        let identity = ImageCache.shared.identityKey(for: url, maxPixelSize: 1024)
-        let longEdge = Self.renderLongEdge(displaySize: displaySize, scale: scale)
-        return "\(identity)|heroBlur22|\(longEdge)"
-    }
-
-    func cachedImage(forKey key: String) -> PlatformImage? {
-        cache.object(forKey: key as NSString)
-    }
-
-    /// 后台预渲染：同键在途任务合并，渲染完成入
-    /// 缓存。源图经 ImageCache 取 1024 档（与英雄
-    /// 清晰层同源同档，下载去重）。
-    func prepare(url: URL, displaySize: CGSize, scale: CGFloat) async -> PlatformImage? {
-        let key = key(for: url, displaySize: displaySize, scale: scale)
-        if let hit = cachedImage(forKey: key) { return hit }
-        let task: Task<PlatformImage?, Never> = lock.withLock {
-            if let existing = inflight[key] { return existing }
-            let created = Task.detached(priority: .utility) { [self] in
-                await render(url: url, displaySize: displaySize, scale: scale, key: key)
-            }
-            inflight[key] = created
-            return created
-        }
-        let image = await task.value
-        lock.withLock { inflight[key] = nil }
-        return image
-    }
-
-    private func render(url: URL, displaySize: CGSize, scale: CGFloat,
-                        key: String) async -> PlatformImage? {
-        guard let source = await ImageCache.shared.image(for: url, maxPixelSize: 1024),
-              let cgSource = source.cgImageRef else { return nil }
-        var ciImage = CIImage(cgImage: cgSource)
-        #if os(iOS)
-        ciImage = ciImage.oriented(source.imageOrientation.cgOrientation)
-        #endif
-        let displayLongEdge = max(displaySize.width, displaySize.height)
-        guard displayLongEdge > 0 else { return nil }
-        let targetLongEdge = CGFloat(Self.renderLongEdge(displaySize: displaySize, scale: scale))
-        let sourceLongEdge = max(ciImage.extent.width, ciImage.extent.height)
-        guard sourceLongEdge > 0 else { return nil }
-        if sourceLongEdge > targetLongEdge {
-            let factor = targetLongEdge / sourceLongEdge
-            ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: factor, y: factor))
-        }
-        // 等效半径：22pt 占显示长边的比例不变，
-        // 换算到渲染像素空间。
-        let radiusPx = Self.blurRadius * targetLongEdge / displayLongEdge
-        let blurred = ciImage.clampedToExtent()
-            .applyingFilter("CIGaussianBlur",
-                            parameters: [kCIInputRadiusKey: NSNumber(value: Double(radiusPx))])
-            .cropped(to: ciImage.extent)
-        guard let cgOutput = context.createCGImage(blurred, from: ciImage.extent) else {
-            return nil
-        }
-        #if os(iOS)
-        let image = PlatformImage(cgImage: cgOutput, scale: scale, orientation: .up)
-        #else
-        let image = PlatformImage(
-            cgImage: cgOutput,
-            size: NSSize(width: cgOutput.width, height: cgOutput.height))
-        #endif
-        cache.setObject(image, forKey: key as NSString,
-                        cost: cgOutput.width * cgOutput.height * 4)
-        return image
-    }
-
-    private static func renderLongEdge(displaySize: CGSize, scale: CGFloat) -> Int {
-        let raw = max(displaySize.width, displaySize.height) * max(scale, 1)
-        let bucketed = Int(ceil(raw / 64)) * 64
-        return min(max(bucketed, 256), 1600)
-    }
-}
-
-#if os(iOS)
-extension UIImage.Orientation {
-    var cgOrientation: CGImagePropertyOrientation {
-        switch self {
-        case .up: return .up
-        case .down: return .down
-        case .left: return .left
-        case .right: return .right
-        case .upMirrored: return .upMirrored
-        case .downMirrored: return .downMirrored
-        case .leftMirrored: return .leftMirrored
-        case .rightMirrored: return .rightMirrored
-        @unknown default: return .up
-        }
-    }
-}
-#endif
-
-/// 封面图层（两段式交界模型）：滚动进度只活在本
-/// 修饰符内部 @State（#120 性能口径），每帧只重算
-/// 封面子树（图层变换），页面 body 与曲目列表不随
-/// 滚动帧重算；背景层已 drawingGroup 栅格化，不重绘。
-/// 联动口径（用户定版 + Apple Music 官方录屏量测
-/// 2026-12-19）：下拉过冲绕屏幕 67pt 锚点连续放
-/// 大（斜率 1.07/图高、封顶 1.35，静止时原大
-/// 小）；上滑封面两段式视差（滚动 68pt 内与内
-/// 容 1:1、其后以 72% 增量速度上移）且不收缩；
-/// 模糊由标题行程驱动，标题走完静止位到顶栏行
-/// 程约 42% 后起糊、约 55% 时全糊（量测：滚动
-/// 171pt 时高频带比开始下降、199pt 时贴底）；
-/// 滚动 183→244pt 封面溶入渐变，其后纯渐变主
-/// 导（溶入在封面底边出视线前完成）。
-private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
-    /// 预烘焙封面身份（#138 P3）：nil 时恒走降采样
-    /// 实时模糊（无封面英雄区）。
-    let coverURL: URL?
-    /// 英雄标题静止顶边（屏幕坐标，形变修饰符实测
-    /// 上报）：模糊进度的驱动锚。未到位时以封面几
-    /// 何兜底（顶边 + 68% 图高）。
-    let titleRestingTop: CGFloat?
-    /// 融合带上沿比例（图层高占比）：预烘焙未就绪
-    /// 的降采样回退也按此构建带掩码，静止帧带内
-    /// 同样先模糊再渐隐，不等预烘焙。
-    let seamBandStart: CGFloat?
-    /// 预烘焙位图构图：调用方复刻清晰层帧与压罩，
-    /// 并按模糊进度构建融合带掩码（带内先模糊再
-    /// 渐隐，进度 0 时只在融合带内显形）。
-    let blurredContent: ((PlatformImage, CGFloat) -> BlurredContent)?
-
-    // Reduce Motion（#138 G8）：开时封面只随内容直滚，
-    // 视差位移、缩放与模糊交叉全部关停，仅保留溶入
-    // 背景的透明度交叉与过冲钉顶（位置驱动、无自主
-    // 运动）。
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.displayScale) private var displayScale
-    /// 封面在滚动坐标系中的当前上沿与静止基线之差驱动
-    /// 全部变换；基线在首帧量得（封面静止位置），与页面
-    /// 顶部 inset 补偿无关。全局基线供底边屏幕位置与
-    /// 标题兜底锚计算。
-    @State private var minY: CGFloat?
-    @State private var baseline: CGFloat?
-    @State private var baselineGlobalMinY: CGFloat = 0
-    @State private var height: CGFloat = 0
-    @State private var width: CGFloat = 0
-    /// 预烘焙模糊变体与其缓存键：键不匹配当前封面
-    /// 与尺寸档时不使用（回退降采样模糊），防换封面
-    /// 后旧图串帧。
-    @State private var prebaked: PlatformImage?
-    @State private var prebakedKey: String?
-    /// 模糊缓存键的状态缓存（perf fix 12）：键构造含
-    /// URL 身份归一（正则解析），改在几何量测落定与
-    /// 封面变化时算一次存状态，滚动帧只读。
-    @State private var resolvedBlurKey: String?
-
-    private struct FrameSample: Equatable {
-        var scrollMinY: CGFloat
-        var globalMinY: CGFloat
-        var width: CGFloat
-        var height: CGFloat
-    }
-
-    private var blurKey: String? { resolvedBlurKey }
-
-    private func refreshBlurKey() {
-        guard let coverURL, width > 0, height > 0 else {
-            resolvedBlurKey = nil
-            return
-        }
-        resolvedBlurKey = HeroBlurCache.shared.key(
-            for: coverURL,
-            displaySize: CGSize(width: width, height: height),
-            scale: displayScale)
-    }
-
-    private var usablePrebaked: PlatformImage? {
-        guard let prebaked, let blurKey, prebakedKey == blurKey else {
-            return nil
-        }
-        return prebaked
-    }
-
-    private var delta: CGFloat {
-        guard let minY, let baseline else { return 0 }
-        return minY - baseline
-    }
-
-    private var scrollDistance: CGFloat { max(-delta, 0) }
-
-    private func smooth(_ t: CGFloat) -> CGFloat {
-        let v = min(max(t, 0), 1)
-        return v * v * (3 - 2 * v)
-    }
-
-    /// 标题静止顶边锚：实测优先，未到位时以封面
-    /// 顶边 + 68% 图高兜底（封面页标题在封面下沿
-    /// 附近、歌手页大名在照片下部，首帧近似足够，
-    /// 实测到达后自动校正）。
-    private var titleRestAnchor: CGFloat {
-        titleRestingTop ?? (baselineGlobalMinY + height * 0.68)
-    }
-
-    /// 模糊进度（标题行程驱动）：标题自静止位向
-    /// 顶栏（58pt）行进，行程约 42% 时起糊、约
-    /// 55% 时全糊，smoothstep 缓入缓出。量测（官
-    /// 方录屏三轮滚动合并、按 440pt 宽换算）：滚
-    /// 动 171pt 时高频带比开始下降、180pt 时降
-    /// 至约 56%、199pt 时贴底；标题行程占比与此
-    /// 对齐（静止位 442pt 时起糊滚动约 161pt、
-    /// 全糊约 211pt）。
-    private var blurProgress: CGFloat {
-        guard !reduceMotion else { return 0 }
-        let travel = titleRestAnchor - 58
-        guard travel > 1 else { return scrollDistance > 0 ? 1 : 0 }
-        return smooth((scrollDistance - travel * 0.42) / (travel * 0.13))
-    }
-
-    /// 溶入进度（滚动驱动，量测）：滚动 183pt
-    /// 起溶、244pt 时封面完全溶掉（模板相关降
-    /// 至底噪），其后纯渐变主导；溶入在封面底
-    /// 边出视线前完成，与官方一致。过冲与静止
-    /// 时滚动量为 0、不溶入。
-    private var fadeProgress: CGFloat {
-        guard height > 0 else { return 0 }
-        return smooth((scrollDistance - 183) / 61)
-    }
-
-    private var scale: CGFloat {
-        if reduceMotion { return 1 }
-        if delta > 0 {
-            // 下拉过冲：顶边钉定连续放大，斜率
-            // 1.07/图高（量测拟合：过冲 136pt 时
-            // 1.23，斜率约 0.00166/pt），封顶
-            // 1.35；静止时 delta = 0、原大小。
-            return 1 + min(delta / max(height, 1), 0.33) * 1.07
-        }
-        // 上滑不收缩（量测：封面缩放恒 1.00，
-        // 字高全程不变）；溶入由透明度接管。
-        return 1
-    }
-
-    private var offsetY: CGFloat {
-        if delta > 0 {
-            // 过冲：位移 -delta 抵消布局下移，缩放
-            // 锚点恒在屏幕 67pt 处（量测锚点拟合
-            // y=110px），封面顶边随放大升出屏幕
-            // 上沿、任何过冲量不露背景底色。
-            return -delta
-        }
-        if reduceMotion { return 0 }
-        // 视差两段式（量测）：滚动 ≤68pt 时封面
-        // 与内容 1:1 上移（图层顶边抵达屏顶
-        // 前）；其后封面以内容 72% 的增量速度上
-        // 移（补偿 28%），补偿封顶图高 30%。累
-        // 计比与量测一致（滚动 244pt 时封面移
-        // 195pt）。
-        guard delta < 0 else { return 0 }
-        return min(max(0, (scrollDistance - 68) * 0.28), height * 0.30)
-    }
-
-    /// 缩放锚点：上滑顶锚（底边加速上升溶入）；
-    /// 过冲锚在屏幕 67pt 处（量测锚点拟合
-    /// y=110px，封面内容随放大下移量与官方一
-    /// 致、顶边升出屏幕不露底）。delta = 0 时
-    /// scale = 1，两锚等价无跳变。
-    private var scaleAnchor: UnitPoint {
-        delta > 0
-            ? UnitPoint(x: 0.5, y: 67 / max(height, 1))
-            : .top
-    }
-
-    /// 联动快照（perf fix 12）：一帧内全部联动量只
-    /// 算一次，body 各变换共用同一快照。
-    private struct Linkage {
-        var fadeProgress: CGFloat
-        var blurProgress: CGFloat
-        var scale: CGFloat
-        var offsetY: CGFloat
-        var anchor: UnitPoint
-    }
-
-    private var linkage: Linkage {
-        Linkage(
-            fadeProgress: fadeProgress,
-            blurProgress: blurProgress,
-            scale: scale,
-            offsetY: offsetY,
-            anchor: scaleAnchor)
-    }
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 18.0, macOS 15.0, *) {
-            let link = linkage
-            // 先量后变换：几何量测挂在变换之前，
-            // 量得的恒为布局帧，不被自身缩放/偏移污染。
-            content
-                .onGeometryChange(for: FrameSample.self) { proxy in
-                    FrameSample(
-                        scrollMinY: proxy.frame(in: .scrollView(axis: .vertical)).minY,
-                        globalMinY: proxy.frame(in: .global).minY,
-                        width: proxy.size.width,
-                        height: proxy.size.height)
-                } action: { sample in
-                    if baseline == nil {
-                        baseline = sample.scrollMinY
-                        baselineGlobalMinY = sample.globalMinY
-                    } else if let baseline, abs(sample.scrollMinY - baseline) < 0.5 {
-                        // 静止位持续校准全局基线：zoom 转
-                        // 场中全局位置动画到落点，取静止
-                        // 期最后一次量测为真基线，底边屏
-                        // 幕位置与标题兜底锚不带转场偏移。
-                        baselineGlobalMinY = sample.globalMinY
-                    }
-                    var sizeChanged = false
-                    if abs(height - sample.height) > 0.5 {
-                        height = sample.height
-                        sizeChanged = true
-                        // 布局落定（封面加载、旋转）时重采
-                        // 基线：高度变化伴随的顶边位移不是
-                        // 滚动位移，基线须跟随新布局，否则
-                        // delta 带恒定偏移、过冲段被吃掉。
-                        baseline = sample.scrollMinY
-                        baselineGlobalMinY = sample.globalMinY
-                        minY = sample.scrollMinY
-                    }
-                    if abs(width - sample.width) > 0.5 {
-                        width = sample.width
-                        sizeChanged = true
-                    }
-                    if sizeChanged { refreshBlurKey() }
-                    // 写入饱和钳制（详情页滑动治理）：变换在
-                    // 滚动 1.6 图高内全部饱和（模糊在标题
-                    // 行程内完成、溶入在底边到 270pt 时完
-                    // 成），过冲侧在 0.45 图高封顶（放大
-                    // 1.35 在 0.31 已封顶）；钳制后封面滚
-                    // 出屏幕的整段列表滚动不再逐帧写状态
-                    // 失效本子树，视觉数值逐项不变。
-                    var storedMinY = sample.scrollMinY
-                    if let baseline, height > 0 {
-                        storedMinY = min(
-                            max(storedMinY, baseline - height * 1.6),
-                            baseline + height * 0.45)
-                    }
-                    if minY == nil || abs(minY! - storedMinY) > 0.5 {
-                        minY = storedMinY
-                    }
-                }
-                // 清晰层与模糊层交叉（#138 P3 预烘焙）：
-                // 模糊变体封面就绪后后台预渲染并缓存，
-                // 滚动帧只调两层不透明度（图层合成），
-                // 不逐帧模糊采样；缓存未命中回退降采样
-                // 实时模糊（半径 22 不变）。两层同乘
-                // (1 - fadeProgress) 溶入渐变背景。模糊
-                // 层静止时也挂载：融合带内先模糊再渐
-                // 隐由带掩码按进度构建，静止时只在带
-                // 内显形；预烘焙未就绪时降采样回退同
-                // 样带掩码，首帧静止观感与就绪后一致。
-                .opacity((1 - link.blurProgress) * (1 - link.fadeProgress))
-                .overlay {
-                    // 溶入完成（fadeProgress = 1）后两层
-                    // 不透明度恒 0，模糊层整层卸下，不再
-                    // 参与后续滚动帧的图层合成。
-                    if link.fadeProgress < 0.999,
-                       usablePrebaked != nil || seamBandStart != nil
-                        || link.blurProgress > 0.001 {
-                        Group {
-                            if let usablePrebaked, let blurredContent {
-                                blurredContent(usablePrebaked, link.blurProgress)
-                            } else if width > 0, height > 0 {
-                                // 预烘焙未就绪的回退也降采样
-                                // （Coda 借鉴 #4）：1/3 分辨率
-                                // 渲染 + 半径/3 模糊栅格化再
-                                // 放大，滚动帧不全幅滤波；带
-                                // 掩码与预烘焙路径同构图。
-                                content
-                                    .frame(width: width / 3, height: height / 3)
-                                    .clipped()
-                                    .blur(radius: HeroBlurCache.blurRadius / 3)
-                                    .drawingGroup()
-                                    .scaleEffect(3)
-                                    .frame(width: width, height: height)
-                                    .mask {
-                                        if let seamBandStart {
-                                            DetailSeamMask.blurred(
-                                                bandStart: seamBandStart,
-                                                progress: link.blurProgress)
-                                        } else {
-                                            Color.black
-                                        }
-                                    }
-                            } else {
-                                content.blur(radius: HeroBlurCache.blurRadius)
-                            }
-                        }
-                        // 带掩码路径（预烘焙与带掩码回退）
-                        // 的进度已进掩码，本层只乘溶入；
-                        // 无带掩码的纯回退进度在此乘入。
-                        .opacity((usablePrebaked != nil || seamBandStart != nil
-                            ? 1 : link.blurProgress)
-                            * (1 - link.fadeProgress))
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                    }
-                }
-                .onChange(of: coverURL) { _, _ in refreshBlurKey() }
-                .task(id: blurKey) {
-                    guard let coverURL, let blurKey else { return }
-                    if let hit = HeroBlurCache.shared.cachedImage(forKey: blurKey) {
-                        prebaked = hit
-                        prebakedKey = blurKey
-                        return
-                    }
-                    let size = CGSize(width: width, height: height)
-                    let scale = displayScale
-                    guard let image = await HeroBlurCache.shared.prepare(
-                        url: coverURL, displaySize: size, scale: scale),
-                        !Task.isCancelled else { return }
-                    prebaked = image
-                    prebakedKey = blurKey
-                }
-                .scaleEffect(link.scale, anchor: link.anchor)
-                .offset(y: link.offsetY)
-                .allowsHitTesting(link.fadeProgress < 0.5)
-        } else {
-            // 旧系统无滚动几何量测：封面保持原样随内容滚动。
-            content
-        }
-    }
-}
-
-/// 交界融合带掩码（两段式交界模型）：封面下边缘
-/// 与渐变的交界带内，清晰层按 smoothstep 渐隐、
-/// 模糊层先升后降——封面底部高对比图案在带内先
-/// 被模糊再渐隐，边缘不被切断；带宽取足、曲线平
-/// 滑，静止时看不出分界线与明暗台阶。bandStart
-/// 为融合带上沿占封面图高的比例，带下沿恒为封
-/// 面底边（比例 1）。
-enum DetailSeamMask {
-    private static func smooth(_ t: CGFloat) -> CGFloat {
-        let v = min(max(t, 0), 1)
-        return v * v * (3 - 2 * v)
-    }
-
-    /// 清晰层掩码：带上全显，带内 smoothstep 渐隐
-    /// 到封面底边全隐（五点采样逼近 smoothstep，
-    /// 线性插值段间无可见台阶）。
-    static func sharp(bandStart: CGFloat) -> LinearGradient {
-        let start = min(max(bandStart, 0), 0.98)
-        let width = 1 - start
-        return LinearGradient(
-            stops: [
-                .init(color: .black, location: 0),
-                .init(color: .black, location: start),
-                .init(color: .black.opacity(1 - smooth(0.25)),
-                      location: start + width * 0.25),
-                .init(color: .black.opacity(1 - smooth(0.5)),
-                      location: start + width * 0.5),
-                .init(color: .black.opacity(1 - smooth(0.75)),
-                      location: start + width * 0.75),
-                .init(color: .clear, location: 1)
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-    }
-
-    /// 模糊层掩码：带上 alpha = 进度；带内采样点
-    /// alpha = 1 - smoothstep(t)（t = 带内相对位
-    /// 置），带首采样点（t=0.4）前由进度线性升入
-    /// 带曲线。进度 0（静止）时只在融合带内显形，
-    /// 峰值在带首采样点约 0.65；进度 1 时整幅显
-    /// 形且带内随渐隐收尾。与清晰层合成后总
-    /// alpha 带内单调平滑（25%/50%/75% 处约
-    /// 0.91/0.75/0.31），无台阶、无双影。
-    static func blurred(bandStart: CGFloat, progress: CGFloat) -> LinearGradient {
-        let start = min(max(bandStart, 0), 0.98)
-        let width = 1 - start
-        let p = min(max(progress, 0), 1)
-        return LinearGradient(
-            stops: [
-                .init(color: .black.opacity(p), location: 0),
-                .init(color: .black.opacity(p), location: start),
-                .init(color: .black.opacity(1 - smooth(0.4)),
-                      location: start + width * 0.4),
-                .init(color: .black.opacity(1 - smooth(0.7)),
-                      location: start + width * 0.7),
-                .init(color: .clear, location: 1)
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-    }
-}
-
-// MARK: - Hero text / button scroll fade (build129)
-
-extension View {
-    /// 英雄区文字与按钮的滚动淡出（三层联动第 3 层）：
-    /// 元素顶边进入淡出带后随滚动淡出并轻微上移，
-    /// 顶边到达 endY（顶栏下沿上方）时全隐——标题
-    /// 在折叠标题淡入前消失、按钮在进入顶栏区前
-    /// 消失，任意滚动位置不重影、不撞栏。位置由
-    /// 元素自身几何量测（滚动坐标系 + 全局坐标双
-    /// 基线校准），不依赖页面布局常数，封面页与
-    /// 歌手页同一口径。进度只活在本修饰符内部
-    /// @State（#120 性能口径），每帧只重算被挂
-    /// 元素子树。
-    func detailHeroFade(startY: CGFloat, endY: CGFloat, lift: CGFloat) -> some View {
-        modifier(DetailHeroFadeModifier(startY: startY, endY: endY, lift: lift))
-    }
-}
-
-/// 双基线校准：首帧同时量滚动坐标系与全局坐标系的
-/// 顶边，全局顶边即静止屏幕位置；此后屏幕顶边 =
-/// 静止全局顶边 + 滚动坐标顶边增量（增量即负滚动
-/// 距离），与内容 inset 补偿、zoom 转场都无关——
-/// 转场中滚动增量为 0，不会误触发淡出。宽度变化
-/// （旋转/分屏）时重采基线。
-private struct DetailHeroFadeModifier: ViewModifier {
-    let startY: CGFloat
-    let endY: CGFloat
-    let lift: CGFloat
-
-    @State private var baselineScrollMinY: CGFloat?
-    @State private var baselineGlobalMinY: CGFloat = 0
-    @State private var baselineWidth: CGFloat = 0
-    @State private var scrollMinY: CGFloat?
-
-    private struct FrameSample: Equatable {
-        var scrollMinY: CGFloat
-        var globalMinY: CGFloat
-        var width: CGFloat
-    }
-
-    private var screenTop: CGFloat {
-        guard let baselineScrollMinY, let scrollMinY else { return .greatestFiniteMagnitude }
-        return baselineGlobalMinY + (scrollMinY - baselineScrollMinY)
-    }
-
-    /// 淡出进度：顶边在 startY 以上全显、到 endY 全隐，
-    /// smoothstep 缓出与折叠标题的淡入曲线同族。
-    private var fadeProgress: CGFloat {
-        let span = startY - endY
-        guard span > 0 else { return 0 }
-        let t = min(max((startY - screenTop) / span, 0), 1)
-        return t * t * (3 - 2 * t)
-    }
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 18.0, macOS 15.0, *) {
-            // 淡出进度一帧只算一次（perf fix 12）。
-            let fade = fadeProgress
-            content
-                .onGeometryChange(for: FrameSample.self) { proxy in
-                    FrameSample(
-                        scrollMinY: proxy.frame(in: .scrollView(axis: .vertical)).minY,
-                        globalMinY: proxy.frame(in: .global).minY,
-                        width: proxy.size.width)
-                } action: { sample in
-                    if baselineScrollMinY == nil || abs(sample.width - baselineWidth) > 1 {
-                        baselineScrollMinY = sample.scrollMinY
-                        baselineGlobalMinY = sample.globalMinY
-                        baselineWidth = sample.width
-                    } else if let baseline = baselineScrollMinY,
-                              abs(sample.scrollMinY - baseline) < 0.5 {
-                        // 滚动静止时持续校准全局基线：zoom
-                        // 转场中全局位置会动画到落点，取
-                        // 静止期最后一次量测为真基线，
-                        // 避免转场中途采样造成淡出时序偏移。
-                        baselineGlobalMinY = sample.globalMinY
-                    }
-                    // 写入饱和钳制（详情页滑动治理）：
-                    // 淡出进度在屏幕顶边 ≤ endY 时恒 1、
-                    // ≥ startY 时恒 0，钳制带外不再逐帧
-                    // 写状态；基线校准仍用原始采样。
-                    var storedScrollMinY = sample.scrollMinY
-                    if let baseline = baselineScrollMinY {
-                        let rawScreenTop = baselineGlobalMinY
-                            + (sample.scrollMinY - baseline)
-                        let clampedScreenTop = min(
-                            max(rawScreenTop, endY - 40), startY + 160)
-                        storedScrollMinY = baseline
-                            + (clampedScreenTop - baselineGlobalMinY)
-                    }
-                    if scrollMinY == nil || abs(scrollMinY! - storedScrollMinY) > 0.5 {
-                        scrollMinY = storedScrollMinY
-                    }
-                }
-                .opacity(1 - fade)
-                .offset(y: -lift * fade)
-                .allowsHitTesting(fade < 0.4)
-        } else {
-            // 旧系统无滚动几何量测：保持原样随内容滚动。
-            content
-        }
-    }
-}
-
-// MARK: - Hero title morph into top bar (build129)
-
-extension View {
-    /// 英雄大标题连续收进顶栏（三层联动第 3 层，
-    /// Apple Music 官方录屏量测 2026-12-19）：标题
-    /// 全程以内容速度 1:1 上移（不提前收缩），顶边
-    /// 到达 112pt 后才在 54pt 行程内中心连续移向
-    /// 顶栏标题中心、字号缩向顶栏标题字号并交叉
-    /// 淡化（两标题同心同位，无静止叠字），与折叠
-    /// 宿主进度同式（宿主 progress = (112 - 标题
-    /// 顶边) / 54），两端曲线严格互补。
-    func detailHeroTitleMorph(targetScale: CGFloat) -> some View {
-        modifier(DetailHeroTitleMorphModifier(targetScale: targetScale))
-    }
-}
-
-private struct DetailHeroTitleMorphModifier: ViewModifier {
-    let targetScale: CGFloat
-
-    @Environment(\.detailTopBarInset) private var statusBarInset
-    /// 折叠标题中心实测值（#137 C1）：宿主注入，
-    /// 形变横向落点与纵向中心都以它为准，与折叠
-    /// 标题同源实测、真正同心；未到位时回退旧公式。
-    @Environment(\.detailCollapsedTitleCenter) private var collapsedTitleCenter
-    @State private var baselineScrollMinY: CGFloat?
-    @State private var baselineGlobalMinY: CGFloat = 0
-    @State private var baselineGlobalMidX: CGFloat = 0
-    @State private var baselineWidth: CGFloat = 0
-    @State private var scrollMinY: CGFloat?
-    @State private var height: CGFloat = 0
-    /// 滚动偏移（与宿主同式）：静止位（≤0.5）时
-    /// 重测基线——别名行迟到插入会把标题顶边顶移
-    /// 约 30pt，旧基线只认宽度变化会把版式位移
-    /// 误读成滚动（#137 C2）。
-    @State private var scrollOffset: CGFloat = 0
-
-    private struct FrameSample: Equatable {
-        var scrollMinY: CGFloat
-        var globalMinY: CGFloat
-        var globalMidX: CGFloat
-        var width: CGFloat
-        var height: CGFloat
-    }
-
-    private var screenTop: CGFloat {
-        guard let baselineScrollMinY, let scrollMinY else { return .greatestFiniteMagnitude }
-        return baselineGlobalMinY + (scrollMinY - baselineScrollMinY)
-    }
-
-    private func smooth(_ t: CGFloat) -> CGFloat {
-        let v = min(max(t, 0), 1)
-        return v * v * (3 - 2 * v)
-    }
-
-    /// 形变行程：顶边 112→58pt（量测：标题顶边
-    /// 108pt 时仍全字号、54pt 时形变完成）。位移
-    /// 与缩放先行（行程前 70% 完成），交叉淡化
-    /// 后行（55% 起、100% 完成）：中途停住时只见
-    /// 一份已缩到近顶栏字号的标题，不双影。
-    private var travel: CGFloat { smooth(((112 - screenTop) / 54) / 0.7) }
-
-    /// 交叉淡化：形变行程 55% 起、100% 完成，与
-    /// 顶栏折叠标题同心同字号交叉。
-    private var crossfade: CGFloat { smooth((((112 - screenTop) / 54) - 0.55) / 0.45) }
-
-    /// 顶栏标题中心（屏幕坐标）：优先折叠标题实测
-    /// 中心（#137 C1）；未实测时回退状态栏顶 +6
-    /// 锚定、栏高 44 的中心公式。
-    private var navCenterY: CGFloat { collapsedTitleCenter?.y ?? (statusBarInset ?? 59) + 28 }
-
-    private var offsetY: CGFloat {
-        let centerY = screenTop + height / 2
-        return (navCenterY - centerY) * travel
-    }
-
-    /// 横向落点（#137 C1）：英雄标题静止中心在屏幕
-    /// 中心，折叠标题中心在返回钮与 132pt 胶囊间
-    /// 自由空间（402pt 机型左移约 43pt）；形变行程
-    /// 内把标题中心连续移到折叠标题实测中心，
-    /// 交叉淡化全程同心，不再横跳/双影。
-    private var offsetX: CGFloat {
-        guard let targetX = collapsedTitleCenter?.x, baselineScrollMinY != nil else { return 0 }
-        return (targetX - baselineGlobalMidX) * travel
-    }
-
-    /// 形变快照（perf fix 12）：一帧只算一次
-    /// screenTop/travel，body 四处变换共用。
-    private struct Morph {
-        var travel: CGFloat
-        var crossfade: CGFloat
-        var offsetX: CGFloat
-        var offsetY: CGFloat
-    }
-
-    private var morph: Morph {
-        Morph(travel: travel, crossfade: crossfade, offsetX: offsetX, offsetY: offsetY)
-    }
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 18.0, macOS 15.0, *) {
-            let morphSnapshot = morph
-            content
-                .onScrollGeometryChange(for: CGFloat.self, of: { geometry in
-                    geometry.contentOffset.y + geometry.contentInsets.top
-                }) { _, offset in
-                    // scrollOffset 只作静止位判定（≤0.5），
-                    // 跨阈才写：滚动全程不再逐帧失效本
-                    // 子树（详情页滑动治理）。
-                    let atRest = offset <= 0.5
-                    if (scrollOffset <= 0.5) != atRest {
-                        scrollOffset = atRest ? 0 : 1
-                    }
-                }
-                .onGeometryChange(for: FrameSample.self) { proxy in
-                    FrameSample(
-                        scrollMinY: proxy.frame(in: .scrollView(axis: .vertical)).minY,
-                        globalMinY: proxy.frame(in: .global).minY,
-                        globalMidX: proxy.frame(in: .global).midX,
-                        width: proxy.size.width,
-                        height: proxy.size.height)
-                } action: { sample in
-                    if scrollOffset <= 0.5 {
-                        // 静止位重测基线（#137 C2）：zoom
-                        // 转场落定、别名/副信息迟到插入
-                        // 后的真实静止几何在此刷新，宿主
-                        // 锚点随 preference 同步。
-                        baselineScrollMinY = sample.scrollMinY
-                        baselineGlobalMinY = sample.globalMinY
-                        baselineGlobalMidX = sample.globalMidX
-                        baselineWidth = sample.width
-                    } else if baselineScrollMinY == nil || abs(sample.width - baselineWidth) > 1 {
-                        baselineScrollMinY = sample.scrollMinY
-                        baselineGlobalMinY = sample.globalMinY
-                        baselineGlobalMidX = sample.globalMidX
-                        baselineWidth = sample.width
-                    } else if let baseline = baselineScrollMinY,
-                              abs(sample.scrollMinY - baseline) < 0.5 {
-                        baselineGlobalMinY = sample.globalMinY
-                        baselineGlobalMidX = sample.globalMidX
-                    }
-                    // 写入饱和钳制（详情页滑动治理）：形变
-                    // 与交叉淡化在屏幕顶边 ≤58 饱和、顶边
-                    // ≥112 时行程恒 0；钳制带 [10, 140]
-                    // 外不再逐帧写状态，基线校准仍用原始
-                    // 采样，视觉不变。
-                    var storedScrollMinY = sample.scrollMinY
-                    if let baseline = baselineScrollMinY {
-                        let rawScreenTop = baselineGlobalMinY
-                            + (sample.scrollMinY - baseline)
-                        let clampedScreenTop = min(
-                            max(rawScreenTop, 10), 140)
-                        storedScrollMinY = baseline
-                            + (clampedScreenTop - baselineGlobalMinY)
-                    }
-                    if scrollMinY == nil || abs(scrollMinY! - storedScrollMinY) > 0.5 {
-                        scrollMinY = storedScrollMinY
-                    }
-                    if abs(height - sample.height) > 0.5 {
-                        height = sample.height
-                    }
-                }
-                .preference(key: DetailHeroTitleRestingTopKey.self,
-                            value: baselineScrollMinY == nil ? nil : baselineGlobalMinY)
-                .scaleEffect(1 - (1 - targetScale) * morphSnapshot.travel, anchor: .center)
-                .offset(x: morphSnapshot.offsetX, y: morphSnapshot.offsetY)
-                .opacity(1 - morphSnapshot.crossfade)
-                .allowsHitTesting(morphSnapshot.crossfade < 0.4)
-                // 交叉淡化过半后英雄标题退出无障碍树，
-                // 与折叠标题的 a11y 可见点对齐，VoiceOver
-                // 不双读（复核 W3）。
-                .accessibilityHidden(morphSnapshot.crossfade > 0.5)
-        } else {
-            content
         }
     }
 }
@@ -1324,55 +365,39 @@ extension View {
     }
 }
 
-// MARK: - Photo-fused page background
+// MARK: - Immersive cover background
 
-/// 所有歌手详情页共用的背景（三层联动第 1 层）：
-/// 封面调色板渐变全屏常驻，照片只作强模糊色场垫
-/// 在渐变上（无可辨图像），封面图层溶入时露出的
-/// 就是这层色场，任何滚动进度不露底、不双影。取
-/// 色走同色相同步种子（#123 zoom 口径：已驻留变
-/// 体先行取色，形变首帧即封面色调）。网易版与 LX
-/// 版（QQ 等）都走这里，入口不同、背景规则一致。
+/// 详情页共用的沉浸背景（最初版口径）：第一首歌
+/// 封面（歌手页为歌手图）全屏铺满、强模糊后压一
+/// 层与明暗反向的罩保证文字可读，静态不动——滚
+/// 动时背景不视差、不变模糊、不溶入，内容在它上
+/// 面正常滚动。取色走同步种子（已驻留变体先行取
+/// 色，首帧即封面色调；封面变化时 task 重新播种，
+/// 背景与前景墨色同帧切换、不出两态不一致）。
+/// 无封面时回退调色板渐变。网易版与 LX 版（QQ
+/// 等）都走这里，入口不同、背景规则一致；「我的」
+/// 页沉浸背景不走本组件、不受影响。
 struct ArtistFusedBackground: View {
     let imageURL: URL?
     /// 背景明暗回报给页面：浅色封面为 true，
     /// 页面据此切 colorScheme 与 detailInk。
     @Binding var isLight: Bool
-    /// 交界锚定（详情页两段式背景）：渐变改用封面
-    /// 底部条带实际色、照片色场在交界带下方收尾，
-    /// 与封面图层底部同源衔接，静止时看不出分界。
-    /// 「我的」页等无交界页面保持 false（原口径）。
-    var seamAnchored: Bool = false
-    /// 交界锚定时照片色场的图层高（与封面图层同
-    /// 高，色场行与封面行对齐、交界无色阶）：歌手
-    /// 页传照片高 580/560；nil 时按封面页估算
-    /// （封面方形区 + 标题区 + 交界延伸）。
-    var seamFieldHeight: CGFloat? = nil
 
     @State private var colors: ArtworkColors = .fallback
 
-    init(imageURL: URL?, isLight: Binding<Bool> = .constant(false),
-         seamAnchored: Bool = false, seamFieldHeight: CGFloat? = nil) {
+    init(imageURL: URL?, isLight: Binding<Bool> = .constant(false)) {
         self.imageURL = imageURL
         self._isLight = isLight
-        self.seamAnchored = seamAnchored
-        self.seamFieldHeight = seamFieldHeight
     }
 
-    /// 全页一条连续渐变：顶部封面色浓、向下渐淡融入，
-    /// 但全页保持封面色调，不切回纯黑/纯灰，也没有色阶断层。
-    /// 交界锚定时色相/饱和/亮度取封面底部条带实际色：
-    /// 交界处渐变与封面下边缘同源，融合带内同色过渡。
+    /// 无封面（或封面未到）时的回退渐变：全页一条
+    /// 连续封面色调渐变，顶部浓、向下渐淡，不切回
+    /// 纯黑/纯灰，也没有色阶断层。
     private var gradientStops: [Gradient.Stop] {
-        let anchored = seamAnchored && colors.hasBottomColor
-        let h = anchored ? colors.bottomHue : colors.hue
-        let sat = anchored ? colors.bottomSaturation : colors.saturation
+        let h = colors.hue
+        let sat = colors.saturation
         if colors.isLight {
-            // 交界锚定时顶部亮度同样取底部条带亮度
-            // 钳制（浅封面+深下沿时渐变顶部向底部
-            // 实际色靠拢，融合带内不爬明暗坡）。
-            let topBase = anchored ? colors.bottomBrightness : colors.brightness
-            let top = min(max(topBase, 0.72), 0.94)
+            let top = min(max(colors.brightness, 0.72), 0.94)
             return [
                 .init(color: Color(hue: h, saturation: sat * 0.9, brightness: top), location: 0),
                 .init(color: Color(hue: h, saturation: sat * 0.5, brightness: 0.96), location: 0.55),
@@ -1381,10 +406,7 @@ struct ArtistFusedBackground: View {
         }
         // 深色/中等亮度封面：顶部封顶压到 0.44，下半部再压深一档，
         // 保证白色小字（元数据、歌名副行）在整页都够对比度。
-        // 交界锚定时顶部亮度取底部条带亮度钳制值，与
-        // 封面底部压罩后的实际观感衔接。
-        let topBase = anchored ? colors.bottomBrightness : colors.brightness
-        let top = min(max(topBase, 0.28), 0.44)
+        let top = min(max(colors.brightness, 0.28), 0.44)
         return [
             .init(color: Color(hue: h, saturation: min(sat * 1.1, 0.9), brightness: top), location: 0),
             .init(color: Color(hue: h, saturation: sat * 0.8, brightness: top * 0.68), location: 0.5),
@@ -1392,7 +414,7 @@ struct ArtistFusedBackground: View {
         ]
     }
 
-    /// 色场源图：首帧种子图（#123 zoom 口径）作占位，
+    /// 背景源图：首帧种子图（#123 zoom 口径）作占位，
     /// 源卡片已驻留的同图位图先行模糊上屏，主图就绪
     /// 后占位自动移出，不与主图双层叠加不透明度。
     private func fieldImage(url: URL) -> some View {
@@ -1420,78 +442,32 @@ struct ArtistFusedBackground: View {
                 )
 
                 if let imageURL {
-                    // The backdrop is blurred at radius 90, so a
-                    // 1024px source is visually identical to the
-                    // full-resolution photo while decoding far less;
-                    // drawingGroup rasterizes the blur once instead of
-                    // re-filtering the full-screen layer while the
-                    // page scrolls over it.
-                    if seamAnchored {
-                        // 交界锚定色场：色场图层按封面图
-                        // 层最坏高留足（封面方形区 + 3 行
-                        // 标题块 + 交界延伸 ≈ +275），底
-                        // 边 70pt 平滑收尾进底部取色渐变
-                        // ——交界处色场与封面底部同源，收
-                        // 尾后纯渐变主导，不留色场硬边。
-                        // 1/12 降采样强模糊栅格化后按 12
-                        // 倍顶锚放大，滚动帧不全屏滤波；
-                        // 强模糊下色场与封面行差数十 pt
-                        // 不可辨。
-                        let fieldHeight = seamFieldHeight
-                            ?? (min(geometry.size.width, 560) + 275)
-                        fieldImage(url: imageURL)
-                            .frame(width: geometry.size.width / 12,
-                                   height: fieldHeight / 12)
-                            .clipped()
-                            .blur(radius: 15)
-                            .drawingGroup()
-                            .scaleEffect(12, anchor: .top)
-                            .frame(width: geometry.size.width,
-                                   height: fieldHeight, alignment: .top)
-                            .mask {
-                                LinearGradient(
-                                    stops: [
-                                        .init(color: .black, location: 0),
-                                        .init(color: .black,
-                                              location: max(fieldHeight - 70, 0) / fieldHeight),
-                                        .init(color: .clear, location: 1)
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            }
-                            .saturation(1.2)
-                            .opacity(0.5)
-                            .frame(width: geometry.size.width,
-                                   height: geometry.size.height, alignment: .top)
-                    } else {
-                        // 降采样强模糊色场（三层联动第 1 层）：
-                        // 1/12 分辨率渲染 + 半径 15 模糊 +
-                        // drawingGroup 栅格化再放大，等效半径
-                        // 180 的全屏色场，只留封面色调不留
-                        // 可辨图像——封面图层溶入时与色场同
-                        // 色衔接，不产生双影。滚动帧不再全屏
-                        // 滤波。
-                        fieldImage(url: imageURL)
-                            .frame(width: geometry.size.width / 12, height: geometry.size.height / 12)
-                            .clipped()
-                            .blur(radius: 15)
-                            .drawingGroup()
-                            .scaleEffect(12 * 1.3)
-                            .saturation(1.2)
-                            .opacity(0.5)
-                    }
+                    // 封面全屏强模糊：1/12 分辨率渲染 +
+                    // 半径 15 模糊 + drawingGroup 栅格化
+                    // 再放大，等效半径 180，只留封面色
+                    // 调不留可辨图像；1024px 源图在该
+                    // 模糊下与全分辨率无视觉差，解码与
+                    // 滚动帧成本都低。背景静态栅格化，
+                    // 滚动时不重绘、不滤波。
+                    fieldImage(url: imageURL)
+                        .frame(width: geometry.size.width / 12, height: geometry.size.height / 12)
+                        .clipped()
+                        .blur(radius: 15)
+                        .drawingGroup()
+                        .scaleEffect(12 * 1.3)
+                        .saturation(1.15)
                 }
 
-                // 只留一层极轻的融合罩，不再压黑：
-                // 浅色封面罩白、深色封面罩黑，整页均匀，
-                // 不产生任何横向分界。
+                // 可读性压罩：浅色封面罩白、深色封面罩
+                // 黑，向下渐重，整页文字（标题、元数
+                // 据、歌名副行）都有足够对比度；不产
+                // 生任何横向分界。
                 LinearGradient(
                     stops: colors.isLight
-                        ? [.init(color: .white.opacity(0.10), location: 0),
-                           .init(color: .white.opacity(0.04), location: 1)]
-                        : [.init(color: .black.opacity(0.20), location: 0),
-                           .init(color: .black.opacity(0.10), location: 1)],
+                        ? [.init(color: .white.opacity(0.40), location: 0),
+                           .init(color: .white.opacity(0.58), location: 1)]
+                        : [.init(color: .black.opacity(0.36), location: 0),
+                           .init(color: .black.opacity(0.56), location: 1)],
                     startPoint: .top,
                     endPoint: .bottom
                 )
@@ -1499,7 +475,7 @@ struct ArtistFusedBackground: View {
             .frame(width: geometry.size.width, height: geometry.size.height)
             .clipped()
         }
-        // 背景层单独忽略安全区：渐变与模糊照片铺满屏幕四边、
+        // 背景层单独忽略安全区：封面图铺满屏幕四边、
         // 顶部不留白边；内容层与顶栏不受影响、留在安全区内。
         .ignoresSafeArea()
         .allowsHitTesting(false)
@@ -1509,7 +485,7 @@ struct ArtistFusedBackground: View {
             colors = .fallback
             isLight = false
             guard let imageURL else { return }
-            // 已驻留变体先行取色：形变首帧背景即封面色调，
+            // 已驻留变体先行取色：转场首帧背景即封面色调，
             // 不先灰后彩（#123 zoom 口径）。
             if let seed = ImageCache.shared.cachedImageVariant(for: imageURL) {
                 let palette = ArtworkPalette.extract(from: seed, cacheKey: imageURL.absoluteString)
@@ -1558,40 +534,6 @@ struct ArtistHeroView: View {
     @Environment(\.detailInk) private var ink
     @Environment(\.colorScheme) private var colorScheme
 
-    /// 42pt 单行自然行高与大名实测高度（#137 C3）：
-    /// minimumScaleFactor 0.6 使长名实际字号小于
-    /// 42pt，形变 targetScale 须按实际字号标定，
-    /// 否则交叉淡化末端字号跳变。实际缩放比由
-    /// 「实测高 / 自然行高」反推行数与缩放（缩放
-    /// 恒 ∈ [0.6, 1]，两候选至多一个落入区间）。
-    @State private var naturalLineHeight: CGFloat = 0
-    @State private var nameHeight: CGFloat = 0
-    /// 大名静止顶边实测值（形变修饰符上报）：封面
-    /// 模糊由标题位置驱动的锚，未到位时修饰符内
-    /// 以封面几何兜底。
-    @State private var titleRestingTop: CGFloat?
-
-    /// 交界融合带：带下沿为照片底边，带高 120pt
-    /// （带中心距底边 60pt，与三圆钮行中心对齐：
-    /// 底部内距 30 + 行半高 30），带上沿比例供清
-    /// 晰/模糊两层掩码共用。
-    private var seamBandStart: CGFloat {
-        1 - 120 / photoHeight
-    }
-
-    private var nameEffectiveScale: CGFloat {
-        guard naturalLineHeight > 0, nameHeight > 0 else { return 1 }
-        let ratio = nameHeight / naturalLineHeight
-        let scale = ratio <= 1.1 ? ratio : ratio / 2
-        return min(max(scale, 0.6), 1)
-    }
-
-    /// 形变终点缩放：15pt 折叠标题字号除以实际
-    /// 字号（42 × 实际缩放比）。
-    private var nameMorphTargetScale: CGFloat {
-        15 / (42 * nameEffectiveScale)
-    }
-
     /// 突出播放钮前景：永远与钮面色（ink）反着来，
     /// 浅底黑钮白图标、深底白钮黑图标，不出现同色不可读。
     private var onInk: Color { colorScheme == .light ? .white : .black }
@@ -1605,44 +547,15 @@ struct ArtistHeroView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             photo
+            // 大名、副信息与三圆钮在正常位置随内容
+            // 一起滚动（无形变、无位置淡出联动）：
+            // 滚出顶栏区后由顶栏小标题接管。
             VStack(spacing: Theme.Spacing.md) {
-                // 三层联动第 3 层：大名全程 1:1 上移、
-                // 顶边到 112pt 后连续形变收进顶栏标题
-                // 位（实际字号→15pt，#137 C3 按
-                // minimumScaleFactor 实际缩放标定），
-                // 副信息在形变完成前淡出（215→150pt），
-                // 三圆钮在撞栏前淡完（190→120pt）；
-                // 分组只为分别挂联动，间距与原单组
-                // 布局逐项一致（8+10）。
                 Text(name)
                     .font(AppFont.font(size: 42, weight: .black))
                     .lineLimit(2)
                     .minimumScaleFactor(0.6)
                     .multilineTextAlignment(.center)
-                    // #137 C3：量实测高反推实际缩放比，
-                    // 形变终点按实际字号标定（长名不再
-                    // 在交叉淡化末端跳字号）。
-                    .onGeometryChange(for: CGFloat.self) { proxy in
-                        proxy.size.height
-                    } action: { newHeight in
-                        if abs(nameHeight - newHeight) > 0.5 {
-                            nameHeight = newHeight
-                        }
-                    }
-                    .background {
-                        Text(verbatim: "Ag")
-                            .font(AppFont.font(size: 42, weight: .black))
-                            .fixedSize()
-                            .hidden()
-                            .onGeometryChange(for: CGFloat.self) { proxy in
-                                proxy.size.height
-                            } action: { newHeight in
-                                if abs(naturalLineHeight - newHeight) > 0.5 {
-                                    naturalLineHeight = newHeight
-                                }
-                            }
-                    }
-                    .detailHeroTitleMorph(targetScale: nameMorphTargetScale)
                 if (subtitle?.isEmpty == false) || (detailLine?.isEmpty == false) {
                     VStack(spacing: Theme.Spacing.md) {
                         if let subtitle, !subtitle.isEmpty {
@@ -1657,11 +570,9 @@ struct ArtistHeroView: View {
                                 .foregroundColor(ink.opacity(0.64))
                         }
                     }
-                    .detailHeroFade(startY: 215, endY: 150, lift: 4)
                 }
                 heroButtonRow
                     .padding(.top, Theme.Spacing.lg)
-                    .detailHeroFade(startY: 190, endY: 120, lift: 6)
             }
             .frame(width: max(0, min(620, width) - 48))
             .padding(.horizontal, Theme.Spacing.wide)
@@ -1669,12 +580,6 @@ struct ArtistHeroView: View {
         }
         .frame(width: width, height: photoHeight)
         .foregroundStyle(ink)
-        .onPreferenceChange(DetailHeroTitleRestingTopKey.self) { value in
-            guard let value else { return }
-            if titleRestingTop == nil || abs(titleRestingTop! - value) > 0.5 {
-                titleRestingTop = value
-            }
-        }
     }
 
     private var photo: some View {
@@ -1689,51 +594,42 @@ struct ArtistHeroView: View {
                         .offset(y: -70)
                 }
 
-                // 清晰照片全幅铺开，底部用 alpha 渐隐融进
-                // ArtistFusedBackground，不留矩形下边缘。
+                // 清晰照片全幅铺开，静态不动，底部用
+                // alpha 渐隐融进沉浸背景，不留矩形下
+                // 边缘；滚动时照片随内容正常滚出。
                 CachedAsyncImage(url: imageURL, animated: false) {
                     Color.clear
                 }
                 .frame(width: width, height: photoHeight)
                 .clipped()
 
-                photoScrims()
+                photoScrims
             }
             .frame(width: width, height: photoHeight)
             .clipped()
             // 照片与压暗渐变整组一起渐隐：任何一层单独
             // 留下硬下边缘，都会在 Hero 与内容区之间
             // 形成一条看得见的分界线。
-            .mask { DetailSeamMask.sharp(bandStart: seamBandStart) }
+            .mask { photoMask }
             .contentShape(Rectangle())
-            // 两段式交界联动：只变换封面图层，下拉
-            // 过冲顶边钉定放大，上滑模糊由大名位置
-            // 驱动、底边升入顶栏区溶入渐变；大名与
-            // 三圆钮在外层 ZStack 独立运动，不随封
-            // 面变换。模糊层走预烘焙变体（#138 P3），
-            // 掩码按进度构建（融合带内先模糊再渐
-            // 隐），压罩随进度衰减、带内等效单层。
-            .detailArtworkLayer(
-                coverURL: imageURL,
-                titleRestingTop: titleRestingTop,
-                seamBandStart: seamBandStart
-            ) { blurred, progress in
-                ZStack {
-                    Image(platformImage: blurred)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: width, height: photoHeight)
-                        .clipped()
-
-                    photoScrims(opacityScale: progress)
-                }
-                .frame(width: width, height: photoHeight)
-                .clipped()
-                .mask { DetailSeamMask.blurred(bandStart: seamBandStart, progress: progress) }
-            }
         }
         .buttonStyle(.plain)
         .accessibilityLabel("查看艺人封面")
+    }
+
+    /// 照片底部融合 mask：下部 alpha 渐变融进沉浸
+    /// 背景（同图强模糊底），照片与背景连成一片。
+    private var photoMask: some View {
+        LinearGradient(
+            stops: [
+                .init(color: .black, location: 0),
+                .init(color: .black, location: 0.62),
+                .init(color: .black.opacity(0.35), location: 0.85),
+                .init(color: .clear, location: 1)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
     }
 
     /// 照片压罩组：顶部压罩保证状态栏/顶栏可读，
@@ -1741,16 +637,15 @@ struct ArtistHeroView: View {
     /// 来；压罩色随照片明暗自适应（浅照片罩白、
     /// 深照片罩黑），不再一律压黑把浅色照片底部
     /// 弄脏。左右边缘轻微压罩，照片两侧也和背景
-    /// 融合。清晰层全量、模糊层按进度衰减，合成
-    /// 后带内压罩等效单层（#138 P3）。
-    private func photoScrims(opacityScale: CGFloat = 1) -> some View {
+    /// 融合。
+    private var photoScrims: some View {
         Group {
             LinearGradient(
                 stops: [
-                    .init(color: scrim.opacity(0.30 * opacityScale), location: 0),
+                    .init(color: scrim.opacity(0.30), location: 0),
                     .init(color: .clear, location: 0.30),
                     .init(color: .clear, location: 0.54),
-                    .init(color: scrim.opacity(0.42 * opacityScale), location: 1)
+                    .init(color: scrim.opacity(0.42), location: 1)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
@@ -1758,10 +653,10 @@ struct ArtistHeroView: View {
 
             LinearGradient(
                 stops: [
-                    .init(color: scrim.opacity(0.18 * opacityScale), location: 0),
+                    .init(color: scrim.opacity(0.18), location: 0),
                     .init(color: .clear, location: 0.16),
                     .init(color: .clear, location: 0.84),
-                    .init(color: scrim.opacity(0.18 * opacityScale), location: 1)
+                    .init(color: scrim.opacity(0.18), location: 1)
                 ],
                 startPoint: .leading,
                 endPoint: .trailing
@@ -2236,28 +1131,23 @@ struct ArtistTopBar: View {
                     endPoint: .bottom
                 )
             }
-            // 三层联动：背板在形变行程前段快速到位
-            // （行内容滚到栏下之前磨砂已全），标题
-            // 形变收进顶栏位后再交叉淡入。
+            // 背板在折叠行程前段快速到位（行内容滚到
+            // 栏下之前磨砂已全），小标题随后渐入。
             .opacity(min(collapseProgress * 1.4, 1))
             .offset(y: -topExtension)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
 
-    /// 折叠标题：滚过封面区后居中渐显（与英雄标题
-    /// 形变同行程交叉淡化，末段才完全显现），搜索
-    /// 展开时让位搜索框。标题入流排在返回钮与右侧
-    /// 胶囊之间、占满中间自由空间，长标题自动折到
-    /// 第二行（最多两行、居中），与两侧玻璃控件各
-    /// 留 8pt 间距，永不被控件遮挡或截断（#85 第
-    /// 7 项）。两行总高约 38pt，仍在 44pt 栏高内，
-    /// 渐隐带无需适配。
+    /// 折叠标题：英雄标题滚出顶栏区后居中渐显，
+    /// 搜索展开时让位搜索框。标题入流排在返回钮与
+    /// 右侧胶囊之间、占满中间自由空间，长标题自动
+    /// 折到第二行（最多两行、居中），与两侧玻璃控
+    /// 件各留 8pt 间距，永不被控件遮挡或截断
+    /// （#85 第 7 项）。两行总高约 38pt，仍在 44pt
+    /// 栏高内，渐隐带无需适配。
     private var collapsedTitle: some View {
-        // 三层联动：与英雄标题形变后段交叉淡化
-        // （进度 55% 后开始、100% 完成），两标题
-        // 同心同字号交叉，中途停住只见一份标题。
-        let t = min(max((collapseProgress - 0.55) / 0.45, 0), 1)
+        let t = min(max((collapseProgress - 0.3) / 0.7, 0), 1)
         let eased = t * t * (3 - 2 * t)
         return Text(title)
             .font(AppFont.font(size: 15, weight: .semibold))
@@ -2267,17 +1157,6 @@ struct ArtistTopBar: View {
             .lineSpacing(1)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, Theme.Spacing.md)
-            // #137 C1：上报自身全局中心，英雄标题形变
-            // 以此为落点（自由空间中心与屏幕中心差
-            // 约 43pt，双中心在此合一）。
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(
-                        key: DetailCollapsedTitleCenterKey.self,
-                        value: CGPoint(x: proxy.frame(in: .global).midX,
-                                       y: proxy.frame(in: .global).midY))
-                }
-            }
             .opacity(searchExpanded ? 0 : eased)
             .allowsHitTesting(false)
             .accessibilityHidden(collapseProgress < 0.5)
@@ -3069,3 +1948,24 @@ struct ArtistAlbumGridView: View {
         }
     }
 }
+
+#if os(iOS)
+/// UIImage.Orientation 到 CGImagePropertyOrientation 的
+/// 映射，供 ArtworkPalette 取色时校正图片方向（原定义
+/// 随联动块误删后恢复，定义全仓仅此一处）。
+extension UIImage.Orientation {
+    var cgOrientation: CGImagePropertyOrientation {
+        switch self {
+        case .up: return .up
+        case .down: return .down
+        case .left: return .left
+        case .right: return .right
+        case .upMirrored: return .upMirrored
+        case .downMirrored: return .downMirrored
+        case .leftMirrored: return .leftMirrored
+        case .rightMirrored: return .rightMirrored
+        @unknown default: return .up
+        }
+    }
+}
+#endif

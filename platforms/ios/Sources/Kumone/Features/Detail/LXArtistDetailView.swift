@@ -570,7 +570,7 @@ struct LXArtistDetailView: View {
             // ignoresSafeArea）与滚动区帧（detailFullBleedScroll）
             // 延伸到屏幕边缘，顶栏与内容留在安全区内。
             ZStack(alignment: .top) {
-                ArtistFusedBackground(imageURL: resolvedImageURL, isLight: $immersiveIsLight, seamAnchored: true, seamFieldHeight: isCompact ? 580 : 560)
+                ArtistFusedBackground(imageURL: resolvedImageURL, isLight: $immersiveIsLight)
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Theme.Spacing.wide) {
@@ -650,8 +650,9 @@ struct LXArtistDetailView: View {
                     .padding(.bottom, Theme.Layout.contentInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
-                // #137 C2：锚点由形变实测上报，不再传常量。
-                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, onPullSearch: { searchExpanded = true }, pullSearchPlaceholder: "在歌手页中搜索") { progress in
+                // 折叠锚点：大名静止顶边按照片高估算
+                // （照片高 - 180）。
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, heroTitleTop: (isCompact ? 580 : 560) - 180) { progress in
 
                 ArtistTopBar(
                     searchQuery: $searchQuery,

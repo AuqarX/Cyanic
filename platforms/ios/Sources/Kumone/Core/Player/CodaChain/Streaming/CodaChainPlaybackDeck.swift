@@ -68,13 +68,8 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
     private var cdnTwinSource: URL?
     /// Frame filters mounted on this deck (spectrum/metering taps).
     /// Re-applied to every player this deck creates; taps observe
-    /// the mixer output and cannot alter it — audible processing
-    /// belongs in `effectNodeFactory` nodes.
+    /// the mixer output and cannot alter it.
     private var frameFilterEntries: [(name: String, filter: CodaChainFilterCallback)] = []
-    /// Builds fresh effect nodes (user EQ, vocal separation AU)
-    /// for each player this deck creates. A node belongs to one
-    /// engine, so nodes are never shared across loads or decks.
-    var effectNodeFactory: (() -> [AVAudioNode])?
     /// Master limiter settings applied to this deck's limiter node
     /// (build-145 item ⑩); re-applied on every load.
     var limiterSettings = AutoMix017LimiterSettings.shipped {
@@ -210,13 +205,9 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
         player.volume = 0
         player.delegate = self
         // Node order after the rate node: AutoMix EQ (transition
-        // bands + >1 gain excess), then caller effects (user EQ,
-        // vocal separation), then the master limiter last.
+        // bands + >1 gain excess), then the master limiter last.
+        // No user effect nodes — the path is direct.
         autoMixEqualizer.attach(to: player)
-        if let effectNodeFactory {
-            let nodes = effectNodeFactory()
-            if !nodes.isEmpty { player.attach(nodes: nodes) }
-        }
         let limiter = Self.makeLimiter()
         limiterNode = limiter
         player.attach(nodes: [limiter])

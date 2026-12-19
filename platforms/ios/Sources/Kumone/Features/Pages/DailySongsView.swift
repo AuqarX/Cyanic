@@ -55,8 +55,7 @@ struct DailySongsView: View {
             ZStack(alignment: .top) {
                 ArtistFusedBackground(
                     imageURL: tracks.first?.album.picUrl?.resizedImageURL(512),
-                    isLight: $immersiveIsLight,
-                    seamAnchored: true
+                    isLight: $immersiveIsLight
                 )
 
                 ScrollView {
@@ -88,10 +87,9 @@ struct DailySongsView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
-                        // 自研折叠标题（#138 C11）：与详情页
-                        // 折叠标题同机制——同曲线交叉淡化、
-                        // 上报自身中心供英雄标题形变落点，
-                        // 慢滑全程单标题。
+                        // 自研折叠标题（#138 C11）：英雄标
+                        // 题滚出导航栏区后渐入接管，慢滑全
+                        // 程单标题。
                         collapsedTitle(progress: progress,
                                        safeAreaTop: geometry.safeAreaInsets.top)
                     }
@@ -102,7 +100,7 @@ struct DailySongsView: View {
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .publishDetailBackdrop(isLight: immersiveIsLight)
         // 系统 inline 标题去掉（#138 C11）：系统标题
-        // 恒显于栏内、与英雄标题形变交叉时双标题同框；
+        // 恒显于栏内、与英雄标题同框时双标题；
         // 标题改自研折叠标题（见 collapsedTitle），
         // 系统导航栏只保留返回键。空标题使下级页返回
         // 键文案回退系统默认「返回」。macOS 无此双
@@ -173,17 +171,17 @@ struct DailySongsView: View {
 
     /// 自研折叠标题（#138 C11）：落在系统导航栏行位
     /// （状态栏下方 44pt 行、与返回键同行居中），
-    /// 字体/墨色/交叉淡化曲线与详情页 ArtistTopBar
-    /// 折叠标题同口径（15pt semibold、进度 55% 后
-    /// 开始、100% 完成）；上报自身全局中心，英雄
-    /// 标题形变以此为落点，两标题同心交叉、任意
-    /// 滚动位置只见一个标题。宿主 positionsTopBar
-    /// 为 false 时 overlay 上沿归零到屏幕上沿，故
-    /// 顶部留白直接按状态栏高计。
+    /// 字体/墨色/渐入曲线与详情页 ArtistTopBar 折叠
+    /// 标题同口径（15pt semibold、进度 30% 后开始、
+    /// 100% 完成）：英雄标题随内容滚出、进入导航栏
+    /// 区后小标题渐入接管，任意滚动位置只见一个标
+    /// 题。宿主 positionsTopBar 为 false 时 overlay
+    /// 上沿归零到屏幕上沿，故顶部留白直接按状态栏
+    /// 高计。
     @ViewBuilder
     private func collapsedTitle(progress: CGFloat, safeAreaTop: CGFloat) -> some View {
         #if os(iOS)
-        let t = min(max((progress - 0.55) / 0.45, 0), 1)
+        let t = min(max((progress - 0.3) / 0.7, 0), 1)
         let eased = t * t * (3 - 2 * t)
         let statusTop = statusBarInset ?? max(safeAreaTop - 44, 0)
         return Text("每日推荐")
@@ -193,14 +191,6 @@ struct DailySongsView: View {
             .frame(maxWidth: .infinity)
             .frame(height: 44)
             .padding(.horizontal, Theme.Spacing.page)
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(
-                        key: DetailCollapsedTitleCenterKey.self,
-                        value: CGPoint(x: proxy.frame(in: .global).midX,
-                                       y: proxy.frame(in: .global).midY))
-                }
-            }
             .padding(.top, statusTop)
             .opacity(eased)
             .allowsHitTesting(false)
@@ -222,15 +212,10 @@ struct DailySongsView: View {
                 coverURL: tracks.first?.album.picUrl?.resizedImageURL(1024),
                 pageWidth: pageWidth,
                 title: "每日推荐",
-                metadataLine: metadataLine,
-                seamBelowHero: 96
+                metadataLine: metadataLine
             )
 
-            // 三层联动第 3 层：分段条与操作行按位置
-            // 淡出（同详情页口径），在撞系统导航栏
-            // 前消失，不与栏下内容撞叠。
             segmentBar
-                .detailHeroFade(startY: 190, endY: 120, lift: 6)
 
             DailyActionRow(
                 isShuffleMode: player.shuffleEnabled,
@@ -239,7 +224,6 @@ struct DailySongsView: View {
                 onPlay: { playAll() },
                 onDownload: { handleDownloadTap() }
             )
-            .detailHeroFade(startY: 190, endY: 120, lift: 6)
 
             DetailExpandableDescription(text: segmentDescription)
                 .frame(maxWidth: .infinity)

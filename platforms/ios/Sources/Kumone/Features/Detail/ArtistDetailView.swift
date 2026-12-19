@@ -137,7 +137,7 @@ struct ArtistDetailView: View {
             ZStack(alignment: .top) {
                 // #137 C9：官方头像未到时背景先用种子
                 // 头像取色，zoom 首帧背景即歌手色调。
-                ArtistFusedBackground(imageURL: artist?.picUrl?.resizedImageURL(512) ?? seedAvatarURL, isLight: $immersiveIsLight, seamAnchored: true, seamFieldHeight: isCompact ? 580 : 560)
+                ArtistFusedBackground(imageURL: artist?.picUrl?.resizedImageURL(512) ?? seedAvatarURL, isLight: $immersiveIsLight)
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Theme.Spacing.wide) {
@@ -163,9 +163,10 @@ struct ArtistDetailView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
-                // #137 C2：不再传写死 heroTitleTop 常量，
-                // 折叠锚点由形变修饰符实测上报。
-                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, onPullSearch: { searchExpanded = true }, pullSearchPlaceholder: "在歌手页中搜索") { progress in
+                // 折叠锚点：大名静止顶边按照片高估算
+                // （照片高 - 180），小标题在其进入顶
+                // 栏区后渐入。
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, heroTitleTop: (isCompact ? 580 : 560) - 180) { progress in
 
                 ArtistTopBar(
                     searchQuery: $searchQuery,

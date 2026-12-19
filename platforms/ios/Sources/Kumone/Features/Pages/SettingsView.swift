@@ -57,8 +57,6 @@ struct SettingsView: View {
     @Bindable private var backgroundStore = BackgroundImageStore.shared
 #endif
     @State private var storageTotalText = ""
-    @State private var showEqualizer = false
-    private var equalizer = MoumusicEqualizer.shared
 #if os(iOS)
     @State private var isImportingBackgroundFile = false
     @State private var backgroundFileTarget: WallpaperScheme = .light
@@ -476,8 +474,8 @@ struct SettingsView: View {
         switch page {
         case .playbackAudio:
             // 「播放与音频」只剩播放行为子板块在原处：音源与
-            // 音质偏好迁入音源优选面板，AutoMix 与音频处理
-            // 各自独立二级页（Coda 0.1.7 设置形态）。
+            // 音质偏好迁入音源优选面板，AutoMix 独立二级页
+            // （Coda 0.1.7 设置形态）。
             playbackBehaviorGroup
         case .autoMix:
             // iOS 上由 settingsDetailPage 直接呈现
@@ -487,8 +485,6 @@ struct SettingsView: View {
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
-        case .audioProcessing:
-            audioProcessingGroup
         case .playerInterface:
             playerBackgroundGroup
             melismaControlsGroup
@@ -597,109 +593,6 @@ struct SettingsView: View {
     }
 
     // MARK: - 1. 播放器
-
-    /// 音频处理（Coda 0.1.7 无用户 EQ 设置页，其单功能独立
-    /// 二级页形态——如 AutoMix 页——对应到这里）：均衡器入口、
-    /// 左右声道与人声分离同属一条音频处理链，整组迁入本页，
-    /// 控件与反馈口径与原「播放与音频」卡内逐项一致。
-    private var audioProcessingGroup: some View {
-        @Bindable var settings = settings
-        return settingsGroupCard("音频处理") {
-            Button {
-                showEqualizer = true
-            } label: {
-                HStack {
-                    Label("均衡器", systemImage: "waveform.path.ecg")
-                    Spacer()
-                    Text(equalizer.isEnabled ? "已开启" : "已关闭")
-                        .font(AppFont.font(.subheadline))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .frame(minHeight: 44)
-            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                Text("左右声道")
-                    .font(AppFont.font(.subheadline, weight: .semibold))
-                HStack(spacing: Theme.Spacing.lg) {
-                    Text("左")
-                        .font(AppFont.font(.subheadline, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Slider(
-                        value: Binding(
-                            get: { equalizer.balance },
-                            set: { newValue in
-                                #if os(iOS)
-                                let previous = (equalizer.balance * 2).rounded()
-                                let next = (newValue * 2).rounded()
-                                if previous != next { Haptics.tick() }
-                                let wasCentered = abs(equalizer.balance) < 0.02
-                                #endif
-                                equalizer.setBalance(newValue)
-                                #if os(iOS)
-                                // 声道刚离开居中时切到引擎链，让平衡立即生效。
-                                if wasCentered, abs(newValue) >= 0.02 {
-                                    PlayerService.shared.restartCurrentForAudioProcessing()
-                                }
-                                #endif
-                            }
-                        ),
-                        in: -1...1,
-                        onEditingChanged: { editing in
-                            guard !editing else { return }
-                            let balance = equalizer.balance
-                            let message: String
-                            if abs(balance) < 0.02 {
-                                message = "左右声道已调整为居中"
-                            } else if balance > 0 {
-                                message = "左右声道已调整为偏右 \(Int((balance * 100).rounded()))%"
-                            } else {
-                                message = "左右声道已调整为偏左 \(Int((-balance * 100).rounded()))%"
-                            }
-                            FeedbackCenter.shared.show(message, kind: .success)
-                        }
-                    )
-                    Text("右")
-                        .font(AppFont.font(.subheadline, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-                HStack(spacing: Theme.Spacing.none) {
-                    ForEach(0..<5, id: \.self) { index in
-                        Capsule()
-                            .fill(Color.secondary.opacity(index == 2 ? 0.9 : 0.45))
-                            .frame(width: 1.5, height: index == 2 ? 10 : 6)
-                        if index < 4 { Spacer(minLength: Theme.Spacing.none) }
-                    }
-                }
-                .padding(.horizontal, Theme.Spacing.wide)
-                Text(equalizer.balance > 0.02 ? "偏右" : (equalizer.balance < -0.02 ? "偏左" : "居中"))
-                    .font(AppFont.font(.caption))
-                    .foregroundStyle(.secondary)
-                Text("声道平衡对任意音质生效（无损、母带均可处理）。")
-                    .font(AppFont.font(.caption2))
-                    .foregroundStyle(.tertiary)
-            }
-            .frame(minHeight: 44)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("左右声道平衡")
-#if os(iOS)
-            Toggle("人声分离", isOn: $settings.vocalSeparationEnabled)
-                .settingFeedback(of: settings.vocalSeparationEnabled, name: "人声分离")
-            Text(settings.vocalSeparationEnabled
-                 ? "播放器右侧会出现人声 / 原声 / 伴奏推子：向上推接近人声，向下推接近伴奏，居中为原声。"
-                 : "打开后可在播放器右侧调节人声与伴奏比例。")
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-            if settings.vocalSeparationEnabled {
-                Text("通过中置声道分离实现：人声会被增强或抵消，低频鼓点会尽量保留。对任意音质生效（无损、母带均可处理）。")
-                    .font(AppFont.font(.caption2))
-                    .foregroundStyle(.tertiary)
-            }
-#endif
-            Text("均衡器、左右声道与人声分离走同一条音频处理链，对任意音质生效（无损、母带均可处理）；处理链失败时本曲回退兼容模式并如实提示。")
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-        }
-    }
 
     private var playbackBehaviorGroup: some View {
         @Bindable var settings = settings
@@ -1399,11 +1292,9 @@ struct SettingsView: View {
         settings.homeRecommendationPlatform = .wy
         settings.autoPauseOnRouteChange = true
         settings.resumePlaybackPosition = true
-        settings.vocalSeparationEnabled = false
-        // F6-01 补齐四类：AutoMix（恢复默认）、
+        // F6-01 补齐三类：AutoMix（恢复默认）、
         // 我的页沉浸背景（默认开）、iCloud 自动备份
-        // （默认开）；均衡器在下方 iOS 块内与 balance
-        // 同处重置。player/backupStore 的 didSet 负责
+        // （默认开）。player/backupStore 的 didSet 负责
         // 落盘，批量反馈抑制已开启不会逐项弹条。
         AutoMix017Preferences.shared.reset()
         player.setAutoMixEnabled(AutoMix017Preferences.shared.isEnabled)
@@ -1426,13 +1317,6 @@ struct SettingsView: View {
         fadeEnabled = true
 
         highRefresh.isForced = false
-        // F6-01：reset() 回平坦曲线（十段增益/前级归零、
-        // 预设回默认），再关启用开关；自定义预设属用户
-        // 数据保留不删，仅生效增益与启用状态重置。
-        equalizer.reset()
-        equalizer.setEnabled(false)
-        equalizer.setBalance(0)
-
         backgroundStore.syncToApp = true
         backgroundStore.syncToPlayer = true
         backgroundStore.blurRadius = 8
@@ -1484,7 +1368,6 @@ struct SettingsView: View {
     private static let settingsKeywords: [String: String] = [
         "播放行为": "与其他音频同时播放 淡入淡出 启动自动播放 续播 断点续播 耳机暂停 迷你播放器 滑动切歌 睡眠 定时",
         "AutoMix": "automix 自动混音 过渡 混音 交叉淡化 节拍 响度",
-        "音频处理": "均衡器 eq 声道 平衡 人声分离 伴奏 音频处理",
         "背景与封面": "背景 封面 模糊 色彩 饱和度 渲染画质 动态速度 流动光影 重拍 暗角 音乐响应 暂停缩小 Apple Music",
         "屏幕": "屏幕常亮 自动锁屏 锁屏",
         "壁纸": "自定义壁纸 图片背景 背景 同步 模糊 静态壁纸",
@@ -1508,7 +1391,7 @@ struct SettingsView: View {
     }
 
     private static let sections: [SettingsSection] = [
-        SettingsSection(title: "播放器", pages: [.playbackAudio, .autoMix, .audioProcessing, .playerInterface, .lyrics]),
+        SettingsSection(title: "播放器", pages: [.playbackAudio, .autoMix, .playerInterface, .lyrics]),
         SettingsSection(title: "系统与扩展歌词", pages: [.systemLyrics, .floatingLyrics]),
         SettingsSection(title: "内容与存储", pages: [.plugins, .storage]),
         SettingsSection(title: "界面与应用", pages: [.pageAndTabBar, .general]),
@@ -1518,7 +1401,6 @@ struct SettingsView: View {
     private enum SettingsPage: String, CaseIterable, Identifiable, Hashable {
         case playbackAudio
         case autoMix
-        case audioProcessing
         case playerInterface
         case lyrics
         case systemLyrics
@@ -1535,7 +1417,6 @@ struct SettingsView: View {
             switch self {
             case .playbackAudio: return "播放行为"
             case .autoMix: return "AutoMix"
-            case .audioProcessing: return "音频处理"
             case .playerInterface: return "播放器界面"
             case .lyrics: return "歌词"
             case .systemLyrics: return "系统歌词显示"
@@ -1552,7 +1433,6 @@ struct SettingsView: View {
             switch self {
             case .playbackAudio: return "speaker.wave.3.fill"
             case .autoMix: return "point.topleft.down.to.point.bottomright.curvepath"
-            case .audioProcessing: return "waveform.path.ecg"
             case .playerInterface: return "slider.horizontal.3"
             case .lyrics: return "quote.bubble"
             case .systemLyrics: return "lock.display"
@@ -1569,7 +1449,6 @@ struct SettingsView: View {
             switch self {
             case .playbackAudio: return "同时播放、淡入淡出、续播与耳机暂停"
             case .autoMix: return "歌曲之间平滑过渡"
-            case .audioProcessing: return "均衡器、左右声道与人声分离"
             case .playerInterface: return "播放器界面背景屏幕常亮"
             case .lyrics: return "外观、内容、交互与动画"
             case .systemLyrics: return "锁屏与控制中心歌词、实时活动与通知"
@@ -1586,7 +1465,6 @@ struct SettingsView: View {
             switch self {
             case .playbackAudio: return ["播放行为"]
             case .autoMix: return ["AutoMix"]
-            case .audioProcessing: return ["音频处理"]
             case .playerInterface: return ["背景与封面", "屏幕"]
             case .lyrics: return ["歌词"]
             case .systemLyrics: return ["系统歌词显示"]
@@ -1714,9 +1592,6 @@ struct SettingsView: View {
 
     private var settingsSheetPresentation: some View {
         AnyView(settingsLifecyclePresentation)
-        .sheet(isPresented: $showEqualizer) {
-            EqualizerView()
-        }
     }
 
     private var settingsPresentation: some View {

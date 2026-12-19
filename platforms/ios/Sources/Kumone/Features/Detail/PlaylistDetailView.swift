@@ -360,7 +360,7 @@ struct PlaylistDetailView: View {
         if isLikedPlaylist {
             LikedPlaylistBackground(coverURL: likedCoverURL, isLight: $immersiveIsLight)
         } else {
-            ArtistFusedBackground(imageURL: model.detail?.coverImgUrl?.resizedImageURL(512), isLight: $immersiveIsLight, seamAnchored: true)
+            ArtistFusedBackground(imageURL: model.detail?.coverImgUrl?.resizedImageURL(512), isLight: $immersiveIsLight)
         }
     }
 
@@ -418,7 +418,7 @@ struct PlaylistDetailView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
-                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, onPullSearch: { searchExpanded = true }, pullSearchPlaceholder: "在歌单中搜索") { progress in
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top) { progress in
 
                 ArtistTopBar(
                     searchQuery: $model.filter,

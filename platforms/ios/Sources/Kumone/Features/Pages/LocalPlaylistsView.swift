@@ -321,7 +321,7 @@ struct LikedSongsView: View {
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
                 .refreshable { await load(force: true) }
-                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, onPullSearch: { searchExpanded = true }, pullSearchPlaceholder: "搜索红心歌曲") { progress in
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top) { progress in
 
                 ArtistTopBar(
                     searchQuery: $query,
@@ -380,7 +380,7 @@ struct LikedSongsView: View {
     @ViewBuilder
     private var immersiveBackground: some View {
         if let heroCoverURL {
-            ArtistFusedBackground(imageURL: heroCoverURL, isLight: $immersiveIsLight, seamAnchored: true)
+            ArtistFusedBackground(imageURL: heroCoverURL, isLight: $immersiveIsLight)
         } else {
             LinearGradient(
                 stops: [
@@ -832,7 +832,7 @@ struct LocalPlaylistDetailView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
-                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, onPullSearch: { searchExpanded = true }, pullSearchPlaceholder: "搜索此歌单") { progress in
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top) { progress in
 
                 ArtistTopBar(
                     searchQuery: $playlistQuery,
@@ -1012,7 +1012,7 @@ struct LocalPlaylistDetailView: View {
         if isMirroredLikedPlaylist {
             LikedPlaylistBackground(coverURL: backgroundCoverURL, isLight: $immersiveIsLight)
         } else {
-            ArtistFusedBackground(imageURL: backgroundCoverURL, isLight: $immersiveIsLight, seamAnchored: true)
+            ArtistFusedBackground(imageURL: backgroundCoverURL, isLight: $immersiveIsLight)
         }
     }
 

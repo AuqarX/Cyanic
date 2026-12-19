@@ -1107,12 +1107,12 @@ final class PlayerService {
     // MARK: Chain setup
 
     /// Wires the chain once at runtime start: engine settings,
-    /// effect nodes, spectrum feed, engine/coordinator
-    /// callbacks, the position ticker, the AutoMix017
-    /// self-checks and the LX host warm-up.
+    /// spectrum feed, engine/coordinator callbacks, the
+    /// position ticker, the AutoMix017 self-checks and the
+    /// LX host warm-up. The signal path is direct: rate node
+    /// → AutoMix EQ → master limiter, no user effect nodes.
     private func setupChain() {
         refreshChainSettings(force: true)
-        chainEngine.effectNodeFactory = { CodaChainEffectNodeFactory.shared.makeNodes() }
         // Heat fix H13: the spectrum tap follows the
         // analysis gate instead of staying installed for
         // the whole session. Gate closed (background, no
@@ -2043,19 +2043,6 @@ final class PlayerService {
 #endif
     }
 
-    /// Processing changes (EQ / balance / vocal) now ride the
-    /// chain's effect nodes live; this refresh re-syncs the
-    /// EQ nodes and re-asserts the chain volume. No chain
-    /// switch, no reload.
-    func restartCurrentForAudioProcessing() {
-        CodaChainEffectNodeFactory.shared.syncEqualizers()
-        applyChainVolume()
-        DiagnosticLogStore.shared.append(
-            level: .info, category: "音频处理",
-            message: "处理参数已同步到播放链",
-            detail: "EQ/声道/人声分离经链内效果节点实时生效，不换链不重载", runCategory: .playback)
-    }
-
     // MARK: Chain failure handling
 
     /// A stream that failed mid-play (or never started):
@@ -2951,17 +2938,6 @@ final class PlayerService {
                         self.isAirPlayRoute ? "是" : "否",
                         self.isBluetoothRoute ? "是" : "否",
                         self.outputLatencySeconds * 1000), runCategory: .playback)
-            }
-        }
-        // Processing toggles (EQ on/off, balance/vocal leaving or
-        // returning to neutral) sync the chain's effect nodes
-        // live; the chain itself never switches.
-        NotificationCenter.default.addObserver(
-            forName: MoumusicEqualizer.processingStateDidChangeNotification,
-            object: MoumusicEqualizer.shared, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.restartCurrentForAudioProcessing()
             }
         }
         #endif

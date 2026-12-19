@@ -5,8 +5,9 @@ import UIKit
 /// 运行日志与性能诊断：日志文件列表（点开看全文详情）
 /// 与运行记录条目列表（点开看单条详情），可导出当天
 /// 日志文件（分享），也可清空全部记录。运行记录支持
-/// 运行分类 × 重要性双筛选（默认只出重要），高频
-/// 同文案日志已在写入侧合并计数（×N）。
+/// 运行分类 × 重要性双筛选（默认只出重要）与关键词
+/// 搜索叠加（匹配消息/明细/分类名），高频同文案日志
+/// 已在写入侧合并计数（×N）。
 struct DiagnosticLogView: View {
     private var logStore = DiagnosticLogStore.shared
     @State private var showsClearConfirmation = false
@@ -15,30 +16,65 @@ struct DiagnosticLogView: View {
     @State private var selectedCategory: DiagnosticLogCategory? = nil
     /// 重要性下限（重要=仅重要，普通=重要+普通，调试=全部）。
     @State private var importanceFloor: DiagnosticLogImportance = .important
+    /// 关键词搜索（空 = 不过滤，与分类×重要性叠加）。
+    @State private var searchText = ""
 
-    private var filteredEntries: [DiagnosticLogStore.Entry] {
+    private var trimmedSearch: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 分类×重要性筛选结果（搜索在此结果上再过滤）。
+    private var categoryImportanceEntries: [DiagnosticLogStore.Entry] {
         logStore.entries.filter { entry in
             (selectedCategory == nil || entry.runCategory == selectedCategory)
                 && entry.importance.severity >= importanceFloor.severity
         }
     }
 
+    /// 最终可见条目：分类×重要性结果再按关键词过滤。
+    /// 条目上限 500（DiagnosticLogStore.maxEntries），
+    /// 实时过滤足够快，无需防抖；搜索为空恢复全量。
+    private var filteredEntries: [DiagnosticLogStore.Entry] {
+        let base = categoryImportanceEntries
+        let query = trimmedSearch
+        guard !query.isEmpty else { return base }
+        return base.filter { matchesSearch($0, query: query) }
+    }
+
+    /// 关键词匹配：消息/明细/分类名（运行分类名与
+    /// 文本分类），大小写不敏感子串，与日志文件页
+    /// 页内查找同一口径。
+    private func matchesSearch(_ entry: DiagnosticLogStore.Entry, query: String) -> Bool {
+        if entry.message.range(of: query, options: [.caseInsensitive]) != nil { return true }
+        if entry.runCategory.displayName.range(of: query, options: [.caseInsensitive]) != nil { return true }
+        if entry.category.range(of: query, options: [.caseInsensitive]) != nil { return true }
+        if let detail = entry.detail, detail.range(of: query, options: [.caseInsensitive]) != nil { return true }
+        return false
+    }
+
     private func categoryCount(_ category: DiagnosticLogCategory?) -> Int {
-        logStore.entries.filter { entry in
+        let query = trimmedSearch
+        return logStore.entries.filter { entry in
             (category == nil || entry.runCategory == category)
                 && entry.importance.severity >= importanceFloor.severity
+                && (query.isEmpty || matchesSearch(entry, query: query))
         }.count
     }
 
     private func importanceCount(_ floor: DiagnosticLogImportance) -> Int {
-        logStore.entries.filter { entry in
+        let query = trimmedSearch
+        return logStore.entries.filter { entry in
             (selectedCategory == nil || entry.runCategory == selectedCategory)
                 && entry.importance.severity >= floor.severity
+                && (query.isEmpty || matchesSearch(entry, query: query))
         }.count
     }
 
     var body: some View {
-        List {
+        // 筛选结果只算一次：标题计数、空态与列表共用，
+        // 避免每处访问各跑一遍过滤（含搜索匹配）。
+        let visibleEntries = filteredEntries
+        return List {
             Section("日志文件") {
                 if files.isEmpty {
                     Text("暂无日志文件")
@@ -67,21 +103,24 @@ struct DiagnosticLogView: View {
                         systemImage: "doc.text.magnifyingglass",
                         description: Text("音源下载、同步与播放诊断会记录在这里。")
                     )
-                } else if filteredEntries.isEmpty {
+                } else if visibleEntries.isEmpty {
                     VStack(spacing: Theme.Spacing.md) {
-                        Text("当前筛选下暂无记录")
+                        Text(trimmedSearch.isEmpty
+                            ? "当前筛选下暂无记录"
+                            : "未找到与「\(trimmedSearch)」相关的记录")
                             .font(AppFont.font(.subheadline))
                             .foregroundStyle(.secondary)
                         Button("清除筛选") {
                             selectedCategory = nil
                             importanceFloor = .debug
+                            searchText = ""
                         }
                         .font(AppFont.font(.subheadline, weight: .medium))
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, Theme.Spacing.wide)
                 } else {
-                    ForEach(filteredEntries) { entry in
+                    ForEach(visibleEntries) { entry in
                         NavigationLink {
                             LogEntryDetailView(entry: entry)
                         } label: {
@@ -90,11 +129,12 @@ struct DiagnosticLogView: View {
                     }
                 }
             } header: {
-                Text("运行记录（\(filteredEntries.count)/共 \(logStore.entries.count) 条）")
+                Text("运行记录（\(visibleEntries.count)/共 \(logStore.entries.count) 条）")
             } footer: {
-                Text("级别：重要＝仅重要，重要+普通＝含普通，全部＝含调试；与分类叠加筛选。高频同文案日志已合并计数（×N，点开看首末时间）。")
+                Text("级别：重要＝仅重要，重要+普通＝含普通，全部＝含调试；与分类叠加筛选。搜索按关键词匹配消息、明细与分类名，与分类、级别叠加，清空搜索恢复全量。高频同文案日志已合并计数（×N，点开看首末时间）。")
             }
         }
+        .searchable(text: $searchText, prompt: "搜索日志")
         .navigationTitle("运行日志与性能诊断")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

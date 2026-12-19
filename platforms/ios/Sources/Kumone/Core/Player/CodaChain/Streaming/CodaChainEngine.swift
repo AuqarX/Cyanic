@@ -22,10 +22,9 @@
 //   coordinator's headroom accounting keeps the *sum* honest
 //   during overlaps. There is no shared post-sum limiter.
 // - Frame filters are mixer-output taps: they observe audio
-//   (spectrum, metering) and cannot alter it. Audible processing
-//   (user EQ, vocal separation) goes through `effectNodeFactory`,
-//   whose nodes are inserted after the rate node and before the
-//   limiter on every deck load.
+//   (spectrum, metering) and cannot alter it. There are no
+//   user effect nodes: the audible path is direct (rate node
+//   → AutoMix EQ → master limiter).
 // - `load` returns once the first audio is playing (or paused at
 //   the requested position); failures arrive as `false` plus an
 //   `.failed` event carrying the deck's error. Decoder-class
@@ -113,13 +112,6 @@ final class CodaChainEngine: CodaChainEngineFacade {
         didSet { applySpectrumSink() }
     }
 
-    /// Builds fresh audible-effect nodes (user EQ, vocal
-    /// separation AU) per deck load. Takes effect on each deck's
-    /// next load; nodes are never shared across decks or loads.
-    var effectNodeFactory: (() -> [AVAudioNode])? {
-        didSet { for deck in decks { deck.effectNodeFactory = effectNodeFactory } }
-    }
-
     init(settings: CodaChainEngineSettings = .default) {
         self.settings = settings
         CodaChainStreamingLogger.isEnabled = settings.enableStreamingLogs
@@ -155,7 +147,6 @@ final class CodaChainEngine: CodaChainEngineFacade {
         let deck = CodaChainPlaybackDeck()
         deck.settings = settings
         deck.limiterSettings = limiterSettings
-        deck.effectNodeFactory = effectNodeFactory
         bind(deck)
         decks.append(deck)
         return deck
@@ -559,8 +550,7 @@ final class CodaChainEngine: CodaChainEngineFacade {
     // MARK: Frame filters / spectrum
 
     /// Mounts an observation tap (spectrum, metering) on both
-    /// decks. Taps cannot alter audio; see `effectNodeFactory`
-    /// for audible processing.
+    /// decks. Taps cannot alter audio.
     func addFrameFilter(name: String, filter: @escaping CodaChainFilterCallback) {
         _ = activeDeck
         _ = standbyDeck

@@ -255,7 +255,7 @@ struct AccountPlaylistTracksView: View {
         if isLikedList {
             LikedPlaylistBackground(coverURL: heroCoverURL, isLight: $immersiveIsLight)
         } else {
-            ArtistFusedBackground(imageURL: heroCoverURL, isLight: $immersiveIsLight, seamAnchored: true)
+            ArtistFusedBackground(imageURL: heroCoverURL, isLight: $immersiveIsLight)
         }
     }
 
@@ -309,7 +309,7 @@ struct AccountPlaylistTracksView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
-                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, onPullSearch: { searchExpanded = true }, pullSearchPlaceholder: "在歌单中搜索") { progress in
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top) { progress in
 
                 ArtistTopBar(
                     searchQuery: $filter,

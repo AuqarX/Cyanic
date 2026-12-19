@@ -329,13 +329,6 @@ struct NowPlayingView: View {
         .overlay(alignment: .topTrailing) { trailingChromeOverlay(isCompact: isCompact) }
         #if os(iOS)
         .modifier(FloatingLyricsAlertModifier())
-        // 人声分离推子：只在这个设置打开时出现，贴在播放器右侧。
-        .overlay(alignment: .trailing) {
-            if settings.vocalSeparationEnabled, !embedded {
-                VocalSeparationControl(onInteraction: { noteControlsInteraction() })
-                    .padding(.trailing, Theme.Spacing.md)
-            }
-        }
         #endif
     }
 
