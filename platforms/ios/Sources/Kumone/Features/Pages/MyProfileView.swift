@@ -1,6 +1,8 @@
 #if os(iOS)
+import CoreTransferable
 import PhotosUI
 import Observation
+import UniformTypeIdentifiers
 import SwiftUI
 import UIKit
 
@@ -57,11 +59,13 @@ struct MyProfileView: View {
     /// 网易云歌单格计数是否已落地：未落地显示「—」，
     /// 不拿空数组的 0 冒充真实歌单数（#137 A20）。
     @State private var neteasePlaylistsSettled = false
-    /// 听歌报告卡（网易云官方周播放记录聚合）。
-    @State private var reportTopArtists: [(name: String, count: Int)] = []
-    @State private var reportWeekMinutes: Double?
-    @State private var reportSettled = false
-    @State private var reportFailed = false
+    /// 听歌报告入口卡：本周时长读本机
+    /// ListeningStatsStore（与报告页同口径），
+    /// 右半耳机图片与报告页圆环共用同一存储。
+    private var listeningStats = ListeningStatsStore.shared
+    private var earphoneStore = ReportEarphoneImageStore.shared
+    @State private var showEarphonePicker = false
+    @State private var earphoneItem: PhotosPickerItem?
 
 
     /// 沉浸背景开关（设置「页面与标签栏」）：开时整页以
@@ -127,8 +131,8 @@ struct MyProfileView: View {
         .gatedAnimation(Theme.Animation.smooth, value: immersiveIsLight)
         .gatedAnimation(Theme.Animation.smooth, value: immersiveEnabled)
         // task id 纳入网易云 uid（#137 A19）：冷启动时
-        // profile 未就绪先不 settled 报告空态，uid
-        // 落地后 id 变化自动重跑，报告不再误报。
+        // profile 未就绪先不拉官方数据，uid
+        // 落地后 id 变化自动重跑本函数。
         .task(id: "\(activeProfilePlatform.rawValue)-\(isLoggedIn(activeProfilePlatform))-\(account.profile?.userId ?? 0)") {
             await loadRails()
         }
@@ -149,6 +153,11 @@ struct MyProfileView: View {
         }
         .fullScreenCover(item: $previewImage) { image in
             ImagePreviewViewer(image: image)
+        }
+        .photosPicker(isPresented: $showEarphonePicker, selection: $earphoneItem, matching: .images)
+        .onChange(of: earphoneItem) { _, item in
+            guard let item else { return }
+            Task { await importEarphone(item) }
         }
         .sheet(isPresented: $showSettings) {
             // sheet 不继承沉浸翻转色：设置是外观控制面，
@@ -772,12 +781,13 @@ struct MyProfileView: View {
 
     // MARK: - 听歌报告卡
 
-    /// 报告卡（取代内嵌报告分区）：本周听歌时长大数字 +
-    /// Top 歌手前 3，点进完整报告页（Destination
-    /// .listeningReport，独立页 ListeningReportPage）。
-    /// 数据口径：网易云走官方
-    /// 周播放记录聚合（时长为次数×曲长估算，卡面注明）；
-    /// 其余平台无可核实逐曲数据，诚实空态不编数。
+    /// 报告入口卡（取代内嵌报告分区）：左侧本周听歌
+    /// 时长大数字（本机 ListeningStatsStore 周聚合，
+    /// 与报告页同口径），右半区域为耳机图片区
+    /// （2026-12-19 用户定版：原歌手排行板块删除，
+    /// 改上传自定义耳机图片，与报告页圆环共用同一
+    /// 存储）；点卡片其余区域进完整报告页
+    /// （Destination.listeningReport）。
     private var reportCard: some View {
         NavigationLink(value: Destination.listeningReport) {
             VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
@@ -813,113 +823,120 @@ struct MyProfileView: View {
 
     @ViewBuilder
     private var reportCardBody: some View {
-        if activeProfilePlatform != .wy {
-            Text("\(activeProfilePlatform.displayName)暂未开放逐曲播放数据，本周报告暂不可用；点按查看本机听歌报告")
-                .font(AppFont.font(.subheadline))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        } else if !account.isLoggedIn {
-            Text("登录网易云后，这里会生成你的本周听歌报告")
-                .font(AppFont.font(.subheadline))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        } else if !reportSettled {
-            HStack(spacing: Theme.Spacing.lg) {
-                ProgressView()
-                Text("正在生成本周报告…")
-                    .font(AppFont.font(.subheadline))
+        HStack(alignment: .center, spacing: Theme.Spacing.page) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                Text(reportDurationText)
+                    .font(AppFont.font(size: 30, weight: .bold, design: .rounded))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Text("本周听歌（本机记录）")
+                    .font(AppFont.font(size: 11))
                     .foregroundStyle(.secondary)
-            }
-        } else if reportFailed, reportTopArtists.isEmpty {
-            // 刷新失败但已有旧报告时保留旧数据上屏，
-            // 不拿失败文案顶掉可读内容（#137 A18）。
-            Text("本周报告暂时无法读取，点按查看本机听歌报告")
-                .font(AppFont.font(.subheadline))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        } else if reportTopArtists.isEmpty {
-            Text("本周还没有听歌记录，听几首歌后这里会生成你的报告")
-                .font(AppFont.font(.subheadline))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        } else {
-            HStack(alignment: .center, spacing: Theme.Spacing.page) {
-                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                    Text(reportDurationText)
-                        .font(AppFont.font(size: 30, weight: .bold, design: .rounded))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                    Text("本周听歌（按官方记录估算）")
+                if reportWeekSeconds <= 0 {
+                    Text("本周还没有听歌记录，听几首歌后这里会生成你的报告")
                         .font(AppFont.font(size: 11))
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                    ForEach(Array(reportTopArtists.enumerated()), id: \.offset) { _, artist in
-                        HStack(spacing: Theme.Spacing.sm) {
-                            Text(artist.name)
-                                .font(AppFont.font(size: 13, weight: .medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Text("\(artist.count) 次")
-                                .font(AppFont.font(size: 12))
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        }
-                    }
-                }
-                Spacer(minLength: Theme.Spacing.none)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            earphoneImageArea
         }
     }
 
+    /// 本周本机听歌秒数（周日起的日历周，与报告页
+    /// ReportPeriodKind.week 的 offset 0 区间同口径）。
+    private var reportWeekSeconds: Double {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let weekday = cal.component(.weekday, from: today)
+        let sunday = cal.date(byAdding: .day, value: -(weekday - 1), to: today) ?? today
+        let end = cal.date(byAdding: .day, value: 7, to: sunday) ?? today
+        return listeningStats.seconds(from: sunday, to: end)
+    }
+
     private var reportDurationText: String {
-        guard let minutes = reportWeekMinutes, minutes > 0 else { return "—" }
+        let minutes = reportWeekSeconds / 60
+        guard minutes > 0 else { return "—" }
         if minutes >= 60 {
             return String(format: "%.1f 小时", minutes / 60)
         }
         return "\(Int(minutes.rounded())) 分钟"
     }
 
-    /// 网易云官方周播放记录聚合：Top 歌手按播放次数合计
-    /// （以第一位歌手归属），时长为次数×曲长估算。
-    @MainActor
-    private func loadReport(preserveVisible: Bool = false) async {
-        if !preserveVisible || !reportSettled {
-            reportSettled = false
-        }
-        reportFailed = false
-        guard activeProfilePlatform == .wy, account.isLoggedIn else {
-            reportSettled = true
-            return
-        }
-        // 时序门控（#137 A19）：已登录但 profile.uid
-        // 未就绪时不 settled 空态，保持加载态；
-        // uid 落地后 task id 变化自动重跑本函数。
-        guard let uid = account.profile?.userId, uid > 0 else { return }
-        do {
-            let records = try await NeteaseAPI.playRecords(uid: uid, week: true)
-            guard activeProfilePlatform == .wy else { return }
-            var counts: [String: Int] = [:]
-            var minutes = 0.0
-            for record in records where record.playCount > 0 {
-                let name = record.song.artists.first?.name ?? record.song.artistNames
-                if !name.isEmpty { counts[name, default: 0] += record.playCount }
-                minutes += Double(record.playCount) * record.song.duration / 60
+    /// 入口卡右半耳机图片区（2026-12-19 用户定版：
+    /// 占卡片右半区域、完整落在卡内不溢出；与报告页
+    /// 圆环共用 ReportEarphoneImageStore 同一张图，
+    /// 点按选图/更换、长按可删除；内层 Button 拦截
+    /// 点按，不误触发整卡进报告）。
+    private var earphoneImageArea: some View {
+        Button {
+            showEarphonePicker = true
+        } label: {
+            ZStack {
+                if let image = earphoneStore.image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    VStack(spacing: Theme.Spacing.xs) {
+                        Image(systemName: "headphones")
+                            .font(.system(size: 24, weight: .medium))
+                        Text("上传耳机图片")
+                            .font(AppFont.font(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(.secondary)
+                }
             }
-            reportTopArtists = counts.sorted {
-                $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
-            }.prefix(3).map { (name: $0.key, count: $0.value) }
-            reportWeekMinutes = minutes
-            reportFailed = false
-            reportSettled = true
-        } catch {
-            // 取消（含 URLSession 的 URLError.cancelled）不
-            // 写失败态，避免旧任务的失败盖掉新任务的成功。
-            if error is CancellationError || Task.isCancelled { return }
-            reportFailed = true
-            reportSettled = true
+            .frame(width: 132, height: 92)
+            .background(Color.primary.opacity(0.06))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if earphoneStore.image != nil {
+                Button {
+                    showEarphonePicker = true
+                } label: {
+                    Label("更换耳机图片", systemImage: "photo")
+                }
+                Button(role: .destructive) {
+                    earphoneStore.clear()
+                } label: {
+                    Label("删除耳机图片", systemImage: "trash")
+                }
+            }
+        }
+        .accessibilityLabel(Text(verbatim: earphoneStore.image == nil ? "上传耳机图片" : "更换耳机图片"))
+    }
+
+    @MainActor
+    private func importEarphone(_ item: PhotosPickerItem) async {
+        defer { earphoneItem = nil }
+        do {
+            guard let data = try await loadEarphoneImageData(from: item),
+                  earphoneStore.save(data: data) else {
+                FeedbackCenter.shared.show("无法读取图片，请重新选择", kind: .failure)
+                return
+            }
+            FeedbackCenter.shared.show("耳机图片已更新", kind: .success)
+        } catch {
+            FeedbackCenter.shared.show("耳机图片读取失败，请检查照片权限", kind: .failure)
+        }
+    }
+
+    private func loadEarphoneImageData(from item: PhotosPickerItem) async throws -> Data? {
+        do {
+            if let data = try await item.loadTransferable(type: Data.self),
+               UIImage(data: data) != nil {
+                return data
+            }
+        } catch {
+            // 落到图片表示再试一次（与报告页同口径）。
+        }
+        return try await item.loadTransferable(type: ProfileEarphoneImageTransfer.self)?.data
     }
 
     // MARK: - 我的歌单横滑
@@ -1378,8 +1395,9 @@ struct MyProfileView: View {
         cachedArtistEntries = computeFollowedArtistEntries()
     }
 
-    /// 下拉刷新（#137 A18）：四格计数、听歌报告与
-    /// 两条横滑同批重拉；同平台刷新保留旧数据
+    /// 下拉刷新（#137 A18）：四格计数与两条横滑
+    /// 同批重拉（报告卡为本机数据同步读、无需重拉）；
+    /// 同平台刷新保留旧数据
     /// 上屏，新数据落地原地替换。
     @MainActor
     private func refreshProfilePage() async {
@@ -1395,8 +1413,8 @@ struct MyProfileView: View {
         await loadRails(preserveVisible: true)
     }
 
-    /// 横滑数据加载：官方收藏（歌单+歌手同批）与报告
-    /// 并行；切平台由 platformHome 的 id 重建触发重跑，
+    /// 横滑数据加载：官方收藏（歌单+歌手同批）；
+    /// 切平台由 platformHome 的 id 重建触发重跑，
     /// 代次守卫防旧平台结果回写。
     @MainActor
     private func loadRails(preserveVisible: Bool = false) async {
@@ -1410,8 +1428,6 @@ struct MyProfileView: View {
             railsSettled = false
         }
         refreshRailCaches()
-        async let report: Void = loadReport(
-            preserveVisible: preserveVisible || (samePlatform && reportSettled))
         if OfficialCollectionsService.hasOfficialAccount(platform),
            OfficialCollectionsService.isLoggedIn(platform) {
             let loaded = try? await OfficialCollectionsService.loadCollections(platform: platform)
@@ -1422,7 +1438,6 @@ struct MyProfileView: View {
                 officialCollections = nil
             }
         }
-        _ = await report
         guard activeProfilePlatform == platform else { return }
         railsSettled = true
         refreshRailCaches()
@@ -1432,6 +1447,17 @@ struct MyProfileView: View {
 /// 「我的」页沉浸背景明暗的共享状态（#125）：背景层写入、
 /// 页面前景与 TabView 层迷你栏同读，保证两处翻转同源
 /// 同步（同一 ArtworkPalette 亮度判定、同一 0.60 阈值）。
+/// 相册图片的 Transferable 兜底表示（与报告页同法）。
+private struct ProfileEarphoneImageTransfer: Transferable {
+    let data: Data
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(importedContentType: .image) { data in
+            ProfileEarphoneImageTransfer(data: data)
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class ProfileBackdropLightState {

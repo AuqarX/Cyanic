@@ -20,6 +20,13 @@ struct ListeningReportPage: View {
 
     @State private var kind: ReportPeriodKind = .week
     @State private var offset = 0
+    /// 听歌分布卡独立周期（2026-12-19 10:03 定版：
+    /// 卡内周/月切换只控制分布卡自身，不与顶部
+    /// 周/月/年胶囊同步；顶部切到年时分布跟随进
+    /// 年视图，卡内可再切回月独立）。
+    @State private var distKind: ReportPeriodKind = .week
+    @State private var distOffset = 0
+    @State private var distSnapshot: ReportPeriodSnapshot?
     @State private var snapshot: ReportPeriodSnapshot?
     @State private var today: ReportTodaySnapshot?
     @State private var updatedAt = Date()
@@ -62,6 +69,13 @@ struct ListeningReportPage: View {
         .compatHiddenToolbarBackground()
         .refreshable { refresh() }
         .task(id: rebuildKey) { rebuild() }
+        .task(id: distRebuildKey) { rebuildDistribution() }
+        .onChange(of: kind) { _, newKind in
+            if newKind == .year {
+                distKind = .year
+                distOffset = 0
+            }
+        }
         .task(id: effectiveSnapshot.coverURL) { await loadCover() }
         .photosPicker(isPresented: $showEarphonePicker, selection: $earphoneItem, matching: .images)
         .onChange(of: earphoneItem) { _, item in
@@ -75,6 +89,15 @@ struct ListeningReportPage: View {
 
     private var rebuildKey: String {
         "\(kind.rawValue)-\(offset)-\(stats.events.count)-\(Int(stats.totalSeconds))"
+    }
+
+    private var distRebuildKey: String {
+        "\(distKind.rawValue)-\(distOffset)-\(stats.events.count)-\(Int(stats.totalSeconds))"
+    }
+
+    /// 分布卡独立快照首帧兜底（与 effectiveSnapshot 同口径）。
+    private var effectiveDistSnapshot: ReportPeriodSnapshot {
+        distSnapshot ?? ReportPeriodSnapshot.make(stats: stats, kind: distKind, offset: distOffset, now: Date())
     }
 
     /// 首帧 task 未跑时同步兜底，避免空白一帧。
@@ -91,7 +114,11 @@ struct ListeningReportPage: View {
         snapshot = ReportPeriodSnapshot.make(stats: stats, kind: kind, offset: offset, now: now)
         today = ReportTodaySnapshot.make(stats: stats, now: now)
         updatedAt = now
-        resetSelections()
+    }
+
+    private func rebuildDistribution() {
+        distSnapshot = ReportPeriodSnapshot.make(stats: stats, kind: distKind, offset: distOffset, now: Date())
+        resetDistSelections()
         barsShown = false
         withAnimation(Theme.Animation.gated(Theme.Animation.emphasis, reduceMotion: reduceMotion)) {
             barsShown = true
@@ -100,12 +127,13 @@ struct ListeningReportPage: View {
 
     private func refresh() {
         rebuild()
+        rebuildDistribution()
         Task { await loadCover(force: true) }
     }
 
-    private func resetSelections() {
-        let snap = effectiveSnapshot
-        switch kind {
+    private func resetDistSelections() {
+        let snap = effectiveDistSnapshot
+        switch distKind {
         case .week:
             selectedBarDate = snap.bars.first(where: { $0.isCurrent })?.date
                 ?? snap.bars.last(where: { $0.minutes > 0 })?.date
@@ -372,23 +400,25 @@ struct ListeningReportPage: View {
     private var distributionSection: some View {
         sectionTitle("听歌分布")
         VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
-            if !effectiveSnapshot.hasData {
+            distributionHeader
+            if distKind == .month {
+                distributionMonthBar
+            }
+            if !effectiveDistSnapshot.hasData {
                 Text("这段时间还没有听歌记录，听几首歌后这里会出现你的听歌分布")
                     .font(AppFont.font(.footnote))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                switch kind {
+                switch distKind {
                 case .week:
-                    ReportBarChart(bars: effectiveSnapshot.bars,
-                                   averageMinutes: effectiveSnapshot.averageBarMinutes,
-                                   averageLabel: "日均",
+                    ReportBarChart(bars: effectiveDistSnapshot.bars,
+                                   averageMinutes: effectiveDistSnapshot.averageBarMinutes,
                                    selectedDate: $selectedBarDate,
                                    barsShown: barsShown)
                 case .year:
-                    ReportBarChart(bars: effectiveSnapshot.bars,
-                                   averageMinutes: effectiveSnapshot.averageBarMinutes,
-                                   averageLabel: "月均",
+                    ReportBarChart(bars: effectiveDistSnapshot.bars,
+                                   averageMinutes: effectiveDistSnapshot.averageBarMinutes,
                                    selectedDate: $selectedBarDate,
                                    barsShown: barsShown)
                     if let selected = selectedBar {
@@ -402,7 +432,7 @@ struct ListeningReportPage: View {
                         }
                     }
                 case .month:
-                    ReportMonthCalendar(cells: effectiveSnapshot.monthCells,
+                    ReportMonthCalendar(cells: effectiveDistSnapshot.monthCells,
                                         selectedDay: $selectedMonthDay)
                     if let cell = selectedMonthCell, let date = cell.date {
                         HStack {
@@ -421,14 +451,148 @@ struct ListeningReportPage: View {
         .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
     }
 
+    /// 分布卡内头部（图 3/4 形态）：左标题随卡内
+    /// 视图变，日均/月均标注居中靠右，右上角周/月
+    /// 切换胶囊为独立切换（2026-12-19 10:03 定版：
+    /// 只控制分布卡自身，不与顶部胶囊同步；顶部切
+    /// 到年时分布跟随进年视图，胶囊显月/年可切回）。
+    private var distributionHeader: some View {
+        HStack(alignment: .center, spacing: Theme.Spacing.md) {
+            Text(distributionTitle)
+                .font(AppFont.font(size: 17, weight: .semibold))
+                .lineLimit(1)
+            Spacer(minLength: Theme.Spacing.sm)
+            if distKind != .month && effectiveDistSnapshot.hasData {
+                Text(distributionAverageText)
+                    .font(AppFont.font(.caption))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            distributionKindSwitcher
+        }
+    }
+
+    private var distributionTitle: String {
+        switch distKind {
+        case .week: return "近 7 天 · 每天"
+        case .month: return "每月 · 每天"
+        case .year: return "每年 · 每月"
+        }
+    }
+
+    private var distributionAverageText: String {
+        let label = distKind == .year ? "月均" : "日均"
+        let minutes = Int(effectiveDistSnapshot.averageBarMinutes.rounded())
+        return "- - - \(label) \(ReportFormat.duration(minutes: minutes))"
+    }
+
+    /// 卡内切换段：周/月两段（图 3/4）；年视图
+    /// （顶部切年跟随进入）显月/年两段，点月切回
+    /// 独立月视图，之后胶囊恢复周/月两段。
+    private var distributionSegments: [ReportPeriodKind] {
+        distKind == .year ? [.month, .year] : [.week, .month]
+    }
+
+    private var distributionThumbX: CGFloat {
+        let index = distributionSegments.firstIndex(of: distKind) ?? 0
+        return CGFloat(index) * 44 + 4
+    }
+
+    private func distributionSegmentTextColor(_ item: ReportPeriodKind) -> Color {
+        guard distKind == item else { return .secondary }
+        return colorScheme == .dark ? .black : .white
+    }
+
+    private func selectDistributionKind(_ item: ReportPeriodKind) {
+        guard item != distKind else { return }
+        withAnimation(Theme.Animation.gated(Theme.Animation.springSnappy, reduceMotion: reduceMotion)) {
+            distKind = item
+            distOffset = 0
+        }
+    }
+
+    private func stepDistMonth(_ delta: Int) {
+        let next = distOffset + delta
+        guard next <= 0 else { return }
+        withAnimation(Theme.Animation.gated(Theme.Animation.springStandard, reduceMotion: reduceMotion)) {
+            distOffset = next
+        }
+    }
+
+    /// 月视图卡内月份条（图 4）：左右箭头切月，
+    /// 只动分布卡的 distOffset，不影响顶部周期。
+    private var distributionMonthBar: some View {
+        HStack(spacing: Theme.Spacing.md) {
+            Button {
+                stepDistMonth(-1)
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("上一月")
+            Spacer(minLength: Theme.Spacing.none)
+            VStack(spacing: Theme.Spacing.micro) {
+                Text(effectiveDistSnapshot.periodLabel)
+                    .font(AppFont.font(.subheadline, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                Text("共 \(ReportFormat.duration(minutes: effectiveDistSnapshot.totalMinutes))")
+                    .font(AppFont.font(.caption))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: Theme.Spacing.none)
+            Button {
+                stepDistMonth(1)
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(distOffset >= 0)
+            .opacity(distOffset >= 0 ? 0.25 : 1)
+            .accessibilityLabel("下一月")
+        }
+    }
+
+    private var distributionKindSwitcher: some View {
+        ZStack(alignment: .leading) {
+            Capsule()
+                .fill(Color.primary)
+                .frame(width: 36, height: 28)
+                .offset(x: distributionThumbX)
+            HStack(spacing: 0) {
+                ForEach(distributionSegments) { item in
+                    Button {
+                        selectDistributionKind(item)
+                    } label: {
+                        Text(item.title)
+                            .font(AppFont.font(.subheadline, weight: distKind == item ? .semibold : .medium))
+                            .foregroundStyle(distributionSegmentTextColor(item))
+                            .frame(width: 44, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(item.title)分布")
+                }
+            }
+        }
+        .frame(width: CGFloat(distributionSegments.count) * 44, height: 36)
+        .compatGlass(in: Capsule())
+    }
+
     private var selectedBar: ReportBar? {
         guard let selectedBarDate else { return nil }
-        return effectiveSnapshot.bars.first { $0.date == selectedBarDate }
+        return effectiveDistSnapshot.bars.first { $0.date == selectedBarDate }
     }
 
     private var selectedMonthCell: ReportMonthCell? {
         guard let selectedMonthDay else { return nil }
-        return effectiveSnapshot.monthCells.first { $0.date == selectedMonthDay }
+        return effectiveDistSnapshot.monthCells.first { $0.date == selectedMonthDay }
     }
 
     // MARK: - 最常听的歌曲/歌手
@@ -1641,9 +1805,9 @@ private struct ReportImageTransfer: Transferable {
 private struct ReportBarChart: View {
     var bars: [ReportBar]
     var averageMinutes: Double
-    var averageLabel: String
     @Binding var selectedDate: Date?
     var barsShown: Bool
+    @Environment(\.colorScheme) private var colorScheme
 
     private var peakMinutes: Double {
         max(bars.map(\.minutes).max() ?? 0, averageMinutes, 1)
@@ -1651,12 +1815,6 @@ private struct ReportBarChart: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
-            HStack {
-                Spacer(minLength: Theme.Spacing.none)
-                Text("- - - \(averageLabel) \(ReportFormat.duration(minutes: Int(averageMinutes.rounded())))")
-                    .font(AppFont.font(.caption))
-                    .foregroundStyle(.secondary)
-            }
             ZStack(alignment: .bottom) {
                 HStack(alignment: .bottom, spacing: Theme.Spacing.sm) {
                     ForEach(bars) { bar in
@@ -1669,8 +1827,8 @@ private struct ReportBarChart: View {
                 ForEach(bars) { bar in
                     Text(bar.isCurrent && bars.count == 7 ? "今天" : bar.label)
                         .font(AppFont.font(size: bars.count > 7 ? 10 : 12,
-                                           weight: bar.isCurrent ? .bold : .medium))
-                        .foregroundStyle(bar.isCurrent ? Color.primary : Color.secondary)
+                                           weight: isHighlighted(bar) ? .bold : .medium))
+                        .foregroundStyle(isHighlighted(bar) ? Color.primary : Color.secondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                         .frame(maxWidth: .infinity)
@@ -1704,13 +1862,22 @@ private struct ReportBarChart: View {
         .accessibilityLabel("\(bar.label) \(ReportFormat.duration(minutes: Int(bar.minutes.rounded())))")
     }
 
+    /// 高亮判定：当前柱（今日/当月）或选中柱。
+    /// 默认选中即当前柱，两条件任一成立都深色，
+    /// 避免单条件失效时今日柱退回普通色。
+    private func isHighlighted(_ bar: ReportBar) -> Bool {
+        bar.isCurrent || selectedDate == bar.date
+    }
+
     /// 柱子纯色填充（2026-12-19 09:35 定版：不用
-    /// 液态玻璃、不加渐变）：普通柱浅灰纯色，
-    /// 今日柱深色纯色，选中柱深灰纯色。卡片容器
-    /// 仍为系统液态玻璃。
+    /// 液态玻璃、不加渐变）：高亮柱（今日/当月/
+    /// 选中）显式深色纯色（浅色黑、深色白，图 3
+    /// 今日为黑色），普通柱浅灰纯色。卡片容器仍
+    /// 为系统液态玻璃。
     private func barFill(bar: ReportBar, selected: Bool) -> Color {
-        if bar.isCurrent { return Color.primary }
-        if selected { return Color.primary.opacity(0.75) }
+        if bar.isCurrent || selected {
+            return colorScheme == .dark ? Color.white : Color.black
+        }
         return Color.primary.opacity(0.24)
     }
 
