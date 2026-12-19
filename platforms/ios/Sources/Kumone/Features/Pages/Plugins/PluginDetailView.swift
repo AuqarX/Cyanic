@@ -395,7 +395,7 @@ struct PluginDetailView: View {
 
     // MARK: - 动作
 
-    private func stageUpdate(_ plugin: InstalledPlugin, update: PluginIndex.Entry) async {
+    @MainActor private func stageUpdate(_ plugin: InstalledPlugin, update: PluginIndex.Entry) async {
         isStagingUpdate = true
         do {
             let staged = try await manager.stage(remote: update.url, expectedSHA256: update.sha256,
@@ -414,13 +414,13 @@ struct PluginDetailView: View {
     }
 
     /// 确认 sheet 被下滑关闭（未走决策回调）时丢弃暂存包。
-    private func handleSheetDismissed() {
+    @MainActor private func handleSheetDismissed() {
         guard let staged = undecidedStaged else { return }
         undecidedStaged = nil
         manager.discard(staged)
     }
 
-    private func handleDecision(_ request: PluginApprovalRequest, decision: PluginApprovalDecision) {
+    @MainActor private func handleDecision(_ request: PluginApprovalRequest, decision: PluginApprovalDecision) {
         undecidedStaged = nil
         approvalRequest = nil
         switch decision {

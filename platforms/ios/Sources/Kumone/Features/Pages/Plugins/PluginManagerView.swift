@@ -322,7 +322,7 @@ struct PluginManagerView: View {
 
     // MARK: - 动作
 
-    private func bootstrapAndSeed() async {
+    @MainActor private func bootstrapAndSeed() async {
         await manager.bootstrap()
         manager.refreshUpdates()
         await manager.checkUpdateURLs()
@@ -340,20 +340,20 @@ struct PluginManagerView: View {
         }
     }
 
-    private func refreshAll() async {
+    @MainActor private func refreshAll() async {
         isRefreshing = true
         await manager.refreshIndexes()
         await manager.checkUpdateURLs()
         isRefreshing = false
     }
 
-    private func handleFilePick(_ result: Result<[URL], Error>) {
+    @MainActor private func handleFilePick(_ result: Result<[URL], Error>) {
         guard case .success(let urls) = result, !urls.isEmpty else { return }
         pendingFiles = urls
         Task { await stageNextFile() }
     }
 
-    private func stageNextFile() async {
+    @MainActor private func stageNextFile() async {
         guard !pendingFiles.isEmpty else {
             isWorking = false
             return
@@ -371,7 +371,7 @@ struct PluginManagerView: View {
         }
     }
 
-    private func stageRemote(_ address: String) async {
+    @MainActor private func stageRemote(_ address: String) async {
         isWorking = true
         do {
             let staged = try await manager.stage(remote: address)
@@ -383,7 +383,7 @@ struct PluginManagerView: View {
         isWorking = false
     }
 
-    private func stageUpdate(_ plugin: InstalledPlugin, update: PluginIndex.Entry) async {
+    @MainActor private func stageUpdate(_ plugin: InstalledPlugin, update: PluginIndex.Entry) async {
         isWorking = true
         do {
             let staged = try await manager.stage(remote: update.url, expectedSHA256: update.sha256,
@@ -401,9 +401,10 @@ struct PluginManagerView: View {
         isWorking = false
     }
 
-    private func handleDecision(_ request: PluginApprovalRequest, decision: PluginApprovalDecision) {
+    @MainActor private func handleDecision(_ request: PluginApprovalRequest, decision: PluginApprovalDecision) {
         undecidedStaged = nil
         approvalRequest = nil
+        var failed = false
         switch decision {
         case .cancel:
             if case .staged(let staged) = request { manager.discard(staged) }
@@ -415,6 +416,7 @@ struct PluginManagerView: View {
                 } catch {
                     manager.discard(staged)
                     errorMessage = error.localizedDescription
+                    failed = true
                 }
             }
         case .enable(let legacy):
@@ -427,23 +429,30 @@ struct PluginManagerView: View {
                 } catch {
                     manager.discard(staged)
                     errorMessage = error.localizedDescription
+                    failed = true
                 }
             case .installed(let plugin):
                 manager.approve(plugin.id, legacy: legacy)
             }
         }
-        advanceQueue()
+        // 出错时错误 alert 正在呈现，不再 stage 下一文件抢呈现位，队列清空待用户重选。
+        if failed {
+            pendingFiles = []
+            isWorking = false
+        } else {
+            advanceQueue()
+        }
     }
 
     /// 确认 sheet 被下滑关闭（未走决策回调）时丢弃暂存包并推进队列。
-    private func handleSheetDismissed() {
+    @MainActor private func handleSheetDismissed() {
         guard let staged = undecidedStaged else { return }
         undecidedStaged = nil
         manager.discard(staged)
         advanceQueue()
     }
 
-    private func advanceQueue() {
+    @MainActor private func advanceQueue() {
         if !pendingFiles.isEmpty {
             Task {
                 try? await Task.sleep(nanoseconds: 350_000_000)
@@ -626,7 +635,7 @@ struct PluginIndexesView: View {
         return "更新"
     }
 
-    private func addSource(_ address: String) async {
+    @MainActor private func addSource(_ address: String) async {
         isAdding = true
         do {
             try await manager.addIndex(address)
@@ -636,7 +645,7 @@ struct PluginIndexesView: View {
         isAdding = false
     }
 
-    private func stageEntry(_ index: PluginIndex, entry: PluginIndex.Entry) async {
+    @MainActor private func stageEntry(_ index: PluginIndex, entry: PluginIndex.Entry) async {
         isWorking = true
         do {
             let staged = try await manager.stage(remote: entry.url, expectedSHA256: entry.sha256, index: index.name)
@@ -654,13 +663,13 @@ struct PluginIndexesView: View {
     }
 
     /// 确认 sheet 被下滑关闭（未走决策回调）时丢弃暂存包。
-    private func handleSheetDismissed() {
+    @MainActor private func handleSheetDismissed() {
         guard let staged = undecidedStaged else { return }
         undecidedStaged = nil
         manager.discard(staged)
     }
 
-    private func handleDecision(_ request: PluginApprovalRequest, decision: PluginApprovalDecision) {
+    @MainActor private func handleDecision(_ request: PluginApprovalRequest, decision: PluginApprovalDecision) {
         undecidedStaged = nil
         approvalRequest = nil
         switch decision {
