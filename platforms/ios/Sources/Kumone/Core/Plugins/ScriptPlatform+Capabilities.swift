@@ -834,7 +834,7 @@ extension ScriptPlatform {
     /// The session profile with statistics merged in (the account
     /// card's numbers; absent statistics stay 0, shown as 「—」).
     func enrichedSessionProfile() async -> UserProfile? {
-        guard let profile else { return nil }
+        guard let profile = sessionProfile else { return nil }
         guard has("coda.stats@1", "getProfileStatistics"),
               let stats = try? await profileStatistics(userID: activeUserID) else {
             return profile
