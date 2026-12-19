@@ -34,6 +34,8 @@ struct AccountSyncView: View {
 
     @State private var showLogin = false
     @State private var showQQMusicLogin = false
+    /// 插件接管平台的登录呈现（非 nil 时走 PluginLoginSheet）。
+    @State private var pluginLoginTarget: PluginLoginTarget?
     /// 本页发起登录后武装：登录态翻转时才弹成功反馈，
     /// 冷启动 bootstrap 的翻转不误报。
     @State private var neteaseLoginArmed = false
@@ -137,6 +139,9 @@ struct AccountSyncView: View {
             QQMusicLoginSheet()
                 .environment(qqMusic)
         }
+        .sheet(item: $pluginLoginTarget) { target in
+            PluginLoginRouting.sheetContent(for: target)
+        }
         .confirmationDialog(
             "退出登录",
             isPresented: Binding(
@@ -231,7 +236,7 @@ struct AccountSyncView: View {
                 loggedInDetail: "已登录 · 账号资料已同步",
                 loggedOutDetail: "未登录 · 扫码 / 手机号 / 网页",
                 isLoggedIn: account.isLoggedIn,
-                login: { neteaseLoginArmed = true; showLogin = true },
+                login: { neteaseLoginArmed = true; presentLogin(for: .netease) },
                 logoutTarget: .netease
             )
             Divider().padding(.leading, 52)
@@ -243,7 +248,7 @@ struct AccountSyncView: View {
                 loggedInDetail: "已登录 · 同步账号资料",
                 loggedOutDetail: "未登录 · 扫码 / 手机号 / 网页",
                 isLoggedIn: qqMusic.isLoggedIn,
-                login: { qqLoginArmed = true; showQQMusicLogin = true },
+                login: { qqLoginArmed = true; presentLogin(for: .qq) },
                 logoutTarget: .qq
             )
         }
@@ -370,18 +375,50 @@ struct AccountSyncView: View {
         }
     }
 
+    /// 登录入口分发：插件接管时走插件登录页，否则内置登录页。
+    private func presentLogin(for provider: MusicProvider) {
+        if let target = PluginLoginRouting.target(for: provider) {
+            pluginLoginTarget = target
+            return
+        }
+        switch provider {
+        case .netease:
+            showLogin = true
+        case .qq:
+            showQQMusicLogin = true
+        default:
+            break
+        }
+    }
+
     /// 退出登录（已过二次确认）：各平台清本机登录状态，
-    /// 「我的」页与云端歌单分区随登录态自动刷新。
+    /// 「我的」页与云端歌单分区随登录态自动刷新。插件接管
+    /// 时经 PluginAccountBridge 登出（插件 revoke/clear +
+    /// 同步清内置存储），否则走内置登出原路。
     private func performLogout() {
         switch logoutTarget {
         case .netease:
-            Task {
-                await account.logout()
-                FeedbackCenter.shared.show("已退出网易云音乐登录", kind: .success)
+            if PluginLoginRouting.isPluginManaged(.netease) {
+                Task {
+                    await PluginLoginRouting.signOut(provider: .netease)
+                    FeedbackCenter.shared.show("已退出网易云音乐登录", kind: .success)
+                }
+            } else {
+                Task {
+                    await account.logout()
+                    FeedbackCenter.shared.show("已退出网易云音乐登录", kind: .success)
+                }
             }
         case .qq:
-            qqMusic.signOut()
-            FeedbackCenter.shared.show("已退出 QQ 音乐登录", kind: .success)
+            if PluginLoginRouting.isPluginManaged(.qq) {
+                Task {
+                    await PluginLoginRouting.signOut(provider: .qq)
+                    FeedbackCenter.shared.show("已退出 QQ 音乐登录", kind: .success)
+                }
+            } else {
+                qqMusic.signOut()
+                FeedbackCenter.shared.show("已退出 QQ 音乐登录", kind: .success)
+            }
         case nil:
             break
         }

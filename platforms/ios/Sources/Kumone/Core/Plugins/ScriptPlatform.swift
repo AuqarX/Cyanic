@@ -525,7 +525,11 @@ protocol PluginPlatform: AnyObject {
     func profileStatistics(userID: String) async throws -> PluginProfileStatistics
 
     // reports@1
-    func reportPlayback(_ event: PluginPlaybackEvent) async
+    /// True when the plugin accepted the event (its JS call
+    /// completed); false when it cannot take it now, so the
+    /// host's segment accounting can queue the segment instead
+    /// of counting it as reported.
+    func reportPlayback(_ event: PluginPlaybackEvent) async -> Bool
     func recentPlay(_ track: Track) async
 }
 
@@ -542,9 +546,12 @@ protocol PluginPlatform: AnyObject {
 /// on), on artists in `ArtistRef.providerID`, and for playlists /
 /// albums / artists in this bridge's registry, because
 /// `PlaylistSummary` / `AlbumSummary` / `ArtistSummary` have no
-/// metadata field. The registry is session-scoped: stage 3 must
-/// persist it (or re-derive it by re-listing) before a summary
-/// saved across launches can be handed back to the plugin.
+/// metadata field. The registry persists to
+/// `Application Support/Cyanic/PluginBridgeRegistry.json`
+/// (`PluginBridgeRegistryStore`), so a summary saved across
+/// launches hands its native id back to the plugin after a cold
+/// start; `Track` needs no entry (its songmid self-heals from
+/// `sourceMetadata`).
 final class PluginModelBridge: @unchecked Sendable {
     let sourceID: String
     /// LX catalogue code stamped on every converted track.
@@ -553,12 +560,15 @@ final class PluginModelBridge: @unchecked Sendable {
     private let lock = NSLock()
     private var playlistNativeIDs: [Int: String] = [:]
     private var playlistFlags: [Int: PlaylistFlags] = [:]
+    private var playlistOrder: [Int] = []
     private var albumNativeIDs: [Int: String] = [:]
+    private var albumOrder: [Int] = []
     private var artistNativeIDs: [Int: String] = [:]
+    private var artistOrder: [Int] = []
     private var trackCache: [Int: Track] = [:]
     private var trackCacheOrder: [Int] = []
 
-    struct PlaylistFlags: Sendable {
+    struct PlaylistFlags: Sendable, Codable {
         var isLiked: Bool = false
         var isDaily: Bool = false
         var isOwned: Bool?
@@ -572,6 +582,24 @@ final class PluginModelBridge: @unchecked Sendable {
     init(sourceID: String) {
         self.sourceID = sourceID
         platformCode = Self.platformCode(for: sourceID) ?? sourceID.lowercased()
+        let snapshot = PluginBridgeRegistryStore.shared.snapshot(sourceID: sourceID)
+        for (key, entry) in snapshot.playlists {
+            guard let intID = Int(key) else { continue }
+            playlistNativeIDs[intID] = entry.nativeID
+            playlistFlags[intID] = entry.flags
+        }
+        playlistOrder = snapshot.playlistOrder.compactMap(Int.init)
+            .filter { playlistNativeIDs[$0] != nil || playlistFlags[$0] != nil }
+        for (key, nativeID) in snapshot.albums {
+            guard let intID = Int(key) else { continue }
+            albumNativeIDs[intID] = nativeID
+        }
+        albumOrder = snapshot.albumOrder.compactMap(Int.init).filter { albumNativeIDs[$0] != nil }
+        for (key, nativeID) in snapshot.artists {
+            guard let intID = Int(key) else { continue }
+            artistNativeIDs[intID] = nativeID
+        }
+        artistOrder = snapshot.artistOrder.compactMap(Int.init).filter { artistNativeIDs[$0] != nil }
     }
 
     /// Plugin source id → LX catalogue code.
@@ -643,8 +671,13 @@ final class PluginModelBridge: @unchecked Sendable {
 
     func setFlags(_ flags: PlaylistFlags, forPlaylist id: Int) {
         lock.lock()
-        defer { lock.unlock() }
+        if playlistFlags[id] == nil, playlistNativeIDs[id] == nil { playlistOrder.append(id) }
         playlistFlags[id] = flags
+        let nativeID = playlistNativeIDs[id] ?? String(id)
+        evictPlaylistsIfNeeded()
+        lock.unlock()
+        PluginBridgeRegistryStore.shared.recordPlaylist(
+            sourceID: sourceID, intID: id, nativeID: nativeID, flags: flags)
     }
 
     func albumNativeID(_ id: Int) -> String {
@@ -659,23 +692,83 @@ final class PluginModelBridge: @unchecked Sendable {
         return artistNativeIDs[id] ?? String(id)
     }
 
+    /// Registers a textual native id and returns its stable `Int`
+    /// id (stage 3 catalog seam: LX string ids entering plugin
+    /// catalog calls). Idempotent; the registration persists, so
+    /// `playlistNativeID(_:)` recovers the native id after a cold
+    /// start. Existing playlist flags are preserved.
+    func playlistIntID(forNativeID nativeID: String) -> Int {
+        let id = Self.intID(nativeID)
+        registerPlaylist(id, nativeID: nativeID, flags: flags(forPlaylist: id))
+        return id
+    }
+
+    func albumIntID(forNativeID nativeID: String) -> Int {
+        let id = Self.intID(nativeID)
+        registerAlbum(id, nativeID: nativeID)
+        return id
+    }
+
+    func artistIntID(forNativeID nativeID: String) -> Int {
+        let id = Self.intID(nativeID)
+        registerArtist(id, nativeID: nativeID)
+        return id
+    }
+
     private func registerPlaylist(_ intID: Int, nativeID: String, flags: PlaylistFlags) {
         lock.lock()
-        defer { lock.unlock() }
+        if playlistNativeIDs[intID] == nil, playlistFlags[intID] == nil { playlistOrder.append(intID) }
         playlistNativeIDs[intID] = nativeID
         playlistFlags[intID] = flags
+        evictPlaylistsIfNeeded()
+        lock.unlock()
+        PluginBridgeRegistryStore.shared.recordPlaylist(
+            sourceID: sourceID, intID: intID, nativeID: nativeID, flags: flags)
     }
 
     private func registerAlbum(_ intID: Int, nativeID: String) {
         lock.lock()
-        defer { lock.unlock() }
+        if albumNativeIDs[intID] == nil { albumOrder.append(intID) }
         albumNativeIDs[intID] = nativeID
+        evictAlbumsIfNeeded()
+        lock.unlock()
+        PluginBridgeRegistryStore.shared.recordAlbum(sourceID: sourceID, intID: intID, nativeID: nativeID)
     }
 
     private func registerArtist(_ intID: Int, nativeID: String) {
         lock.lock()
-        defer { lock.unlock() }
+        if artistNativeIDs[intID] == nil { artistOrder.append(intID) }
         artistNativeIDs[intID] = nativeID
+        evictArtistsIfNeeded()
+        lock.unlock()
+        PluginBridgeRegistryStore.shared.recordArtist(sourceID: sourceID, intID: intID, nativeID: nativeID)
+    }
+
+    // Registry caps (called with `lock` held): the persisted store
+    // applies the same limits, so a cold start seeds at most
+    // `entryLimit` entries per kind and source.
+    private func evictPlaylistsIfNeeded() {
+        guard playlistOrder.count > PluginBridgeRegistryStore.entryLimit else { return }
+        let evict = Array(playlistOrder.prefix(500))
+        playlistOrder.removeFirst(500)
+        for id in evict {
+            playlistNativeIDs[id] = nil
+            playlistFlags[id] = nil
+        }
+    }
+
+    private func evictAlbumsIfNeeded() {
+        guard albumOrder.count > PluginBridgeRegistryStore.entryLimit else { return }
+        let evict = Array(albumOrder.prefix(500))
+        albumOrder.removeFirst(500)
+        for id in evict { albumNativeIDs[id] = nil }
+    }
+
+    private func evictArtistsIfNeeded() {
+        guard artistOrder.count > PluginBridgeRegistryStore.entryLimit else { return }
+        let evict = Array(artistOrder.prefix(500))
+        artistOrder.removeFirst(500)
+        for id in evict { artistNativeIDs[id] = nil }
     }
 
     // MARK: Plugin → Cyanic
@@ -1030,6 +1123,142 @@ final class PluginModelBridge: @unchecked Sendable {
         case "sky": return .surround
         case "jymaster": return .master
         default: return nil
+        }
+    }
+}
+
+/// On-disk home of every bridge registry:
+/// `Application Support/Cyanic/PluginBridgeRegistry.json`, one
+/// section per plugin source id. Bridges seed from it at init and
+/// record through it on every registration; writes are debounced
+/// (1s trailing) on a utility queue and atomic. A file that fails
+/// to decode (older shape, corruption) loads as empty — entries
+/// re-register the next time their summaries are listed, and
+/// `Track` never depended on the registry.
+private final class PluginBridgeRegistryStore: @unchecked Sendable {
+    static let shared = PluginBridgeRegistryStore()
+    /// Per-kind, per-source entry cap (oldest registrations evict).
+    static let entryLimit = 5000
+
+    struct PlaylistEntry: Codable {
+        var nativeID: String
+        var flags: PluginModelBridge.PlaylistFlags
+    }
+
+    struct SourceSection: Codable {
+        var playlists: [String: PlaylistEntry] = [:]
+        var playlistOrder: [String] = []
+        var albums: [String: String] = [:]
+        var albumOrder: [String] = []
+        var artists: [String: String] = [:]
+        var artistOrder: [String] = []
+    }
+
+    private struct RegistryFile: Codable {
+        var version: Int = 1
+        var sources: [String: SourceSection] = [:]
+    }
+
+    private let lock = NSLock()
+    private var loaded = false
+    private var file = RegistryFile()
+    private var saveWork: DispatchWorkItem?
+    private let saveQueue = DispatchQueue(label: "cyanics.plugin-bridge-registry", qos: .utility)
+
+    private var fileURL: URL {
+        CyanicDirectories.applicationSupport().appendingPathComponent("PluginBridgeRegistry.json")
+    }
+
+    func snapshot(sourceID: String) -> SourceSection {
+        lock.lock()
+        defer { lock.unlock() }
+        loadIfNeededLocked()
+        return file.sources[sourceID] ?? SourceSection()
+    }
+
+    func recordPlaylist(sourceID: String, intID: Int, nativeID: String,
+                        flags: PluginModelBridge.PlaylistFlags) {
+        lock.lock()
+        loadIfNeededLocked()
+        var section = file.sources[sourceID] ?? SourceSection()
+        let key = String(intID)
+        if section.playlists[key] == nil { section.playlistOrder.append(key) }
+        section.playlists[key] = PlaylistEntry(nativeID: nativeID, flags: flags)
+        if section.playlistOrder.count > Self.entryLimit {
+            let evict = Array(section.playlistOrder.prefix(500))
+            section.playlistOrder.removeFirst(500)
+            for key in evict { section.playlists[key] = nil }
+        }
+        file.sources[sourceID] = section
+        scheduleSaveLocked()
+        lock.unlock()
+    }
+
+    func recordAlbum(sourceID: String, intID: Int, nativeID: String) {
+        lock.lock()
+        loadIfNeededLocked()
+        var section = file.sources[sourceID] ?? SourceSection()
+        let key = String(intID)
+        if section.albums[key] == nil { section.albumOrder.append(key) }
+        section.albums[key] = nativeID
+        if section.albumOrder.count > Self.entryLimit {
+            let evict = Array(section.albumOrder.prefix(500))
+            section.albumOrder.removeFirst(500)
+            for key in evict { section.albums[key] = nil }
+        }
+        file.sources[sourceID] = section
+        scheduleSaveLocked()
+        lock.unlock()
+    }
+
+    func recordArtist(sourceID: String, intID: Int, nativeID: String) {
+        lock.lock()
+        loadIfNeededLocked()
+        var section = file.sources[sourceID] ?? SourceSection()
+        let key = String(intID)
+        if section.artists[key] == nil { section.artistOrder.append(key) }
+        section.artists[key] = nativeID
+        if section.artistOrder.count > Self.entryLimit {
+            let evict = Array(section.artistOrder.prefix(500))
+            section.artistOrder.removeFirst(500)
+            for key in evict { section.artists[key] = nil }
+        }
+        file.sources[sourceID] = section
+        scheduleSaveLocked()
+        lock.unlock()
+    }
+
+    /// Writes the current registry synchronously (debounce bypass).
+    func flush() {
+        lock.lock()
+        loadIfNeededLocked()
+        let snapshot = file
+        saveWork?.cancel()
+        saveWork = nil
+        lock.unlock()
+        write(snapshot)
+    }
+
+    private func loadIfNeededLocked() {
+        guard !loaded else { return }
+        loaded = true
+        if let data = try? Data(contentsOf: fileURL),
+           let decoded = try? JSONDecoder().decode(RegistryFile.self, from: data) {
+            file = decoded
+        }
+    }
+
+    private func scheduleSaveLocked() {
+        saveWork?.cancel()
+        let snapshot = file
+        let work = DispatchWorkItem { [weak self] in self?.write(snapshot) }
+        saveWork = work
+        saveQueue.asyncAfter(deadline: .now() + 1, execute: work)
+    }
+
+    private func write(_ snapshot: RegistryFile) {
+        if let data = try? JSONEncoder().encode(snapshot) {
+            try? data.write(to: fileURL, options: .atomic)
         }
     }
 }

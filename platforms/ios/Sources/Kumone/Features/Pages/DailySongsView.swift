@@ -398,13 +398,14 @@ struct DailySongsView: View {
         }
     }
 
-    /// 默认推荐：网易云每日推荐官方接口。播放仍走已导入的
-    /// LX 音源，曲目统一归一化（与改造前同一口径）。
+    /// 默认推荐：经目录入口取每日推荐（插件接管时走
+    /// 插件 dailySongs，无插件走官方接口）。播放仍走
+    /// 已导入的 LX 音源，曲目统一归一化（同一口径）。
     private func loadDefault() async {
         isLoadingDefault = true
         errorDefault = nil
         do {
-            let dailyTracks = try await NeteaseAPI.dailyRecommendSongs()
+            let dailyTracks = try await LXCatalogService.dailyRecommendSongs(platform: .wy)
                 .map { $0.normalizedForLXPlayback() }
             guard !Task.isCancelled else { return }
             defaultTracks = dailyTracks
@@ -431,7 +432,7 @@ struct DailySongsView: View {
         for id in Self.styleRadarIDs {
             if Task.isCancelled { return }
             do {
-                let preview = try await NeteaseAPI.playlistPreview(id: id, limit: 12)
+                let preview = try await LXCatalogService.playlistPreview(platform: .wy, id: id, limit: 12)
                 for track in preview {
                     let normalized = track.normalizedForLXPlayback()
                     if seen.insert(normalized.playbackKey).inserted {

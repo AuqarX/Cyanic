@@ -5,6 +5,13 @@ import Combine
 /// 云端收藏索引：把各音乐平台账号里的歌单（「我喜欢的音乐」+ 自己收藏/创建的歌单）
 /// 以及已经同步到本地的平台歌单汇总成一组歌曲 key，供歌曲列表显示红心。
 /// 只用于界面标记，不参与播放。
+///
+/// Plugin stage 3: the official liked list is read exclusively
+/// through `OfficialCollectionsService.officialLikedKeys`, which
+/// routes to the platform plugin when one is enabled. A plugin
+/// platform change (arrive / stop / state switch) rebuilds the
+/// index so hearts never keep showing the previous supplier's
+/// shard.
 @MainActor
 @Observable
 final class CloudFavoriteStore {
@@ -39,6 +46,7 @@ final class CloudFavoriteStore {
     /// 本次运行内已成功回读过的平台：星星状态只对这些平台
     /// 把 contains 当官方事实，未回读过的平台状态未知。
     @ObservationIgnored private var loadedPlatforms: Set<LXCatalogPlatform> = []
+    @ObservationIgnored private var pluginCancellables: Set<AnyCancellable> = []
 
     private init() {
         if let saved = UserDefaults.standard.stringArray(forKey: storageKey) {
@@ -57,6 +65,52 @@ final class CloudFavoriteStore {
                 UserDefaults.standard.set(Array(kept), forKey: storageKey)
             }
         }
+        observePluginPlatformChanges()
+    }
+
+    /// Plugin arrive / stop / three-state switches rebuild the
+    /// index through the (plugin-aware) official entry. The
+    /// refresh hops through a task so a session restored inside
+    /// the same registration turn is already visible.
+    private func observePluginPlatformChanges() {
+        PluginManager.shared.$platforms
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    await self?.handlePluginPlatformChange()
+                }
+            }
+            .store(in: &pluginCancellables)
+        PluginManager.shared.$states
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    await self?.handlePluginPlatformChange()
+                }
+            }
+            .store(in: &pluginCancellables)
+    }
+
+    @ObservationIgnored private var lastPluginFingerprint: String?
+
+    /// Rebuild hook for plugin platform / account changes.
+    /// Deduplicated by supplier fingerprint so unrelated plugin
+    /// registrations and the publishers' initial values do not
+    /// rebuild the index; the account bridge calls
+    /// `handlePluginAccountChange` when a signed-in account
+    /// itself changes under the same plugin.
+    func handlePluginPlatformChange() async {
+        let wy = OfficialCollectionsService.pluginPlatform(.wy)
+        let tx = OfficialCollectionsService.pluginPlatform(.tx)
+        let fingerprint = "wy:\(wy?.sessionFingerprint ?? "builtin")|tx:\(tx?.sessionFingerprint ?? "builtin")"
+        guard fingerprint != lastPluginFingerprint else { return }
+        lastPluginFingerprint = fingerprint
+        loadedPlatforms.remove(.wy)
+        loadedPlatforms.remove(.tx)
+        await refreshIfNeeded(force: true)
+    }
+
+    func handlePluginAccountChange() async {
+        lastPluginFingerprint = nil
+        await handlePluginPlatformChange()
     }
 
     func contains(_ track: Track) -> Bool {
@@ -118,26 +172,16 @@ final class CloudFavoriteStore {
     /// 分片（星星官方写入后的回读验证用）。回读失败时
     /// 抛错且不改索引，调用方据此判定写入未生效。
     func refreshPlatform(_ platform: LXCatalogPlatform) async throws {
-        var collected = Set<String>()
-        let readSucceeded: Bool
+        let collected: Set<String>
         switch platform {
-        case .wy:
-            await AccountStore.shared.refreshLibrary()
-            await collectNetease(&collected)
-            readSucceeded = true
-        case .tx:
-            guard QQMusicSessionStore.shared.isLoggedIn else {
-                throw OfficialCollectionsService.ServiceError.message("请先登录 QQ 音乐")
-            }
-            // 抛错版带回真实 code（如 80105 的凭证提示），
-            // 不吞成通用回读失败。
-            collected = try await collectQQKeys()
-            readSucceeded = true
+        case .wy, .tx:
+            // Single official entry: plugin `likedSongs` when a
+            // plugin serves the platform, built-in read otherwise.
+            // Throws with the real failure (e.g. QQ's 80105
+            // credential hint) instead of a generic read failure.
+            collected = try await OfficialCollectionsService.officialLikedKeys(platform: platform)
         case .kg, .kw, .aggregate:
             return
-        }
-        guard readSucceeded else {
-            throw OfficialCollectionsService.ServiceError.message("\(platform.displayName)收藏状态回读失败，请稍后重试")
         }
         let prefix = "\(platform.rawValue)|"
         keys = keys.filter { !$0.hasPrefix(prefix) }.union(collected)
@@ -178,14 +222,17 @@ final class CloudFavoriteStore {
 
         // 这里只收集「我喜欢的音乐」里的歌曲。此前把账号里每个歌单的曲目都
         // 塞进索引，导致「我的」页面里普通歌单的歌曲也全部显示红心。
-        await collectNetease(&collected)
-        // 网易云分片只在官方喜欢 ID 真正回读成功后才替换，
-        // 未加载完成时保留旧分片（星星不误报）。
-        if AccountStore.shared.isLoggedIn, AccountStore.shared.likedIDsLoaded {
-            succeeded.insert(.wy)
-            loadedPlatforms.insert(.wy)
+        // Each platform's shard is replaced only after its
+        // official liked list was genuinely read back through
+        // the single official entry; a failed read keeps the
+        // previous shard so stars never misreport.
+        for platform in [LXCatalogPlatform.wy, .tx] where OfficialCollectionsService.isLoggedIn(platform) {
+            if let platformKeys = try? await OfficialCollectionsService.officialLikedKeys(platform: platform) {
+                collected.formUnion(platformKeys)
+                succeeded.insert(platform)
+                loadedPlatforms.insert(platform)
+            }
         }
-        if await collectQQ(&collected) { succeeded.insert(.tx); loadedPlatforms.insert(.tx) }
 
         // 没有任何平台读成功时保留旧索引（星星保持上次已知
         // 状态）；读失败的平台分片不清空，只替换读成功的。
@@ -200,44 +247,4 @@ final class CloudFavoriteStore {
         Task { await PendingFavoriteSyncStore.shared.retryAll() }
     }
 
-    // MARK: - Platforms
-
-    /// 网易云：只取「我喜欢的音乐」。
-    private func collectNetease(_ collected: inout Set<String>) async {
-        for id in AccountStore.shared.likedTrackIDs {
-            collected.insert("wy|\(id)")
-        }
-    }
-
-    /// QQ 音乐：只取账号里的「我喜欢」歌单。走带登录态的
-    /// 专用读路线（此前借公开详情的匿名路线读私有歌单，
-    /// 恒空/失败）。抛错版供写后回读带回真实 code。
-    private func collectQQKeys() async throws -> Set<String> {
-        guard QQMusicSessionStore.shared.isLoggedIn,
-              let cookie = QQMusicSessionStore.shared.cookie else {
-            throw OfficialCollectionsService.ServiceError.message("请先登录 QQ 音乐")
-        }
-        let rows = try await QQMusicAPI.shared.likedSongRows(cookie: cookie)
-        var collected = Set<String>()
-        for row in rows {
-            if let track = LXCatalogService.parseTrack(row, source: .tx) {
-                collected.insert(Self.key(for: track))
-            }
-            // 数字 songId 兜底键（读路线只回 songId 时用）。
-            let numeric = (row["songId"] as? Int) ?? (row["songid"] as? Int)
-                ?? (row["id"] as? Int)
-                ?? Int((row["songId"] as? String) ?? "")
-            if let numeric, numeric > 0 {
-                collected.insert("tx|id:\(numeric)")
-            }
-        }
-        return collected
-    }
-
-    @discardableResult
-    private func collectQQ(_ collected: inout Set<String>) async -> Bool {
-        guard let qqKeys = try? await collectQQKeys() else { return false }
-        collected.formUnion(qqKeys)
-        return true
-    }
 }

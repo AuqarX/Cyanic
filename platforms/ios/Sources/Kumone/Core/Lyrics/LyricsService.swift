@@ -33,6 +33,12 @@ final class LyricsService {
         let usesAMLL: Bool
         let usesQQMusic: Bool
         let customSource: CustomLyricsSource?
+        /// Stage 3: which supply fills the NetEase seam — nil
+        /// for the built-in supply, `<plugin>@<version>` while
+        /// the NetEase plugin answers. Plugin start/stop, state
+        /// flips and updates change the key, so lyrics cached
+        /// under the other supply are never served.
+        let neteasePluginSupply: String?
     }
 
     // Echo integration seam: the NetEase lyric fetch is injected as a
@@ -109,10 +115,18 @@ final class LyricsService {
             .amll,
             enabledInAuto: settings.lyricsAMLLSourceEnabled
         )
+        // Stage 3 host gate: while the QQ plugin is enabled it
+        // supplies QQ lyrics through the host fallback leg, so
+        // this pipeline's built-in QQ leg stands down (the gate
+        // value is synthesized in AppSettings, the host settings
+        // layer; the merger, parser and QRC decoder below are
+        // untouched). The cache key carries `usesQQMusic`, so a
+        // gate flip never serves lyrics cached under the other
+        // supply.
         let usesQQMusic = preference.usesSource(
             .qqMusic,
             enabledInAuto: settings.lyricsQQMusicSourceEnabled
-        )
+        ) && !settings.qqMusicLyricsSuppliedByPlugin
         // The track's own platform, mirroring the own-first
         // fetch order below. Background deferral keys off it:
         // supplemental sources only run behind the lock screen
@@ -129,12 +143,17 @@ final class LyricsService {
         } else {
             ownSource = .none
         }
+        let neteasePluginSupply: String? = PluginManager.shared.canFetchLyrics(provider: .netease)
+            ? PluginManager.shared.owner(ofSource: MusicProvider.netease.rawValue)
+                .map { "\($0.id)@\($0.manifest.version)" }
+            : nil
         let cacheKey = CacheKey(
             song: song,
             preference: preference,
             usesAMLL: usesAMLL,
             usesQQMusic: usesQQMusic,
-            customSource: preference == .custom ? settings.customLyrics.selected : nil
+            customSource: preference == .custom ? settings.customLyrics.selected : nil,
+            neteasePluginSupply: neteasePluginSupply
         )
         if preference == .custom {
             guard let source = cacheKey.customSource else { throw URLError(.badURL) }

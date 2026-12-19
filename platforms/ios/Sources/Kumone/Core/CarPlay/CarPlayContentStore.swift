@@ -5,6 +5,9 @@
 import Foundation
 
 /// Backs the CarPlay templates with playlist / toplist / track data.
+/// 数据全部经 LXCatalogService 网易云入口（阶段3 E2）：
+/// 插件活跃时入口内走插件分支，插件缺能力分区为空，
+/// 插件抛错按读路径回退内置一次（入口内语义）。
 /// Each fetcher has a built-in ~5-minute TTL so we don't pound the API on every tab switch.
 @MainActor
 final class CarPlayContentStore {
@@ -55,14 +58,14 @@ final class CarPlayContentStore {
         if !force, Date().timeIntervalSince(recommendFetchedAt) < ttl, !recommendPlaylists.isEmpty { return }
 
         if loggedIn {
-            async let recommend = try? NeteaseAPI.recommendResource()
-            async let personalized = try? NeteaseAPI.personalizedPlaylists(limit: 30)
+            async let recommend = try? LXCatalogService.recommendResourcePlaylists()
+            async let personalized = try? LXCatalogService.personalizedPlaylists(limit: 30)
             let head = await recommend ?? []
             let tail = await personalized ?? []
             var seen = Set<Int>()
             recommendPlaylists = (head + tail).filter { seen.insert($0.id).inserted }
         } else {
-            recommendPlaylists = (try? await NeteaseAPI.personalizedPlaylists(limit: 30)) ?? []
+            recommendPlaylists = (try? await LXCatalogService.personalizedPlaylists(limit: 30)) ?? []
         }
         recommendFetchedAt = Date()
     }
@@ -74,8 +77,8 @@ final class CarPlayContentStore {
         if !force, Date().timeIntervalSince(curatedFetchedAt) < ttl,
            !highQualityPlaylists.isEmpty, !hotPlaylists.isEmpty { return }
 
-        async let hq = (try? await NeteaseAPI.highQualityPlaylists(limit: 50))?.playlists ?? []
-        async let hot = (try? await NeteaseAPI.topPlaylists(category: "全部", limit: 50))?.playlists ?? []
+        async let hq = (try? await LXCatalogService.highQualityPlaylists(limit: 50))?.playlists ?? []
+        async let hot = (try? await LXCatalogService.topPlaylists(category: "全部", limit: 50))?.playlists ?? []
         highQualityPlaylists = await hq
         hotPlaylists = await hot
         curatedFetchedAt = Date()
@@ -86,14 +89,14 @@ final class CarPlayContentStore {
     /// Official playlists — backs the "Official" chip in the App's Curated tab.
     func fetchOfficialPlaylists(force: Bool = false) async {
         if !force, Date().timeIntervalSince(officialFetchedAt) < ttl, !officialPlaylists.isEmpty { return }
-        officialPlaylists = (try? await NeteaseAPI.topPlaylists(category: "官方", limit: 30))?.playlists ?? []
+        officialPlaylists = (try? await LXCatalogService.topPlaylists(category: "官方", limit: 30))?.playlists ?? []
         officialFetchedAt = Date()
     }
 
     /// Chinese playlists — backs the "Chinese" chip in the App's Curated tab.
     func fetchChinesePlaylists(force: Bool = false) async {
         if !force, Date().timeIntervalSince(chineseFetchedAt) < ttl, !chinesePlaylists.isEmpty { return }
-        chinesePlaylists = (try? await NeteaseAPI.topPlaylists(category: "华语", limit: 30))?.playlists ?? []
+        chinesePlaylists = (try? await LXCatalogService.topPlaylists(category: "华语", limit: 30))?.playlists ?? []
         chineseFetchedAt = Date()
     }
 
@@ -103,7 +106,7 @@ final class CarPlayContentStore {
     func fetchToplists(force: Bool = false) async {
         if !force, Date().timeIntervalSince(toplistsFetchedAt) < ttl, !toplists.isEmpty { return }
 
-        toplists = (try? await NeteaseAPI.toplists()) ?? []
+        toplists = (try? await LXCatalogService.toplists()) ?? []
         toplistsFetchedAt = Date()
     }
 
@@ -114,7 +117,7 @@ final class CarPlayContentStore {
     func fetchDailyTracks(loggedIn: Bool, force: Bool = false) async {
         guard loggedIn else { dailyTracks = []; return }
         if !force, Date().timeIntervalSince(dailyFetchedAt) < ttl, !dailyTracks.isEmpty { return }
-        dailyTracks = (try? await NeteaseAPI.dailyRecommendSongs()) ?? []
+        dailyTracks = (try? await LXCatalogService.dailySongs()) ?? []
         dailyFetchedAt = Date()
     }
 
@@ -128,7 +131,7 @@ final class CarPlayContentStore {
             return
         }
         if !force, Date().timeIntervalSince(recentsFetchedAt) < ttl, !recentsTracks.isEmpty { return }
-        recentsTracks = (try? await NeteaseAPI.playRecords(uid: uid, week: true))?.map(\.song) ?? []
+        recentsTracks = (try? await LXCatalogService.playRecords(userID: uid, week: true))?.map(\.song) ?? []
         recentsFetchedAt = Date()
     }
 
@@ -139,7 +142,10 @@ final class CarPlayContentStore {
     func fetchCloudTracks(loggedIn: Bool, force: Bool = false) async {
         guard loggedIn else { cloudTracks = []; return }
         if !force, Date().timeIntervalSince(cloudFetchedAt) < ttl, !cloudTracks.isEmpty { return }
-        cloudTracks = (try? await NeteaseAPI.cloudSongs(limit: 300, offset: 0))?
+        // C 尚无云盘入口：按 BATCH-REPORT 期望签名补
+        // cloudSongs(limit:offset:)（插件 cloudTracks 映射
+        // CloudResponse、缺能力回空、抛错回退内置）。
+        cloudTracks = (try? await LXCatalogService.cloudSongs(limit: 300, offset: 0))?
             .data?.compactMap(\.simpleSong) ?? []
         cloudFetchedAt = Date()
     }
@@ -152,25 +158,16 @@ final class CarPlayContentStore {
     func fetchRadarPlaylists(loggedIn: Bool, force: Bool = false) async {
         guard loggedIn else { radarPlaylists = []; return }
         if !force, Date().timeIntervalSince(radarFetchedAt) < ttl, !radarPlaylists.isEmpty { return }
-        let ids = CarPlayRadarPlaylist.ids
-        let briefs = await withTaskGroup(of: (Int, NeteaseAPI.PlaylistBrief.Body?).self) { group in
-            for id in ids {
-                group.addTask {
-                    (id, try? await NeteaseAPI.playlistBrief(id: id))
-                }
-            }
-            var byID: [Int: NeteaseAPI.PlaylistBrief.Body] = [:]
-            for await (id, brief) in group {
-                if let brief { byID[id] = brief }
-            }
-            return byID
-        }
-        radarPlaylists = ids.compactMap { id in
-            guard let brief = briefs[id] else { return nil }
-            let parts = (brief.name ?? "").components(separatedBy: "|")
-            let title = parts.count > 1 ? parts.last! : (brief.name ?? "雷达歌单")
-            let subtitle = parts.count > 1 ? parts.dropLast().joined(separator: "|") : nil
-            return CarPlayRadarPlaylist(id: id, title: title, subtitle: subtitle, coverURL: brief.coverImgUrl)
+        // 雷达经入口（插件 radarPlaylists() / 内置固定 id
+        // 表 + playlistBrief，入口内归一为 PluginRadarPlaylist）。
+        let radars = (try? await LXCatalogService.radarPlaylists(fallbackIDs: CarPlayRadarPlaylist.ids)) ?? []
+        radarPlaylists = radars.map { radar in
+            let parts = radar.summary.name.components(separatedBy: "|")
+            let title = parts.count > 1 ? parts.last! : radar.summary.name
+            let subtitle = radar.subtitle
+                ?? (parts.count > 1 ? parts.dropLast().joined(separator: "|") : nil)
+            return CarPlayRadarPlaylist(id: radar.id, title: title, subtitle: subtitle,
+                                        coverURL: radar.summary.coverURL)
         }
         radarFetchedAt = Date()
     }
@@ -180,7 +177,7 @@ final class CarPlayContentStore {
     /// Loads the latest albums (first 20).
     func fetchNewAlbums(force: Bool = false) async {
         if !force, Date().timeIntervalSince(albumsFetchedAt) < ttl, !newAlbums.isEmpty { return }
-        newAlbums = (try? await NeteaseAPI.newAlbums(limit: 20)) ?? []
+        newAlbums = (try? await LXCatalogService.newAlbums(limit: 20)) ?? []
         albumsFetchedAt = Date()
     }
 
@@ -191,7 +188,7 @@ final class CarPlayContentStore {
     /// the same — otherwise the same faces show up every time the user opens CarPlay.
     func fetchTopArtists(force: Bool = false) async {
         if !force, Date().timeIntervalSince(artistsFetchedAt) < ttl, !topArtists.isEmpty { return }
-        let artists = (try? await NeteaseAPI.topArtists()) ?? []
+        let artists = (try? await LXCatalogService.topArtists()) ?? []
         topArtists = Array(artists.shuffled().prefix(6))
         artistsFetchedAt = Date()
     }

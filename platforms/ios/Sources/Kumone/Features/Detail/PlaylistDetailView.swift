@@ -101,8 +101,12 @@ final class PlaylistDetailViewModel {
         didFinishRemainingLoad = false
         remainingLoadFailed = false
         let started = Date()
+        // 插件/内置数据源分开缓存键（阶段3 E2）：插件详情
+        // 无 privileges、trackIds 由曲目派生，与内置详情
+        // 同账号不同形，启停切换不得互相冒充缓存。
         let account = PlaylistAccountFingerprint.netease(
-            uid: AccountStore.shared.profile?.userId)
+            uid: AccountStore.shared.profile?.userId) +
+            (PluginManager.shared.platform(for: .netease) != nil ? "|plugin" : "")
         let cache = NeteasePlaylistDetailCache.shared
 
         if !force, let entry = cache.entry(playlistID: playlistID, account: account) {
@@ -127,7 +131,7 @@ final class PlaylistDetailViewModel {
         lastLoadError = nil
         do {
             let networkStarted = Date()
-            let response = try await NeteaseAPI.playlistDetail(id: playlistID)
+            let response = try await LXCatalogService.playlistDetail(playlistID: playlistID)
             guard generation == loadGeneration, !Task.isCancelled else { return }
             detail = response.playlist
             tracks = response.playlist.tracks
@@ -248,7 +252,10 @@ final class PlaylistDetailViewModel {
     }
 
     private static func fetchChunk(_ chunk: [Int]) async -> ChunkResult {
-        guard let response = try? await NeteaseAPI.songDetails(ids: chunk) else {
+        // C 入口须带 privileges（插件为 nil、内置透传
+        // SongDetailResponse）；C 现有 songDetails(ids:)
+        // 只回曲目表，整合时按 BATCH-REPORT 期望签名补。
+        guard let response = try? await LXCatalogService.songDetailsResponse(ids: chunk) else {
             return ChunkResult(songs: [], privileges: nil, failed: true)
         }
         return ChunkResult(songs: response.songs, privileges: response.privileges,
@@ -743,7 +750,7 @@ struct PlaylistDetailView: View {
                 return
             }
             do {
-                let tracks = try await NeteaseAPI.intelligenceList(songID: seed.id, playlistID: playlistID)
+                let tracks = try await LXCatalogService.intelligenceList(track: seed, playlistID: playlistID)
                 guard !tracks.isEmpty else {
                     FeedbackCenter.shared.show(String(localized: "心动模式暂时不可用"), kind: .failure)
                     return

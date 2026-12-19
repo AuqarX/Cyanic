@@ -308,6 +308,12 @@ struct ProviderProfileStatusView: View {
 
 #endif
 
+/// 网易云社交（关注/粉丝/他人主页）：插件协议无对应
+/// 能力，规格定保留内置只读（同账号）。入口可达性
+/// 不依赖插件状态：Destination.neteaseSocial /
+/// neteaseUser 无条件注册（AppDestinationsView），
+/// MyProfile 入口仅以 account.isLoggedIn + uid 门控，
+/// D 门面使插件会话同样满足门控，插件时仍可达。
 struct NeteaseSocialListView: View {
     let uid: Int
     let kind: NeteaseAPI.SocialKind
@@ -700,8 +706,8 @@ struct AppDestinationsView<Content: View>: View {
                     // 分页（build126）；种子为空时首屏即
                     // offset 0 页，队列随已加载全量增长。
                     do {
-                        let page = try await NeteaseAPI.artistSongs(
-                            id: artistID, limit: 50, offset: offset)
+                        let page = try await LXCatalogService.artistSongs(
+                            artistID: artistID, limit: 50, offset: offset)
                         return (page.tracks, page.total,
                                 !(page.more ?? false) || page.tracks.isEmpty,
                                 page.rawCount)
@@ -725,8 +731,8 @@ struct AppDestinationsView<Content: View>: View {
                     // isEPOrSingle，与歌手页同源）过滤后
                     // 累积，more=false 或空页判耗尽。
                     do {
-                        let result = try await NeteaseAPI.artistAlbums(
-                            id: artistID, limit: 100, offset: offset)
+                        let result = try await LXCatalogService.artistAlbums(
+                            artistID: artistID, limit: 100, offset: offset)
                         let filtered: [AlbumSummary] = result.hotAlbums.filter {
                             epOnly ? $0.isEPOrSingle : !$0.isEPOrSingle
                         }

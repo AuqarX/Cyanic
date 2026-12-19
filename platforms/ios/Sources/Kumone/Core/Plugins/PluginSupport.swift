@@ -311,6 +311,30 @@ struct MusicProvider: RawRepresentable, Hashable, Codable, Identifiable, Sendabl
     var description: String { rawValue }
 }
 
+extension MusicProvider {
+    /// LX catalogue code (`wy` / `tx` / `kg` / `kw`) for this
+    /// provider, nil when Cyanic has no catalogue slot for it.
+    /// Stage 3 batches map plugin platforms onto catalogue legs,
+    /// cache keys and circuit-breaker legs through this (the
+    /// mapping itself lives in `PluginModelBridge`).
+    var lxCatalogCode: String? { PluginModelBridge.platformCode(for: rawValue) }
+
+    /// The LX catalogue platform for this provider, when it has one.
+    var lxCatalogPlatform: LXCatalogPlatform? {
+        lxCatalogCode.flatMap { LXCatalogPlatform(rawValue: $0) }
+    }
+
+    /// The provider serving an LX catalogue code, when one is named.
+    static func fromLXCatalogCode(_ code: String) -> MusicProvider? {
+        MusicProvider(rawValue: PluginModelBridge.pluginSourceID(forPlatformCode: code))
+    }
+
+    /// The provider serving an LX catalogue platform, when one is named.
+    static func fromLXCatalogPlatform(_ platform: LXCatalogPlatform) -> MusicProvider? {
+        fromLXCatalogCode(platform.rawValue)
+    }
+}
+
 /// 歌曲来源：发出它的平台。
 typealias ProviderSongSource = MusicProvider
 

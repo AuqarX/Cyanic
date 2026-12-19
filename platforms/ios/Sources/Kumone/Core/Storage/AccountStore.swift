@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import Combine
 
 /// Account state used for optional metadata synchronisation.
 ///
@@ -7,6 +8,18 @@ import Observation
 /// exclusively the responsibility of the selected LX User API source. The
 /// account is only used for profile data, daily recommendations, play records,
 /// and listening-duration synchronisation.
+///
+/// Plugin stage 3: this store is the NetEase account facade. When
+/// the NetEase plugin is enabled, `profile` / `likedTrackIDs` /
+/// `userPlaylists` / `likedAlbums` / `likedArtists` and the VIP
+/// state are fed by the plugin (`sessionProfile` /
+/// `profileStatistics` / `membership` / `userPlaylists` /
+/// `likedSongs` / `savedAlbums` / `followedArtists`); otherwise
+/// the built-in MeloX-backed reads run unchanged. The plugin is
+/// looked up fresh on every entry point, and plugin platform
+/// changes refresh the facade. Credential derivation and
+/// write-back stay with `PluginAccountBridge` (batch A); this
+/// store only consumes the plugin session it restores.
 @MainActor
 @Observable
 final class AccountStore {
@@ -35,16 +48,43 @@ final class AccountStore {
         var changedCount: Int { inserted + updated }
     }
 
-    var isLoggedIn: Bool { MeloXNeteaseDirectClient.shared.isLoggedIn && profile != nil }
-    var hasAuthCookie: Bool { MeloXNeteaseDirectClient.shared.isLoggedIn }
+    /// The enabled NetEase plugin, looked up fresh on every use.
+    var pluginPlatform: ScriptPlatform? { PluginManager.shared.platform(for: .netease) }
+    var isPluginBacked: Bool { pluginPlatform != nil }
+
+    var isLoggedIn: Bool {
+        if let plugin = pluginPlatform { return plugin.hasSession }
+        return MeloXNeteaseDirectClient.shared.isLoggedIn && profile != nil
+    }
+    var hasAuthCookie: Bool {
+        if let plugin = pluginPlatform { return plugin.hasSession }
+        return MeloXNeteaseDirectClient.shared.isLoggedIn
+    }
     /// Profile `vipType`, raised to a VIP value when the membership endpoint says it is active
     /// (the profile field is 0 for some SVIP accounts, which blocked VIP songs).
-    var vipType: Int { max(profile?.vipType ?? 0, (vipInfo?.isActive ?? false) ? 11 : 0) }
+    var vipType: Int {
+        if isPluginBacked {
+            return max(profile?.vipType ?? 0, (pluginMembership?.isMember ?? false) ? 11 : 0)
+        }
+        return max(profile?.vipType ?? 0, (vipInfo?.isActive ?? false) ? 11 : 0)
+    }
     var vipStatusKnown: Bool { profile != nil }
     private(set) var vipInfo: NeteaseAPI.VIPInfo?
-    var hasActiveVIP: Bool { (profile?.hasActiveVIP ?? false) || (vipInfo?.isActive ?? false) }
+    private(set) var pluginMembership: PluginMembershipInfo?
+    var hasActiveVIP: Bool {
+        if isPluginBacked {
+            return (profile?.hasActiveVIP ?? false) || (pluginMembership?.isMember ?? false)
+        }
+        return (profile?.hasActiveVIP ?? false) || (vipInfo?.isActive ?? false)
+    }
     /// "黑胶 SVIP" / "黑胶 VIP" / "会员" when active, nil otherwise.
     var vipLabel: String? {
+        if isPluginBacked {
+            if let membership = pluginMembership, membership.isMember == true, !membership.name.isEmpty {
+                return membership.name
+            }
+            return hasActiveVIP ? "会员" : nil
+        }
         if let label = vipInfo?.label { return label }
         return hasActiveVIP ? "会员" : nil
     }
@@ -63,11 +103,82 @@ final class AccountStore {
         return userPlaylists.filter { $0.creator?.userId != uid }
     }
 
-    private init() {}
+    @ObservationIgnored private var pluginCancellables: Set<AnyCancellable> = []
+
+    private init() {
+        observePluginPlatformChanges()
+    }
+
+    /// Plugin arrive / stop / three-state switches refresh the
+    /// facade from the (possibly new) supplier. The refresh hops
+    /// through a task so a session restored inside the same
+    /// registration turn is already visible.
+    private func observePluginPlatformChanges() {
+        PluginManager.shared.$platforms
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    await self?.handlePluginPlatformChange()
+                }
+            }
+            .store(in: &pluginCancellables)
+        PluginManager.shared.$states
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    await self?.handlePluginPlatformChange()
+                }
+            }
+            .store(in: &pluginCancellables)
+    }
+
+    @ObservationIgnored private var lastPluginFingerprint: String?
+
+    /// Refresh hook for plugin platform / account changes.
+    /// Deduplicated by supplier fingerprint so unrelated plugin
+    /// registrations and the publishers' initial values do not
+    /// refresh the account; the account bridge calls
+    /// `handlePluginAccountChange` when the signed-in account
+    /// itself changes under the same plugin.
+    func handlePluginPlatformChange() async {
+        let fingerprint = pluginPlatform.map { "plugin:\($0.sessionFingerprint ?? "nosession")" } ?? "builtin"
+        guard fingerprint != lastPluginFingerprint else { return }
+        lastPluginFingerprint = fingerprint
+        pluginMembership = nil
+        vipInfo = nil
+        await bootstrap()
+    }
+
+    func handlePluginAccountChange() async {
+        lastPluginFingerprint = nil
+        await handlePluginPlatformChange()
+    }
+
+    /// The plugin's saved-account shape for membership queries,
+    /// assembled from the live plugin session.
+    private func pluginSavedAccount(_ plugin: ScriptPlatform) -> PluginSavedAccount {
+        PluginSavedAccount(
+            sourceID: plugin.sourceID,
+            userID: plugin.activeUserID,
+            nickname: plugin.sessionProfile?.nickname ?? "",
+            avatarURL: plugin.sessionProfile?.avatarUrl,
+            credentials: plugin.sessionCredentials)
+    }
+
+    private func logPluginFallback(_ operation: String, _ error: Error) {
+        DiagnosticLogStore.shared.append(
+            level: .warning, category: "插件",
+            message: "网易云插件读取失败，已回退内置",
+            detail: "operation=\(operation) error=\(error.localizedDescription)",
+            runCategory: .source)
+    }
 
     /// Membership is fetched after the profile; make sure it is known before premium tiers are
     /// requested or probed, otherwise a VIP account is treated as free and only sees basic tiers.
     func ensureVIPInfo() async {
+        if let plugin = pluginPlatform {
+            guard plugin.hasSession, pluginMembership == nil else { return }
+            pluginMembership = try? await plugin.membership(of: pluginSavedAccount(plugin))
+            return
+        }
         guard hasAuthCookie, vipInfo == nil else { return }
         vipInfo = await NeteaseAPI.vipInfo()
     }
@@ -93,6 +204,43 @@ final class AccountStore {
 
     private func performBootstrap() async {
         defer { isBootstrapped = true }
+        if let plugin = pluginPlatform {
+            if await performBootstrapPlugin(plugin) { return }
+            // Plugin read failed: fall through to the built-in
+            // bootstrap once (the bridge keeps the built-in
+            // session written back, so it names the same account).
+        }
+        await performBootstrapBuiltin()
+    }
+
+    /// Plugin bootstrap. Returns false when the plugin session
+    /// could not produce a profile, so the caller retries the
+    /// built-in bootstrap once.
+    private func performBootstrapPlugin(_ plugin: ScriptPlatform) async -> Bool {
+        guard plugin.hasSession else {
+            profile = nil
+            pluginMembership = nil
+            ListeningSyncStore.shared.markSignedOut()
+            return true
+        }
+        _ = await plugin.refreshSessionProfile()
+        profile = await plugin.enrichedSessionProfile() ?? plugin.sessionProfile
+        guard let profile else {
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "插件",
+                message: "网易云插件会话无资料，已回退内置",
+                detail: "operation=bootstrap",
+                runCategory: .source)
+            return false
+        }
+        async let membership = try? plugin.membership(of: pluginSavedAccount(plugin))
+        await refreshLibrary()
+        pluginMembership = await membership
+        await ListeningSyncStore.shared.refreshRemoteRecords(uid: profile.userId)
+        return true
+    }
+
+    private func performBootstrapBuiltin() async {
         guard hasAuthCookie else {
             profile = nil
             ListeningSyncStore.shared.markSignedOut()
@@ -137,6 +285,42 @@ final class AccountStore {
     }
 
     private func performRefreshLibrary() async {
+        if let plugin = pluginPlatform {
+            if await performRefreshLibraryPlugin(plugin) { return }
+        }
+        await performRefreshLibraryBuiltin()
+    }
+
+    /// Plugin library refresh: playlists and liked songs from
+    /// the plugin, published in the same order as the built-in
+    /// path. Returns false on a plugin read failure so the
+    /// caller retries the built-in refresh once.
+    private func performRefreshLibraryPlugin(_ plugin: ScriptPlatform) async -> Bool {
+        guard plugin.hasSession, profile != nil else { return true }
+        let started = Date()
+        lastPlaylistSyncError = nil
+        do {
+            async let playlists = plugin.userPlaylists()
+            async let liked = plugin.likedSongs()
+            let fetchedPlaylists = try await playlists
+            userPlaylists = fetchedPlaylists
+            PlaylistLoadTiming.log(
+                category: "我的页分区", message: "网易云歌单列表已发布",
+                detail: "歌单数：\(fetchedPlaylists.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
+            let fetchedLiked = try await liked
+            likedTrackIDs = Set(fetchedLiked.map(\.id))
+            likedIDsLoaded = true
+            lastPlaylistSyncAt = .now
+            Task { await syncImportedPlaylistCopies() }
+            return true
+        } catch {
+            if error is CancellationError { return true }
+            logPluginFallback("refreshLibrary", error)
+            return false
+        }
+    }
+
+    private func performRefreshLibraryBuiltin() async {
         guard let uid = profile?.userId else { return }
         let started = Date()
         lastPlaylistSyncError = nil
@@ -177,9 +361,19 @@ final class AccountStore {
             ListeningSyncStore.shared.markSignedOut()
             return
         }
-        let now = Date()
         if profile == nil {
             await bootstrap()
+            return
+        }
+        if let plugin = pluginPlatform {
+            _ = await plugin.refreshSessionProfile()
+            if let refreshed = await plugin.enrichedSessionProfile() ?? plugin.sessionProfile {
+                profile = refreshed
+            }
+            await refreshLibrary()
+            if let uid = profile?.userId {
+                await ListeningSyncStore.shared.refreshRemoteRecords(uid: uid)
+            }
             return
         }
         refreshCookieIfNeeded()
@@ -205,10 +399,40 @@ final class AccountStore {
     }
 
     func refreshSublists() async {
+        if let plugin = pluginPlatform {
+            guard plugin.hasSession else { return }
+            async let albums = pluginSavedAlbums(plugin)
+            async let artists = pluginFollowedArtists(plugin)
+            likedAlbums = await albums ?? likedAlbums
+            likedArtists = await artists ?? likedArtists
+            return
+        }
         async let albums = try? NeteaseAPI.likedAlbums()
         async let artists = try? NeteaseAPI.likedArtists()
         likedAlbums = await albums ?? likedAlbums
         likedArtists = await artists ?? likedArtists
+    }
+
+    /// Plugin saved albums with a one-shot built-in retry on
+    /// failure (read path), journaled like every plugin read.
+    private func pluginSavedAlbums(_ plugin: ScriptPlatform) async -> [AlbumSummary]? {
+        do {
+            return try await plugin.savedAlbums()
+        } catch {
+            if error is CancellationError { return nil }
+            logPluginFallback("savedAlbums", error)
+            return try? await NeteaseAPI.likedAlbums()
+        }
+    }
+
+    private func pluginFollowedArtists(_ plugin: ScriptPlatform) async -> [ArtistSummary]? {
+        do {
+            return try await plugin.followedArtists()
+        } catch {
+            if error is CancellationError { return nil }
+            logPluginFallback("followedArtists", error)
+            return try? await NeteaseAPI.likedArtists()
+        }
     }
 
     func isLiked(_ trackID: Int) -> Bool {
@@ -226,6 +450,9 @@ final class AccountStore {
         guard isLoggedIn,
               let localPlaylist = LocalPlaylistStore.shared.playlist(id: localPlaylistID) else {
             return 0
+        }
+        if let plugin = pluginPlatform {
+            return await syncAddedTracksPlugin(plugin, tracks: tracks, localPlaylist: localPlaylist)
         }
         var playlistID = officialPlaylistID(for: localPlaylist)
         if playlistID == nil {
@@ -262,6 +489,10 @@ final class AccountStore {
         guard let localPlaylist = LocalPlaylistStore.shared.playlist(id: localPlaylistID) else {
             return
         }
+        if let plugin = pluginPlatform {
+            await syncLocalPlaylistPlugin(plugin, localPlaylist: localPlaylist)
+            return
+        }
         var playlistID = officialPlaylistID(for: localPlaylist)
         if playlistID == nil {
             await refreshLibrary()
@@ -293,6 +524,86 @@ final class AccountStore {
         }
     }
 
+    /// NetEase tracks of a local playlist as plugin-ready
+    /// tracks (normalized, NetEase-sourced only).
+    private func neteaseTracks(for tracks: [Track]) -> [Track] {
+        tracks.compactMap { track in
+            let normalized = track.normalizedForLXPlayback()
+            let source = (normalized.source ?? normalized.sourceMetadata["source"] ?? "wy").lowercased()
+            guard source == "wy" || source == "netease" || source == "163" else { return nil }
+            return normalized
+        }
+    }
+
+    /// Plugin mirror of newly added tracks: into the mirrored
+    /// official playlist when the local list has one, otherwise
+    /// liked officially one by one (the built-in path adds to
+    /// the liked-songs playlist, which is the same official act).
+    /// Write path: a plugin failure reports and returns 0, it
+    /// never retries through the built-in writer.
+    private func syncAddedTracksPlugin(_ plugin: ScriptPlatform, tracks: [Track],
+                                       localPlaylist: LocalPlaylist) async -> Int {
+        let candidates = neteaseTracks(for: tracks)
+        guard !candidates.isEmpty else { return 0 }
+        do {
+            if let playlistID = officialPlaylistID(for: localPlaylist),
+               localPlaylist.remoteSource == "netease" {
+                for chunkStart in stride(from: 0, to: candidates.count, by: 100) {
+                    let chunk = Array(candidates.dropFirst(chunkStart).prefix(100))
+                    try await plugin.updatePlaylistTracks(id: playlistID, tracks: chunk, adding: true)
+                }
+            } else {
+                for track in candidates {
+                    try await plugin.setLiked(track, liked: true)
+                }
+            }
+            return candidates.count
+        } catch {
+            FeedbackCenter.shared.show("本地已保存，网易云官方歌单同步失败", kind: .failure)
+            return 0
+        }
+    }
+
+    /// Plugin full sync of a local playlist: update the mirrored
+    /// official playlist, or create a same-name official playlist
+    /// first when the local list has no official counterpart yet
+    /// and stamp the remote identity back onto the local copy.
+    private func syncLocalPlaylistPlugin(_ plugin: ScriptPlatform, localPlaylist: LocalPlaylist) async {
+        let candidates = neteaseTracks(for: localPlaylist.tracks)
+        guard !candidates.isEmpty else {
+            FeedbackCenter.shared.show("当前歌单没有可同步的网易云歌曲", kind: .failure)
+            return
+        }
+        do {
+            var playlistID = officialPlaylistID(for: localPlaylist)
+            if localPlaylist.remoteSource != "netease" || playlistID == nil {
+                let created = try await plugin.createPlaylist(name: localPlaylist.name, isPrivate: false)
+                playlistID = created.id
+                stampRemotePlaylist(localPlaylistID: localPlaylist.id, remoteID: created.id)
+            }
+            guard let playlistID else {
+                FeedbackCenter.shared.show("网易云官方歌单暂时无法获取", kind: .failure)
+                return
+            }
+            for chunkStart in stride(from: 0, to: candidates.count, by: 100) {
+                let chunk = Array(candidates.dropFirst(chunkStart).prefix(100))
+                try await plugin.updatePlaylistTracks(id: playlistID, tracks: chunk, adding: true)
+            }
+            FeedbackCenter.shared.show("已同步 \(candidates.count) 首歌曲到网易云官方歌单", kind: .success)
+        } catch {
+            FeedbackCenter.shared.show("官方歌单同步失败，歌曲仍保存在本地", kind: .failure)
+        }
+    }
+
+    private func stampRemotePlaylist(localPlaylistID: UUID, remoteID: Int) {
+        LocalPlaylistStore.shared.ensureLoaded()
+        var playlists = LocalPlaylistStore.shared.playlists
+        guard let index = playlists.firstIndex(where: { $0.id == localPlaylistID }) else { return }
+        playlists[index].remoteSource = "netease"
+        playlists[index].remotePlaylistID = String(remoteID)
+        LocalPlaylistStore.shared.replacePlaylists(playlists)
+    }
+
     private func officialPlaylistID(for localPlaylist: LocalPlaylist) -> Int? {
         if localPlaylist.remoteSource == "netease",
            let remoteID = localPlaylist.remotePlaylistID,
@@ -312,13 +623,23 @@ final class AccountStore {
     }
 
     func logout() async {
-        await NeteaseAPI.logout()
+        if isPluginBacked {
+            // Plugin-active logout goes through the account
+            // bridge: plugin revoke/clear plus clearing the
+            // built-in session store, so a later fallback cannot
+            // resurrect the signed-out account.
+            await PluginAccountBridge.logout(provider: .netease)
+        } else {
+            await NeteaseAPI.logout()
+        }
         profile = nil
         likedTrackIDs = []
         likedIDsLoaded = false
         userPlaylists = []
         likedAlbums = []
         likedArtists = []
+        vipInfo = nil
+        pluginMembership = nil
         isBootstrapped = true
         ListeningSyncStore.shared.markSignedOut()
     }
@@ -429,48 +750,13 @@ final class AccountStore {
         )
     }
 
-    /// Full track list for one playlist. The 100-id detail chunks run
-    /// bounded-parallel (they used to serialize, so a 1,000-track
-    /// mirror sync paid ten sequential round-trips); the result is
-    /// reassembled in official `trackIds` order exactly as before.
+    /// Full track list for one playlist, in official order.
+    /// Routed through the catalogue funnel so the plugin leg
+    /// (batch C) supplies the complete list when a plugin serves
+    /// NetEase; the funnel's built-in leg keeps the previous
+    /// detail + missing-id completion semantics.
     private static func fetchAllTracks(for playlistID: Int) async throws -> [Track] {
-        let response = try await NeteaseAPI.playlistDetail(id: playlistID)
-        var tracks = response.playlist.tracks
-        let allIDs = response.playlist.trackIds.map(\.id)
-
-        if tracks.count < allIDs.count {
-            // `playlistDetail` resolves every track it can; complete the
-            // rest by missing id, never by positional slice (an
-            // unresolvable id in the middle would shift the remainder).
-            var loadedOccurrences: [Int: Int] = [:]
-            for track in tracks { loadedOccurrences[track.id, default: 0] += 1 }
-            var missing: [Int] = []
-            for id in allIDs {
-                if let count = loadedOccurrences[id], count > 0 {
-                    loadedOccurrences[id] = count - 1
-                } else {
-                    missing.append(id)
-                }
-            }
-            let chunks = stride(from: 0, to: missing.count, by: 100)
-                .map { Array(missing.dropFirst($0).prefix(100)) }
-            let fetchedChunks = await PlaylistLoadConcurrency.map(
-                chunks, maxConcurrent: 4
-            ) { chunk in
-                (try? await NeteaseAPI.songDetails(ids: chunk))?.songs ?? []
-            }
-            let fetched = fetchedChunks.flatMap { $0 }
-            if !fetched.isEmpty {
-                var pool: [Int: [Track]] = [:]
-                for track in tracks + fetched { pool[track.id, default: []].append(track) }
-                tracks = allIDs.compactMap { id in
-                    guard var bucket = pool[id], !bucket.isEmpty else { return nil }
-                    let track = bucket.removeFirst()
-                    pool[id] = bucket
-                    return track
-                }
-            }
-        }
+        let tracks = try await LXCatalogService.fullPlaylistTracks(source: .wy, id: String(playlistID))
         return tracks.map { $0.normalizedForLXPlayback() }
     }
 
@@ -529,7 +815,21 @@ final class ListeningSyncStore {
         }
         markAuthenticated()
         do {
-            let records = try await NeteaseAPI.playRecords(uid: uid, week: true)
+            let records: [PlayRecordItem]
+            if let plugin = AccountStore.shared.pluginPlatform {
+                do {
+                    records = try await plugin.playRanking(userID: plugin.activeUserID, week: true)
+                } catch {
+                    DiagnosticLogStore.shared.append(
+                        level: .warning, category: "插件",
+                        message: "网易云插件读取失败，已回退内置",
+                        detail: "operation=playRanking error=\(error.localizedDescription)",
+                        runCategory: .source)
+                    records = try await NeteaseAPI.playRecords(uid: uid, week: true)
+                }
+            } else {
+                records = try await NeteaseAPI.playRecords(uid: uid, week: true)
+            }
             recentTracks = records.map { $0.song.normalizedForLXPlayback() }
             remotePlayCount = records.reduce(0) { $0 + max(0, $1.playCount) }
             remoteRecordsError = nil

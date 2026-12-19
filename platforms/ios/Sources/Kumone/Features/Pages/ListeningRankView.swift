@@ -4,11 +4,14 @@ import SwiftUI
 /// 听歌排行（独立页）：按播放次数排名的歌曲列表。
 ///
 /// 数据来源逐平台核实（2026-12-15）：
-/// - 网易云：官方 `/api/v1/play/record`（type=1 最近一周 /
+/// - 网易云：经目录入口取播放排行（插件接管时走
+///   插件 playRanking，无插件走官方
+///   `/api/v1/play/record`，type=1 最近一周 /
 ///   type=0 全部），真实账号播放次数。
-/// - QQ：现有代码与公开接口证据中没有可核实的
-///   逐曲播放次数排行接口，显示诚实空态，不用本地记录冒充
-///   官方排行。
+/// - QQ：内置没有可核实的逐曲播放次数排行接口；
+///   QQ 插件接管且声明排行周期时经目录入口取
+///   listeningRank 填列表，否则显示诚实空态，
+///   不用本地记录冒充官方排行。
 ///
 /// 平台跟随「我的」页平台球（进入时传入），页内也可切换。
 /// 2026-12-19 自听歌报告页迁回独立页：周/总两榜缓存、
@@ -26,6 +29,12 @@ struct ListeningRankView: View {
     @State private var weekRecords: [PlayRecordItem] = []
     @State private var allRecords: [PlayRecordItem] = []
     @State private var allLoaded = false
+    /// QQ 插件排行周期（descriptor.rankingPeriods
+    /// 经目录入口透传）；空 = 该平台无排行能力，
+    /// 保持诚实空态。周期标题/数值以插件声明为准。
+    @State private var txPeriods: [LXCatalogService.RankingPeriod] = []
+    @State private var txPeriod: Int?
+    @State private var txRecordsByPeriod: [Int: [PlayRecordItem]] = [:]
     @State private var loadedUID = 0
     @State private var isLoading = false
     @State private var errorMessage: String?
@@ -36,7 +45,25 @@ struct ListeningRankView: View {
     }
 
     private var records: [PlayRecordItem] {
-        week ? weekRecords : allRecords
+        if platform == .wy {
+            return week ? weekRecords : allRecords
+        }
+        if platform == .tx, let txPeriod {
+            return txRecordsByPeriod[txPeriod] ?? []
+        }
+        return []
+    }
+
+    /// QQ 排行是否已有插件周期可用（入口返回非空
+    /// 周期即有能力；加载完成前为假，加载中由
+    /// isLoading 分支呈现，不闪空态）。
+    private var txRankAvailable: Bool { !txPeriods.isEmpty }
+
+    private var txPeriodBinding: Binding<Int> {
+        Binding(
+            get: { txPeriod ?? txPeriods.first?.value ?? 0 },
+            set: { txPeriod = $0 }
+        )
     }
 
     private var tracks: [Track] {
@@ -55,11 +82,12 @@ struct ListeningRankView: View {
         .detailSoftTopScrollEdge()
         .navigationTitle("听歌排行")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: "\(platform.rawValue)-\(week)-\(account.profile?.userId ?? 0)-\(loadGeneration)") {
+        .task(id: "\(platform.rawValue)-\(week)-\(txPeriod ?? -1)-\(account.profile?.userId ?? 0)-\(loadGeneration)") {
             await loadCurrentRank()
         }
         .refreshable {
             allLoaded = false
+            txRecordsByPeriod = [:]
             loadGeneration += 1
         }
     }
@@ -106,7 +134,7 @@ struct ListeningRankView: View {
 
                 Spacer(minLength: Theme.Spacing.md)
 
-                if platform == .wy, !records.isEmpty {
+                if !records.isEmpty {
                     Button {
                         player.play(tracks: tracks, source: .none, startAtIndex: nil)
                     } label: {
@@ -139,6 +167,13 @@ struct ListeningRankView: View {
                     Text("全部").tag(false)
                 }
                 .pickerStyle(.segmented)
+            } else if platform == .tx, txPeriods.count > 1 {
+                Picker("排行范围", selection: txPeriodBinding) {
+                    ForEach(txPeriods, id: \.value) { period in
+                        Text(period.title).tag(period.value)
+                    }
+                }
+                .pickerStyle(.segmented)
             }
         }
         .padding(.horizontal, Theme.Layout.contentInset)
@@ -158,7 +193,7 @@ struct ListeningRankView: View {
                     .buttonStyle(.borderedProminent)
             }
             .padding(.horizontal, Theme.Layout.contentInset)
-        } else if platform != .wy {
+        } else if platform != .wy, !txRankAvailable, !isLoading {
             VStack(spacing: Theme.Spacing.page) {
                 EmptyStateView(icon: "chart.bar",
                                title: "该平台暂无听歌排行数据",
@@ -215,10 +250,12 @@ struct ListeningRankView: View {
 
     // MARK: - Load
 
-    /// 按当前周/总口径加载：账号切换（uid 变化）先
-    /// 清两榜缓存再拉，避免上一账号数据残留；重试
+    /// 按当前口径加载：账号切换（uid 变化）先清
+    /// 各榜缓存再拉，避免上一账号数据残留；重试
     /// 只需 bump loadGeneration，task 按当前口径重拉。
-    /// 非网易云平台不发请求（空态由 content 呈现）。
+    /// 网易云走周/总两榜；QQ 经目录入口问插件周期，
+    /// 无周期（无插件/插件未声明）不发排行请求，
+    /// 空态由 content 呈现（与改造前同一文案）。
     @MainActor private func loadCurrentRank() async {
         let uid = account.profile?.userId ?? 0
         if uid != loadedUID {
@@ -226,13 +263,47 @@ struct ListeningRankView: View {
             weekRecords = []
             allRecords = []
             allLoaded = false
+            txRecordsByPeriod = [:]
             errorMessage = nil
         }
-        guard platform == .wy, account.isLoggedIn, uid != 0 else { return }
-        if week {
-            await loadRank(uid: uid, week: true)
-        } else if !allLoaded {
-            await loadRank(uid: uid, week: false)
+        if platform == .wy {
+            guard account.isLoggedIn, uid != 0 else { return }
+            if week {
+                await loadRank(uid: uid, week: true)
+            } else if !allLoaded {
+                await loadRank(uid: uid, week: false)
+            }
+            return
+        }
+        guard platform == .tx, OfficialCollectionsService.isLoggedIn(.tx) else { return }
+        // 先置加载态：周期判定完成前不闪「暂无排行
+        // 数据」空态（插件有周期时随后直接进列表）。
+        isLoading = true
+        let periods = LXCatalogService.rankingPeriods(platform: .tx)
+        txPeriods = periods
+        guard let period = periods.first(where: { $0.value == txPeriod })?.value
+            ?? periods.first?.value else {
+            isLoading = false
+            return
+        }
+        txPeriod = period
+        guard txRecordsByPeriod[period] == nil else {
+            isLoading = false
+            return
+        }
+        await loadTXRank(period: period)
+    }
+
+    @MainActor private func loadTXRank(period: Int) async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            txRecordsByPeriod[period] = try await LXCatalogService.listeningRank(
+                platform: .tx, period: period)
+        } catch {
+            if error is CancellationError { return }
+            errorMessage = "排行暂时无法读取，请稍后重试"
         }
     }
 
@@ -241,7 +312,7 @@ struct ListeningRankView: View {
         errorMessage = nil
         defer { isLoading = false }
         do {
-            let loaded = try await NeteaseAPI.playRecords(uid: uid, week: week)
+            let loaded = try await LXCatalogService.playRanking(platform: .wy, uid: uid, week: week)
             if week {
                 weekRecords = loaded
             } else {

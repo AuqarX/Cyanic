@@ -614,6 +614,19 @@ final class AppSettings {
         }
     }
 
+    /// Stage 3 host gate (not a MeloX setting): true while the QQ
+    /// plugin is enabled and supplies QQ lyrics through the host
+    /// fallback leg (`EchoPlatformLyricsFallback`). The lyric
+    /// pipeline's built-in QQ leg stands down then, so one QQ
+    /// supply answers instead of two. Read fresh from the plugin
+    /// registry on every access — enabling, disabling or stopping
+    /// the plugin applies to the next lyric load. Match-only does
+    /// not gate: the built-in QQ leg stays, and the plugin adds
+    /// its supply in the fallback leg.
+    var qqMusicLyricsSuppliedByPlugin: Bool {
+        PluginManager.shared.platform(for: .qq) != nil
+    }
+
     var customLyrics: CustomLyricsCatalog {
         didSet { defaults.set(try? JSONEncoder().encode(customLyrics), forKey: Key.customLyrics) }
     }

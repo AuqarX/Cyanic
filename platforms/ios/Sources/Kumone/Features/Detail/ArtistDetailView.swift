@@ -668,8 +668,8 @@ struct ArtistDetailView: View {
             if Task.isCancelled || generation != allSongsLoadGeneration { return }
             let page: NeteaseAPI.ArtistSongsResponse
             do {
-                page = try await NeteaseAPI.artistSongs(
-                    id: artistID, limit: 50, offset: allSongsNextOffset)
+                page = try await LXCatalogService.artistSongs(
+                    artistID: artistID, limit: 50, offset: allSongsNextOffset)
             } catch {
                 if generation == allSongsLoadGeneration {
                     allSongsLoadFailed = true
@@ -713,7 +713,7 @@ struct ArtistDetailView: View {
         allSongsNextOffset = 0
         albumsLoaded = false
         do {
-            let response = try await NeteaseAPI.artist(id: artistID)
+            let response = try await LXCatalogService.artistDetail(artistID: artistID)
             artist = response.artist
             hotSongs = response.hotSongs
             if account.isLoggedIn {
@@ -744,8 +744,8 @@ struct ArtistDetailView: View {
             var seenAlbumIDs = Set<Int>()
             var albumOffset = 0
             for _ in 0..<20 {
-                guard let result = try? await NeteaseAPI.artistAlbums(
-                    id: artistID, limit: 100, offset: albumOffset) else { break }
+                guard let result = try? await LXCatalogService.artistAlbums(
+                    artistID: artistID, limit: 100, offset: albumOffset) else { break }
                 for album in result.hotAlbums where seenAlbumIDs.insert(album.id).inserted {
                     allAlbums.append(album)
                 }
@@ -758,9 +758,11 @@ struct ArtistDetailView: View {
             albumsLoaded = true
             // 官方完整简介（build128）：introduction 全文
             // 分节拼合，取不到时 sheet 回退 briefDesc。
-            fullBrief = await NeteaseAPI.artistIntroduction(id: artistID)
+            // 插件时入口只回插件 briefDesc（无全文能力，
+            // 不编造；缺失为 nil，sheet 显示空简介）。
+            fullBrief = await LXCatalogService.artistIntroduction(artistID: artistID)
             if account.isLoggedIn {
-                similar = (try? await NeteaseAPI.similarArtists(id: artistID)) ?? []
+                similar = (try? await LXCatalogService.similarArtists(artistID: artistID)) ?? []
             }
             // 刷新时搜索仍展开：重置后重启全量补齐
             // （onChange 不会因重置重触发）。

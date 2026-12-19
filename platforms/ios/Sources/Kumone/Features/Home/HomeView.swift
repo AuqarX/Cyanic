@@ -12,21 +12,10 @@ final class HomeViewModel {
         case error(String)
     }
 
-    /// The personalized radar family — global playlist IDs whose content is
-    /// generated per logged-in account (same list YesPlayMusic special-cases,
-    /// plus the later 时光/乐迷/神秘/宝藏/新歌雷达 family).
-    static let radarPlaylistIDs = [
-        3_136_952_023, // 私人雷达
-        2_829_883_282, // 华语私人雷达
-        2_829_816_518, // 欧美私人雷达
-        2_829_896_389, // 日系私人雷达
-        2_829_920_189, // 韩系私人雷达
-        5_320_167_908, // 时光雷达
-        5_327_906_368, // 乐迷雷达
-        5_341_776_086, // 神秘雷达
-        5_362_359_247, // 宝藏雷达
-        5_300_458_264, // 新歌雷达
-    ]
+    /// 私人雷达族列表经 LXCatalogService.radarPlaylists
+    /// 入口取得（插件接管时走插件 radarPlaylists，
+    /// 无插件时入口内保留官方雷达 id 表回退）；
+    /// 页面只消费列表，不再持有 id 表。
 
     /// 官方排行榜分页区展示的官方榜（按展示顺序）：热歌、新歌、飙升、原创。
     static let officialChartIDs = [3_778_678, 3_779_629, 19_723_756, 2_884_035]
@@ -368,7 +357,11 @@ final class HomeViewModel {
         if activeRequest == request {
             switch state {
             case .loaded:
+                // 插件接管/停用时缓存由宿主失效：快照已
+                // 不在缓存中即视为失效，跳过 TTL 直接
+                // 重拉（旧内容保持上屏，逐区替换）。
                 if let lastLoadedAt,
+                   recommendationCache.snapshot(for: requestKey) != nil,
                    Date().timeIntervalSince(lastLoadedAt) < recommendationCache.ttl {
                     DiagnosticLogStore.shared.append(
                         level: .info, category: "推荐加载",
@@ -650,13 +643,13 @@ final class HomeViewModel {
             }
             group.addTask {
                 let start = Date()
-                let songs = (try? await NeteaseAPI.hotSongs(limit: 30, offset: rotation * 30)) ?? []
+                let songs = (try? await LXCatalogService.hotSongs(platform: .wy, limit: 30, offset: rotation * 30)) ?? []
                 await self.logLoadTiming("推荐歌曲", since: start, count: songs.count)
                 return .tracks(songs.map { $0.normalizedForLXPlayback() })
             }
             group.addTask {
                 let start = Date()
-                let charts = (try? await NeteaseAPI.toplists(bypassCache: variety)) ?? []
+                let charts = (try? await LXCatalogService.toplists(platform: .wy, bypassCache: variety)) ?? []
                 await self.logLoadTiming("官方排行榜", since: start, count: charts.count)
                 return .toplists(Self.orderedToplists(charts))
             }
@@ -668,7 +661,7 @@ final class HomeViewModel {
             }
             group.addTask {
                 let start = Date()
-                let artists = (try? await NeteaseAPI.topArtists()) ?? []
+                let artists = (try? await LXCatalogService.topArtists(platform: .wy)) ?? []
                 await self.logLoadTiming("推荐歌手", since: start, count: artists.count)
                 return .artists(variety
                     ? LXCatalogService.rotatedWindow(artists, start: rotation * 12, take: 12)
@@ -791,7 +784,7 @@ final class HomeViewModel {
     /// 刷新时传 afresh，让官方按新一轮口味重算。
     private func loadDailyFirstCover(loggedIn: Bool, variety: Bool, generation: Int) async {
         guard loggedIn else { return }
-        guard let daily = try? await NeteaseAPI.dailyRecommendSongs(afresh: variety) else { return }
+        guard let daily = try? await LXCatalogService.dailyRecommendSongs(platform: .wy, afresh: variety) else { return }
         guard generation == loadGeneration else { return }
         if !daily.isEmpty {
             dailyFirstCover = daily.first?.album.picUrl
@@ -807,7 +800,7 @@ final class HomeViewModel {
     /// left them empty.
     func dailyTracksForPlayback() async -> [Track] {
         if !dailyTracks.isEmpty { return dailyTracks }
-        let fetched = (try? await NeteaseAPI.dailyRecommendSongs()) ?? []
+        let fetched = (try? await LXCatalogService.dailyRecommendSongs(platform: .wy)) ?? []
         if !fetched.isEmpty {
             dailyTracks = fetched
             dailyFirstCover = fetched.first?.album.picUrl
@@ -829,7 +822,7 @@ final class HomeViewModel {
     /// 不再本地洗牌同一批前 30 首。非网易平台直接返回空。
     private func fetchWYLiveTracks(platform: LXCatalogPlatform, rotation: Int) async -> [Track] {
         guard platform == .wy else { return [] }
-        return (try? await NeteaseAPI.hotSongs(limit: 30, offset: rotation * 30))?
+        return (try? await LXCatalogService.hotSongs(platform: .wy, limit: 30, offset: rotation * 30))?
             .map { $0.normalizedForLXPlayback() } ?? []
     }
 
@@ -837,9 +830,9 @@ final class HomeViewModel {
     /// （已翻过最新一页）时退回第一批，不让分区消失。
     private func fetchNewAlbums(variety: Bool, rotation: Int) async -> [AlbumSummary] {
         let offset = variety ? (rotation * 20) % 40 : 0
-        let albums = (try? await NeteaseAPI.newAlbums(limit: 20, offset: offset)) ?? []
+        let albums = (try? await LXCatalogService.newAlbums(platform: .wy, limit: 20, offset: offset)) ?? []
         if albums.isEmpty, offset > 0 {
-            return (try? await NeteaseAPI.newAlbums(limit: 20, offset: 0)) ?? []
+            return (try? await LXCatalogService.newAlbums(platform: .wy, limit: 20, offset: 0)) ?? []
         }
         return albums
     }
@@ -873,38 +866,23 @@ final class HomeViewModel {
     }
 
     private func loadRadarPlaylists(generation: Int) async {
-        let briefs = await withTaskGroup(of: (Int, NeteaseAPI.PlaylistBrief.Body?).self) { group in
-            for id in Self.radarPlaylistIDs {
-                group.addTask {
-                    (id, try? await NeteaseAPI.playlistBrief(id: id))
-                }
-            }
-            var byID: [Int: NeteaseAPI.PlaylistBrief.Body] = [:]
-            for await (id, brief) in group {
-                if let brief { byID[id] = brief }
-            }
-            return byID
-        }
+        // 雷达列表经目录入口取得：插件接管时走插件
+        // radarPlaylists，无插件时入口内按官方雷达
+        // id 表逐张现拉标题/封面（内容由官方按登录
+        // 账号实时生成，不是本地固定内容）；标题与
+        // 副标题的拆分在入口内完成，页面只消费列表。
+        let fresh = await LXCatalogService.radarPlaylists(platform: .wy)
         // 后台补齐期间用户可能已切平台/刷新：旧代次的雷达不落地。
         guard generation == loadGeneration else { return }
-        // 显式标注结果与闭包返回类型：多语句闭包内含
-        // guard return nil、三元 nil 分支与嵌套类型成员
-        // 初始化，且 let 绑定无上下文类型，推断器无法
-        // 唯一确定 compactMap 的 ElementOfResult（#123
-        // Codemagic 编译失败），标注后推断无歧义。
-        let freshRadar: [RadarPlaylist] = Self.radarPlaylistIDs.compactMap { id -> RadarPlaylist? in
+        // 显式标注结果与闭包返回类型（#123 推断教训，
+        // 与改造前同口径），标注后推断无歧义。
+        let freshRadar: [RadarPlaylist] = fresh.compactMap { item -> RadarPlaylist? in
             guard !NotInterestedStore.shared.isPlaylistFiltered(
-                platform: .wy, id: String(id)) else { return nil }
-            guard let brief = briefs[id] else { return nil }
-            // Names arrive as "今天从《…》听起|私人雷达" — split into title/subtitle.
-            let parts = (brief.name ?? "").components(separatedBy: "|")
-            let title = parts.count > 1 ? parts.last! : (brief.name ?? String(localized: "雷达歌单"))
-            let subtitle: String? = parts.count > 1 ? parts.dropLast().joined(separator: "|") : nil
-            return RadarPlaylist(id: id, title: title, subtitle: subtitle, coverURL: brief.coverImgUrl)
+                platform: .wy, id: String(item.id)) else { return nil }
+            return RadarPlaylist(id: item.id, title: item.title,
+                                 subtitle: item.subtitle, coverURL: item.coverURL)
         }
         radarPlaylists = keptIfEmpty(freshRadar, radarPlaylists)
-        // 雷达是固定 10 个官方全局歌单 id，但歌单内容由官方按
-        // 登录账号实时生成（标题/封面每次现拉），不是本地固定内容。
         LXCatalogService.logSection(.wy, page: "推荐", section: "雷达歌单",
             endpoint: "/api/v6/playlist/detail(官方雷达歌单id)", count: radarPlaylists.count)
     }
@@ -940,7 +918,7 @@ final class HomeViewModel {
             }
             group.addTask {
                 let start = Date()
-                let charts = (try? await NeteaseAPI.toplists(bypassCache: variety)) ?? []
+                let charts = (try? await LXCatalogService.toplists(platform: .wy, bypassCache: variety)) ?? []
                 await self.logLoadTiming("官方排行榜", since: start, count: charts.count)
                 return .toplists(Self.orderedToplists(charts))
             }
@@ -988,7 +966,7 @@ final class HomeViewModel {
     }
 
     private func loadTopArtistsExtra(variety: Bool, rotation: Int, generation: Int) async {
-        let artists = (try? await NeteaseAPI.topArtists(limit: 30)) ?? []
+        let artists = (try? await LXCatalogService.topArtists(platform: .wy, limit: 30)) ?? []
         guard generation == loadGeneration else { return }
         topArtists = keptIfEmpty(
             LXCatalogService.rotatedWindow(artists, start: rotation * 10, take: 15), topArtists)
@@ -1192,7 +1170,7 @@ final class HomeViewModel {
         let previews = await withTaskGroup(of: (Int, [Track]).self) { group in
             for id in ids {
                 group.addTask {
-                    (id, (try? await NeteaseAPI.playlistPreview(id: id, limit: 3)) ?? [])
+                    (id, (try? await LXCatalogService.playlistPreview(platform: .wy, id: id, limit: 3)) ?? [])
                 }
             }
             var byID: [Int: [Track]] = [:]
@@ -1229,11 +1207,11 @@ final class HomeViewModel {
         let offset = (rotation % 3) * 5
         // 种子歌名与相似批并行拉：推荐理由「因为你红心了《…》」
         // 只写能如实归属到种子的曲目，取不到名字的种子不编。
-        async let seedDetails = (try? await NeteaseAPI.songDetails(ids: seeds))?.songs ?? []
+        async let seedDetails = (try? await LXCatalogService.songDetails(platform: .wy, ids: seeds)) ?? []
         let batches = await withTaskGroup(of: (Int, [Track]).self) { group in
             for seed in seeds {
                 group.addTask {
-                    (seed, (try? await NeteaseAPI.similarSongs(id: seed, limit: 10, offset: offset)) ?? [])
+                    (seed, (try? await LXCatalogService.similarSongs(platform: .wy, id: seed, limit: 10, offset: offset)) ?? [])
                 }
             }
             var bySeed: [Int: [Track]] = [:]
@@ -1283,9 +1261,9 @@ final class HomeViewModel {
     private func fetchRecommendPlaylists(loggedIn: Bool, variety: Bool, rotation: Int) async -> [PlaylistSummary] {
         let poolLimit = variety ? 100 : 30
         if loggedIn {
-            async let recommend = try? NeteaseAPI.recommendResource()
-            async let personalized = try? NeteaseAPI.personalizedPlaylists(
-                limit: poolLimit, bypassCache: variety)
+            async let recommend = try? LXCatalogService.recommendResource(platform: .wy)
+            async let personalized = try? LXCatalogService.personalizedPlaylists(
+                platform: .wy, limit: poolLimit, bypassCache: variety)
             let head = await recommend ?? []
             let pool = await personalized ?? []
             let tail = variety
@@ -1298,8 +1276,8 @@ final class HomeViewModel {
                 count: merged.count)
             return merged
         }
-        let pool = (try? await NeteaseAPI.personalizedPlaylists(
-            limit: poolLimit, bypassCache: variety)) ?? []
+        let pool = (try? await LXCatalogService.personalizedPlaylists(
+            platform: .wy, limit: poolLimit, bypassCache: variety)) ?? []
         let result = variety
             ? LXCatalogService.rotatedWindow(pool, start: rotation * 12, take: 30)
             : pool
@@ -1453,7 +1431,7 @@ struct HomeView: View {
             if model.activePlatform == .wy {
                 let likedIDs = Array(account.likedTrackIDs.prefix(8))
                 if !likedIDs.isEmpty {
-                    likedTracks = (try? await NeteaseAPI.songDetails(ids: likedIDs))?.songs ?? []
+                    likedTracks = (try? await LXCatalogService.songDetails(platform: .wy, ids: likedIDs)) ?? []
                 }
             } else {
                 // 心动封面池含补充区的红心相似推荐：等补充区落地
@@ -1471,22 +1449,22 @@ struct HomeView: View {
             return
         }
 
-        async let fmTracks = (try? await NeteaseAPI.personalFM()) ?? []
+        async let fmTracks = (try? await LXCatalogService.personalFM(platform: .wy)) ?? []
         let likedIDs = Array(account.likedTrackIDs.prefix(8))
         async let likedTracks = likedIDs.isEmpty
             ? [Track]()
-            : ((try? await NeteaseAPI.songDetails(ids: likedIDs))?.songs ?? [])
+            : ((try? await LXCatalogService.songDetails(platform: .wy, ids: likedIDs)) ?? [])
         var fm = await fmTracks
         var liked = await likedTracks
         // 刚启动时网易云登录态/网络可能还没就绪，FM 和红心歌单会返回空；
         // 之前只能「切个平台再回来」才恢复，这里补一次短重试。
         if fm.isEmpty, account.isLoggedIn {
             try? await Task.sleep(nanoseconds: 700_000_000)
-            fm = (try? await NeteaseAPI.personalFM()) ?? []
+            fm = (try? await LXCatalogService.personalFM(platform: .wy)) ?? []
         }
         if liked.isEmpty, account.isLoggedIn, !account.likedTrackIDs.isEmpty {
             let retryIDs = Array(account.likedTrackIDs.prefix(8))
-            liked = (try? await NeteaseAPI.songDetails(ids: retryIDs))?.songs ?? []
+            liked = (try? await LXCatalogService.songDetails(platform: .wy, ids: retryIDs)) ?? []
         }
         guard coverToken == token else { return }
         roamCovers = echoCoverURLs(from: fm)
@@ -1847,7 +1825,7 @@ struct HomeView: View {
             }
             lastHeartbeatSeed = seed
             do {
-                let tracks = try await NeteaseAPI.intelligenceList(songID: seed, playlistID: likedList.id)
+                let tracks = try await LXCatalogService.intelligenceList(platform: .wy, songID: seed, playlistID: likedList.id)
                 guard !tracks.isEmpty else {
                     FeedbackCenter.shared.show(String(localized: "心动模式暂时不可用"), kind: .failure)
                     return
@@ -2713,15 +2691,10 @@ struct LikedSimilarAllView: View {
 @MainActor
 func playNetEasePlaylist(id: Int) {
     Task {
-        guard let detail = try? await NeteaseAPI.playlistDetail(id: id) else { return }
-        var tracks = detail.playlist.tracks
-        if tracks.isEmpty {
-            let ids = detail.playlist.trackIds.map(\.id)
-            tracks = (try? await NeteaseAPI.songDetails(ids: Array(ids.prefix(500))))?.songs ?? []
-        }
-        guard !tracks.isEmpty else { return }
-        PlayerService.shared.play(tracks: tracks, source: .playlist(id),
-                                  context: .playlist(id: id, name: detail.playlist.name))
+        guard let content = try? await LXCatalogService.playlistTracks(platform: .wy, id: id),
+              !content.tracks.isEmpty else { return }
+        PlayerService.shared.play(tracks: content.tracks, source: .playlist(id),
+                                  context: .playlist(id: id, name: content.name))
     }
 }
 

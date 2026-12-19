@@ -230,7 +230,11 @@ if let txAlternate = ranked.first(where: {
 }), let txMid = txAlternate.sourceMetadata["songmid"],
 !txMid.isEmpty {
 best.sourceMetadata["aggregate.txMid"] = txMid
-if let txAlbumMid = txAlternate.sourceMetadata["albumMid"],
+// Plugin QQ rows stamp the album mid as albumId
+// (the bridge shape); LXCatalogService aliases it
+// to albumMid, and this fallback covers rows that
+// arrive through other routes.
+if let txAlbumMid = txAlternate.sourceMetadata["albumMid"] ?? txAlternate.sourceMetadata["albumId"],
 !txAlbumMid.isEmpty {
 best.sourceMetadata["aggregate.txAlbumMid"] = txAlbumMid
 }

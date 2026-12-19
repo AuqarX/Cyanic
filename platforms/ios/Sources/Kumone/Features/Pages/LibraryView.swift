@@ -1000,7 +1000,7 @@ struct LibraryView: View {
         case .favorite(let item):
             guard let platform = entry.platform else { return [] }
             if platform == .wy, let id = Int(item.providerID) {
-                return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
+                return (try? await LXCatalogService.playlistDetail(playlistID: id))?.playlist.tracks ?? []
             }
             return (try? await LXCatalogService.playlistDetail(
                 source: platform, id: item.providerID))?.tracks ?? []
@@ -1008,7 +1008,7 @@ struct LibraryView: View {
             switch platform {
             case .wy:
                 guard let id = Int(summary.id) else { return [] }
-                return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
+                return (try? await LXCatalogService.playlistDetail(playlistID: id))?.playlist.tracks ?? []
             case .tx, .kg, .kw:
                 return (try? await LXCatalogService.playlistDetail(source: platform, id: summary.id))?.tracks ?? []
             case .aggregate:
@@ -1018,7 +1018,7 @@ struct LibraryView: View {
             switch item.source {
             case .wy:
                 guard let id = Int(item.id) else { return [] }
-                return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
+                return (try? await LXCatalogService.playlistDetail(playlistID: id))?.playlist.tracks ?? []
             case .tx, .kg, .kw:
                 return (try? await LXCatalogService.playlistDetail(source: item.source, id: item.id))?.tracks ?? []
             case .aggregate:
@@ -1619,7 +1619,7 @@ struct LibraryView: View {
 
     private func fetchAlbumTracks(_ entry: LibraryAlbumEntry) async -> [Track] {
         if entry.platform == .wy, let id = entry.albumID.flatMap(Int.init) {
-            return (try? await NeteaseAPI.album(id: id))?.songs ?? []
+            return (try? await LXCatalogService.albumDetail(albumID: id))?.songs ?? []
         }
         // Legacy entries resolve through the aggregate
         // path, whose id matching compares against other

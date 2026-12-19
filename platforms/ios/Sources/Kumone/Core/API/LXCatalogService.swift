@@ -132,6 +132,134 @@ enum LXCatalogService {
         return URLSession(configuration: configuration)
     }()
 
+    // MARK: - Plugin platform routing (stage 3 batch C)
+
+    /// LX catalogue platform → plugin provider. Only the two
+    /// account platforms can be plugin-served; kg/kw stay on
+    /// their built-in search-only clients.
+    private static func pluginProvider(for platform: LXCatalogPlatform) -> MusicProvider? {
+        switch platform {
+        case .wy: return .netease
+        case .tx: return .qq
+        case .kg, .kw, .aggregate: return nil
+        }
+    }
+
+    /// The enabled plugin platform for a catalogue platform,
+    /// looked up fresh on every call (stage 3 switching
+    /// semantics: never cache the platform instance, so an
+    /// enable/disable/crash takes effect on the next call).
+    /// Nil means the built-in implementation serves.
+    private static func pluginPlatform(for platform: LXCatalogPlatform) async -> ScriptPlatform? {
+        guard let provider = pluginProvider(for: platform) else { return nil }
+        return await MainActor.run { PluginManager.shared.platform(for: provider) }
+    }
+
+    /// Read-path fallback journal: a plugin call threw, the
+    /// same call retries on the built-in implementation once.
+    /// One line per fallback, under the 插件 category.
+    private static func logPluginFallback(platform: LXCatalogPlatform, surface: String, error: Error) {
+        let detail = "platform=\(platform.rawValue) surface=\(surface) error=\(String(describing: error))"
+        Task { @MainActor in
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "插件",
+                message: "目录·插件回退内置",
+                detail: detail, runCategory: .network)
+        }
+    }
+
+    /// Plugin tracks enriched to the built-in metadata shape:
+    /// the bridge stamps `songmid`/`albumId`/`plugin_data`;
+    /// QQ consumers (dynamic cover, artist resolution, album
+    /// matching) also read `albumMid`/`singerMid`/`coverURL`,
+    /// which the built-in QQ adapter writes. Fill the aliases
+    /// so plugin rows behave identically downstream.
+    private static func pluginTracks(_ tracks: [Track], platform: LXCatalogPlatform) -> [Track] {
+        tracks.map { track in
+            var copy = track
+            var metadata = copy.sourceMetadata
+            if metadata["source"] == nil, let code = platform.sourceID {
+                metadata["source"] = code
+            }
+            if platform == .tx {
+                if metadata["albumMid"] == nil, let albumID = metadata["albumId"], !albumID.isEmpty {
+                    metadata["albumMid"] = albumID
+                }
+                if metadata["singerMid"] == nil,
+                   let singerMid = copy.artists.compactMap(\.providerID).first(where: { !$0.isEmpty }) {
+                    metadata["singerMid"] = singerMid
+                }
+                if metadata["coverURL"] == nil, let cover = copy.album.picUrl {
+                    metadata["coverURL"] = cover
+                }
+            }
+            copy.sourceMetadata = metadata
+            if copy.source == nil { copy.source = platform.sourceID }
+            return copy
+        }
+    }
+
+    /// The platform's model bridge, fetched on the main
+    /// actor once per call. The bridge itself is lock-guarded
+    /// and safe to use synchronously afterwards; reaching it
+    /// through the @MainActor platform from a nonisolated
+    /// context is what needs the hop.
+    private static func pluginBridge(_ plugin: ScriptPlatform) async -> PluginModelBridge {
+        await MainActor.run { plugin.bridge }
+    }
+
+    /// Plugin `PlaylistSummary` → LX summary. The LX id is the
+    /// platform-native id recovered through the bridge
+    /// registry, so detail routing and the built-in fallback
+    /// both keep working with the same string.
+    private static func lxPlaylistSummary(_ summary: PlaylistSummary, bridge: PluginModelBridge,
+                                          platform: LXCatalogPlatform) -> LXPlaylistSummary {
+        LXPlaylistSummary(
+            id: bridge.playlistNativeID(summary.id),
+            name: summary.name, coverURL: summary.coverURL,
+            playCount: summary.playCount, trackCount: summary.trackCount,
+            description: bridge.flags(forPlaylist: summary.id).description ?? summary.copywriter,
+            author: summary.creator?.nickname, source: platform,
+            sortTime: summary.updateTime)
+    }
+
+    private static func lxArtistSummary(_ summary: ArtistSummary, bridge: PluginModelBridge,
+                                        platform: LXCatalogPlatform) -> LXArtistSummary {
+        LXArtistSummary(
+            id: bridge.artistNativeID(summary.id),
+            name: summary.name, avatarURL: summary.picUrl, source: platform)
+    }
+
+    private static func lxArtistAlbum(_ summary: AlbumSummary, bridge: PluginModelBridge,
+                                      platform: LXCatalogPlatform) -> LXArtistAlbum {
+        LXArtistAlbum(
+            id: bridge.albumNativeID(summary.id),
+            name: summary.name, coverURL: summary.picUrl,
+            songCount: summary.size > 0 ? summary.size : nil,
+            artistName: summary.artistName, source: platform,
+            typeText: summary.subType)
+    }
+
+    /// LX string id → the `Int` id plugin catalog calls take.
+    /// NetEase ids and QQ dissids are numeric and pass
+    /// through; textual QQ ids (album/singer mids) register
+    /// with the bridge so the plugin call can recover the
+    /// native id (batch A bridge API, see BATCH-REPORT).
+    private static func pluginPlaylistIntID(_ id: String, bridge: PluginModelBridge) -> Int {
+        if let numeric = Int(id), numeric > 0 { return numeric }
+        return bridge.playlistIntID(forNativeID: id)
+    }
+
+    private static func pluginAlbumIntID(_ id: String, bridge: PluginModelBridge) -> Int {
+        if let numeric = Int(id), numeric > 0 { return numeric }
+        return bridge.albumIntID(forNativeID: id)
+    }
+
+    private static func pluginArtistIntID(_ id: String, bridge: PluginModelBridge) -> Int {
+        if let numeric = Int(id), numeric > 0 { return numeric }
+        return bridge.artistIntID(forNativeID: id)
+    }
+
     static func search(_ keyword: String, platform: LXCatalogPlatform,
                        page: Int = 1, limit: Int = 30) async throws -> [Track] {
         try await searchWithTotal(keyword, platform: platform, page: page, limit: limit).tracks
@@ -220,6 +348,31 @@ enum LXCatalogService {
     private static func searchOnceWithTotal(_ keyword: String, platform: LXCatalogPlatform,
                                             page: Int, limit: Int)
         async throws -> (tracks: [Track], total: Int?) {
+        if let plugin = await pluginPlatform(for: platform) {
+            do {
+                let startedAt = ContinuousClock.now
+                let result = try await plugin.search(
+                    keyword, kind: .songs, limit: limit,
+                    offset: max(0, page - 1) * limit)
+                if platform == .wy {
+                    // The wrapper skips NetEase legs (the
+                    // built-in API logs itself); the plugin
+                    // leg logs here so search diagnostics
+                    // keep one line per request.
+                    SearchRequestLog.log(
+                        platform: "wy", keyword: keyword, type: "songs",
+                        elapsedMS: SearchRequestLog.milliseconds(
+                            startedAt.duration(to: ContinuousClock.now)),
+                        outcome: "200", cacheState: "miss", gateWaitMS: 0, attempt: 0)
+                }
+                return (pluginTracks(result.songs ?? [], platform: platform),
+                        (result.total ?? 0) > 0 ? result.total : nil)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: platform, surface: "searchSongs", error: error)
+            }
+        }
         switch platform {
         case .tx: return try await searchQQWithTotal(keyword, page: page, limit: limit)
         case .wy:
@@ -249,11 +402,102 @@ enum LXCatalogService {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: " ")
-        guard !keyword.isEmpty,
-              let candidates = try? await search(keyword, platform: platform, page: 1, limit: 12),
+        guard !keyword.isEmpty else { return nil }
+
+        // Plugin matching search (stage 3): enabled and
+        // matchOnly plugins both serve cross-platform
+        // matching through PluginManager.searchSongs, whose
+        // ProviderSong rows are converted with the bridge's
+        // id strategy (FNV int id + songmid metadata) so the
+        // matched track keeps a stable playback identity.
+        if let provider = pluginProvider(for: platform) {
+            let manager = await MainActor.run { PluginManager.shared }
+            if await manager.canSearchSongs(provider: provider) {
+                do {
+                    let songs = try await manager.searchSongs(
+                        provider: provider, keyword: keyword, limit: 12)
+                    let candidates = songs.compactMap {
+                        track(fromProviderSong: $0, platform: platform)
+                    }
+                    if !candidates.isEmpty {
+                        return NeteaseTrackMatcher.bestCandidate(
+                            for: sourceTrack, in: candidates)
+                    }
+                } catch is CancellationError {
+                    return nil
+                } catch {
+                    logPluginFallback(platform: platform, surface: "matchingSearch", error: error)
+                }
+            }
+        }
+
+        guard let candidates = try? await search(keyword, platform: platform, page: 1, limit: 12),
               !candidates.isEmpty else { return nil }
 
         return NeteaseTrackMatcher.bestCandidate(for: sourceTrack, in: candidates)
+    }
+
+    /// PluginManager.searchSongs row → Track, mirroring
+    /// PluginModelBridge.track: the native id becomes the
+    /// FNV int id and travels in `songmid` metadata; the
+    /// plugin's own `data` (minus PluginModels' internal
+    /// underscore keys) round-trips as `plugin_data` so a
+    /// later plugin stream/lyrics call sees the same song.
+    private static func track(fromProviderSong song: ProviderSong,
+                              platform: LXCatalogPlatform) -> Track? {
+        let nativeID = song.platformHandle
+        guard !nativeID.isEmpty, nativeID != "0" else { return nil }
+        var metadata: [String: String] = [
+            "songmid": nativeID,
+            "source": platform.sourceID ?? "",
+            "plugin_source": platform == .wy ? "netease" : "qq",
+        ]
+        var resolvedArtists = artists(from: song.artists)
+        var albumID = 0
+        var albumName = song.album
+        var isCloud = false
+        if let data = song.reference.pluginData {
+            if let credits = data[PluginModels.artistsKey]?.array {
+                let refs: [ArtistRef] = credits.compactMap { item in
+                    guard let name = item["name"]?.string, !name.isEmpty else { return nil }
+                    let providerID = item["id"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+                    return ArtistRef(id: providerID.map(PluginModelBridge.intID) ?? 0,
+                                     name: name, picUrl: nil, providerID: providerID)
+                }
+                if !refs.isEmpty { resolvedArtists = refs }
+            }
+            if let album = data[PluginModels.albumKey] {
+                if let nativeAlbumID = album["id"]?.string, !nativeAlbumID.isEmpty {
+                    albumID = PluginModelBridge.intID(nativeAlbumID)
+                    metadata["albumId"] = nativeAlbumID
+                    if platform == .tx { metadata["albumMid"] = nativeAlbumID }
+                }
+                albumName = album["name"]?.string ?? albumName
+            }
+            isCloud = data[PluginModels.kindKey]?.string == "cloud"
+            let pluginData = data.filter { !$0.key.hasPrefix("_") }
+            if !pluginData.isEmpty,
+               let encoded = try? JSONEncoder().encode(pluginData) {
+                metadata["plugin_data"] = String(decoding: encoded, as: UTF8.self)
+            }
+        }
+        if platform == .tx,
+           let singerMid = resolvedArtists.compactMap(\.providerID).first(where: { !$0.isEmpty }) {
+            metadata["singerMid"] = singerMid
+        }
+        if let cover = song.coverURL?.absoluteString, platform == .tx {
+            metadata["coverURL"] = cover
+        }
+        let track = Track(
+            id: PluginModelBridge.intID(nativeID),
+            name: song.name,
+            artists: resolvedArtists,
+            album: AlbumRef(id: albumID, name: albumName, picUrl: song.coverURL?.absoluteString),
+            durationMS: Int((song.duration * 1000).rounded()),
+            alias: [], transNames: [], fee: song.fee, mvID: 0, trackNo: 0,
+            disc: nil, noCopyright: false, isCloud: isCloud,
+            embeddedPrivilege: nil, audioAvailability: .unknown)
+        return track.withSource(platform.sourceID ?? "", metadata: metadata)
     }
 
     /// Loads an album as a source-owned detail page. LX sources do not share
@@ -276,6 +520,21 @@ enum LXCatalogService {
         // 均为官方口径；官方路失败再走下方搜索过滤路，
         // 不因官方接口抖动丢掉整页。
         if let albumID, !albumID.isEmpty {
+            if let plugin = await pluginPlatform(for: source) {
+                do {
+                    let bridge = await pluginBridge(plugin)
+                    let detail = try await plugin.albumDetail(
+                        id: pluginAlbumIntID(albumID, bridge: bridge))
+                    if !detail.songs.isEmpty {
+                        return pluginTracks(detail.songs, platform: source)
+                    }
+                    throw LXCatalogError.invalidResponse
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    logPluginFallback(platform: source, surface: "albumDetail", error: error)
+                }
+            }
             switch source {
             case .tx:
                 if let official = await qqAlbumOfficialTracks(albumMid: albumID),
@@ -375,6 +634,19 @@ enum LXCatalogService {
                                albumID: String) async -> Int? {
         let id = albumID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else { return nil }
+        if let plugin = await pluginPlatform(for: source) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let detail = try await plugin.albumDetail(
+                    id: pluginAlbumIntID(id, bridge: bridge))
+                let total = max(detail.songs.count, detail.album.size)
+                if total > 0 { return total }
+            } catch is CancellationError {
+                return nil
+            } catch {
+                logPluginFallback(platform: source, surface: "albumSongCount", error: error)
+            }
+        }
         switch source {
         case .tx:
             // albumMid 为字母数字串；派生兜底的专辑名
@@ -942,17 +1214,32 @@ enum LXCatalogService {
         let playlists = (try? await recommendedSonglists(platform: platform, limit: limit, page: page,
                                                          preferNewest: preferNewest)) ?? []
 
-        // 官方推荐歌曲优先：QQ 每日30首（需登录）。
+        // 官方推荐歌曲优先：QQ 每日30首（需登录）。插件
+        // 接管时两平台都走插件 dailySongs（网易云补对称
+        // 腿，内置网易云仍走下方歌单派生装配不变）。
         var officialTracks: [Track] = []
         var officialEndpoint = ""
-        switch platform {
-        case .tx:
-            officialEndpoint = "music.srfDissInfo.aiDissInfo/uniform_get_Dissinfo(dirid=202)"
-            if let cookie = await MainActor.run(body: { QQMusicSessionStore.shared.cookie }), !cookie.isEmpty {
-                officialTracks = await QQMusicAPI.shared.dailyRecommendTracks(cookie: cookie)
+        if let plugin = await pluginPlatform(for: platform) {
+            officialEndpoint = "插件 recommendations@1/getDailySongs"
+            do {
+                officialTracks = pluginTracks(try await plugin.dailySongs(), platform: platform)
+            } catch is CancellationError {
+                officialTracks = []
+            } catch {
+                logPluginFallback(platform: platform, surface: "dailySongs", error: error)
+                officialTracks = []
             }
-        default:
-            break
+        }
+        if officialTracks.isEmpty {
+            switch platform {
+            case .tx:
+                officialEndpoint = "music.srfDissInfo.aiDissInfo/uniform_get_Dissinfo(dirid=202)"
+                if let cookie = await MainActor.run(body: { QQMusicSessionStore.shared.cookie }), !cookie.isEmpty {
+                    officialTracks = await QQMusicAPI.shared.dailyRecommendTracks(cookie: cookie)
+                }
+            default:
+                break
+            }
         }
         if !officialTracks.isEmpty {
             // 每日推荐本身按天更新、批内稳定：刷新时窗口轮换
@@ -1059,6 +1346,26 @@ enum LXCatalogService {
     }
 
     private static func nativeNeteaseLyrics(for track: Track) async throws -> NativeLyrics {
+        // Plugin lyrics leg (stage 3): PluginManager.lyrics
+        // serves enabled and matchOnly plugins and returns
+        // the normalized LyricResponse (YRC decoded). A nil
+        // answer means no plugin serves lyrics here; a throw
+        // falls back to the built-in lyric call below.
+        let manager = await MainActor.run { PluginManager.shared }
+        do {
+            if let response = try await manager.lyrics(
+                provider: .netease, song: providerSong(for: track)),
+               response.lrc?.lyric?.isEmpty == false || response.yrc?.lyric?.isEmpty == false {
+                return NativeLyrics(lyric: response.lrc?.lyric ?? response.yrc?.lyric ?? "",
+                                    tlyric: response.tlyric?.lyric,
+                                    rlyric: response.romalrc?.lyric,
+                                    lxlyric: response.yrc?.lyric)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            logPluginFallback(platform: .wy, surface: "nativeLyrics", error: error)
+        }
         let response = try await NeteaseAPI.lyric(id: track.id)
         guard response.lrc?.lyric?.isEmpty == false || response.yrc?.lyric?.isEmpty == false else {
             throw LXCatalogError.invalidResponse
@@ -1067,6 +1374,26 @@ enum LXCatalogService {
                             tlyric: response.tlyric?.lyric,
                             rlyric: response.romalrc?.lyric,
                             lxlyric: response.yrc?.lyric)
+    }
+
+    /// Track → the ProviderSong PluginManager.lyrics takes:
+    /// the native id rides in the plugin data handle, and a
+    /// bridge-stamped `plugin_data` payload round-trips so
+    /// the plugin sees the same song it returned.
+    private static func providerSong(for track: Track) -> ProviderSong {
+        let nativeID = track.sourceMetadata["songmid"] ?? String(track.id)
+        var data: PluginData = [PluginData.handleKey: .string(nativeID)]
+        if let encoded = track.sourceMetadata["plugin_data"],
+           let parsed = try? JSONDecoder().decode(JSONValue.self, from: Data(encoded.utf8)),
+           let object = parsed.object {
+            for (key, value) in object { data[key] = value }
+        }
+        return ProviderSong(
+            id: track.id, name: track.name, artists: track.artistNames,
+            album: track.album.name,
+            coverURL: track.album.picUrl.flatMap(URL.init(string:)),
+            duration: track.duration,
+            reference: .plugin(.netease, data), fee: track.fee)
     }
 
     private static func nativeQQLyrics(for track: Track) async throws -> NativeLyrics {
@@ -1115,6 +1442,36 @@ enum LXCatalogService {
         guard platform != .aggregate else { throw LXCatalogError.unsupported }
         let safePage = max(1, page)
 
+        if let plugin = await pluginPlatform(for: platform) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                switch platform {
+                case .wy:
+                    let poolLimit = safePage > 1 ? 100 : limit
+                    let items = try await plugin.recommendedPlaylists(limit: poolLimit)
+                    let mapped = items.map { lxPlaylistSummary($0, bridge: bridge, platform: platform) }
+                    return safePage > 1
+                        ? rotatedWindow(mapped, start: (safePage - 1) * 12, take: limit)
+                        : mapped
+                case .tx:
+                    if safePage == 1, !preferNewest {
+                        let items = try await plugin.recommendedPlaylists(limit: limit)
+                        return items.map { lxPlaylistSummary($0, bridge: bridge, platform: platform) }
+                    }
+                    let result = try await plugin.categoryPlaylists(
+                        category: "全部", order: preferNewest ? "new" : "hot",
+                        limit: limit, offset: (safePage - 1) * limit)
+                    return result.playlists.map { lxPlaylistSummary($0, bridge: bridge, platform: platform) }
+                case .kg, .kw, .aggregate:
+                    break
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: platform, surface: "recommendedPlaylists", error: error)
+            }
+        }
+
         switch platform {
         case .tx:
             return (try? await recommendedQQSonglists(limit: limit,
@@ -1153,6 +1510,25 @@ enum LXCatalogService {
         guard platform != .aggregate else { throw LXCatalogError.unsupported }
         let newest = preferNewest || category == "最新"
         let effectivePage = page
+        if let plugin = await pluginPlatform(for: platform) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let result = try await plugin.categoryPlaylists(
+                    category: category == "最新" ? "全部" : category,
+                    order: newest ? "new" : "hot",
+                    limit: limit, offset: (effectivePage - 1) * limit)
+                let mapped = result.playlists.map {
+                    lxPlaylistSummary($0, bridge: bridge, platform: platform)
+                }
+                if !mapped.isEmpty { return mapped }
+                return try await searchSonglists(
+                    category, platform: platform, page: effectivePage, limit: limit)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: platform, surface: "categoryPlaylists", error: error)
+            }
+        }
         switch platform {
         case .tx:
             let order = newest ? 2 : 5
@@ -1350,6 +1726,30 @@ enum LXCatalogService {
                                       preferNewest: Bool = false)
         async throws -> (playlists: [LXPlaylistSummary], searchFallback: Bool) {
         let effectivePage = page
+        if let plugin = await pluginPlatform(for: platform) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let result = try await plugin.categoryPlaylists(
+                    category: category, order: preferNewest ? "new" : "hot",
+                    limit: limit, offset: (effectivePage - 1) * limit)
+                let mapped = result.playlists.map {
+                    lxPlaylistSummary($0, bridge: bridge, platform: platform)
+                }
+                if !mapped.isEmpty {
+                    logSection(platform, page: "发现", section: "分类歌单·\(category)",
+                               endpoint: "插件 coda.browse@1/getCategoryPlaylists",
+                               count: mapped.count)
+                    return (mapped, false)
+                }
+                let searched = try await searchSonglists(
+                    category, platform: platform, page: effectivePage, limit: limit)
+                return (searched, true)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: platform, surface: "categoryPlaylists", error: error)
+            }
+        }
         guard platform == .tx else {
             return (try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit), false)
         }
@@ -1402,6 +1802,29 @@ enum LXCatalogService {
         try await searchSonglistsWithTotal(keyword, platform: platform, page: page, limit: limit).playlists
     }
 
+    /// Plugin songlist search; nil when no plugin serves
+    /// the platform or the plugin call failed (journaled),
+    /// so the caller falls through to the built-in leg.
+    private static func pluginSearchSonglists(keyword: String, page: Int, limit: Int,
+                                              platform: LXCatalogPlatform)
+        async throws -> (playlists: [LXPlaylistSummary], total: Int?)? {
+        guard let plugin = await pluginPlatform(for: platform) else { return nil }
+        do {
+            let bridge = await pluginBridge(plugin)
+            let result = try await plugin.search(
+                keyword, kind: .playlists, limit: limit,
+                offset: max(0, page - 1) * limit)
+            return ((result.playlists ?? []).map {
+                lxPlaylistSummary($0, bridge: bridge, platform: platform)
+            }, (result.total ?? 0) > 0 ? result.total : nil)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            logPluginFallback(platform: platform, surface: "searchPlaylists", error: error)
+            return nil
+        }
+    }
+
     /// 歌单搜索 + 官方总量（build127）：网易云
     /// playlistCount、QQ meta.sum/soso totalnum；取不到 nil。
     static func searchSonglistsWithTotal(_ keyword: String, platform: LXCatalogPlatform,
@@ -1429,6 +1852,21 @@ enum LXCatalogService {
 
         let startedAt = ContinuousClock.now
         do {
+            if let pluginResult = try await pluginSearchSonglists(
+                keyword: keyword, page: page, limit: limit, platform: platform) {
+                if platform == .wy {
+                    SearchRequestLog.log(
+                        platform: "wy", keyword: keyword, type: "playlists",
+                        elapsedMS: SearchRequestLog.milliseconds(
+                            startedAt.duration(to: ContinuousClock.now)),
+                        outcome: "200", cacheState: "miss", gateWaitMS: 0, attempt: 0)
+                }
+                logSearchAttempt(platform: platform, keyword: keyword, type: "playlists",
+                                 startedAt: startedAt, outcome: "200", attempt: 0)
+                let hasMore = pluginResult.total.map { page * limit < $0 }
+                    ?? (pluginResult.playlists.count >= limit)
+                return (pluginResult.playlists, pluginResult.total, hasMore)
+            }
             let result: (playlists: [LXPlaylistSummary], total: Int?)
             switch platform {
             case .tx: result = try await searchQQSonglistsWithTotal(keyword, page: page, limit: limit)
@@ -1612,6 +2050,12 @@ enum LXCatalogService {
     /// inconclusive" apart from a definitive "no dynamic cover" (both
     /// VIDs nil) and never negative-cache an inconclusive answer.
     /// Anonymous: no QQ login state is involved.
+    /// Stage 3: the dynamic-cover chain stays built-in
+    /// (the plugin protocol has no dynamic-cover surface);
+    /// only its QQ candidate search routes through
+    /// `searchOnceWithTotal`, whose tx leg is plugin-served
+    /// when the QQ plugin is enabled. VID and video-URL
+    /// lookups below remain host QQ endpoints.
     static func qqDynamicCoverVIDs(songMid: String, songID: Int, albumMid: String?,
                                    includeAlbum: Bool) async throws -> QQDynamicCoverVIDs {
         var portrait: String?
@@ -2012,6 +2456,17 @@ enum LXCatalogService {
             return results.flatMap { $0 }.filter { seen.insert($0.lowercased()).inserted }
         }
 
+        if let plugin = await pluginPlatform(for: platform) {
+            do {
+                let suggestions = try await plugin.searchSuggestions("", limit: 30)
+                if !suggestions.isEmpty { return suggestions }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: platform, surface: "searchSuggestions", error: error)
+            }
+        }
+
         switch platform {
         case .tx:
             let request: [String: Any] = [
@@ -2039,6 +2494,28 @@ enum LXCatalogService {
 
     static func playlistDetail(source: LXCatalogPlatform, id: String) async throws -> LXPlaylistDetail {
         if id.hasPrefix("top:") { return try await toplistDetail(source: source, id: String(id.dropFirst(4))) }
+        if let plugin = await pluginPlatform(for: source) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let content = try await plugin.playlistDetail(
+                    id: pluginPlaylistIntID(id, bridge: bridge))
+                let detail = content.detail
+                guard !detail.tracks.isEmpty else { throw LXCatalogError.invalidResponse }
+                return LXPlaylistDetail(
+                    id: id,
+                    name: detail.name.isEmpty && source == .tx ? "QQ 音乐歌单" : detail.name,
+                    coverURL: detail.coverImgUrl,
+                    description: detail.description,
+                    author: detail.creator?.nickname,
+                    playCount: detail.playCount,
+                    tracks: pluginTracks(detail.tracks, platform: source),
+                    source: source)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: source, surface: "playlistDetail", error: error)
+            }
+        }
         switch source {
         case .wy:
             guard let neteaseID = Int(id) else { throw LXCatalogError.invalidResponse }
@@ -2191,6 +2668,32 @@ extension LXCatalogService {
     }
 
     private static func fetchOfficialToplists(platform: LXCatalogPlatform, fresh: Bool) async -> [LXPlaylistSummary] {
+        if let plugin = await pluginPlatform(for: platform) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let charts = try await plugin.toplists()
+                if !charts.isEmpty {
+                    return charts.map { summary in
+                        var mapped = lxPlaylistSummary(summary, bridge: bridge, platform: platform)
+                        if platform == .tx {
+                            // QQ chart ids route through the
+                            // top: prefix into toplistDetail,
+                            // same as the built-in chart list.
+                            mapped = LXPlaylistSummary(
+                                id: "top:\(mapped.id)", name: mapped.name,
+                                coverURL: mapped.coverURL, playCount: mapped.playCount,
+                                trackCount: mapped.trackCount, description: mapped.description,
+                                author: mapped.author, source: .tx, sortTime: mapped.sortTime)
+                        }
+                        return mapped
+                    }
+                }
+            } catch is CancellationError {
+                return []
+            } catch {
+                logPluginFallback(platform: platform, surface: "toplists", error: error)
+            }
+        }
         switch platform {
         case .wy:
             let lists = (try? await NeteaseAPI.toplists(bypassCache: fresh)) ?? []
@@ -2223,6 +2726,35 @@ extension LXCatalogService {
 
     /// Songs of one official chart (`id` without the `top:` prefix).
     static func toplistDetail(source: LXCatalogPlatform, id: String) async throws -> LXPlaylistDetail {
+        if source == .tx, let plugin = await pluginPlatform(for: source) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let chartID = pluginPlaylistIntID(id, bridge: bridge)
+                let detail = try await plugin.playlistDetail(id: chartID).detail
+                if !detail.tracks.isEmpty {
+                    return LXPlaylistDetail(
+                        id: "top:\(id)",
+                        name: detail.name.isEmpty ? "QQ 音乐榜单" : detail.name,
+                        coverURL: detail.coverImgUrl,
+                        description: detail.description, author: nil,
+                        playCount: detail.playCount,
+                        tracks: pluginTracks(detail.tracks, platform: .tx), source: .tx)
+                }
+                if let preview = try await plugin.toplistPreview(id: chartID),
+                   !preview.songs.isEmpty {
+                    return LXPlaylistDetail(
+                        id: "top:\(id)", name: "QQ 音乐榜单",
+                        coverURL: preview.songs.first?.album.picUrl,
+                        description: nil, author: nil, playCount: 0,
+                        tracks: pluginTracks(preview.songs, platform: .tx), source: .tx)
+                }
+                throw LXCatalogError.invalidResponse
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: source, surface: "toplistDetail", error: error)
+            }
+        }
         switch source {
         case .tx:
             guard let topID = Int(id) else { throw LXCatalogError.invalidResponse }
@@ -2304,6 +2836,25 @@ extension LXCatalogService {
     static func resolveArtistID(source: LXCatalogPlatform, name: String) async -> String? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        if let plugin = await pluginPlatform(for: source) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let result = try await plugin.search(
+                    trimmed, kind: .artists, limit: 20, offset: 0)
+                let candidates = (result.artists ?? []).map {
+                    (id: bridge.artistNativeID($0.id), name: $0.name)
+                }
+                if let id = pickArtistCandidate(candidates, target: trimmed) {
+                    logSection(source, page: "歌手页", section: "歌手ID解析",
+                               endpoint: "插件 search@1/searchArtists", count: 1)
+                    return id
+                }
+            } catch is CancellationError {
+                return nil
+            } catch {
+                logPluginFallback(platform: source, surface: "resolveArtistID", error: error)
+            }
+        }
         let resolved: (id: String, route: String)?
         switch source {
         case .tx:
@@ -2434,6 +2985,25 @@ extension LXCatalogService {
         async -> (artists: [LXArtistSummary], success: Bool) {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return ([], true) }
+        if let plugin = await pluginPlatform(for: platform) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let result = try await plugin.search(
+                    trimmed, kind: .artists, limit: limit, offset: 0)
+                let output = (result.artists ?? []).map {
+                    lxArtistSummary($0, bridge: bridge, platform: platform)
+                }
+                if platform == .tx {
+                    logSection(.tx, page: "搜索", section: "歌手真搜索",
+                               endpoint: "插件 search@1/searchArtists", count: output.count)
+                }
+                return (output, true)
+            } catch is CancellationError {
+                return ([], false)
+            } catch {
+                logPluginFallback(platform: platform, surface: "searchArtists", error: error)
+            }
+        }
         switch platform {
         case .tx:
             guard let body = await qqDesktopSearchBody(keyword: trimmed, searchType: 1,
@@ -2521,6 +3091,26 @@ extension LXCatalogService {
         async -> (albums: [LXArtistAlbum], total: Int?, success: Bool) {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return ([], nil, true) }
+        if let plugin = await pluginPlatform(for: platform) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let result = try await plugin.search(
+                    trimmed, kind: .albums, limit: limit,
+                    offset: max(0, page - 1) * limit)
+                let output = (result.albums ?? []).map {
+                    lxArtistAlbum($0, bridge: bridge, platform: platform)
+                }
+                if platform == .tx {
+                    logSection(.tx, page: "搜索", section: "专辑真搜索",
+                               endpoint: "插件 search@1/searchAlbums", count: output.count)
+                }
+                return (output, (result.total ?? 0) > 0 ? result.total : nil, true)
+            } catch is CancellationError {
+                return ([], nil, false)
+            } catch {
+                logPluginFallback(platform: platform, surface: "searchAlbums", error: error)
+            }
+        }
         switch platform {
         case .tx:
             guard let result = await qqDesktopSearchBodyWithTotal(keyword: trimmed, searchType: 2,
@@ -2578,6 +3168,21 @@ extension LXCatalogService {
                                limit: Int = 100) async -> [Track] {
         let id = artistID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else { return [] }
+        if let plugin = await pluginPlatform(for: source) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let page = try await plugin.artistDetail(
+                    id: pluginArtistIntID(id, bridge: bridge))
+                let tracks = Array(pluginTracks(page.hotSongs, platform: source).prefix(max(1, limit)))
+                logSection(source, page: "歌手页", section: "热门歌曲",
+                           endpoint: "插件 catalog@1/getArtistDetail", count: tracks.count)
+                return tracks
+            } catch is CancellationError {
+                return []
+            } catch {
+                logPluginFallback(platform: source, surface: "artistDetail", error: error)
+            }
+        }
         switch source {
         case .tx:
             // 主路线（2026-12-17 实测确证）：song_list_server
@@ -2628,6 +3233,23 @@ extension LXCatalogService {
         async -> (tracks: [Track], total: Int?, rawCount: Int) {
         let id = artistID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty, offset >= 0, limit > 0 else { return ([], nil, 0) }
+        if let plugin = await pluginPlatform(for: source) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let result = try await plugin.artistTracks(
+                    id: pluginArtistIntID(id, bridge: bridge),
+                    limit: limit, offset: offset)
+                let tracks = pluginTracks(result.tracks, platform: source)
+                logSection(source, page: "歌手页", section: "全部歌曲",
+                           endpoint: "插件 catalog@1/getArtistTracks offset=\(offset)",
+                           count: tracks.count)
+                return (tracks, nil, tracks.count)
+            } catch is CancellationError {
+                return ([], nil, 0)
+            } catch {
+                logPluginFallback(platform: source, surface: "artistTracks", error: error)
+            }
+        }
         switch source {
         case .tx:
             // 实测口径（2026-12-17）：order 整数 1=热度序
@@ -2739,6 +3361,25 @@ extension LXCatalogService {
         async -> (albums: [LXArtistAlbum], total: Int?, rawCount: Int) {
         let id = artistID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty, offset >= 0, limit > 0 else { return ([], nil, 0) }
+        if let plugin = await pluginPlatform(for: source) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let result = try await plugin.artistAlbums(
+                    id: pluginArtistIntID(id, bridge: bridge),
+                    limit: limit, offset: offset)
+                let albums = result.albums.map {
+                    lxArtistAlbum($0, bridge: bridge, platform: source)
+                }
+                logSection(source, page: "歌手页", section: "专辑",
+                           endpoint: "插件 catalog@1/getArtistAlbums offset=\(offset)",
+                           count: albums.count)
+                return (albums, nil, albums.count)
+            } catch is CancellationError {
+                return ([], nil, 0)
+            } catch {
+                logPluginFallback(platform: source, surface: "artistAlbums", error: error)
+            }
+        }
         switch source {
         case .tx:
             // 主路线（2026-12-17 实测确证）：AlbumListServer
@@ -2950,22 +3591,34 @@ extension LXCatalogService {
     static func artistBrief(source: LXCatalogPlatform, name: String,
                             artistID: String?, tracks: [Track]) async -> String {
         let official: String?
-        switch source {
-        case .tx:
-            official = await qqSingerBrief(mid: artistID)
-        case .wy:
-            // 官方完整简介（build128）：/artist/introduction
-            // 分节全文优先，取不到时接口内回退 briefDesc。
-            if let artistID, let id = Int(artistID) {
-                official = await NeteaseAPI.artistIntroduction(id: id)
-            } else {
-                official = nil
+        if let artistID, !artistID.isEmpty,
+           let plugin = await pluginPlatform(for: source) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let page = try await plugin.artistDetail(
+                    id: pluginArtistIntID(artistID, bridge: bridge))
+                let brief = (page.artist.briefDesc ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                official = brief.isEmpty ? nil : brief
+                if let official, !official.isEmpty {
+                    logSection(source, page: "歌手页", section: "艺人简介",
+                               endpoint: "插件 catalog@1/getArtistDetail", count: 1)
+                    return official
+                }
+                // Plugin answered without a brief: honest
+                // basic-info fallback below, no built-in
+                // full text mixed into a plugin-served page.
+                logSection(source, page: "歌手页", section: "艺人简介",
+                           endpoint: "插件未返回简介，用官方目录基本信息兜底", count: 0)
+                return basicArtistInfo(source: source, name: name, tracks: tracks)
+            } catch is CancellationError {
+                return basicArtistInfo(source: source, name: name, tracks: tracks)
+            } catch {
+                logPluginFallback(platform: source, surface: "artistBrief", error: error)
+                official = await builtInArtistBrief(source: source, artistID: artistID)
             }
-        case .kg, .kw, .aggregate:
-            // Search-only sources carry no biography
-            // endpoint; the honest basic-info fallback
-            // below covers them without inventing text.
-            official = nil
+        } else {
+            official = await builtInArtistBrief(source: source, artistID: artistID)
         }
         if let official, !official.isEmpty {
             logSection(source, page: "歌手页", section: "艺人简介",
@@ -2975,6 +3628,26 @@ extension LXCatalogService {
         logSection(source, page: "歌手页", section: "艺人简介",
                    endpoint: "官方简介未返回，用官方目录基本信息兜底", count: 0)
         return basicArtistInfo(source: source, name: name, tracks: tracks)
+    }
+
+    private static func builtInArtistBrief(source: LXCatalogPlatform,
+                                           artistID: String?) async -> String? {
+        switch source {
+        case .tx:
+            return await qqSingerBrief(mid: artistID)
+        case .wy:
+            // 官方完整简介（build128）：/artist/introduction
+            // 分节全文优先，取不到时接口内回退 briefDesc。
+            if let artistID, let id = Int(artistID) {
+                return await NeteaseAPI.artistIntroduction(id: id)
+            }
+            return nil
+        case .kg, .kw, .aggregate:
+            // Search-only sources carry no biography
+            // endpoint; the honest basic-info fallback
+            // covers them without inventing text.
+            return nil
+        }
     }
 
     private static func briefEndpoint(_ source: LXCatalogPlatform) -> String {
@@ -3243,6 +3916,30 @@ extension LXCatalogService {
     /// 其余平台没有同等官方新碟接口，返回空（推荐页改用新歌
     /// 速递分区）。
     static func newAlbums(platform: LXCatalogPlatform, limit: Int = 12, generation: Int = 0) async -> [LXAlbumSummary] {
+        if let plugin = await pluginPlatform(for: platform) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let offset = (max(0, generation) * max(1, limit)) % 60
+                var albums = try await plugin.newAlbums(limit: limit, offset: offset)
+                if albums.isEmpty, offset > 0 {
+                    albums = try await plugin.newAlbums(limit: limit, offset: 0)
+                }
+                let result = albums.map { summary in
+                    LXAlbumSummary(
+                        id: bridge.albumNativeID(summary.id),
+                        name: summary.name, coverURL: summary.picUrl,
+                        artistName: summary.artistName, source: platform)
+                }
+                logSection(platform, page: "推荐", section: "新碟上架",
+                           endpoint: "插件 coda.browse@1/getNewAlbums(offset=\(offset))",
+                           count: result.count)
+                return result
+            } catch is CancellationError {
+                return []
+            } catch {
+                logPluginFallback(platform: platform, surface: "newAlbums", error: error)
+            }
+        }
         guard platform == .tx else { return [] }
         let sin = (max(0, generation) * max(1, limit)) % 60
         let albums = await qqNewAlbums(limit: limit, sin: sin)
@@ -3283,6 +3980,22 @@ extension LXCatalogService {
     /// （sin 是分页起始下标，刷新时推进 sin 轮换批次，空批退回
     /// 第一批）；其余平台返回空，由页面从推荐歌曲派生。
     static func hotArtists(platform: LXCatalogPlatform, limit: Int = 12, generation: Int = 0) async -> [LXArtistSummary] {
+        if let plugin = await pluginPlatform(for: platform) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let artists = try await plugin.topArtists(limit: max(limit * 6, limit))
+                let windowed = rotatedWindow(
+                    artists, start: max(0, generation) * max(1, limit), take: limit)
+                let result = windowed.map { lxArtistSummary($0, bridge: bridge, platform: platform) }
+                logSection(platform, page: "推荐", section: "推荐歌手",
+                           endpoint: "插件 coda.browse@1/getTopArtists", count: result.count)
+                return result
+            } catch is CancellationError {
+                return []
+            } catch {
+                logPluginFallback(platform: platform, surface: "topArtists", error: error)
+            }
+        }
         switch platform {
         case .tx:
             let sin = (max(0, generation) * max(1, limit)) % 72
@@ -3410,6 +4123,908 @@ extension LXCatalogService {
         logSection(platform, page: "推荐", section: "根据喜爱推荐",
                    endpoint: "派生自官方搜索(同歌手,page=\(searchPage))", count: merged.count)
         return merged
+    }
+
+    // MARK: - NetEase catalogue entries (stage 3 batch C)
+
+    /// Page-facing NetEase directory entries. Pages call
+    /// these instead of `NeteaseAPI` directly: an enabled
+    /// plugin serves, a plugin throw falls back to the
+    /// built-in implementation once (journaled), and with
+    /// no plugin the built-in implementation serves. Return
+    /// shapes match the `NeteaseAPI` calls they replace so
+    /// page batches swap call sites one-to-one.
+
+    private static func wyTracks(_ tracks: [Track]) -> [Track] {
+        tracks.map { $0.withSource("wy") }
+    }
+
+    /// 每日推荐歌曲。插件无 afresh 语义，忽略该参数。
+    static func dailySongs(afresh: Bool = false) async throws -> [Track] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                return pluginTracks(try await plugin.dailySongs(), platform: .wy)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "dailySongs", error: error)
+            }
+        }
+        return wyTracks(try await NeteaseAPI.dailyRecommendSongs(afresh: afresh))
+    }
+
+    /// 私人 FM。
+    static func personalFM() async throws -> [Track] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                return pluginTracks(try await plugin.personalFM(), platform: .wy)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "personalFM", error: error)
+            }
+        }
+        return wyTracks(try await NeteaseAPI.personalFM())
+    }
+
+    /// FM 不喜欢（垃圾桶）。写操作：插件抛错不回退内置。
+    static func fmTrash(track: Track) async throws {
+        if let plugin = await pluginPlatform(for: .wy) {
+            await pluginBridge(plugin).remember(track)
+            _ = try await plugin.dislikeSong(id: track.id, fromDaily: false)
+            return
+        }
+        try await NeteaseAPI.fmTrash(id: track.id)
+    }
+
+    /// 心动模式。内置实现要求歌单 id；插件可空。
+    static func intelligenceList(track: Track, playlistID: Int?) async throws -> [Track] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                await pluginBridge(plugin).remember(track)
+                return pluginTracks(
+                    try await plugin.intelligenceList(songID: track.id, playlistID: playlistID),
+                    platform: .wy)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "intelligenceList", error: error)
+            }
+        }
+        guard let playlistID else { throw LXCatalogError.unsupported }
+        return wyTracks(try await NeteaseAPI.intelligenceList(songID: track.id, playlistID: playlistID))
+    }
+
+    /// 「根据你喜爱的歌曲为你推荐」的个性化歌曲流。
+    static func recommendedSongs(limit: Int = 30) async throws -> [Track] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let tracks = try await plugin.recommendedSongs()
+                return Array(pluginTracks(tracks, platform: .wy).prefix(max(1, limit)))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "recommendedSongs", error: error)
+            }
+        }
+        return wyTracks(try await NeteaseAPI.personalizedNewSongs(limit: limit))
+    }
+
+    /// 新碟上架（网易云形态，页面现行 AlbumSummary 口径）。
+    static func newAlbums(limit: Int = 30, offset: Int = 0) async throws -> [AlbumSummary] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                return try await plugin.newAlbums(limit: limit, offset: offset)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "newAlbums", error: error)
+            }
+        }
+        return try await NeteaseAPI.newAlbums(limit: limit, offset: offset)
+    }
+
+    /// 热门歌手（网易云形态）。
+    static func topArtists(limit: Int = 100) async throws -> [ArtistSummary] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                return try await plugin.topArtists(limit: limit)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "topArtists", error: error)
+            }
+        }
+        return try await NeteaseAPI.topArtists(limit: limit)
+    }
+
+    /// 私人雷达歌单。插件时用插件雷达列表；无插件时按
+    /// 调用方给的官方雷达 id 表逐个取简介组装（id 表仍
+    /// 归页面持有，本入口不复制一份会漂移的表）。
+    static func radarPlaylists(fallbackIDs: [Int]) async throws -> [PluginRadarPlaylist] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let radar = try await plugin.radarPlaylists()
+                if !radar.isEmpty { return radar }
+                throw LXCatalogError.invalidResponse
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "radarPlaylists", error: error)
+            }
+        }
+        var briefs: [Int: NeteaseAPI.PlaylistBrief.Body] = [:]
+        await withTaskGroup(of: (Int, NeteaseAPI.PlaylistBrief.Body?).self) { group in
+            for id in fallbackIDs {
+                group.addTask { (id, try? await NeteaseAPI.playlistBrief(id: id)) }
+            }
+            for await (id, brief) in group {
+                if let brief { briefs[id] = brief }
+            }
+        }
+        return fallbackIDs.compactMap { id in
+            guard let brief = briefs[id] else { return nil }
+            return PluginRadarPlaylist(
+                summary: PlaylistSummary(
+                    id: brief.id, name: brief.name ?? "", coverURL: brief.coverImgUrl,
+                    playCount: 0, trackCount: 0, copywriter: nil, creator: nil,
+                    specialType: 0, privacy: 0, subscribed: false, updateTime: 0),
+                subtitle: nil)
+        }
+    }
+
+    /// 热歌榜歌曲（窗口轮换口径与内置一致）。
+    static func hotSongs(limit: Int = 30, offset: Int = 0) async throws -> [Track] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let charts = try await plugin.toplists()
+                let hot = charts.first {
+                    bridge.playlistNativeID($0.id) == "3778678" || $0.name.contains("热歌")
+                }
+                guard let hot else { throw LXCatalogError.invalidResponse }
+                let detail = try await plugin.playlistDetail(id: hot.id).detail
+                guard !detail.tracks.isEmpty else { throw LXCatalogError.invalidResponse }
+                let tracks = pluginTracks(detail.tracks, platform: .wy)
+                let count = tracks.count
+                let take = min(max(limit, 1), count)
+                let start = ((offset % count) + count) % count
+                if start + take <= count {
+                    return Array(tracks[start..<(start + take)])
+                }
+                return Array(tracks[start..<count] + tracks[0..<(take - (count - start))])
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "hotSongs", error: error)
+            }
+        }
+        return wyTracks(try await NeteaseAPI.hotSongs(limit: limit, offset: offset))
+    }
+
+    /// 个性化推荐歌单。
+    static func personalizedPlaylists(limit: Int = 30, bypassCache: Bool = false) async throws -> [PlaylistSummary] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                return try await plugin.recommendedPlaylists(limit: limit)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "personalizedPlaylists", error: error)
+            }
+        }
+        return try await NeteaseAPI.personalizedPlaylists(limit: limit, bypassCache: bypassCache)
+    }
+
+    /// 登录态每日推荐歌单（recommend/resource）。
+    static func recommendResourcePlaylists() async throws -> [PlaylistSummary] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                return try await plugin.dailyPlaylists()
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "dailyPlaylists", error: error)
+            }
+        }
+        return try await NeteaseAPI.recommendResource()
+    }
+
+    /// 批量歌曲详情。返回曲目表本身（内置响应的
+    /// privileges 不随本入口返回，需要 privileges 的
+    /// 调用点保持内置直连或另加入口）。
+    static func songDetails(ids: [Int]) async throws -> [Track] {
+        guard !ids.isEmpty else { return [] }
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let tracks = try await plugin.songDetails(ids: ids)
+                if !tracks.isEmpty { return pluginTracks(tracks, platform: .wy) }
+                throw LXCatalogError.invalidResponse
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "songDetails", error: error)
+            }
+        }
+        return wyTracks(try await NeteaseAPI.songDetails(ids: ids).songs)
+    }
+
+    /// 批量歌曲详情（带 privileges 的响应形）。插件供数时
+    /// privileges 为 nil（插件协议无此面），内置透传原响应。
+    static func songDetailsResponse(ids: [Int]) async throws -> NeteaseAPI.SongDetailResponse {
+        guard !ids.isEmpty else {
+            return NeteaseAPI.SongDetailResponse(songs: [], privileges: [])
+        }
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let tracks = try await plugin.songDetails(ids: ids)
+                if !tracks.isEmpty {
+                    return NeteaseAPI.SongDetailResponse(
+                        songs: pluginTracks(tracks, platform: .wy), privileges: nil)
+                }
+                throw LXCatalogError.invalidResponse
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "songDetailsResponse", error: error)
+            }
+        }
+        return try await NeteaseAPI.songDetails(ids: ids)
+    }
+
+    /// 云盘歌曲。插件供数时以 cloudTracks 全量页按
+    /// offset/limit 切片（插件协议无分页参数），缺能力或
+    /// 抛错回退内置。
+    static func cloudSongs(limit: Int = 1000, offset: Int = 0) async throws -> NeteaseAPI.CloudResponse {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let page = try await plugin.cloudTracks()
+                let slice = Array(page.items.dropFirst(max(0, offset)).prefix(max(0, limit)))
+                return NeteaseAPI.CloudResponse(
+                    data: slice,
+                    hasMore: page.hasMore || offset + slice.count < page.items.count,
+                    size: page.size, maxSize: page.maxSize)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "cloudSongs", error: error)
+            }
+        }
+        return try await NeteaseAPI.cloudSongs(limit: limit, offset: offset)
+    }
+
+    /// 歌单全量曲目（官方顺序）。详情曲目不足 trackIds
+    /// 时按缺失 id 分片补齐（按出现次数配对，不按位置
+    /// 切片，中间不可解析的 id 不错位其余曲目）。
+    static func fullPlaylistTracks(source: LXCatalogPlatform, id: String) async throws -> [Track] {
+        guard source == .wy, let playlistID = Int(id) else {
+            return try await playlistDetail(source: source, id: id).tracks
+        }
+        let response = try await playlistDetail(playlistID: playlistID)
+        var tracks = response.playlist.tracks
+        let allIDs = response.playlist.trackIds.map(\.id)
+        guard tracks.count < allIDs.count else { return tracks }
+        var loadedOccurrences: [Int: Int] = [:]
+        for track in tracks { loadedOccurrences[track.id, default: 0] += 1 }
+        var missing: [Int] = []
+        for trackID in allIDs {
+            if let count = loadedOccurrences[trackID], count > 0 {
+                loadedOccurrences[trackID] = count - 1
+            } else {
+                missing.append(trackID)
+            }
+        }
+        var fetched: [Track] = []
+        for chunkStart in stride(from: 0, to: missing.count, by: 100) {
+            let chunk = Array(missing.dropFirst(chunkStart).prefix(100))
+            fetched += (try? await songDetailsResponse(ids: chunk))?.songs ?? []
+        }
+        guard !fetched.isEmpty else { return tracks }
+        var pool: [Int: [Track]] = [:]
+        for track in tracks + fetched { pool[track.id, default: []].append(track) }
+        tracks = allIDs.compactMap { trackID in
+            guard var bucket = pool[trackID], !bucket.isEmpty else { return nil }
+            let track = bucket.removeFirst()
+            pool[trackID] = bucket
+            return track
+        }
+        return tracks
+    }
+
+    /// 相似歌曲。插件无 offset，按 limit+offset 拉取后
+    /// 客户端切片保持分页口径。
+    static func similarSongs(track: Track, limit: Int = 30, offset: Int = 0) async throws -> [Track] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                await pluginBridge(plugin).remember(track)
+                let tracks = try await plugin.similarSongs(
+                    id: track.id, limit: limit + max(0, offset))
+                return Array(pluginTracks(tracks, platform: .wy)
+                    .dropFirst(max(0, offset)).prefix(max(1, limit)))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "similarSongs", error: error)
+            }
+        }
+        return wyTracks(try await NeteaseAPI.similarSongs(id: track.id, limit: limit, offset: offset))
+    }
+
+    /// 歌手简介。插件时走 artistDetail 的 briefDesc
+    /// （插件无全文，不编造）；无插件走官方全文。
+    static func artistIntroduction(artistID: Int) async -> String? {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let page = try await plugin.artistDetail(id: artistID)
+                let brief = (page.artist.briefDesc ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return brief.isEmpty ? nil : brief
+            } catch is CancellationError {
+                return nil
+            } catch {
+                logPluginFallback(platform: .wy, surface: "artistIntroduction", error: error)
+            }
+        }
+        return await NeteaseAPI.artistIntroduction(id: artistID)
+    }
+
+    /// 专辑动态信息（收藏数等）。插件无此能力：插件
+    /// 接管时返回 nil，页面隐藏动态信息；无插件走内置。
+    static func albumDynamic(albumID: Int) async -> NeteaseAPI.AlbumDynamicResponse? {
+        if await pluginPlatform(for: .wy) != nil { return nil }
+        return try? await NeteaseAPI.albumDynamic(id: albumID)
+    }
+
+    /// 歌单详情（网易云原生形态）。插件响应的
+    /// privileges 为 nil（插件不提供特权表）。
+    static func playlistDetail(playlistID: Int) async throws -> NeteaseAPI.PlaylistDetailResponse {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                var detail = try await plugin.playlistDetail(id: playlistID).detail
+                detail.tracks = pluginTracks(detail.tracks, platform: .wy)
+                return NeteaseAPI.PlaylistDetailResponse(playlist: detail, privileges: nil)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "playlistDetail", error: error)
+            }
+        }
+        return try await NeteaseAPI.playlistDetail(id: playlistID)
+    }
+
+    /// 歌单前几首预览（轮换封面用）。插件无预览成员，
+    /// 以详情曲目截取（成本为一次详情拉取）。
+    static func playlistPreview(playlistID: Int, limit: Int = 8) async throws -> [Track] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let detail = try await plugin.playlistDetail(id: playlistID).detail
+                return Array(pluginTracks(detail.tracks, platform: .wy).prefix(max(1, limit)))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "playlistPreview", error: error)
+            }
+        }
+        return wyTracks(try await NeteaseAPI.playlistPreview(id: playlistID, limit: limit))
+    }
+
+    /// 歌单轻量简介（名称 + 封面）。
+    static func playlistBrief(playlistID: Int) async throws -> NeteaseAPI.PlaylistBrief.Body {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let detail = try await plugin.playlistDetail(id: playlistID).detail
+                return NeteaseAPI.PlaylistBrief.Body(
+                    id: detail.id, name: detail.name, coverImgUrl: detail.coverImgUrl)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "playlistBrief", error: error)
+            }
+        }
+        return try await NeteaseAPI.playlistBrief(id: playlistID)
+    }
+
+    /// 官方榜单（含前三预览行，页面现行 ToplistItem 口径）。
+    static func toplists(bypassCache: Bool = false) async throws -> [ToplistItem] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let charts = try await plugin.toplists()
+                var items: [ToplistItem] = []
+                for chart in charts {
+                    let preview = try? await plugin.toplistPreview(id: chart.id)
+                    items.append(await plugin.toplistItem(summary: chart, preview: preview ?? nil))
+                }
+                if !items.isEmpty { return items }
+                throw LXCatalogError.invalidResponse
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "toplists", error: error)
+            }
+        }
+        return try await NeteaseAPI.toplists(bypassCache: bypassCache)
+    }
+
+    /// 歌单广场分类分页。
+    static func topPlaylists(category: String, order: String = "hot",
+                             limit: Int = 50, offset: Int = 0,
+                             bypassCache: Bool = false)
+        async throws -> (playlists: [PlaylistSummary], total: Int?, hasMore: Bool) {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                return try await plugin.categoryPlaylists(
+                    category: category, order: order, limit: limit, offset: offset)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "categoryPlaylists", error: error)
+            }
+        }
+        let response = try await NeteaseAPI.topPlaylists(
+            category: category, order: order, limit: limit, offset: offset,
+            bypassCache: bypassCache)
+        return (response.playlists, response.total,
+                response.more ?? (response.playlists.count >= limit))
+    }
+
+    /// 精品歌单（游标分页）。
+    static func highQualityPlaylists(category: String = "全部", limit: Int = 50,
+                                     before: Int = 0, bypassCache: Bool = false)
+        async throws -> (playlists: [PlaylistSummary], before: Int?, hasMore: Bool) {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                return try await plugin.highQualityPlaylists(
+                    category: category, limit: limit, before: before)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "highQualityPlaylists", error: error)
+            }
+        }
+        let response = try await NeteaseAPI.highQualityPlaylists(
+            category: category, limit: limit, before: before, bypassCache: bypassCache)
+        return (response.playlists, response.lasttime, response.more ?? false)
+    }
+
+    /// 歌手详情（歌手 + 热门歌曲）。
+    static func artistDetail(artistID: Int) async throws -> NeteaseAPI.ArtistResponse {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let page = try await plugin.artistDetail(id: artistID)
+                return NeteaseAPI.ArtistResponse(
+                    artist: page.artist,
+                    hotSongs: pluginTracks(page.hotSongs, platform: .wy))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "artistDetail", error: error)
+            }
+        }
+        return try await NeteaseAPI.artist(id: artistID)
+    }
+
+    /// 歌手全部歌曲分页。插件无官方总量，total 为 nil
+    /// （页面如实标注已加载数）。
+    static func artistSongs(artistID: Int, limit: Int = 50,
+                            offset: Int = 0) async throws -> NeteaseAPI.ArtistSongsResponse {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let result = try await plugin.artistTracks(
+                    id: artistID, limit: limit, offset: offset)
+                let tracks = pluginTracks(result.tracks, platform: .wy)
+                return NeteaseAPI.ArtistSongsResponse(
+                    tracks: tracks, total: nil, more: result.hasMore,
+                    rawCount: tracks.count)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "artistTracks", error: error)
+            }
+        }
+        return try await NeteaseAPI.artistSongs(id: artistID, limit: limit, offset: offset)
+    }
+
+    /// 歌手专辑分页。
+    static func artistAlbums(artistID: Int, limit: Int = 100,
+                             offset: Int = 0) async throws -> NeteaseAPI.ArtistAlbumsResponse {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let result = try await plugin.artistAlbums(
+                    id: artistID, limit: limit, offset: offset)
+                return NeteaseAPI.ArtistAlbumsResponse(
+                    hotAlbums: result.albums, more: result.hasMore)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "artistAlbums", error: error)
+            }
+        }
+        return try await NeteaseAPI.artistAlbums(id: artistID, limit: limit, offset: offset)
+    }
+
+    /// 相似歌手。
+    static func similarArtists(artistID: Int) async throws -> [ArtistSummary] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                return try await plugin.similarArtists(id: artistID)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "similarArtists", error: error)
+            }
+        }
+        return try await NeteaseAPI.similarArtists(id: artistID)
+    }
+
+    /// 歌手别名（歌词匹配用）。
+    static func artistAliases(artistID: Int) async throws -> [String] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let aliases = try await plugin.artistAliases(id: artistID)
+                if !aliases.isEmpty { return aliases }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "artistAliases", error: error)
+            }
+        }
+        return try await NeteaseAPI.artistAliases(id: artistID)
+    }
+
+    /// 专辑详情。
+    static func albumDetail(albumID: Int) async throws -> AlbumDetailResponse {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let detail = try await plugin.albumDetail(id: albumID)
+                return AlbumDetailResponse(
+                    album: detail.album,
+                    songs: pluginTracks(detail.songs, platform: .wy))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "albumDetail", error: error)
+            }
+        }
+        return try await NeteaseAPI.album(id: albumID)
+    }
+
+    /// 听歌排行（周/全部）。插件以当前插件账号为准。
+    static func playRecords(userID: Int, week: Bool) async throws -> [PlayRecordItem] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let activeID = await plugin.activeUserID
+                let accountID = activeID.isEmpty ? String(userID) : activeID
+                return try await plugin.playRanking(userID: accountID, week: week)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "playRanking", error: error)
+            }
+        }
+        return try await NeteaseAPI.playRecords(uid: userID, week: week)
+    }
+
+    /// QQ 听歌排行（插件独有面；无插件抛 unsupported，
+    /// 页面保持现行空态）。
+    static func listeningRank(period: Int) async throws -> [PlayRecordItem] {
+        guard let plugin = await pluginPlatform(for: .tx) else {
+            throw LXCatalogError.unsupported
+        }
+        return try await plugin.listeningRank(period: period)
+    }
+
+    // MARK: - Page-facing platform overloads (stage 3 integration)
+
+    /// One radar playlist row for the home page (title/subtitle
+    /// already split the way the page renders them).
+    struct LXRadarPlaylist: Sendable {
+        let id: Int
+        let title: String
+        let subtitle: String?
+        let coverURL: String?
+    }
+
+    /// One listening-rank period a plugin declares.
+    struct RankingPeriod: Sendable {
+        let title: String
+        let value: Int
+    }
+
+    /// Official radar playlist ids (the home page's former
+    /// in-page table; the plugin path supersedes it).
+    private static let officialRadarPlaylistIDs = [
+        3_136_952_023, 2_829_883_282, 2_829_816_518, 2_829_896_389,
+        2_829_920_189, 5_320_167_908, 5_327_906_368, 5_341_776_086,
+        5_362_359_247, 5_300_458_264,
+    ]
+
+    static func dailyRecommendSongs(platform: LXCatalogPlatform = .wy,
+                                    afresh: Bool = false) async throws -> [Track] {
+        try await dailySongs(afresh: afresh)
+    }
+
+    static func hotSongs(platform: LXCatalogPlatform = .wy,
+                         limit: Int = 30, offset: Int = 0) async throws -> [Track] {
+        try await hotSongs(limit: limit, offset: offset)
+    }
+
+    static func toplists(platform: LXCatalogPlatform = .wy,
+                         bypassCache: Bool = false) async throws -> [ToplistItem] {
+        try await toplists(bypassCache: bypassCache)
+    }
+
+    static func topArtists(platform: LXCatalogPlatform = .wy,
+                           limit: Int = 100) async throws -> [ArtistSummary] {
+        try await topArtists(limit: limit)
+    }
+
+    static func newAlbums(platform: LXCatalogPlatform = .wy,
+                          limit: Int = 30, offset: Int = 0) async throws -> [AlbumSummary] {
+        try await newAlbums(limit: limit, offset: offset)
+    }
+
+    /// Radar playlists, non-throwing: partial failures keep the
+    /// successes (the page's former per-id `try?` semantics).
+    /// Names arrive as "今天从《…》听起|私人雷达" and split into
+    /// subtitle/title; a plugin-provided subtitle wins as-is.
+    static func radarPlaylists(platform: LXCatalogPlatform = .wy) async -> [LXRadarPlaylist] {
+        let items = (try? await radarPlaylists(fallbackIDs: officialRadarPlaylistIDs)) ?? []
+        return items.map { item in
+            if let subtitle = item.subtitle {
+                return LXRadarPlaylist(
+                    id: item.summary.id, title: item.summary.name,
+                    subtitle: subtitle, coverURL: item.summary.coverURL)
+            }
+            let parts = item.summary.name.components(separatedBy: "|")
+            let title = parts.count > 1 ? parts.last! : (item.summary.name.isEmpty ? "雷达歌单" : item.summary.name)
+            let subtitle: String? = parts.count > 1 ? parts.dropLast().joined(separator: "|") : nil
+            return LXRadarPlaylist(
+                id: item.summary.id, title: title,
+                subtitle: subtitle, coverURL: item.summary.coverURL)
+        }
+    }
+
+    static func playlistPreview(platform: LXCatalogPlatform = .wy,
+                                id: Int, limit: Int = 8) async throws -> [Track] {
+        try await playlistPreview(playlistID: id, limit: limit)
+    }
+
+    /// Batch song details in input order (callers attribute
+    /// covers/seeds by position).
+    static func songDetails(platform: LXCatalogPlatform = .wy,
+                            ids: [Int]) async throws -> [Track] {
+        let tracks = try await songDetails(ids: ids)
+        var pool: [Int: [Track]] = [:]
+        for track in tracks { pool[track.id, default: []].append(track) }
+        return ids.compactMap { id in
+            guard var bucket = pool[id], !bucket.isEmpty else { return nil }
+            let track = bucket.removeFirst()
+            pool[id] = bucket
+            return track
+        }
+    }
+
+    static func similarSongs(platform: LXCatalogPlatform = .wy, id: Int,
+                             limit: Int = 30, offset: Int = 0) async throws -> [Track] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let tracks = try await plugin.similarSongs(id: id, limit: limit + max(0, offset))
+                return Array(pluginTracks(tracks, platform: .wy)
+                    .dropFirst(max(0, offset)).prefix(max(1, limit)))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "similarSongs", error: error)
+            }
+        }
+        return wyTracks(try await NeteaseAPI.similarSongs(id: id, limit: limit, offset: offset))
+    }
+
+    static func recommendResource(platform: LXCatalogPlatform = .wy) async throws -> [PlaylistSummary] {
+        try await recommendResourcePlaylists()
+    }
+
+    static func personalizedPlaylists(platform: LXCatalogPlatform = .wy, limit: Int = 30,
+                                      bypassCache: Bool = false) async throws -> [PlaylistSummary] {
+        try await personalizedPlaylists(limit: limit, bypassCache: bypassCache)
+    }
+
+    static func personalFM(platform: LXCatalogPlatform = .wy) async throws -> [Track] {
+        try await personalFM()
+    }
+
+    static func intelligenceList(platform: LXCatalogPlatform = .wy,
+                                 songID: Int, playlistID: Int) async throws -> [Track] {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                return pluginTracks(
+                    try await plugin.intelligenceList(songID: songID, playlistID: playlistID),
+                    platform: .wy)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: .wy, surface: "intelligenceList", error: error)
+            }
+        }
+        return wyTracks(try await NeteaseAPI.intelligenceList(songID: songID, playlistID: playlistID))
+    }
+
+    /// Playlist name + full track list for playback entry points.
+    static func playlistTracks(platform: LXCatalogPlatform = .wy,
+                               id: Int) async throws -> (name: String, tracks: [Track]) {
+        let response = try await playlistDetail(playlistID: id)
+        var tracks = response.playlist.tracks
+        if tracks.count < response.playlist.trackIds.count {
+            tracks = try await fullPlaylistTracks(source: .wy, id: String(id))
+        }
+        return (response.playlist.name, tracks)
+    }
+
+    static func highQualityPlaylists(platform: LXCatalogPlatform = .wy, category: String = "全部",
+                                     limit: Int = 50, before: Int = 0, bypassCache: Bool = false)
+        async throws -> (playlists: [PlaylistSummary], lasttime: Int?, more: Bool?) {
+        let result = try await highQualityPlaylists(
+            category: category, limit: limit, before: before, bypassCache: bypassCache)
+        return (result.playlists, result.before, result.hasMore)
+    }
+
+    static func topPlaylists(platform: LXCatalogPlatform = .wy, category: String,
+                             order: String = "hot", limit: Int = 50, offset: Int = 0,
+                             bypassCache: Bool = false)
+        async throws -> (playlists: [PlaylistSummary], total: Int?, more: Bool?) {
+        let result = try await topPlaylists(
+            category: category, order: order, limit: limit, offset: offset,
+            bypassCache: bypassCache)
+        return (result.playlists, result.total, result.hasMore)
+    }
+
+    static func personalizedNewSongs(platform: LXCatalogPlatform = .wy,
+                                     limit: Int = 10) async throws -> [Track] {
+        try await recommendedSongs(limit: limit)
+    }
+
+    static func albumSongs(platform: LXCatalogPlatform = .wy, id: Int) async throws -> [Track] {
+        try await albumDetail(albumID: id).songs
+    }
+
+    static func artistHotSongs(platform: LXCatalogPlatform = .wy, id: Int) async throws -> [Track] {
+        try await artistDetail(artistID: id).hotSongs
+    }
+
+    /// Short artist description for previews (the full
+    /// introduction lives on the artist page). Non-throwing:
+    /// failure reads as no description.
+    static func artistBriefDesc(platform: LXCatalogPlatform = .wy, id: Int) async -> String? {
+        if let plugin = await pluginPlatform(for: .wy) {
+            do {
+                let page = try await plugin.artistDetail(id: id)
+                let brief = (page.artist.briefDesc ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return brief.isEmpty ? nil : brief
+            } catch is CancellationError {
+                return nil
+            } catch {
+                logPluginFallback(platform: .wy, surface: "artistBriefDesc", error: error)
+            }
+        }
+        return (try? await NeteaseAPI.artist(id: id))?.artist.briefDesc
+    }
+
+    /// 405 backoff recognizer: the catalogue's own rateLimited
+    /// case and NetEase's 405 both count (page backoff semantics
+    /// unchanged from the built-in era).
+    static func isRateLimited(_ error: Error) -> Bool {
+        if let catalogError = error as? LXCatalogError, catalogError.isRateLimited {
+            return true
+        }
+        return NeteaseAPI.isRateLimited(error)
+    }
+
+    static func playRanking(platform: LXCatalogPlatform = .wy,
+                            uid: Int, week: Bool) async throws -> [PlayRecordItem] {
+        try await playRecords(userID: uid, week: week)
+    }
+
+    /// Rank periods the serving plugin declares (empty without
+    /// an enabled plugin; the page keeps its honest empty state).
+    @MainActor
+    static func rankingPeriods(platform: LXCatalogPlatform) -> [RankingPeriod] {
+        let provider: MusicProvider?
+        switch platform {
+        case .wy: provider = .netease
+        case .tx: provider = .qq
+        case .kg, .kw, .aggregate: provider = nil
+        }
+        guard let provider,
+              let plugin = PluginManager.shared.platform(for: provider) else { return [] }
+        return plugin.descriptor.rankingPeriods.map {
+            RankingPeriod(title: $0.title, value: $0.value)
+        }
+    }
+
+    static func listeningRank(platform: LXCatalogPlatform,
+                              period: Int) async throws -> [PlayRecordItem] {
+        try await listeningRank(period: period)
+    }
+
+    // MARK: - Comments (stage 3 batch C)
+
+    private static func commentPlatform(for track: Track) -> LXCatalogPlatform? {
+        let source = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
+        switch source {
+        case "wy", "netease", "163": return .wy
+        case "tx", "qq", "qqmusic": return .tx
+        default: return nil
+        }
+    }
+
+    /// 歌曲评论（只读）。QQ 内置无评论接口：无插件时
+    /// 抛 unsupported，页面保持现行网页评论入口。
+    static func comments(track: Track, sort: PluginCommentSort = .hot,
+                         offset: Int = 0, limit: Int = 50) async throws -> PluginCommentsPage {
+        guard let platform = commentPlatform(for: track) else {
+            throw LXCatalogError.unsupported
+        }
+        if let plugin = await pluginPlatform(for: platform) {
+            do {
+                return try await plugin.comments(
+                    for: track, sort: sort, offset: offset, limit: limit, before: 0)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFallback(platform: platform, surface: "comments", error: error)
+                if platform == .tx { throw error }
+            }
+        }
+        guard platform == .wy else { throw LXCatalogError.unsupported }
+        let response = try await NeteaseAPI.comments(
+            for: track.id, limit: limit, offset: offset,
+            order: sort == .newest ? .latest : .hot)
+        func convert(_ item: NeteaseAPI.CommentItem) -> PluginComment {
+            PluginComment(
+                id: String(item.id), content: item.content,
+                time: Date(timeIntervalSince1970: Double(item.time ?? 0) / 1000),
+                likedCount: item.likedCount, liked: false,
+                user: PluginCommentUser(
+                    id: "", nickname: item.user?.nickname ?? "", avatarURL: nil),
+                replyToNickname: nil, replyToContent: nil)
+        }
+        return PluginCommentsPage(
+            comments: response.comments.map(convert),
+            hotComments: (response.topComments + response.hotComments).map(convert),
+            total: response.total ?? response.comments.count,
+            hasMore: (response.total ?? 0) > offset + response.comments.count)
+    }
+
+    /// 发表评论。写操作：插件抛错不回退内置。
+    static func postComment(track: Track, content: String) async throws {
+        guard let platform = commentPlatform(for: track) else {
+            throw LXCatalogError.unsupported
+        }
+        if let plugin = await pluginPlatform(for: platform) {
+            try await plugin.postComment(track: track, content: content, replyingTo: nil)
+            return
+        }
+        guard platform == .wy else { throw LXCatalogError.unsupported }
+        try await NeteaseAPI.addComment(songID: track.id, content: content)
+    }
+
+    /// 评论点赞（插件独有面）。
+    static func likeComment(track: Track, commentID: String, liked: Bool) async throws {
+        guard let platform = commentPlatform(for: track),
+              let plugin = await pluginPlatform(for: platform) else {
+            throw LXCatalogError.unsupported
+        }
+        try await plugin.likeComment(track: track, commentID: commentID, liked: liked)
+    }
+
+    /// 删除评论（插件独有面）。
+    static func deleteComment(track: Track, commentID: String) async throws {
+        guard let platform = commentPlatform(for: track),
+              let plugin = await pluginPlatform(for: platform) else {
+            throw LXCatalogError.unsupported
+        }
+        try await plugin.deleteComment(track: track, commentID: commentID)
     }
 
     /// QQ's newer playlist endpoint (the one y.qq.com itself uses now). It returns the same song shape as the old

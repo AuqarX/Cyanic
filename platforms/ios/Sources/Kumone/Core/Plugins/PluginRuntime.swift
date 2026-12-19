@@ -892,7 +892,8 @@ final class PluginRuntime: @unchecked Sendable {
         }
         do {
             let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            let progress = UploadProgress { [weak self] sent, total in
+            let manifest = manifest
+            let progress = UploadProgress(allows: { url in url.host.map(manifest.allows(host:)) ?? false }) { [weak self] sent, total in
                 self?.queue.async { [weak self] in
                     self?.context?.objectForKeyedSubscript("__coda_progress__")?.call(withArguments: [progressID, sent, total])
                 }
@@ -908,16 +909,32 @@ final class PluginRuntime: @unchecked Sendable {
                 let chunk = try handle.read(upToCount: max(0, count)) ?? Data()
                 (data, response) = try await session.upload(for: request, from: chunk, delegate: progress)
             }
-            return .success(self.response(from: response, data: data, request: request, useCookies: useCookies, redirected: false))
+            return .success(self.response(from: response, data: data, request: request, useCookies: useCookies, redirected: progress.redirected))
         } catch {
             return .failure(.host("network", error.localizedDescription))
         }
     }
 
+    /// Upload delegate: progress reporting plus the same redirect
+    /// re-check `perform` applies through `RedirectControl` — an
+    /// upload may only follow a redirect to a manifest-listed host
+    /// (the JS upload API carries no redirect mode, so `.follow`
+    /// with the host check is the whole policy).
     private final class UploadProgress: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        let allows: (URL) -> Bool
         let report: (Int64, Int64) -> Void
+        var redirected = false
         private var last = Date.distantPast
-        init(report: @escaping (Int64, Int64) -> Void) { self.report = report }
+        init(allows: @escaping (URL) -> Bool, report: @escaping (Int64, Int64) -> Void) {
+            self.allows = allows
+            self.report = report
+        }
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? {
+            guard let url = request.url, allows(url) else { return nil }
+            redirected = true
+            return request
+        }
         func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
                         totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
             guard Date().timeIntervalSince(last) > 0.2 || totalBytesSent == totalBytesExpectedToSend else { return }

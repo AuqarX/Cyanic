@@ -48,19 +48,73 @@ enum AudioSourceResolver {
     private static let log = Logger(subsystem: "cyanic.audio-source", category: "resolver")
 
     /// Every platform's own stream source, in preference order.
+    /// Stage 3: an enabled plugin platform replaces the built-in
+    /// source of the same id with its descriptor stream source
+    /// (`ScriptAudioSource` in `.platform` mode, or `.foreign` for a
+    /// `foreignSongs` plugin), shadowed by the built-in source it
+    /// replaced. The registry is read fresh on every call — plugin
+    /// state changes apply at once, nothing is cached.
+    @MainActor
     private static var platformSources: [any AudioSource] {
-        [NeteaseAudioSource(), QQAudioSource(), KugouAudioSource(), KuwoAudioSource()]
+        let builtins: [any AudioSource] = [
+            NeteaseAudioSource(), QQAudioSource(),
+            KugouAudioSource(), KuwoAudioSource(),
+        ]
+        return builtins.map { builtin -> any AudioSource in
+            guard let provider = MusicProvider(rawValue: builtin.id.rawValue),
+                  let platform = PluginManager.shared.platform(for: provider),
+                  let pluginSource = platform.descriptor.audioSource
+                      ?? platform.descriptor.foreignAudioSource
+            else { return builtin }
+            return PluginShadowSource(plugin: pluginSource, builtin: builtin)
+        }
+    }
+
+    /// Match-only and source-only plugin sources, wrapped so a
+    /// plugin sharing a built-in platform's id races under its own
+    /// id (`<id>-match`): the failure memory, the timeout and the
+    /// stream-failed exclusion stay per supply path, never shared
+    /// with the built-in source of the same platform.
+    @MainActor
+    private static var matchSources: [PluginMatchSource] {
+        PluginManager.shared.foreignAudioSources.compactMap { source in
+            guard let script = source as? ScriptAudioSource else { return nil }
+            return PluginMatchSource(script: script)
+        }
+    }
+
+    /// Whether `id` is answered by a plugin script (an enabled
+    /// platform's shadow source, a match source, or a source-only
+    /// plugin), which earns the imported-script timeout: a script
+    /// loads, searches and calls its own servers in turn.
+    @MainActor
+    private static func isPluginBacked(_ id: AudioSourceID) -> Bool {
+        let base = id.rawValue.hasSuffix(PluginMatchSource.idSuffix)
+            ? String(id.rawValue.dropLast(PluginMatchSource.idSuffix.count))
+            : id.rawValue
+        if PluginManager.shared.sources[base] != nil { return true }
+        guard let provider = MusicProvider(rawValue: base),
+              let platform = PluginManager.shared.platform(for: provider)
+        else { return false }
+        return platform.descriptor.audioSource != nil
+            || platform.descriptor.foreignAudioSource != nil
     }
 
     /// How long one source has to answer.
+    @MainActor
     static func timeout(for id: AudioSourceID) -> TimeInterval {
-        id.isImported ? importedTimeout : sourceTimeout
+        id.isImported || isPluginBacked(id) ? importedTimeout : sourceTimeout
     }
 
     /// The other platforms, asked at once for a track; never the
     /// track's own platform (asked as the official answer) or the
     /// custom sources. Kugou / Kuwo answer anonymously, so they are
     /// candidates even signed out; NetEase / QQ need their account.
+    /// Stage 3: match-only and source-only plugin sources join as
+    /// candidates for other platforms' tracks — a match source
+    /// never answers its own platform's tracks (the built-in or
+    /// enabled-plugin source is that platform's official answer).
+    @MainActor
     static func platformCandidates(_ query: AudioSourceQuery,
                                    excluding excluded: Set<AudioSourceID>,
                                    purpose: Purpose = .playback) async -> [any AudioSource] {
@@ -69,17 +123,27 @@ enum AudioSourceResolver {
         for source in platformSources where source.id != origin && !excluded.contains(source.id) {
             if await source.isAvailable() { usable.append(source) }
         }
+        for source in matchSources
+        where source.platformID != origin && !excluded.contains(source.id) {
+            if await source.isAvailable() { usable.append(source) }
+        }
         return usable
     }
 
     /// The track's own platform source, when it has one.
+    @MainActor
     static func ownPlatformSource(_ query: AudioSourceQuery) -> (any AudioSource)? {
         platformSources.first { $0.id == query.origin }
     }
 
     /// One platform's own source by id (the picker's sections).
+    /// A match source answers to its own `<id>-match` id, so a
+    /// tier switch on a stream it won finds it again.
+    @MainActor
     static func platformSource(_ id: AudioSourceID) -> (any AudioSource)? {
-        platformSources.first { $0.id == id }
+        if let source = platformSources.first(where: { $0.id == id }) { return source }
+        guard let match = matchSources.first(where: { $0.id == id }) else { return nil }
+        return match
     }
 
     /// The enabled custom sources alone. An encrypted winner that
@@ -135,7 +199,7 @@ enum AudioSourceResolver {
             // mode like every other pick: the file on disk
             // answers directly.
             switch await attempt(LocalAudioSource(), query: AudioSourceQuery(track: track),
-                                 quality: quality, timeout: timeout(for: id)) {
+                                 quality: quality, timeout: sourceTimeout) {
             case .found(let stream):
                 return Resolution(source: ResolvedAudioSource(id: id, stream: stream),
                                   attemptedSources: [id])
@@ -143,12 +207,13 @@ enum AudioSourceResolver {
                 return Resolution(source: nil, attemptedSources: [id], failures: [failure])
             }
         }
-        guard let source = platformSources.first(where: { $0.id == id }),
-              await source.isAvailable() else {
+        let source = await MainActor.run { platformSource(id) }
+        guard let source, await source.isAvailable() else {
             return Resolution(source: nil, attemptedSources: [])
         }
+        let limit = await MainActor.run { timeout(for: id) }
         switch await attempt(source, query: AudioSourceQuery(track: track),
-                             quality: quality, timeout: timeout(for: id)) {
+                             quality: quality, timeout: limit) {
         case .found(let stream):
             return Resolution(source: ResolvedAudioSource(id: id, stream: stream),
                               attemptedSources: [id])
@@ -164,7 +229,8 @@ enum AudioSourceResolver {
         if id == .custom {
             return try await LXCustomAudioSource().qualityOptions(AudioSourceQuery(track: track))
         }
-        guard let source = platformSources.first(where: { $0.id == id }) else { return [] }
+        let source = await MainActor.run { platformSource(id) }
+        guard let source else { return [] }
         do {
             return try await source.qualityOptions(AudioSourceQuery(track: track))
         } catch let error as CodaChainResolveError {
@@ -187,7 +253,12 @@ enum AudioSourceResolver {
         timeout: TimeInterval
     ) async -> Outcome {
         // Imported scripts can be edited, replaced or recover at any time.
-        let remembers = !source.id.isImported
+        // Plugin match sources are scripts too: their misses are
+        // never remembered against them (or the platform id they
+        // shadow). A shadow source's combined miss — plugin and
+        // built-in both without a stream — is remembered under the
+        // platform id, as the built-in's miss always was.
+        let remembers = !source.id.isImported && !(source is PluginMatchSource)
         if remembers, let failure = await AudioSourceFailureMemory.shared.failure(source.id, query) {
             return .failed(failure)
         }
@@ -277,6 +348,128 @@ enum AudioSourceResolver {
             timer?.cancel()
             waiting?.resume(with: value)
         }
+    }
+}
+
+/// An enabled plugin platform's stream source, shadowed by the
+/// built-in source of the same platform (stage 3). The plugin
+/// answers first; when it has no stream for the song — no copy,
+/// no full stream, a refused address, or a script failure — the
+/// built-in source is tried in the same round, so a plugin gap
+/// never costs the song. A permission refusal is the plugin
+/// account's own verdict and is never shadowed: falling back
+/// would play past the account state the plugin reported.
+struct PluginShadowSource: AudioSource, Sendable {
+    let plugin: ScriptAudioSource
+    let builtin: any AudioSource
+
+    var id: AudioSourceID { builtin.id }
+
+    func isAvailable() async -> Bool {
+        if await plugin.isAvailable() { return true }
+        return await builtin.isAvailable()
+    }
+
+    func isSignedIn() async -> Bool {
+        await plugin.isSignedIn()
+    }
+
+    func resolve(_ query: AudioSourceQuery, quality: AudioQuality) async throws -> AudioSourceStream? {
+        do {
+            if let stream = try await plugin.resolve(query, quality: quality) {
+                return stream
+            }
+            return try await builtinStream(query, quality: quality, pluginError: nil)
+        } catch let miss as AudioSourceMiss {
+            if case .noPermission = miss { throw miss }
+            return try await builtinStream(query, quality: quality, pluginError: miss)
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw error }
+            return try await builtinStream(query, quality: quality, pluginError: error)
+        }
+    }
+
+    /// The built-in source's answer after the plugin could not
+    /// serve the song. The built-in's own error is the last word
+    /// on the account; a built-in miss rethrows the plugin's
+    /// refusal, which names the song the plugin actually found.
+    private func builtinStream(_ query: AudioSourceQuery, quality: AudioQuality,
+                               pluginError: Error?) async throws -> AudioSourceStream? {
+        await Self.journalFallback(id: id, query: query, pluginError: pluginError)
+        if let stream = try await builtin.resolve(query, quality: quality) {
+            return stream
+        }
+        if let pluginError { throw pluginError }
+        return nil
+    }
+
+    func qualityOptions(_ query: AudioSourceQuery) async throws -> [SourceQualityOption] {
+        do {
+            let options = try await plugin.qualityOptions(query)
+            if !options.isEmpty { return options }
+            return try await builtinOptions(query, pluginError: nil)
+        } catch let miss as AudioSourceMiss {
+            if case .noPermission(let reason) = miss {
+                throw CodaChainResolveError.noPermission(source: id, reason: reason)
+            }
+            return try await builtinOptions(query, pluginError: miss)
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw error }
+            return try await builtinOptions(query, pluginError: error)
+        }
+    }
+
+    private func builtinOptions(_ query: AudioSourceQuery,
+                                pluginError: Error?) async throws -> [SourceQualityOption] {
+        await Self.journalFallback(id: id, query: query, pluginError: pluginError)
+        return try await builtin.qualityOptions(query)
+    }
+
+    /// Read-path fallback journal (stage 3 switching semantics):
+    /// every plugin-to-built-in shadow retry leaves one 插件 line.
+    private static func journalFallback(id: AudioSourceID, query: AudioSourceQuery,
+                                        pluginError: Error?) async {
+        let reason = pluginError.map { PlaybackFailure.describe($0) } ?? "插件无此曲"
+        await MainActor.run {
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "插件",
+                message: "插件音源未供流，回退内置\(id.displayName)",
+                detail: "歌曲：《\(query.title)》\n插件原因：\(reason)",
+                runCategory: .source)
+        }
+    }
+}
+
+/// A match-only or source-only plugin source as a race candidate
+/// (stage 3). It races under its own id — `<platform>-match` when
+/// it shares a built-in platform's id — so its failures, timeout
+/// and exclusions never bench the built-in source beside it.
+struct PluginMatchSource: AudioSource, Sendable {
+    static let idSuffix = "-match"
+
+    let script: ScriptAudioSource
+
+    /// The platform this source matches for, in resolver ids.
+    var platformID: AudioSourceID { script.id }
+
+    var id: AudioSourceID {
+        switch script.id {
+        case .netease, .qq, .kugou, .kuwo:
+            return AudioSourceID(rawValue: script.id.rawValue + Self.idSuffix)
+        default:
+            return script.id
+        }
+    }
+
+    func isAvailable() async -> Bool { await script.isAvailable() }
+    func isSignedIn() async -> Bool { await script.isSignedIn() }
+
+    func resolve(_ query: AudioSourceQuery, quality: AudioQuality) async throws -> AudioSourceStream? {
+        try await script.resolve(query, quality: quality)
+    }
+
+    func qualityOptions(_ query: AudioSourceQuery) async throws -> [SourceQualityOption] {
+        try await script.qualityOptions(query)
     }
 }
 

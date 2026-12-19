@@ -511,6 +511,21 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
         ]
     }
 
+    /// Read-only session export for the plugin account bridge
+    /// (stage 3): the desktop cookie pairs as a credential map
+    /// (`MUSIC_U` / `__csrf` plus the device pairs), or nil when
+    /// signed out. Empty values are dropped so the map carries
+    /// only cookies the jar actually holds; write-back goes
+    /// through the existing `setCookies`.
+    func pluginSessionCookies() -> [String: String]? {
+        guard let pairs = desktopCookiePairs() else { return nil }
+        var cookies: [String: String] = [:]
+        for pair in pairs where !pair.value.isEmpty {
+            cookies[pair.key] = pair.value
+        }
+        return cookies["MUSIC_U"] == nil ? nil : cookies
+    }
+
     /// eapi over the desktop-client profile, used by QR login
     /// (`type=3` desktop channel). The session cookies the server
     /// issues are absorbed into the jar by `send`, and the eapi

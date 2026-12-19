@@ -9,6 +9,8 @@ struct PlatformAccountPage: View {
     @Environment(QQMusicSessionStore.self) private var qqMusic
     @Environment(\.dismiss) private var dismiss
     @State private var showLogin = false
+    /// 插件接管时的登录呈现（非 nil 时走 PluginLoginSheet）。
+    @State private var pluginLoginTarget: PluginLoginTarget?
     /// 本页发起登录后武装：登录态翻转时才弹成功反馈。
     @State private var loginArmed = false
     @State private var confirmSignOut = false
@@ -49,7 +51,7 @@ struct PlatformAccountPage: View {
                                 }
                                 .buttonStyle(.bordered)
                             } else {
-                                Button { loginArmed = true; showLogin = true } label: {
+                                Button { presentLogin() } label: {
                                     Text("登录\(title)").frame(maxWidth: .infinity, minHeight: 44)
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -79,6 +81,9 @@ struct PlatformAccountPage: View {
             .sheet(isPresented: $showLogin) {
                 QQMusicLoginSheet().environment(qqMusic)
             }
+            .sheet(item: $pluginLoginTarget) { target in
+                PluginLoginRouting.sheetContent(for: target)
+            }
             // 登录成功反馈只在本页发起过登录时庆祝：冷启动
             // 会话恢复的翻转不误报。
             .onChange(of: isLoggedIn) { _, loggedIn in
@@ -88,12 +93,34 @@ struct PlatformAccountPage: View {
                 }
             }
             .confirmationDialog("退出\(title)登录？", isPresented: $confirmSignOut, titleVisibility: .visible) {
-                Button("退出登录", role: .destructive) {
-                    qqMusic.signOut()
-                    FeedbackCenter.shared.show("已退出\(title)登录", kind: .success)
-                }
+                Button("退出登录", role: .destructive) { performSignOut() }
                 Button("取消", role: .cancel) {}
             }
+        }
+    }
+
+    /// 登录入口分发：插件接管时走插件登录页，否则内置登录页。
+    private func presentLogin() {
+        loginArmed = true
+        if let target = PluginLoginRouting.target(for: platform) {
+            pluginLoginTarget = target
+        } else {
+            showLogin = true
+        }
+    }
+
+    /// 退出登录：插件接管时经 PluginAccountBridge 登出
+    /// （插件 revoke/clear + 同步清内置存储），否则内置原路。
+    private func performSignOut() {
+        if PluginLoginRouting.isPluginManaged(platform),
+           let provider = PluginLoginRouting.provider(for: platform) {
+            Task {
+                await PluginLoginRouting.signOut(provider: provider)
+                FeedbackCenter.shared.show("已退出\(title)登录", kind: .success)
+            }
+        } else {
+            qqMusic.signOut()
+            FeedbackCenter.shared.show("已退出\(title)登录", kind: .success)
         }
     }
 

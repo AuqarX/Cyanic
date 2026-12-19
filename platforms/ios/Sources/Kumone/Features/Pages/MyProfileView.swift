@@ -15,6 +15,10 @@ struct MyProfileView: View {
     @Environment(QQMusicSessionStore.self) private var qqMusic
     @State private var showSettings = false
     @State private var showQQMusicLogin = false
+    /// 插件登录路由目标（批次 F PluginLoginRouting）：
+    /// 插件活跃时登录触发置此值弹插件登录页，
+    /// 无插件走既有内置登录入口。
+    @State private var pluginLoginTarget: PluginLoginTarget?
     @State private var previewImage: PreviewImage?
     @Environment(\.colorScheme) private var colorScheme
     private var appearance = ProfileAppearanceStore.shared
@@ -168,6 +172,10 @@ struct MyProfileView: View {
         .sheet(isPresented: $showQQMusicLogin) {
             QQMusicLoginSheet()
                 .environment(qqMusic)
+                .environment(\.colorScheme, colorScheme)
+        }
+        .sheet(item: $pluginLoginTarget) { target in
+            PluginLoginRouting.sheetContent(for: target)
                 .environment(\.colorScheme, colorScheme)
         }
         .sheet(item: $signedInTarget) { target in
@@ -396,7 +404,13 @@ struct MyProfileView: View {
                          destination: account.isLoggedIn ? .listeningRank(.wy) : nil),
             ],
             avatarAction: { previewAvatar() },
-            login: { openLogin() }
+            login: {
+                if let target = PluginLoginRouting.target(for: .wy) {
+                    pluginLoginTarget = target
+                } else {
+                    openLogin()
+                }
+            }
         )
         .task(id: account.isLoggedIn) {
             guard account.isLoggedIn else {
@@ -610,7 +624,13 @@ struct MyProfileView: View {
                          destination: .providerProfile(.tx)),
             ],
             avatarAction: { previewAvatar(urlString: qqMusic.avatarURL, title: qqMusic.profileName ?? "QQ 音乐") },
-            login: { showQQMusicLogin = true }
+            login: {
+                if let target = PluginLoginRouting.target(for: .tx) {
+                    pluginLoginTarget = target
+                } else {
+                    showQQMusicLogin = true
+                }
+            }
         )
         .task(id: headerLoadKey(.tx)) { await loadHeaderCounts(.tx) }
     }
@@ -643,17 +663,16 @@ struct MyProfileView: View {
             guard qqMusic.isLoggedIn else { return }
             let account = PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie)
             applyHeaderCounts(platform: .tx, cache: cache, account: account, started: started)
-            // Capture on the main actor: the fetch closure is
-            // nonisolated and cannot touch the session store.
-            let qqCookie = qqMusic.cookie
             async let profileRefresh: Void = qqMusic.refreshProfile()
             async let summaries = loadHeaderSummaries(cache: cache, account: account) {
-                guard let cookie = qqCookie else { return nil }
-                let lists = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
+                // 自建歌单走收藏门面（D 插件分支：插件
+                // userPlaylists / 内置 QQMusicAPI.userPlaylists，
+                // 同口径回 PlaylistItem）。
+                let lists = try await OfficialCollectionsService.accountPlaylists(platform: .tx)
                 var seen = Set<String>()
                 return lists.filter { seen.insert($0.id).inserted }.map {
                     CachedPlaylistSummary(id: $0.id, name: $0.name,
-                                          coverURL: $0.coverURL, trackCount: $0.count)
+                                          coverURL: $0.coverURL, trackCount: $0.trackCount)
                 }
             }
             _ = await profileRefresh
@@ -1311,11 +1330,11 @@ struct MyProfileView: View {
         case .local(let playlist):
             return playlist.tracks
         case .netease(let playlist):
-            return (try? await NeteaseAPI.playlistDetail(id: playlist.id))?.playlist.tracks ?? []
+            return (try? await LXCatalogService.playlistDetail(playlistID: playlist.id))?.playlist.tracks ?? []
         case .favorite(let item):
             guard let platform = entry.platform else { return [] }
             if platform == .wy, let id = Int(item.providerID) {
-                return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
+                return (try? await LXCatalogService.playlistDetail(playlistID: id))?.playlist.tracks ?? []
             }
             return (try? await LXCatalogService.playlistDetail(
                 source: platform, id: item.providerID))?.tracks ?? []
@@ -1323,7 +1342,7 @@ struct MyProfileView: View {
             switch platform {
             case .wy:
                 guard let id = Int(summary.id) else { return [] }
-                return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
+                return (try? await LXCatalogService.playlistDetail(playlistID: id))?.playlist.tracks ?? []
             case .tx, .kg, .kw:
                 return (try? await LXCatalogService.playlistDetail(source: platform, id: summary.id))?.tracks ?? []
             case .aggregate:
@@ -1333,7 +1352,7 @@ struct MyProfileView: View {
             switch item.source {
             case .wy:
                 guard let id = Int(item.id) else { return [] }
-                return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
+                return (try? await LXCatalogService.playlistDetail(playlistID: id))?.playlist.tracks ?? []
             case .tx, .kg, .kw:
                 return (try? await LXCatalogService.playlistDetail(source: item.source, id: item.id))?.tracks ?? []
             case .aggregate:

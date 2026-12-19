@@ -1,7 +1,9 @@
 import SwiftUI
 
-/// Song comments are always read from NetEase. A non-NetEase track is matched
-/// to its NetEase metadata record before comments are loaded or posted.
+/// Song comments route through `LXCatalogService` (stage 3 E2): a track
+/// whose own platform has an active plugin reads that plugin's comments;
+/// otherwise comments come from NetEase (a non-NetEase track is matched
+/// to its NetEase record first), exactly as before.
 struct SongCommentsSheet: View {
     private enum Sort: String, CaseIterable, Identifiable {
         case hot
@@ -28,7 +30,26 @@ struct SongCommentsSheet: View {
     @State private var metadataNotice: String?
     @State private var neteaseSongID: Int?
     @State private var draft = ""
-    @State private var canPost = false
+    /// 评论路由状态（加载时现查 PluginManager 定路由）：
+    /// 发表可用性、生效平台、是否插件路由、点赞/删除
+    /// 能力。插件评论只读（无 commentChanges）时
+    /// 发表入口隐藏。
+    private enum PostingState: Equatable {
+        case available
+        case loginRequired
+        case readOnly
+    }
+    @State private var postingState: PostingState = .loginRequired
+    @State private var commentPlatform: LXCatalogPlatform = .wy
+    @State private var usesPluginComments = false
+    @State private var canLikeComments = false
+    @State private var canDeleteComments = false
+    /// 评论实际作用的曲目：自身平台插件路由时为原曲，
+    /// 网易云匹配路时为匹配到的网易云曲目。
+    @State private var commentTrack: Track?
+    @State private var pluginLoginTarget: PluginLoginTarget?
+
+    private var canPost: Bool { postingState == .available }
     @State private var isPosting = false
     @State private var postStatusIsError = false
     @State private var backdropImage: PlatformImage?
@@ -127,9 +148,20 @@ struct SongCommentsSheet: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    Text("赞 \(comment.likedCount)")
-                                        .font(AppFont.font(.caption))
-                                        .foregroundStyle(.secondary)
+                                    if canLikeComments {
+                                        Button {
+                                            Task { await toggleLike(comment) }
+                                        } label: {
+                                            Text("赞 \(comment.likedCount)")
+                                                .font(AppFont.font(.caption))
+                                                .foregroundStyle(comment.liked ? Theme.accent : Color.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    } else {
+                                        Text("赞 \(comment.likedCount)")
+                                            .font(AppFont.font(.caption))
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                                 Text(comment.content)
                                     .font(AppFont.font(.body))
@@ -141,6 +173,15 @@ struct SongCommentsSheet: View {
                             .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
                             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                             .listRowBackground(Color.clear)
+                            .contextMenu {
+                                if canDeleteComments, comment.isOwn {
+                                    Button(role: .destructive) {
+                                        Task { await deleteComment(comment) }
+                                    } label: {
+                                        Label("删除评论", systemImage: "trash")
+                                    }
+                                }
+                            }
                         }
                         .listStyle(.plain)
                         .scrollContentBackground(.hidden)
@@ -164,6 +205,9 @@ struct SongCommentsSheet: View {
             commentComposer
         }
         .presentationDetents([.medium, .large])
+        .sheet(item: $pluginLoginTarget) { target in
+            PluginLoginRouting.sheetContent(for: target)
+        }
     }
 
     /// 沉浸模糊封面背景（与播放页同源封面，静态模糊一次）。
@@ -196,7 +240,12 @@ struct SongCommentsSheet: View {
         }
     }
 
+    @ViewBuilder
     private var commentComposer: some View {
+        if postingState == .readOnly {
+            // 插件评论只读（如 QQ 插件无发表能力）：隐藏发表入口。
+            EmptyView()
+        } else {
         VStack(spacing: Theme.Spacing.sm) {
             if postStatusIsError {
                 if needsWebComment, let songID = neteaseSongID {
@@ -218,7 +267,8 @@ struct SongCommentsSheet: View {
 
             if canPost {
                 HStack(alignment: .bottom, spacing: Theme.Spacing.md) {
-                    TextField("发表评论（网易云）", text: $draft, axis: .vertical)
+                    TextField(commentPlatform == .tx ? "发表评论（QQ 音乐）" : "发表评论（网易云）",
+                              text: $draft, axis: .vertical)
                         .lineLimit(1...4)
                         .textFieldStyle(.plain)
                         .padding(.horizontal, Theme.Spacing.xxl)
@@ -245,9 +295,15 @@ struct SongCommentsSheet: View {
                 }
             } else {
                 Button {
-                    openLogin()
+                    if commentPlatform == .tx,
+                       let target = PluginLoginRouting.target(for: .tx) {
+                        pluginLoginTarget = target
+                    } else {
+                        openLogin()
+                    }
                 } label: {
-                    Label("登录网易云后发表评论", systemImage: "person.crop.circle.badge.plus")
+                    Label(commentPlatform == .tx ? "登录 QQ 音乐后发表评论" : "登录网易云后发表评论",
+                          systemImage: "person.crop.circle.badge.plus")
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .foregroundStyle(.primary)
@@ -259,6 +315,7 @@ struct SongCommentsSheet: View {
         .liquidGlassSurface(cornerRadius: Theme.Radius.sheet)
         .padding(.horizontal, Theme.Spacing.md)
         .padding(.bottom, Theme.Spacing.md)
+        }
     }
 
     private func refreshComments() async {
@@ -280,50 +337,49 @@ struct SongCommentsSheet: View {
         metadataNotice = nil
         postStatusIsError = false
         needsWebComment = false
-        canPost = MeloXNeteaseDirectClient.shared.isLoggedIn
 
         do {
             let source = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
             let sourceIsNetease = source.isEmpty || source == "wy" || source == "netease" || source == "163"
-            let neteaseID = try await resolveNeteaseSongID(sourceIsNetease: sourceIsNetease)
-            neteaseSongID = neteaseID
+            let trackIsQQ = source == "tx" || source == "qq" || source == "qqmusic"
 
-            // 热门/最新各走各的请求（#137 F4-11）：
-            // 热门段取 orderType=1 响应的置顶+热门
-            // （口径与改前一致），最新段取 orderType=2
-            // 响应的 comments。此前只发 orderType=1
-            // 并把其 comments 标作最新——MeloX 原
-            // 实现不带 orderType 时 comments 为最新
-            // 序，但带 orderType=1 后是否仍为时间序
-            // 未经接口实测；分开请求后每段排序只由
-            // 自身 orderType 决定，不再跨段借数据。
-            // 两段并发拉取，切换分段只换展示不重拉；
-            // 一段失败只标记该段，两段全失败才整页报错。
-            async let hotResponse = NeteaseAPI.comments(for: neteaseID, order: .hot)
-            async let latestResponse = NeteaseAPI.comments(for: neteaseID, order: .latest)
-            var hotError: Error?
-            var latestError: Error?
+            // 评论路由现查（阶段3 E2）：曲目自身平台插件
+            // 活跃时走该插件评论（C 入口内分发）；QQ 无
+            // 插件或非账号平台曲目走现行网易云匹配路
+            // （匹配到的网易云曲目再经 C 入口，网易云
+            // 插件活跃时自动走插件评论）。
+            var resolvedTrack = track
+            var routePlatform: LXCatalogPlatform = .wy
+            if trackIsQQ, PluginManager.shared.platform(for: .qq) != nil {
+                routePlatform = .tx
+            } else if sourceIsNetease {
+                routePlatform = .wy
+            } else {
+                resolvedTrack = try await matchedNeteaseTrack()
+                routePlatform = .wy
+            }
+
             do {
-                let response = try await hotResponse
-                hotComments = uniqueComments((response.topComments + response.hotComments).map(DisplayComment.init))
+                try await loadSegments(for: resolvedTrack, routePlatform: routePlatform)
             } catch {
-                if error is CancellationError || Task.isCancelled { throw CancellationError() }
-                hotError = error
+                // QQ 插件评论失败（无评论能力或抛错）：按读
+                // 路径回退现行网易云匹配路一次，不整页报错。
+                guard routePlatform == .tx else { throw error }
+                resolvedTrack = try await matchedNeteaseTrack()
+                routePlatform = .wy
+                try await loadSegments(for: resolvedTrack, routePlatform: routePlatform)
             }
-            do {
-                let response = try await latestResponse
-                latestComments = uniqueComments(response.comments.map(DisplayComment.init))
-            } catch {
-                if error is CancellationError || Task.isCancelled { throw CancellationError() }
-                latestError = error
-            }
-            if let hotError, latestError != nil {
-                throw hotError
-            }
-            hotLoadFailed = hotError != nil
-            latestLoadFailed = latestError != nil
-            if !sourceIsNetease {
-                metadataNotice = "当前歌曲来自 \(LXCatalogPlatform.displayName(for: source))；评论和发表评论均使用网易云。"
+
+            commentTrack = resolvedTrack
+            commentPlatform = routePlatform
+            neteaseSongID = routePlatform == .wy ? resolvedTrack.id : nil
+            applyPostingState(routePlatform: routePlatform)
+
+            if (routePlatform == .wy && !sourceIsNetease)
+                || (routePlatform == .tx && !trackIsQQ) {
+                metadataNotice = routePlatform == .wy
+                    ? "当前歌曲来自 \(LXCatalogPlatform.displayName(for: source))；评论和发表评论均使用网易云。"
+                    : "当前歌曲来自 \(LXCatalogPlatform.displayName(for: source))；评论和发表评论均使用 QQ 音乐。"
             }
         } catch is CancellationError {
             return
@@ -333,22 +389,82 @@ struct SongCommentsSheet: View {
         isLoading = false
     }
 
-    private func resolveNeteaseSongID(sourceIsNetease: Bool) async throws -> Int {
-        if let explicit = track.sourceMetadata["neteaseId"] ?? track.sourceMetadata["wyId"],
-           let id = Int(explicit) {
-            return id
+    /// 热门/最新两段并发拉取（#137 F4-11）：切换分段
+    /// 只换展示不重拉；一段失败只标记该段，两段全
+    /// 失败才抛错。热门段取入口 hotComments、最新段
+    /// 取 comments，与改前两请求口径一致。
+    private func loadSegments(for commentTrack: Track,
+                              routePlatform: LXCatalogPlatform) async throws {
+        let ownUserID = routePlatform == .wy
+            ? (PluginManager.shared.platform(for: .netease)?.activeUserID ?? "")
+            : (PluginManager.shared.platform(for: .qq)?.activeUserID ?? "")
+        async let hotResponse = LXCatalogService.comments(track: commentTrack, sort: .hot)
+        async let latestResponse = LXCatalogService.comments(track: commentTrack, sort: .newest)
+        var hotError: Error?
+        var latestError: Error?
+        do {
+            let page = try await hotResponse
+            hotComments = uniqueComments(page.hotComments.map {
+                DisplayComment($0, ownUserID: ownUserID)
+            })
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw CancellationError() }
+            hotError = error
         }
-        if sourceIsNetease { return track.id }
-        guard let match = try await NeteaseAPI.matchingSong(for: track, requireDuration: false) else {
+        do {
+            let page = try await latestResponse
+            latestComments = uniqueComments(page.comments.map {
+                DisplayComment($0, ownUserID: ownUserID)
+            })
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw CancellationError() }
+            latestError = error
+        }
+        if let hotError, latestError != nil {
+            throw hotError
+        }
+        hotLoadFailed = hotError != nil
+        latestLoadFailed = latestError != nil
+    }
+
+    /// 依生效路由定发表/点赞/删除状态：插件路由看
+    /// descriptor 能力与会话（无 commentChanges 即
+    /// 只读隐藏发表入口）；内置网易云路看账号门面。
+    private func applyPostingState(routePlatform: LXCatalogPlatform) {
+        let provider: MusicProvider = routePlatform == .wy ? .netease : .qq
+        if let plugin = PluginManager.shared.platform(for: provider) {
+            usesPluginComments = true
+            canLikeComments = plugin.hasCapability("coda.comments@1", "likeComment")
+            canDeleteComments = plugin.hasCapability("coda.comments@1", "deleteComment")
+            if !plugin.descriptor.has(.commentChanges) {
+                postingState = .readOnly
+            } else if !plugin.hasSession {
+                postingState = .loginRequired
+            } else {
+                postingState = .available
+            }
+        } else {
+            usesPluginComments = false
+            canLikeComments = false
+            canDeleteComments = false
+            postingState = AccountStore.shared.isLoggedIn ? .available : .loginRequired
+        }
+    }
+
+    /// 非网易云曲目匹配网易云曲目（现行评论路）：经
+    /// 目录入口的匹配搜索（网易云插件活跃时自动走
+    /// 插件搜索），匹配不到抛原有错误文案。
+    private func matchedNeteaseTrack() async throws -> Track {
+        guard let match = await LXCatalogService.matchingTrack(track, on: "wy") else {
             throw SongCommentsError.noMatchingSong
         }
-        return match.id
+        return match
     }
 
     private func postComment() async {
         let content = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty else { return }
-        guard let neteaseSongID else {
+        guard let commentTrack else {
             postStatusIsError = true
             FeedbackCenter.shared.show("当前歌曲未匹配到网易云，暂时无法发表评论", kind: .failure)
             return
@@ -359,7 +475,7 @@ struct SongCommentsSheet: View {
         defer { isPosting = false }
 
         do {
-            try await NeteaseAPI.addComment(songID: neteaseSongID, content: content)
+            try await LXCatalogService.postComment(track: commentTrack, content: content)
             draft = ""
             await loadComments()
             postStatusIsError = false
@@ -369,13 +485,60 @@ struct SongCommentsSheet: View {
             return
         } catch {
             let message = error.localizedDescription
-            let rejected = message.contains("更换设备") || message.contains("安全验证")
-            needsWebComment = rejected
             postStatusIsError = true
+            if usesPluginComments {
+                // 写路径不回退内置/网页版（阶段3 切换语义）。
+                needsWebComment = false
+                FeedbackCenter.shared.show("发表失败：\(message)", kind: .failure)
+            } else {
+                let rejected = message.contains("更换设备") || message.contains("安全验证")
+                needsWebComment = rejected
+                FeedbackCenter.shared.show(
+                    rejected ? "网易云拦截了第三方发表评论，请用下方网页版发表" : "发表失败：\(message)",
+                    kind: .failure)
+            }
+            applyPostingState(routePlatform: commentPlatform)
+        }
+    }
+
+    private func toggleLike(_ comment: DisplayComment) async {
+        guard let commentTrack else { return }
+        let target = !comment.liked
+        applyLike(commentID: comment.id, liked: target, delta: target ? 1 : -1)
+        do {
+            try await LXCatalogService.likeComment(
+                track: commentTrack, commentID: comment.id, liked: target)
+        } catch {
+            applyLike(commentID: comment.id, liked: !target, delta: target ? -1 : 1)
             FeedbackCenter.shared.show(
-                rejected ? "网易云拦截了第三方发表评论，请用下方网页版发表" : "发表失败：\(message)",
-                kind: .failure)
-            canPost = MeloXNeteaseDirectClient.shared.isLoggedIn
+                "操作失败：\(error.localizedDescription)", kind: .failure)
+        }
+    }
+
+    private func applyLike(commentID: String, liked: Bool, delta: Int) {
+        func update(_ list: [DisplayComment]) -> [DisplayComment] {
+            list.map { item in
+                guard item.id == commentID else { return item }
+                var item = item
+                item.liked = liked
+                item.likedCount = max(0, item.likedCount + delta)
+                return item
+            }
+        }
+        hotComments = update(hotComments)
+        latestComments = update(latestComments)
+    }
+
+    private func deleteComment(_ comment: DisplayComment) async {
+        do {
+            guard let commentTrack else { return }
+            try await LXCatalogService.deleteComment(track: commentTrack, commentID: comment.id)
+            hotComments.removeAll { $0.id == comment.id }
+            latestComments.removeAll { $0.id == comment.id }
+            FeedbackCenter.shared.show("评论已删除", kind: .success)
+        } catch {
+            FeedbackCenter.shared.show(
+                "删除失败：\(error.localizedDescription)", kind: .failure)
         }
     }
 
@@ -429,7 +592,9 @@ private struct DisplayComment: Identifiable, Hashable {
     let id: String
     let content: String
     let author: String?
-    let likedCount: Int
+    var likedCount: Int
+    var liked: Bool = false
+    var isOwn: Bool = false
     let date: Date?
 
     init(_ comment: LXComment) {
@@ -440,16 +605,14 @@ private struct DisplayComment: Identifiable, Hashable {
         date = comment.date
     }
 
-    init(_ comment: NeteaseAPI.CommentItem) {
-        id = String(comment.id)
+    init(_ comment: PluginComment, ownUserID: String) {
+        id = comment.id
         content = comment.content
-        author = comment.user?.nickname
+        author = comment.user.nickname.isEmpty ? nil : comment.user.nickname
         likedCount = comment.likedCount
-        if let time = comment.time, time > 0 {
-            date = Date(timeIntervalSince1970: TimeInterval(time) / 1000)
-        } else {
-            date = nil
-        }
+        liked = comment.liked
+        isOwn = !ownUserID.isEmpty && comment.user.id == ownUserID
+        date = comment.time.timeIntervalSince1970 > 0 ? comment.time : nil
     }
 }
 

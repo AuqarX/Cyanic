@@ -307,15 +307,20 @@ struct AlbumDetailView: View {
         isLoading = true
         errorMessage = nil
         do {
-            let response = try await NeteaseAPI.album(id: albumID)
+            let response = try await LXCatalogService.albumDetail(albumID: albumID)
             album = response.album
             tracks = response.songs
             isLoading = false
-            if let dynamic = try? await NeteaseAPI.albumDynamic(id: albumID) {
+            // 插件无 albumDynamic（入口回 nil）：动态信息
+            // 不展示，订阅态改走收藏门面回读（D 插件分支）。
+            if let dynamic = await LXCatalogService.albumDynamic(albumID: albumID) {
                 isSubscribed = dynamic.isSub ?? false
+            } else if PluginManager.shared.platform(for: .netease) != nil {
+                isSubscribed = await OfficialCollectionsService.albumCollectedState(
+                    platform: .wy, albumID: String(albumID)) ?? false
             }
             if let artistID = response.album.artist?.id,
-               let albums = try? await NeteaseAPI.artistAlbums(id: artistID, limit: 12) {
+               let albums = try? await LXCatalogService.artistAlbums(artistID: artistID, limit: 12) {
                 otherAlbums = albums.hotAlbums.filter { $0.id != albumID }
             }
         } catch {

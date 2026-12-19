@@ -663,7 +663,7 @@ final class DiscoverViewModel {
                 // inside the window only extends it. Stop here and
                 // let the failure state (or the kept content) stand;
                 // the transport gate holds later requests back.
-                if NeteaseAPI.isRateLimited(error) { break }
+                if LXCatalogService.isRateLimited(error) { break }
             }
         }
 
@@ -786,14 +786,14 @@ final class DiscoverViewModel {
         switch category {
         case "推荐歌单":
             if effectiveGeneration == 0 {
-                let playlists = try await NeteaseAPI.personalizedPlaylists(
-                    limit: 50, bypassCache: rotating)
+                let playlists = try await LXCatalogService.personalizedPlaylists(
+                    platform: .wy, limit: 50, bypassCache: rotating)
                 LXCatalogService.logSection(.wy, page: "发现", section: "推荐歌单",
                     endpoint: "/api/personalized/playlist", count: playlists.count)
                 return (playlists.map { Item.playlist(Self.summary(from: $0)) }, [], next, page)
             }
-            let pool = try await NeteaseAPI.personalizedPlaylists(
-                limit: 100, bypassCache: true)
+            let pool = try await LXCatalogService.personalizedPlaylists(
+                platform: .wy, limit: 100, bypassCache: true)
             // 大池子抽样排除已展示：没出现过的优先，其次是
             // 出现过但不在紧邻上一轮的，最后才轮到上一轮的；
             // 各档内按代次播种洗牌，连刷三轮尽量两两不重叠，
@@ -818,7 +818,7 @@ final class DiscoverViewModel {
                 endpoint: "/api/personalized/playlist(limit=100池轮换)", count: min(picked.count, 50))
             return (Array(picked.prefix(50)), [], next, page)
         case "排行榜":
-            let toplists = try await NeteaseAPI.toplists(bypassCache: rotating)
+            let toplists = try await LXCatalogService.toplists(platform: .wy, bypassCache: rotating)
             LXCatalogService.logSection(.wy, page: "发现", section: "排行榜",
                 endpoint: "/api/toplist", count: toplists.count)
             return (toplists.map(Item.toplist), [], next, page)
@@ -827,8 +827,8 @@ final class DiscoverViewModel {
             // 归零）取最新更新的精品，新的在上（#123）；非刷新
             // 重载用当前展示批的游标，保持内容稳定。
             let before = rotating ? 0 : state.highQualityBefore
-            let response = try await NeteaseAPI.highQualityPlaylists(
-                category: "全部", limit: 50, before: before, bypassCache: rotating)
+            let response = try await LXCatalogService.highQualityPlaylists(
+                platform: .wy, category: "全部", limit: 50, before: before, bypassCache: rotating)
             next.highQualityBefore = before
             next.cycleReset = false
             if response.more == true, let lasttime = response.lasttime, lasttime > 0 {
@@ -849,8 +849,8 @@ final class DiscoverViewModel {
             // （order=new，#123 定版）；用户切最热走
             // order=hot。刷新真重拉第一页。
             let requestedOrder = sort == .hottest ? "hot" : "new"
-            var response = try await NeteaseAPI.topPlaylists(
-                category: category, order: requestedOrder, limit: 50, offset: 0,
+            var response = try await LXCatalogService.topPlaylists(
+                platform: .wy, category: category, order: requestedOrder, limit: 50, offset: 0,
                 bypassCache: rotating)
             var effectiveOrder = requestedOrder
             if response.playlists.isEmpty, requestedOrder == "new" {
@@ -858,8 +858,8 @@ final class DiscoverViewModel {
                 // 广场不能因排序参数问题整页空白；回退只在本
                 // 次取数生效，下次刷新仍先试最新。续页与
                 // 首屏同走实际生效排序（见分页游标）。
-                response = try await NeteaseAPI.topPlaylists(
-                    category: category, order: "hot", limit: 50, offset: 0,
+                response = try await LXCatalogService.topPlaylists(
+                    platform: .wy, category: category, order: "hot", limit: 50, offset: 0,
                     bypassCache: rotating)
                 effectiveOrder = "hot"
             }
@@ -1065,8 +1065,8 @@ final class DiscoverViewModel {
         if platform == .wy {
             switch category {
             case "精品歌单":
-                let response = try await NeteaseAPI.highQualityPlaylists(
-                    category: "全部", limit: 50, before: pagination.wyHQBefore,
+                let response = try await LXCatalogService.highQualityPlaylists(
+                    platform: .wy, category: "全部", limit: 50, before: pagination.wyHQBefore,
                     bypassCache: true)
                 if response.more == true, let lasttime = response.lasttime,
                    lasttime > 0, lasttime != pagination.wyHQBefore {
@@ -1080,8 +1080,8 @@ final class DiscoverViewModel {
                 next.hasMore = false
                 return ([], next)
             default:
-                let response = try await NeteaseAPI.topPlaylists(
-                    category: category, order: pagination.wyOrder, limit: 50,
+                let response = try await LXCatalogService.topPlaylists(
+                    platform: .wy, category: category, order: pagination.wyOrder, limit: 50,
                     offset: pagination.wyOffset, bypassCache: true)
                 next.wyOffset = pagination.wyOffset + response.playlists.count
                 next.hasMore = !response.playlists.isEmpty
@@ -1791,8 +1791,8 @@ struct DiscoverView: View {
         if dynamicsLoaded && !force { return }
         dynamicsGeneration += 1
         let generation = dynamicsGeneration
-        async let netEaseAlbumsTask: [AlbumSummary]? = try? await NeteaseAPI.newAlbums(limit: 8)
-        async let netEaseSongsTask: [Track]? = try? await NeteaseAPI.personalizedNewSongs(limit: 8)
+        async let netEaseAlbumsTask: [AlbumSummary]? = try? await LXCatalogService.newAlbums(platform: .wy, limit: 8, offset: 0)
+        async let netEaseSongsTask: [Track]? = try? await LXCatalogService.personalizedNewSongs(platform: .wy, limit: 8)
         async let qqAlbumsTask = LXCatalogService.newAlbums(platform: .tx, limit: 8)
         async let qqSongsTask = Self.newChartSongs(platform: .tx)
         let netEaseAlbumsResult = await netEaseAlbumsTask
@@ -2072,12 +2072,8 @@ struct DiscoverView: View {
     private func netEaseChartTracks(chart: ToplistItem) async -> [Track] {
         if let cached = chartFullTracks[chart.id], !cached.isEmpty { return cached }
         var tracks: [Track] = []
-        if let detail = try? await NeteaseAPI.playlistDetail(id: chart.id) {
-            tracks = detail.playlist.tracks
-            if tracks.isEmpty {
-                let ids = detail.playlist.trackIds.map(\.id)
-                tracks = (try? await NeteaseAPI.songDetails(ids: Array(ids.prefix(500))))?.songs ?? []
-            }
+        if let content = try? await LXCatalogService.playlistTracks(platform: .wy, id: chart.id) {
+            tracks = content.tracks
         }
         if !tracks.isEmpty {
             chartFullTracks[chart.id] = tracks
@@ -2190,8 +2186,8 @@ struct DiscoverView: View {
                 zoomSourceID: Destination.album(album.id).zoomSourceID
             ) {
                 Task {
-                    if let detail = try? await NeteaseAPI.album(id: album.id) {
-                        player.play(tracks: detail.songs, source: .album(album.id),
+                    if let songs = try? await LXCatalogService.albumSongs(platform: .wy, id: album.id) {
+                        player.play(tracks: songs, source: .album(album.id),
                                     context: .album(id: album.id, name: album.name))
                     }
                 }
@@ -2745,7 +2741,7 @@ struct ToplistsView: View {
         isLoading = true
         errorMessage = nil
         do {
-            toplists = try await NeteaseAPI.toplists()
+            toplists = try await LXCatalogService.toplists(platform: .wy)
         } catch is CancellationError {
             isLoading = false
             return

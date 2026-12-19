@@ -389,7 +389,7 @@ final class SearchViewModel {
         }
         var keywords = (try? await LXCatalogService.hotKeywords(platform: target)) ?? []
         if target == .wy, keywords.count < 6 {
-            let hotSongs = (try? await NeteaseAPI.hotSongs(limit: 12)) ?? []
+            let hotSongs = (try? await LXCatalogService.hotSongs(platform: .wy, limit: 12)) ?? []
             keywords.append(contentsOf: hotSongs.map { $0.name })
         }
 
@@ -824,90 +824,63 @@ final class SearchViewModel {
                 try await loadSongs(trimmed: trimmed, limit: 50, force: force)
                 didLoad = true
             case .artists:
-                if platform == .wy {
-                    let result = try await NeteaseAPI.search(trimmed, type: .artists, limit: 100)
-                    guard isCurrentRequest() else { return }
-                    let artistSummaries: [ArtistSummary] = result.artists ?? []
-                    artists = artistSummaries.map { summary in
-                        ArtistResult(id: "wy-\(summary.id)", name: summary.name,
-                                     neteaseID: summary.id, source: .wy, avatarURL: summary.picUrl)
+                // 歌手真搜索（#97 全面性）：平台歌手搜索
+                // 结果排前，单曲派生补齐覆盖面。网易云
+                // 同走目录入口的歌手搜索腿（插件接管时
+                // 走插件搜索，无插件走官方 type=100），
+                // 单平台网易云结果带回数字 ID 走原生
+                // 歌手页（与直连路同口径）；聚合结果
+                // 保持 LX 歌手页路由不变。
+                try await loadSongs(trimmed: trimmed, limit: 50, force: force)
+                guard isCurrentRequest() else { return }
+                let searched = await LXCatalogService.searchArtists(trimmed, platform: platform, limit: 50)
+                // The true-artist search never throws:
+                // cancellation comes back as an empty
+                // result. Without this check the tab is
+                // marked loaded with only song-derived
+                // artists and the true results never
+                // refetch (build132 review round 2).
+                if Task.isCancelled { throw CancellationError() }
+                guard isCurrentRequest() else { return }
+                if !searched.isEmpty {
+                    searchedArtists = searched.map {
+                        ArtistResult(id: "\($0.source.rawValue)-\($0.id)", name: $0.name,
+                                     neteaseID: platform == .wy ? Int($0.id) : nil,
+                                     source: $0.source,
+                                     avatarURL: $0.avatarURL, providerID: $0.id)
                     }
-                } else {
-                    // 歌手真搜索（#97 全面性）：平台歌手搜索
-                    // 结果排前，单曲派生补齐覆盖面。
-                    try await loadSongs(trimmed: trimmed, limit: 50, force: force)
-                    guard isCurrentRequest() else { return }
-                    let searched = await LXCatalogService.searchArtists(trimmed, platform: platform, limit: 50)
-                    // The true-artist search never throws:
-                    // cancellation comes back as an empty
-                    // result. Without this check the tab is
-                    // marked loaded with only song-derived
-                    // artists and the true results never
-                    // refetch (build132 review round 2).
-                    if Task.isCancelled { throw CancellationError() }
-                    guard isCurrentRequest() else { return }
-                    if !searched.isEmpty {
-                        searchedArtists = searched.map {
-                            ArtistResult(id: "\($0.source.rawValue)-\($0.id)", name: $0.name,
-                                         neteaseID: nil, source: $0.source,
-                                         avatarURL: $0.avatarURL, providerID: $0.id)
-                        }
-                        rebuildMetadata(from: songs)
-                    }
+                    rebuildMetadata(from: songs)
                 }
                 didLoad = true
             case .albums:
-                if platform == .wy {
-                    // 网易云专辑真搜索（type 10，#97 全面性）：
-                    // 与单曲派生专辑合并去重，真搜索排前。
-                    try await loadSongs(trimmed: trimmed, limit: 50, force: force)
-                    guard isCurrentRequest() else { return }
-                    // The try? below would swallow a
-                    // cancellation into "no true albums" and
-                    // still mark the tab loaded (build132
-                    // review round 2).
-                    if Task.isCancelled { throw CancellationError() }
-                    if let result = try? await NeteaseAPI.search(trimmed, type: .albums, limit: 100),
-                       isCurrentRequest() {
-                        if let total = result.albumCount, total > 0 { albumTotal = total }
-                        let albumSummaries: [AlbumSummary] = result.albums ?? []
-                        searchedAlbums = albumSummaries.map { summary in
-                            AlbumResult(id: "wy-\(summary.id)", name: summary.name,
-                                        artistName: summary.artistName,
-                                        coverURL: summary.picUrl,
-                                        neteaseID: summary.id, source: .wy,
-                                        sourceID: String(summary.id))
-                        }
-                        rebuildMetadata(from: songs)
+                // 专辑真搜索（#97 全面性）：平台专辑搜索
+                // 结果排前，单曲派生补齐。网易云同走
+                // 目录入口的专辑搜索腿（插件接管时走
+                // 插件搜索，无插件走官方 type=10）；
+                // 单平台网易云结果带回数字 ID 走原生
+                // 专辑页，聚合结果保持 LX 专辑页路由。
+                try await loadSongs(trimmed: trimmed, limit: 50, force: force)
+                guard isCurrentRequest() else { return }
+                let searchedPage = await LXCatalogService.searchAlbumsWithTotal(trimmed, platform: platform, limit: 50)
+                // Same non-throwing contract as the
+                // artist search: a cancelled true-album
+                // search must not mark the tab loaded
+                // (build132 review round 2).
+                if Task.isCancelled { throw CancellationError() }
+                guard isCurrentRequest() else { return }
+                if let total = searchedPage.total { albumTotal = total }
+                albumPage = 1
+                albumsExhausted = searchedPage.albums.count < 50
+                let searched = searchedPage.albums
+                if !searched.isEmpty {
+                    searchedAlbums = searched.map {
+                        AlbumResult(id: "\($0.source.rawValue)-\($0.id)", name: $0.name,
+                                    artistName: $0.artistName, coverURL: $0.coverURL,
+                                    neteaseID: platform == .wy ? Int($0.id) : nil,
+                                    source: $0.source,
+                                    sourceID: $0.id)
                     }
-                    // Cancellation during the try? await
-                    // above lands here as a nil result.
-                    if Task.isCancelled { throw CancellationError() }
-                } else {
-                    // 专辑真搜索（#97 全面性）：平台专辑搜索
-                    // 结果排前，单曲派生补齐。
-                    try await loadSongs(trimmed: trimmed, limit: 50, force: force)
-                    guard isCurrentRequest() else { return }
-                    let searchedPage = await LXCatalogService.searchAlbumsWithTotal(trimmed, platform: platform, limit: 50)
-                    // Same non-throwing contract as the
-                    // artist search: a cancelled true-album
-                    // search must not mark the tab loaded
-                    // (build132 review round 2).
-                    if Task.isCancelled { throw CancellationError() }
-                    guard isCurrentRequest() else { return }
-                    if let total = searchedPage.total { albumTotal = total }
-                    albumPage = 1
-                    albumsExhausted = searchedPage.albums.count < 50
-                    let searched = searchedPage.albums
-                    if !searched.isEmpty {
-                        searchedAlbums = searched.map {
-                            AlbumResult(id: "\($0.source.rawValue)-\($0.id)", name: $0.name,
-                                        artistName: $0.artistName, coverURL: $0.coverURL,
-                                        neteaseID: nil, source: $0.source,
-                                        sourceID: $0.id)
-                        }
-                        rebuildMetadata(from: songs)
-                    }
+                    rebuildMetadata(from: songs)
                 }
                 didLoad = true
             case .playlists:
@@ -1179,8 +1152,9 @@ final class SearchViewModel {
     }
 
     /// 歌手/专辑真搜索（综合页与分类页同源，#98）：
-    /// 网易云走官方 type=100/10，其余平台走
-    /// LXCatalogService 真搜索；结果写入
+    /// 全平台走 LXCatalogService 真搜索（网易云腿
+    /// 插件接管时走插件搜索、无插件走官方
+    /// type=100/10）；结果写入
     /// searchedArtists/searchedAlbums 后重建合并
     /// （真结果排前、单曲派生补齐）。任一路失败
     /// 静默保留派生结果，不报错、不清空已有真结果。
@@ -1190,75 +1164,40 @@ final class SearchViewModel {
         // 结果不覆盖新查询（load 内的局部
         // isCurrentRequest 在此作用域不可见）。
         let generation = requestGeneration
-        if platform == .wy {
-            // build132: artists + albums run concurrently.
-            // Serially, each could wait out the 405 gate
-            // (up to 12s), holding the combined page's
-            // TaskGroup open long after the songs section
-            // had already failed.
-            let artistsTask: Task<NeteaseAPI.SearchResult?, Never> = Task {
-                try? await NeteaseAPI.search(trimmed, type: .artists, limit: 100)
+        // build132: artists + albums run concurrently.
+        // Serially, each could wait out the 405 gate
+        // (up to 12s), holding the combined page's
+        // TaskGroup open long after the songs section
+        // had already failed.
+        let artistsTask: Task<[LXCatalogService.LXArtistSummary], Never> = Task {
+            await LXCatalogService.searchArtists(trimmed, platform: platform, limit: 50)
+        }
+        let albumsTask: Task<(albums: [LXCatalogService.LXArtistAlbum], total: Int?), Never> = Task {
+            await LXCatalogService.searchAlbumsWithTotal(trimmed, platform: platform, limit: 50)
+        }
+        let artists = await artistsTask.value
+        guard generation == requestGeneration else { return }
+        if !artists.isEmpty {
+            searchedArtists = artists.map {
+                ArtistResult(id: "\($0.source.rawValue)-\($0.id)", name: $0.name,
+                             neteaseID: platform == .wy ? Int($0.id) : nil,
+                             source: $0.source,
+                             avatarURL: $0.avatarURL, providerID: $0.id)
             }
-            let albumsTask: Task<NeteaseAPI.SearchResult?, Never> = Task {
-                try? await NeteaseAPI.search(trimmed, type: .albums, limit: 100)
-            }
-            if let result = await artistsTask.value,
-               generation == requestGeneration {
-                let summaries: [ArtistSummary] = result.artists ?? []
-                if !summaries.isEmpty {
-                    searchedArtists = summaries.map { summary in
-                        ArtistResult(id: "wy-\(summary.id)", name: summary.name,
-                                     neteaseID: summary.id, source: .wy,
-                                     avatarURL: summary.picUrl)
-                    }
-                }
-            }
-            if let result = await albumsTask.value,
-               generation == requestGeneration {
-                if let total = result.albumCount, total > 0 { albumTotal = total }
-                let summaries: [AlbumSummary] = result.albums ?? []
-                if !summaries.isEmpty {
-                    searchedAlbums = summaries.map { summary in
-                        AlbumResult(id: "wy-\(summary.id)", name: summary.name,
-                                    artistName: summary.artistName,
-                                    coverURL: summary.picUrl,
-                                    neteaseID: summary.id, source: .wy,
-                                    sourceID: String(summary.id))
-                    }
-                }
-            }
-        } else {
-            // build132: same concurrency as the NetEase
-            // branch — the two true searches overlap
-            // instead of serializing their latencies.
-            let artistsTask: Task<[LXCatalogService.LXArtistSummary], Never> = Task {
-                await LXCatalogService.searchArtists(trimmed, platform: platform, limit: 50)
-            }
-            let albumsTask: Task<(albums: [LXCatalogService.LXArtistAlbum], total: Int?), Never> = Task {
-                await LXCatalogService.searchAlbumsWithTotal(trimmed, platform: platform, limit: 50)
-            }
-            let artists = await artistsTask.value
-            guard generation == requestGeneration else { return }
-            if !artists.isEmpty {
-                searchedArtists = artists.map {
-                    ArtistResult(id: "\($0.source.rawValue)-\($0.id)", name: $0.name,
-                                 neteaseID: nil, source: $0.source,
-                                 avatarURL: $0.avatarURL, providerID: $0.id)
-                }
-            }
-            let albumsPage = await albumsTask.value
-            guard generation == requestGeneration else { return }
-            if let total = albumsPage.total { albumTotal = total }
-            albumPage = 1
-            albumsExhausted = albumsPage.albums.count < 50
-            let albums = albumsPage.albums
-            if !albums.isEmpty {
-                searchedAlbums = albums.map {
-                    AlbumResult(id: "\($0.source.rawValue)-\($0.id)", name: $0.name,
-                                artistName: $0.artistName, coverURL: $0.coverURL,
-                                neteaseID: nil, source: $0.source,
-                                sourceID: $0.id)
-                }
+        }
+        let albumsPage = await albumsTask.value
+        guard generation == requestGeneration else { return }
+        if let total = albumsPage.total { albumTotal = total }
+        albumPage = 1
+        albumsExhausted = albumsPage.albums.count < 50
+        let albums = albumsPage.albums
+        if !albums.isEmpty {
+            searchedAlbums = albums.map {
+                AlbumResult(id: "\($0.source.rawValue)-\($0.id)", name: $0.name,
+                            artistName: $0.artistName, coverURL: $0.coverURL,
+                            neteaseID: platform == .wy ? Int($0.id) : nil,
+                            source: $0.source,
+                            sourceID: $0.id)
             }
         }
         guard generation == requestGeneration else { return }
@@ -1314,7 +1253,7 @@ final class SearchViewModel {
             // 真专辑同步续拉下一页（聚合专辑分页透传，
             // 单平台同样受益）：新专辑按 id 去重并入
             // searchedAlbums，rebuildMetadata 保留排前。
-            if platform != .wy, !albumsExhausted {
+            if !albumsExhausted {
                 let nextAlbumPage = albumPage + 1
                 let albumsPage = await LXCatalogService.searchAlbumsWithTotal(
                     trimmed, platform: platform, page: nextAlbumPage, limit: 50)
@@ -1327,7 +1266,8 @@ final class SearchViewModel {
                     let result = AlbumResult(
                         id: "\(album.source.rawValue)-\(album.id)", name: album.name,
                         artistName: album.artistName, coverURL: album.coverURL,
-                        neteaseID: nil, source: album.source,
+                        neteaseID: platform == .wy ? Int(album.id) : nil,
+                        source: album.source,
                         sourceID: album.id)
                     return albumIDs.insert(result.id).inserted ? result : nil
                 }
@@ -1440,7 +1380,7 @@ final class SearchViewModel {
         if let sectionError = error as? SearchSectionError {
             return sectionError.rateLimited
         }
-        if NeteaseAPI.isRateLimited(error) { return true }
+        if LXCatalogService.isRateLimited(error) { return true }
         // The LX layer may wrap the transport error; fall back to the
         // surfaced text so a wrapped 405 still backs off.
         let text = error.localizedDescription
@@ -1506,13 +1446,13 @@ final class SearchViewModel {
         }
 
         // 真搜索结果（#97）排前保留：分页重建派生数据时
-        // 不冲掉平台歌手/专辑真搜索结果。网易云歌手真
-        // 搜索结果直接写 artists（loadedTabs 守卫防覆盖）。
-        if !(platform == .wy && loadedTabs.contains(.artists)) {
-            var seenNames = Set(searchedArtists.map { $0.name.localizedLowercase })
-            artists = searchedArtists + artistResults.filter {
-                seenNames.insert($0.name.localizedLowercase).inserted
-            }
+        // 不冲掉平台歌手/专辑真搜索结果。全平台真搜索
+        // 结果统一经 searchedArtists 合并（网易云直连
+        // 写 artists 的旧路已并入目录入口，不再需要
+        // loadedTabs 防覆盖守卫）。
+        var seenNames = Set(searchedArtists.map { $0.name.localizedLowercase })
+        artists = searchedArtists + artistResults.filter {
+            seenNames.insert($0.name.localizedLowercase).inserted
         }
         // 网易云真搜索专辑（AlbumSummary）不带歌手数字 ID，
         // 从派生专辑按专辑 ID 补回「去歌手」所需的
@@ -2712,7 +2652,7 @@ struct SearchView: View {
 
     private func fetchArtistHotSongs(_ artist: SearchViewModel.ArtistResult) async -> [Track] {
         if let neteaseID = artist.neteaseID {
-            return (try? await NeteaseAPI.artist(id: neteaseID))?.hotSongs ?? []
+            return (try? await LXCatalogService.artistHotSongs(platform: .wy, id: neteaseID)) ?? []
         }
         let results = (try? await LXCatalogService.search(artist.name, platform: artist.source, limit: 100)) ?? []
         let target = artist.name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
@@ -2762,7 +2702,7 @@ struct SearchView: View {
 
     private func fetchAlbumTracks(_ album: SearchViewModel.AlbumResult) async -> [Track] {
         if let neteaseID = album.neteaseID {
-            return (try? await NeteaseAPI.album(id: neteaseID))?.songs ?? []
+            return (try? await LXCatalogService.albumSongs(platform: .wy, id: neteaseID)) ?? []
         }
         return (try? await LXCatalogService.albumTracks(
             source: album.source, albumID: album.sourceID,
@@ -3488,7 +3428,7 @@ private struct SearchArtistInfoSheet: View {
 
     private func loadBrief() async -> String? {
         if let neteaseID = artist.neteaseID {
-            return (try? await NeteaseAPI.artist(id: neteaseID))?.artist.briefDesc
+            return await LXCatalogService.artistBriefDesc(platform: .wy, id: neteaseID)
         }
         return await LXCatalogService.artistBrief(
             source: artist.source, name: artist.name,

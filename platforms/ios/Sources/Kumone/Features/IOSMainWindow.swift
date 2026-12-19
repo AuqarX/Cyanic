@@ -243,7 +243,10 @@ public struct IOSMainWindow: View {
         Task { @MainActor in
             // Plugin host first (Coda startup order): enabled plugins
             // register their platforms before the account bootstrap
-            // reads platform state.
+            // reads platform state. The account bridge installs its
+            // arrival hook before bootstrap, which triggers arrivals
+            // synchronously while plugins start.
+            PluginAccountBridge.shared.install()
             await PluginManager.shared.bootstrap()
             await account.bootstrap()
         }

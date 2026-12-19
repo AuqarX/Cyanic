@@ -696,8 +696,13 @@ extension ScriptPlatform {
     func radarPlaylists() async throws -> [PluginRadarPlaylist] {
         let value = try await call("coda.browse@1", "getRadarPlaylists")
         let items = PluginModelBridge.items(value)
-        return zip(items, bridge.playlistSummaries(.array(items))).map { item, summary in
-            PluginRadarPlaylist(summary: summary, subtitle: item["subtitle"]?.string)
+        // Pair each item with its own summary before dropping
+        // unconvertible entries: zipping items against a compactMapped
+        // summary list shifts every subtitle after the first drop.
+        return items.compactMap { item in
+            bridge.playlistSummary(item).map { summary in
+                PluginRadarPlaylist(summary: summary, subtitle: item["subtitle"]?.string)
+            }
         }
     }
 }
@@ -862,8 +867,8 @@ extension ScriptPlatform {
     /// Stage 3 must keep exactly one reporter live per platform
     /// (plugin reports replace the built-in NCBL path while the
     /// plugin serves the platform, never both).
-    func reportPlayback(_ event: PluginPlaybackEvent) async {
-        guard has("reports@1", "reportPlayback"), hasSession else { return }
+    func reportPlayback(_ event: PluginPlaybackEvent) async -> Bool {
+        guard has("reports@1", "reportPlayback"), hasSession else { return false }
         let object: [String: JSONValue] = [
             "type": .string(event.kind == .start ? "start" : "end"),
             "song": bridge.json(event.track),
@@ -873,7 +878,12 @@ extension ScriptPlatform {
             "completed": .bool(event.completed),
             "quality": event.quality.map(JSONValue.string) ?? .null,
         ]
-        _ = try? await call("reports@1", "reportPlayback", .object(object))
+        do {
+            _ = try await call("reports@1", "reportPlayback", .object(object))
+            return true
+        } catch {
+            return false
+        }
     }
 
     func recentPlay(_ track: Track) async {
@@ -902,7 +912,7 @@ final class PluginPlayReporter {
         }
         current = track
         Task {
-            await platform.reportPlayback(PluginPlaybackEvent(
+            _ = await platform.reportPlayback(PluginPlaybackEvent(
                 kind: .start, track: track, position: position, quality: quality))
         }
     }
@@ -911,7 +921,7 @@ final class PluginPlayReporter {
         guard let track = current, let platform else { return }
         current = nil
         Task {
-            await platform.reportPlayback(PluginPlaybackEvent(
+            _ = await platform.reportPlayback(PluginPlaybackEvent(
                 kind: .end, track: track, position: position,
                 progress: progress, duration: duration, completed: completed))
         }

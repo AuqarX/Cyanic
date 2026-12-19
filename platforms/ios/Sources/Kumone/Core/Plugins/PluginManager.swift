@@ -189,7 +189,45 @@ final class PluginManager: ObservableObject {
     /// restores its saved account session (`ScriptPlatform.restoreSession`)
     /// and adopts it as the base account when no built-in login is active
     /// (Coda's `MusicAccountManager.restoreSession` + base-account load).
+    /// Assigned by `PluginAccountBridge.install()` before `bootstrap()`.
     var onPlatformArrived: (@MainActor (MusicProvider) -> Void)?
+
+    /// Platform availability changes for cache invalidation and facade
+    /// refresh (stage 3): posted on arrival, departure, state change,
+    /// stop and uninstall. `userInfo` carries `platformProviderKey`
+    /// (MusicProvider raw value), `platformChangeKindKey`
+    /// (`PlatformChangeKind` raw value) and `platformStateKey`
+    /// (`PluginSourceState` raw value). Subscribers re-query
+    /// `platform(for:)` / `state(of:)`; the notification itself carries
+    /// no platform instance.
+    static let platformsDidChangeNotification =
+        Notification.Name("Cyanic.PluginManager.platformsDidChange")
+    static let platformProviderKey = "provider"
+    static let platformChangeKindKey = "kind"
+    static let platformStateKey = "state"
+
+    /// Posted when `lyricProviders` changes: the lyric merger drops its
+    /// selection cache here (stage 3 batch B subscribes).
+    static let lyricProvidersDidChangeNotification =
+        Notification.Name("Cyanic.PluginManager.lyricProvidersDidChange")
+
+    enum PlatformChangeKind: String, Sendable {
+        case arrived
+        case departed
+        case stateChanged
+        case stopped
+        case uninstalled
+    }
+
+    struct PlatformChange: Sendable {
+        var provider: MusicProvider
+        var kind: PlatformChangeKind
+        var state: PluginSourceState
+    }
+
+    /// Closure twin of `platformsDidChangeNotification` for subscribers
+    /// that prefer a direct callback (same payload, same call sites).
+    var onPlatformsDidChange: (@MainActor (PlatformChange) -> Void)?
     /// Plugins that were starting when the app last quit unexpectedly:
     /// skipped until the user starts them again.
     @Published private(set) var crashedPlugins: Set<String> = []
@@ -398,10 +436,21 @@ final class PluginManager: ObservableObject {
         }
         guard candidates != lyricProviders else { return }
         lyricProviders = candidates
-        // Stage 3: when plugin lyrics join Cyanic's lyric merger, its
-        // selection cache must drop here (Coda cleared
-        // `LyricsSelectionCache`); stage 1 leaves the MeloX lyric
-        // chain untouched, so there is no cache to clear yet.
+        // Stage 3: the lyric merger drops its selection cache when the
+        // provider set changes (Coda cleared `LyricsSelectionCache`
+        // here); the cache itself lives in the lyrics layer, which
+        // subscribes to this notification.
+        NotificationCenter.default.post(name: Self.lyricProvidersDidChangeNotification, object: self)
+    }
+
+    private func notifyPlatformChange(_ provider: MusicProvider, kind: PlatformChangeKind) {
+        let change = PlatformChange(provider: provider, kind: kind, state: state(of: provider.rawValue))
+        NotificationCenter.default.post(
+            name: Self.platformsDidChangeNotification, object: self,
+            userInfo: [Self.platformProviderKey: change.provider.rawValue,
+                       Self.platformChangeKindKey: change.kind.rawValue,
+                       Self.platformStateKey: change.state.rawValue])
+        onPlatformsDidChange?(change)
     }
 
     // MARK: - Running
@@ -448,6 +497,7 @@ final class PluginManager: ObservableObject {
 
     func stop(_ id: String) {
         guard let runtime = runtimes.removeValue(forKey: id) else { return }
+        let stoppedProviders = runtime.manifest.sources.compactMap { MusicProvider(rawValue: $0.id) }
         for source in runtime.manifest.sources {
             platforms[source.id] = nil
             visiblePlatforms.remove(source.id)
@@ -456,6 +506,7 @@ final class PluginManager: ObservableObject {
         runtime.stop()
         statuses[id] = .stopped
         refreshLyricProviders()
+        for provider in stoppedProviders { notifyPlatformChange(provider, kind: .stopped) }
     }
 
     func restart(_ id: String) {
@@ -479,6 +530,7 @@ final class PluginManager: ObservableObject {
             refreshLyricProviders()
             return
         }
+        let hadPlatform = platforms[source] != nil
         if let existing = platforms[source], existing.runtime === runtime {
             existing.update(registration)
         } else {
@@ -489,6 +541,7 @@ final class PluginManager: ObservableObject {
         // takes other platforms' songs directly); this registry only
         // carries the source while the platform is not visible
         // (`matchOnly`), where Coda's resolver read `foreignSources`.
+        let hadMatchOnlySource = sources[source] != nil
         if state(of: source) == .matchOnly {
             if foreign {
                 sources[source] = ScriptAudioSource(runtime: runtime, sourceID: source, mode: .foreign,
@@ -504,19 +557,24 @@ final class PluginManager: ObservableObject {
         } else {
             sources[source] = nil
         }
+        if state(of: source) == .matchOnly, !hadPlatform || (!hadMatchOnlySource && sources[source] != nil) {
+            notifyPlatformChange(provider, kind: .stateChanged)
+        }
+        let wasVisible = visiblePlatforms.contains(source)
         if state(of: source) == .enabled, platforms[source] != nil {
-            let arriving = !visiblePlatforms.contains(source)
             visiblePlatforms.insert(source)
-            if arriving {
+            if !wasVisible {
                 // Stage 3 restores the saved session and, when this
                 // platform's account is (or becomes) the base one,
                 // loads it now — Coda did both inline here through
                 // `MusicAccountManager`/`AccountStore`/`AggregateMode`,
                 // none of which Cyanic has in plugin form yet.
                 onPlatformArrived?(provider)
+                notifyPlatformChange(provider, kind: .arrived)
             }
         } else {
             visiblePlatforms.remove(source)
+            if wasVisible { notifyPlatformChange(provider, kind: .departed) }
         }
         refreshLyricProviders()
     }
@@ -555,6 +613,9 @@ final class PluginManager: ObservableObject {
         guard let plugin = owner(ofSource: source) else { return }
         states[source] = state
         save()
+        if let provider = MusicProvider(rawValue: source) {
+            notifyPlatformChange(provider, kind: .stateChanged)
+        }
         if state == .disabled, !isInUse(plugin) {
             stop(plugin.id)
             return
@@ -697,6 +758,7 @@ final class PluginManager: ObservableObject {
     func uninstall(_ id: String, synced: Bool = false) {
         stop(id)
         guard let plugin = plugin(id) else { return }
+        let removedProviders = plugin.manifest.sources.compactMap { MusicProvider(rawValue: $0.id) }
         if !synced, !plugin.isDevelopment { recordRemoval(id) }
         setAwaitingApproval(id, nil)
         for source in plugin.manifest.sources { states[source.id] = nil }
@@ -706,6 +768,7 @@ final class PluginManager: ObservableObject {
         LogStore.shared.entriesByPlugin[id] = nil
         statuses[id] = nil
         save()
+        for provider in removedProviders { notifyPlatformChange(provider, kind: .uninstalled) }
     }
 
     /// Clears the plugin's storage, cookies and keychain slots. Old platform
