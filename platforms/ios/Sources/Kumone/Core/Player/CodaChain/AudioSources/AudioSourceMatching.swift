@@ -196,7 +196,7 @@ struct RecordingTitle: Hashable, Sendable {
     static func versionTags(in segment: String) -> Set<String> {
         let text = segment.lowercased()
         return Set(tagPatterns.compactMap { item in
-            text.range(of: item.pattern, options:.regularExpression) == nil? nil: item.tag
+            text.range(of: item.pattern, options:.regularExpression) == nil ? nil : item.tag
         })
     }
 
@@ -212,7 +212,7 @@ struct RecordingTitle: Hashable, Sendable {
 /// the Traditional-Simplified transform leaves it alone.
 enum RecordingArtistName {
     static func key(_ name: String) -> String {
-        String(RecordingMatcher.normalized(name).map { shinjitai[$0]?? $0})
+        String(RecordingMatcher.normalized(name).map { shinjitai[$0] ?? $0})
     }
 
     /// Every key a credited name answers to: "Taylor Swift (泰勒·斯威夫特)"
@@ -265,7 +265,7 @@ struct RecordingTarget: Sendable, Hashable {
         names = self.title.names(aliases: aliases)
         self.artists = RecordingMatcher.targetCredits(artists, aliases: artistAliases)
         self.album = RecordingTitle(album).base
-        self.duration = duration.isFinite && duration > 0? duration: 0
+        self.duration = duration.isFinite && duration > 0 ? duration : 0
     }
 
     /// Cyanic's `Track` carries no catalog alias lists, so the
@@ -319,7 +319,7 @@ enum RecordingMatcher {
     /// Case, width, accents, Traditional/Simplified script and punctuation do
     /// not distinguish two titles or names.
     static func normalized(_ text: String) -> String {
-        let simplified = text.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false)?? text
+        let simplified = text.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? text
         return simplified.folding(options: [.caseInsensitive,.diacriticInsensitive,.widthInsensitive],
         locale: Locale(identifier: "en_US_POSIX"))
         .filter { $0.isLetter || $0.isNumber}
@@ -337,7 +337,7 @@ enum RecordingMatcher {
     /// "Simon & Garfunkel" written the same way elsewhere matches in full.
     static func targetCredits(_ names: [String], aliases: [Set<String>]) -> [Set<String>] {
         names.enumerated().flatMap { index, name -> [Set<String>] in
-            let extra = index < aliases.count? aliases[index]: []
+            let extra = index < aliases.count ? aliases[index] : []
             let whole = RecordingArtistName.spellings(of: name)
             let parts = credits(in: name)
             guard parts.count > 1 else { return [whole.union(extra)]}
@@ -376,7 +376,7 @@ enum RecordingMatcher {
             return TitleMatch(exact: normalized(title) == normalized(target.rawTitle), sameBase: true,
             needsDuration: untaggedLive)
         }
-        return found.names().isDisjoint(with: target.names)? nil
+        return found.names().isDisjoint(with: target.names) ? nil
         : TitleMatch(exact: false, sameBase: false, needsDuration: untaggedLive)
     }
 
@@ -387,7 +387,7 @@ enum RecordingMatcher {
     static func score(title: String, artists: [String], album: String?, duration: TimeInterval?,
     target: RecordingTarget, policy: Policy, instrumental: Bool? = nil) -> Double? {
         guard let match = titleMatch(title, target: target) else { return nil}
-        var score: Double = 40 + (match.exact? 4: match.sameBase? 0: -4)
+        var score: Double = 40 + (match.exact ? 4 : match.sameBase ? 0 : -4)
 
         var delta: TimeInterval?
         if let duration, duration.isFinite, duration > 0, target.duration > 0 {
@@ -407,7 +407,7 @@ enum RecordingMatcher {
         // a live album or a re-recording.
         let albumKey = album.map { RecordingTitle($0).base } ?? ""
         if !albumKey.isEmpty,!target.album.isEmpty {
-            score += albumKey == target.album? 20: -10
+            score += albumKey == target.album ? 20 : -10
         }
 
         let expected = target.artists
@@ -459,7 +459,7 @@ enum AudioSourceTrackMatcher {
     static func searchTrack(_ query: AudioSourceQuery, on platformCode: String) async throws -> Track? {
         if platformCode == query.originCode { return query.track}
         return try await AudioSourceMatchCache.shared.track(platformCode: platformCode, query: query) {
-            guard let platform = LXCatalogPlatform(rawValue: platformCode), platform!=.aggregate else {
+            guard let platform = LXCatalogPlatform(rawValue: platformCode), platform != .aggregate else {
                 return []
             }
             return try await LXCatalogService.search(query.keyword, platform: platform, page: 1, limit: 10)
@@ -567,8 +567,8 @@ actor CodaChainCustomSourceSongSearch {
     private static func kuwo(_ query: AudioSourceQuery) async throws -> Song? {
         let songs = try await LXCatalogService.search(query.keyword, platform:.kw, page: 1, limit: 10)
         let candidates = songs.compactMap { song -> AudioSourceCandidate<String>? in
-            let id = song.sourceMetadata["songmid"]?? song.sourceMetadata["copyrightId"]
-            ?? (song.id > 0? String(song.id): "")
+            let id = song.sourceMetadata["songmid"] ?? song.sourceMetadata["copyrightId"]
+            ?? (song.id > 0 ? String(song.id) : "")
             guard !id.isEmpty else { return nil}
             return AudioSourceCandidate(title: song.name,
             artist: song.artists.map(\.name).joined(separator: " / "),
@@ -620,7 +620,7 @@ actor CodaChainCustomSourceSongSearch {
         request.setValue("Mozilla/5.0 (Linux; U; Android 11.0.0; zh-cn; MI 11 Build/OPR1.170623.032) AppleWebKit/534.30 (KHTML, like Gecko) Version/4.0 Mobile Safari/534.30",
         forHTTPHeaderField: "User-Agent")
         let (data, response) = try await session.data(for: request)
-        guard (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode)})?? false,
+        guard (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode)}) ?? false,
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw AudioSourceMiss.noStream(String(localized: "咪咕音乐搜索失败"))
         }
@@ -632,11 +632,11 @@ actor CodaChainCustomSourceSongSearch {
 
     /// The best match among Migu's search results, which come as groups.
     static func best(_ query: AudioSourceQuery, in json: [String: Any]) -> Song? {
-        let groups = (json["songResultData"] as? [String: Any])?["resultList"] as? [[[String: Any]]]?? []
+        let groups = (json["songResultData"] as? [String: Any])?["resultList"] as? [[[String: Any]]] ?? []
         let candidates = groups.flatMap { $0}.compactMap { item -> AudioSourceCandidate<Song>? in
             guard let songID = text(item["songId"]), let copyrightID = text(item["copyrightId"]) else { return nil}
-            let singers = (item["singerList"] as? [[String: Any]]?? []).compactMap { $0["name"] as? String}
-            let seconds = (item["duration"] as? NSNumber)?.intValue ?? Int(text(item["duration"])?? "")?? 0
+            let singers = (item["singerList"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String}
+            let seconds = (item["duration"] as? NSNumber)?.intValue ?? Int(text(item["duration"]) ?? "") ?? 0
             return AudioSourceCandidate(title: item["name"] as? String ?? "", artist: singers.joined(separator: " / "),
             album: item["album"] as? String ?? "", durationMS: seconds * 1000,
             payload: Song(songmid: songID, copyrightID: copyrightID, albumID: text(item["albumId"])))
@@ -646,7 +646,7 @@ actor CodaChainCustomSourceSongSearch {
 
     private static func text(_ value: Any?) -> String? {
         switch value {
-            case let value as String: return value.isEmpty? nil: value
+            case let value as String: return value.isEmpty ? nil : value
             case let value as NSNumber: return value.stringValue
             default: return nil
         }
