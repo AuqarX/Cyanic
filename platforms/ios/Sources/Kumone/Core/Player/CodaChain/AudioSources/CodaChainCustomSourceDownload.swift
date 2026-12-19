@@ -50,11 +50,14 @@ enum CodaChainCustomSourceDownload {
         }
         let goal = QualityRace.Goal(
             wanted: quality, strict: quality != .master, spatial: false)
-        guard let stream = try await MainActor.run({
-            try await LXHostCoordinator.shared.customResolve(
-                query: AudioSourceQuery(track: track), goal: goal, within: nil,
-                priority: .user)
-        }) else {
+        // 本函数已是 @MainActor，直接 await 协调器的异步隔离
+        // 方法即在主执行器上执行（build-164 首编修复：此前
+        // MainActor.run 同步闭包内写 try await 触发
+        // "'async' call in a function that does not support
+        // concurrency" 与作用域误报）。
+        guard let stream = try await LXHostCoordinator.shared.customResolve(
+            query: AudioSourceQuery(track: track), goal: goal, within: nil,
+            priority: .user) else {
             throw AudioSourceMiss.noStream("自定义音源没有返回可下载的地址")
         }
         try Task.checkCancellation()

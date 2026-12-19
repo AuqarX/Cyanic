@@ -464,14 +464,13 @@ struct LXCustomAudioSource: AudioSource {
 
     func resolve(_ query: AudioSourceQuery, goal: QualityRace.Goal,
                  within deadline: QualityRace.Deadline?) async throws -> AudioSourceStream? {
-        // 显式经 MainActor 进入（build-164 崩溃修复）：协调器
-        // 为 @MainActor，从非隔离竞速上下文直调时执行器切换
-        // 曾丢失、部分函数落在合作线程池触发执行器断言。
-        try await MainActor.run {
-            try await LXHostCoordinator.shared.customResolve(
-                query: query, goal: goal, within: deadline,
-                priority: CodaChainCustomSourcePriority.current)
-        }
+        // 协调器为 @MainActor，其异步隔离方法被 await 时
+        // 自动切换到主执行器（与同步隔离方法不同，异步调用
+        // 的执行器切换不会丢失）；build-164 首编修复去掉
+        // MainActor.run 包裹，与下载路径同一写法。
+        try await LXHostCoordinator.shared.customResolve(
+            query: query, goal: goal, within: deadline,
+            priority: CodaChainCustomSourcePriority.current)
     }
 
     /// Custom tiers are listed by the search object on demand
