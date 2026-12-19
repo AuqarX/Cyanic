@@ -36,6 +36,11 @@ struct ListeningReportPage: View {
     @State private var coverImage: UIImage?
     @State private var loadedCoverURL: URL?
     @State private var coverColors: ArtworkColors = .fallback
+    /// 整页背景取色源：本周最常听歌曲封面（与报告
+    /// 周周期同一区间、与图 2 周期卡同一取色管线）。
+    @State private var weekCoverURL: URL?
+    @State private var loadedWeekCoverURL: URL?
+    @State private var weekColors: ArtworkColors = .fallback
     @State private var shareImage: ReportShareCardImage?
     @State private var isRenderingShare = false
     @State private var showEarphonePicker = false
@@ -63,7 +68,7 @@ struct ListeningReportPage: View {
             .padding(.top, Theme.Spacing.xl)
         }
         .detailSoftTopScrollEdge()
-        .background(Color(.systemBackground).ignoresSafeArea())
+        .background { pageBackground }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .compatHiddenToolbarBackground()
@@ -77,6 +82,7 @@ struct ListeningReportPage: View {
             }
         }
         .task(id: effectiveSnapshot.coverURL) { await loadCover() }
+        .task(id: weekCoverURL) { await loadWeekCover() }
         .photosPicker(isPresented: $showEarphonePicker, selection: $earphoneItem, matching: .images)
         .onChange(of: earphoneItem) { _, item in
             guard let item else { return }
@@ -113,6 +119,9 @@ struct ListeningReportPage: View {
         let now = Date()
         snapshot = ReportPeriodSnapshot.make(stats: stats, kind: kind, offset: offset, now: now)
         today = ReportTodaySnapshot.make(stats: stats, now: now)
+        // 整页背景恒取本周最常听（不随顶部胶囊周期
+        // 切换），刷新时随 rebuild 同步更新。
+        weekCoverURL = ReportPeriodSnapshot.make(stats: stats, kind: .week, offset: 0, now: now).coverURL
         updatedAt = now
     }
 
@@ -229,7 +238,7 @@ struct ListeningReportPage: View {
             let segmentWidth = geo.size.width / 3
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(Color.primary)
+                    .fill(switcherThumbColor)
                     .frame(width: segmentWidth - 8, height: 36)
                     .offset(x: thumbX(segmentWidth: segmentWidth, totalWidth: geo.size.width))
                 HStack(spacing: 0) {
@@ -273,8 +282,22 @@ struct ListeningReportPage: View {
         return min(max(base + segmentDrag, minX), maxX)
     }
 
+    /// 切换胶囊滑块色（2026-12-19 深色适配：显式
+    /// 黑/白纯色，深色下白滑块与深色玻璃轨道拉开
+    /// 对比，不用 Color.primary 以免玻璃染色发灰）。
+    private var switcherThumbColor: Color {
+        colorScheme == .dark ? Color.white : Color.black
+    }
+
+    /// 切换胶囊未选文字色：primary 0.72（深浅两
+    /// 模式在玻璃轨道上都清晰，.secondary 深色下
+    /// 对比不足）。
+    private var switcherUnselectedTextColor: Color {
+        Color.primary.opacity(0.72)
+    }
+
     private func segmentTextColor(_ item: ReportPeriodKind) -> Color {
-        guard kind == item else { return .secondary }
+        guard kind == item else { return switcherUnselectedTextColor }
         return colorScheme == .dark ? .black : .white
     }
 
@@ -352,6 +375,56 @@ struct ListeningReportPage: View {
                              showsShareButton: true,
                              isRenderingShare: isRenderingShare,
                              onShare: { Task { await renderShareCard() } })
+    }
+
+    /// 整页背景（2026-12-19 用户定版）：本周听得
+    /// 最多的那首歌封面取色铺满整页、向下渐隐到
+    /// 页面底色；无本周数据（或封面取色失败）回退
+    /// 默认底色，不编色。浅色用粉彩化取色、深色用
+    /// 压暗取色，页面 primary 文字两模式均可读。
+    private var pageBackground: some View {
+        ZStack {
+            Color(.systemBackground)
+            if weekCoverURL != nil, loadedWeekCoverURL == weekCoverURL, weekColors != .fallback {
+                LinearGradient(stops: [
+                    .init(color: weekTint.opacity(0.85), location: 0),
+                    .init(color: weekTint.opacity(0.35), location: 0.45),
+                    .init(color: weekTint.opacity(0), location: 0.85)
+                ], startPoint: .top, endPoint: .bottom)
+            }
+        }
+        .ignoresSafeArea()
+        .animation(Theme.Animation.gated(Theme.Animation.smooth, reduceMotion: reduceMotion),
+                   value: loadedWeekCoverURL)
+    }
+
+    private var weekTint: Color {
+        if colorScheme == .dark {
+            return Color(hue: weekColors.hue,
+                         saturation: min(weekColors.saturation * 0.9, 0.65),
+                         brightness: 0.30)
+        }
+        return Color(hue: weekColors.hue,
+                     saturation: min(weekColors.saturation * 0.55, 0.42),
+                     brightness: 0.94)
+    }
+
+    @MainActor
+    private func loadWeekCover() async {
+        guard let url = weekCoverURL else {
+            weekColors = .fallback
+            loadedWeekCoverURL = nil
+            return
+        }
+        if loadedWeekCoverURL == url { return }
+        let image = await ImageCache.shared.image(for: url, maxPixelSize: 512)
+        guard weekCoverURL == url else { return }
+        loadedWeekCoverURL = url
+        if let image {
+            weekColors = ArtworkPalette.extract(from: image, cacheKey: url.absoluteString)
+        } else {
+            weekColors = .fallback
+        }
     }
 
     @MainActor
@@ -500,7 +573,7 @@ struct ListeningReportPage: View {
     }
 
     private func distributionSegmentTextColor(_ item: ReportPeriodKind) -> Color {
-        guard distKind == item else { return .secondary }
+        guard distKind == item else { return switcherUnselectedTextColor }
         return colorScheme == .dark ? .black : .white
     }
 
@@ -562,7 +635,7 @@ struct ListeningReportPage: View {
     private var distributionKindSwitcher: some View {
         ZStack(alignment: .leading) {
             Capsule()
-                .fill(Color.primary)
+                .fill(switcherThumbColor)
                 .frame(width: 36, height: 28)
                 .offset(x: distributionThumbX)
             HStack(spacing: 0) {
@@ -662,7 +735,7 @@ struct ListeningReportPage: View {
             let segmentWidth = geo.size.width / 2
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(Color.primary)
+                    .fill(switcherThumbColor)
                     .frame(width: segmentWidth - 6, height: 26)
                     .offset(x: topModeThumbX(segmentWidth: segmentWidth, totalWidth: geo.size.width))
                 HStack(spacing: 0) {
@@ -707,7 +780,7 @@ struct ListeningReportPage: View {
     }
 
     private func topModeTextColor(_ item: ReportTopMode) -> Color {
-        guard topMode == item else { return .secondary }
+        guard topMode == item else { return switcherUnselectedTextColor }
         return colorScheme == .dark ? .black : .white
     }
 
@@ -1461,7 +1534,7 @@ private struct ReportTodayRing: View {
             ZStack {
                 ticks(size: size, ringRadius: ringRadius)
                 Circle()
-                    .stroke(Color.primary.opacity(0.10), lineWidth: 14)
+                    .stroke(Color.primary.opacity(0.16), lineWidth: 14)
                     .frame(width: ringRadius * 2, height: ringRadius * 2)
                 ForEach(today.arcs) { arc in
                     Circle()
@@ -1483,7 +1556,7 @@ private struct ReportTodayRing: View {
         ZStack {
             ForEach(0..<24, id: \.self) { hour in
                 Rectangle()
-                    .fill(Color.primary.opacity(hour % 6 == 0 ? 0.45 : 0.22))
+                    .fill(Color.primary.opacity(hour % 6 == 0 ? 0.55 : 0.30))
                     .frame(width: 1.5, height: hour % 6 == 0 ? 10 : 6)
                     .offset(y: -(ringRadius + 13))
                     .frame(width: size, height: size)
@@ -1499,7 +1572,7 @@ private struct ReportTodayRing: View {
                 let labelRadius = ringRadius + 24
                 Text("\(hour)")
                     .font(AppFont.font(size: 13, weight: .medium, design: .rounded))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.primary.opacity(0.75))
                     .position(x: center + labelRadius * CGFloat(sin(angle)),
                               y: center - labelRadius * CGFloat(cos(angle)))
             }
@@ -1909,7 +1982,7 @@ private struct ReportBarChart: View {
         if bar.isCurrent || selected {
             return colorScheme == .dark ? Color.white : Color.black
         }
-        return Color.primary.opacity(0.24)
+        return colorScheme == .dark ? Color.white.opacity(0.30) : Color.black.opacity(0.24)
     }
 
     private var averageLine: some View {
@@ -1936,6 +2009,7 @@ private struct ReportBarChart: View {
 private struct ReportMonthCalendar: View {
     var cells: [ReportMonthCell]
     @Binding var selectedDay: Date?
+    @Environment(\.colorScheme) private var colorScheme
 
     private var columns: [GridItem] {
         Array(repeating: GridItem(.flexible(), spacing: 6), count: 7)
@@ -1947,7 +2021,7 @@ private struct ReportMonthCalendar: View {
                 ForEach(["一", "二", "三", "四", "五", "六", "日"], id: \.self) { label in
                     Text(label)
                         .font(AppFont.font(.caption, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.primary.opacity(0.75))
                         .frame(maxWidth: .infinity)
                 }
             }
@@ -2006,7 +2080,7 @@ private struct ReportMonthCalendar: View {
         if let coverURL = cell.coverURL, !cell.isFuture {
             CachedAsyncImage(url: coverURL, animated: false) {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.primary.opacity(0.06))
+                    .fill(cellEmptyFill)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
@@ -2016,8 +2090,14 @@ private struct ReportMonthCalendar: View {
             }
         } else {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.primary.opacity(0.06))
+                .fill(cellEmptyFill)
         }
+    }
+
+    /// 无封面格底色：深色下白 0.10 与玻璃卡拉开
+    /// 层次，浅色保持黑 0.06。
+    private var cellEmptyFill: Color {
+        colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)
     }
 
     private func cellTextColor(_ cell: ReportMonthCell) -> Color {
