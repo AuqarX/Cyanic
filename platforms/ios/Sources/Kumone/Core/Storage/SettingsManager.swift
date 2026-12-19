@@ -530,7 +530,18 @@ final class SettingsManager {
     }
 
     var playbackSourceMode: PlaybackSourceMode {
-        didSet { UserDefaults.standard.set(playbackSourceMode.rawValue, forKey: Keys.playbackSourceMode) }
+        didSet {
+            UserDefaults.standard.set(playbackSourceMode.rawValue, forKey: Keys.playbackSourceMode)
+            #if os(iOS)
+            // Official mode never asks custom sources:
+            // release their LX hosts right away (memory
+            // optimization A); switching back rebuilds
+            // them on demand at the next resolve.
+            if playbackSourceMode == .official {
+                CodaChainCustomSourceStore.shared.releaseAllHostsForOfficialMode()
+            }
+            #endif
+        }
     }
 
     var appearance: AppAppearance {

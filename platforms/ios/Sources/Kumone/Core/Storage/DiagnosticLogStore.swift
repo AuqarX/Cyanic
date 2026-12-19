@@ -258,6 +258,14 @@ final class DiagnosticLogStore {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.flushTextLogSync() }
         }
+        // 内存警告采样（内存优化 A 组）：警告到达时记
+        // 一行 phys_footprint，导出日志可对照警告前
+        // 后的内存水位。
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.recordMemorySample(scene: "内存警告") }
+        }
         #endif
         startLongRunSampling()
     }
@@ -300,7 +308,7 @@ final class DiagnosticLogStore {
         Task.detached(priority: .utility) { [weak self] in
             let imageStats = ImageCache.diskStats()
             let logStats = ImageCache.directoryStats(logsDirectory)
-            let memoryMB = Self.residentMemoryMB()
+            let memoryMB = Self.physFootprintMB()
             let message = "内存 \(String(format: "%.0f", memoryMB))MB · "
                 + "图片磁盘缓存 \(imageStats.files) 个/\(Self.megabytes(imageStats.bytes))MB · "
                 + "诊断日志 \(logStats.files) 个/\(Self.megabytes(logStats.bytes))MB · "
@@ -322,9 +330,39 @@ final class DiagnosticLogStore {
         String(format: "%.1f", Double(bytes) / 1_048_576)
     }
 
-    /// 进程常驻内存（MB）：mach task_info 读取，
-    /// 失败回 -1（采样行会如实显示）。
-    private nonisolated static func residentMemoryMB() -> Double {
+    /// 事件驱动内存采样（内存优化 A 组）：切歌、进
+    /// 详情页、进听歌报告页、内存警告与 LX 宿主释
+    /// 放/重建时各记一行，能耗分类、普通级（默认仅
+    /// 重要筛选不刷屏，须显式传普通级——能耗分类
+    /// 的自动归级是重要）；同场景 180 秒内重复走既
+    /// 有同模板合并计数（模板归一化把数值替换为 #，
+    /// 场景名区分合并键，合并保留首条数值与末条时
+    /// 间）。导出日志即可回看全天内存曲线。
+    func recordMemorySample(scene: String) {
+        let megabytes = Self.physFootprintMB()
+        append(level: .info, category: "内存采样",
+               message: "内存采样 \(String(format: "%.1f", megabytes)) MB（\(scene)）",
+               runCategory: .energy, importance: .normal)
+    }
+
+    /// 进程物理内存占用（MB，内存优化 A 组）：优先
+    /// task_vm_info 的 phys_footprint（与 Xcode 内存
+    /// 图同口径，含压缩页与 IOKit 映射），取不到回
+    /// 退 MACH_TASK_BASIC_INFO 的 resident_size；两
+    /// 者都失败回 -1（采样行如实显示）。只读栈上结
+    /// 构体转 MB，采样热路径零分配。
+    private nonisolated static func physFootprintMB() -> Double {
+        var vmInfo = task_vm_info_data_t()
+        var vmCount = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let vmResult = withUnsafeMutablePointer(to: &vmInfo) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(vmCount)) { rebound in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), rebound, &vmCount)
+            }
+        }
+        if vmResult == KERN_SUCCESS {
+            return Double(vmInfo.phys_footprint) / 1_048_576
+        }
         var info = mach_task_basic_info()
         var count = mach_msg_type_number_t(
             MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)

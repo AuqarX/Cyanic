@@ -310,7 +310,15 @@ final class CodaChainEngine: CodaChainEngineFacade {
                             platform: platform)
         guard generation == loadGeneration else { return false }
 
-        let buffer = extendedBuffer ? settings.extendedBufferDuration : settings.bufferDuration
+        // 低内存档回落（内存优化 B 组）：扩展档在低档
+        // 设备生效值封顶 8 秒并记诊断日志；中高档与
+        // 分档前一致。日志同模板在合并窗口内只计数。
+        let buffer = extendedBuffer ? settings.effectiveExtendedBufferDuration : settings.bufferDuration
+        if extendedBuffer, buffer < settings.extendedBufferDuration {
+            CodaChainLog.info(category: CodaChainLog.engineCategory,
+                              message: "扩展缓冲低内存回落 8 秒",
+                              runCategory: .energy)
+        }
         let identifier = track?.playbackKey
         var ok = await deck.load(url, identifier: identifier, headers: headers,
                                  startAt: initialPosition, autoplay: autoplay,

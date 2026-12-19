@@ -65,6 +65,10 @@ final class LXScriptRuntime: @unchecked Sendable {
 
     let name: String
     var onUpdateNotice: (@Sendable (UpdateNotice) -> Void)?
+    /// Called on `queue` when the last in-flight call/init
+    /// finishes (memory optimization A): the store schedules
+    /// its idle-release check from here instead of polling.
+    var onActivityEnded: (@Sendable () -> Void)?
 
     private let queue = DispatchQueue(label: "cyanic.custom-source")
     private let session: URLSession
@@ -78,6 +82,11 @@ final class LXScriptRuntime: @unchecked Sendable {
     private var lyricPlatforms: Set<String> = []
     private var tasks: [String: URLSessionTask] = [:]
     private var isClosed = false
+    /// Last resolve/lyric/init activity (memory optimization
+    /// A): stamped at every call start and finish on `queue`;
+    /// the store releases this host after 5 idle minutes.
+    /// Script timers do not stamp it — only real asks count.
+    private var lastActivityAt = Date()
     /// Script timers held while the app is in the
     /// background (heat fix H26): resident scripts'
     /// setInterval (minimum 10 ms) used to wake their
@@ -155,6 +164,7 @@ final class LXScriptRuntime: @unchecked Sendable {
     func load(script: String, info: [String: String]) async throws -> Capabilities {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Capabilities, Error>) in
             queue.async { [self] in
+                lastActivityAt = Date()
                 guard let context = JSContext(virtualMachine: JSVirtualMachine()) else {
                     continuation.resume(throwing: RuntimeError.unavailable)
                     return
@@ -200,6 +210,7 @@ final class LXScriptRuntime: @unchecked Sendable {
                         continuation.resume(throwing: RuntimeError.notLoaded)
                         return
                     }
+                    lastActivityAt = Date()
                     calls[id] = continuation
                     callJS("call", payload)
                     queue.asyncAfter(deadline: .now() + Self.callTimeout) { [weak self] in
@@ -223,6 +234,25 @@ final class LXScriptRuntime: @unchecked Sendable {
         queue.sync { lyricPlatforms }
     }
 
+    /// Stamps resolve activity at handout time (memory
+    /// optimization A): a host just handed to a caller is
+    /// never idle-released before its first call lands.
+    func noteActivity() {
+        // Async on the serial queue: the stamp lands ahead
+        // of any call enqueued after it, and the caller
+        // (often the main actor) never blocks on script work.
+        queue.async { [self] in lastActivityAt = Date() }
+    }
+
+    /// Idle-release snapshot for the store: last activity
+    /// time and whether any init/resolve/lyric call is in
+    /// flight. Read on `queue` like the rest of the state.
+    func activitySnapshot() -> (lastActivityAt: Date, hasInFlightWork: Bool) {
+        queue.sync {
+            (lastActivityAt, initContinuation != nil || !calls.isEmpty || !lyricCalls.isEmpty)
+        }
+    }
+
     /// Asks the script for a song's lyrics (LX `lyric` action).
     /// Returns the normalized lyric fields; throws when the script
     /// does not declare `lyric` for the platform.
@@ -242,6 +272,7 @@ final class LXScriptRuntime: @unchecked Sendable {
                         continuation.resume(throwing: RuntimeError.notLoaded)
                         return
                     }
+                    lastActivityAt = Date()
                     lyricCalls[id] = continuation
                     callJS("call", payload)
                     queue.asyncAfter(deadline: .now() + Self.callTimeout) { [weak self] in
@@ -278,14 +309,28 @@ final class LXScriptRuntime: @unchecked Sendable {
             lyricPlatforms = []
         }
         continuation.resume(with: result)
+        noteActivityEndedIfIdle()
     }
 
     private func finishCall(_ id: String, _ result: Result<String, Error>) {
         calls.removeValue(forKey: id)?.resume(with: result)
+        noteActivityEndedIfIdle()
     }
 
     private func finishLyricCall(_ id: String, _ result: Result<[String: String], Error>) {
         lyricCalls.removeValue(forKey: id)?.resume(with: result)
+        noteActivityEndedIfIdle()
+    }
+
+    /// Queue-confined activity bookkeeping (memory
+    /// optimization A): every call/init finish re-stamps
+    /// the idle clock, and the last finish notifies the
+    /// store so it can schedule the one-shot release check.
+    private func noteActivityEndedIfIdle() {
+        lastActivityAt = Date()
+        if initContinuation == nil, calls.isEmpty, lyricCalls.isEmpty {
+            onActivityEnded?()
+        }
     }
 
     private func takeException(_ context: JSContext) -> String? {

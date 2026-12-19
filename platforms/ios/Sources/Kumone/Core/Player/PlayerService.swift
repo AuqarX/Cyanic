@@ -5606,6 +5606,9 @@ final class PlayerService {
         resolvedNeteaseLyricID = nil
         resetListeningSession()
         isPlaying = true
+        // 内存采样（内存优化 A 组）：切歌起播时记一行
+        // phys_footprint，同场景 180 秒内合并计数。
+        DiagnosticLogStore.shared.recordMemorySample(scene: "切歌")
         // Drop the previous track's lyric focus; the revision bump forces
         // word-timed views to redraw against the new track.
         lyricSeekRevision &+= 1

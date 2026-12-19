@@ -34,6 +34,16 @@ struct CodaChainEngineSettings {
     /// Buffer target for `load(..., extendedBuffer: true)` — the
     /// long-form / weak-network path keeps more audio decoded ahead.
     var extendedBufferDuration: TimeInterval = 30
+    /// Effective extended-buffer target after the low-memory
+    /// device cap (内存优化 B 组): low-tier devices fall
+    /// back to the 8 s default tier so two decks stay near
+    /// 6 MB instead of ~23 MB. The stored setting above is
+    /// untouched — only the value handed to a deck is capped,
+    /// and the deck re-applies the same cap as the final
+    /// build point for direct callers.
+    var effectiveExtendedBufferDuration: TimeInterval {
+        DeviceMemoryTier.current.cappedBufferDuration(extendedBufferDuration)
+    }
     /// Fails a load when no audio has started this long after loading
     /// began (Coda `StreamAttempts.noDataTimeout`, 12 s).
     var startTimeout: TimeInterval? = 12

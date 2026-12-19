@@ -147,8 +147,11 @@ nonisolated private final class ArtworkBackdropImageCache:
 
     override init() {
         super.init()
-        storage.countLimit = 16
-        storage.totalCostLimit = 8 * 1_024 * 1_024
+        // 内存分档上限（内存优化 B 组）：高档与分档前
+        // 一致（8MB/16），低档减半。
+        let tier = DeviceMemoryTier.current
+        storage.countLimit = tier.backdropCacheCountLimit
+        storage.totalCostLimit = tier.backdropCacheCostLimit
     }
 
     func image(forKey key: String) -> UIImage? {

@@ -24,6 +24,12 @@ actor FlowingLightPaletteExtractor {
         return paletteCache.palette(forKey: artworkKey)
     }
 
+    /// 内存警告回收入口（内存优化 B 组）：与背景渲染
+    /// 缓存的 clearCache 同口径，取色按需重新提取。
+    nonisolated static func clearCache() {
+        paletteCache.removeAll()
+    }
+
     func palette(
         for cgImage: CGImage?,
         key artworkKey: String?
@@ -130,8 +136,11 @@ private nonisolated final class FlowingLightPaletteCache: @unchecked Sendable {
     private let storage = NSCache<NSString, FlowingLightPaletteBox>()
 
     init() {
-        storage.countLimit = 80
-        storage.totalCostLimit = 12 * 1_024 * 1_024
+        // 内存分档上限（内存优化 B 组）：高档与分档前
+        // 一致（12MB/80），低档减半。
+        let tier = DeviceMemoryTier.current
+        storage.countLimit = tier.paletteCacheCountLimit
+        storage.totalCostLimit = tier.paletteCacheCostLimit
     }
 
     func palette(forKey key: String) -> ArtworkFlowingLightPalette? {
@@ -146,5 +155,9 @@ private nonisolated final class FlowingLightPaletteCache: @unchecked Sendable {
             forKey: key as NSString,
             cost: cost
         )
+    }
+
+    func removeAll() {
+        storage.removeAllObjects()
     }
 }

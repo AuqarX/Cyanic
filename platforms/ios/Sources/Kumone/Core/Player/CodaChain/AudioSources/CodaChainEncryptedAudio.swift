@@ -164,6 +164,15 @@ enum CodaChainEncryptedAudio {
 
     private static let kept = 3
 
+    /// File-decrypt chunk size: one 256 KB buffer is read,
+    /// decrypted in place, and written out, so the decrypt
+    /// peak is one chunk regardless of file size. The
+    /// keystream depends only on each byte's absolute file
+    /// offset (the RC4 path re-aligns to its 5120-byte
+    /// segments internally), so the chunk size needs no
+    /// segment alignment and any size decrypts identically.
+    private static let decryptChunkSize = 256 * 1024
+
     /// A playable address: an encrypted file is downloaded whole
     /// and decrypted to a local file (kept for replays); anything
     /// else is returned as it is.
@@ -222,12 +231,17 @@ enum CodaChainEncryptedAudio {
     /// Decrypts in chunks; a key at the end of the file is left
     /// out unless `keepsTrailer` (downloads keep the file size
     /// their size check expects; players ignore trailer bytes).
+    /// A failure or cancellation removes the partial
+    /// destination, so neither the playback cache nor a
+    /// download ever keeps a truncated copy.
     static func decryptFile(_ source: URL, to destination: URL,
                             decryptor: CodaChainQMCDecryptor,
                             keepsTrailer: Bool = false) throws -> CodaChainAudioContainer {
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
-        let size = Int(try input.seekToEnd())
+        guard let size = Int(exactly: try input.seekToEnd()) else {
+            throw AudioSourceMiss.noStream("加密文件过大，无法解密")
+        }
         try input.seek(toOffset: UInt64(max(0, size - 1024)))
         let tail = [UInt8](try input.readToEnd() ?? Data())
         let audioSize = keepsTrailer
@@ -235,27 +249,33 @@ enum CodaChainEncryptedAudio {
             : CodaChainQMCDecryptor.embeddedKey(tail: tail, fileSize: size)?.audioSize ?? size
         try input.seek(toOffset: 0)
         FileManager.default.createFile(atPath: destination.path, contents: nil)
-        let output = try FileHandle(forWritingTo: destination)
-        defer { try? output.close() }
-        var offset = 0
-        var container: CodaChainAudioContainer?
-        while offset < audioSize {
-            try Task.checkCancellation()
-            let count = min(1 << 20, audioSize - offset)
-            guard let chunk = try input.read(upToCount: count), !chunk.isEmpty else { break }
-            var bytes = [UInt8](chunk)
-            decryptor.decrypt(&bytes, offset: offset)
-            if offset == 0 {
-                container = CodaChainAudioContainer.sniff(Data(bytes.prefix(64)))
-                guard container != nil else {
-                    throw AudioSourceMiss.noStream("解密后仍不是音频文件，密钥可能不对")
+        do {
+            let output = try FileHandle(forWritingTo: destination)
+            defer { try? output.close() }
+            var offset = 0
+            var container: CodaChainAudioContainer?
+            while offset < audioSize {
+                try Task.checkCancellation()
+                let count = min(Self.decryptChunkSize, audioSize - offset)
+                guard var chunk = try input.read(upToCount: count), !chunk.isEmpty else {
+                    throw AudioSourceMiss.noStream("加密文件读取中断，解密未完成")
                 }
+                decryptor.decryptInPlace(&chunk, offset: offset)
+                if offset == 0 {
+                    container = CodaChainAudioContainer.sniff(Data(chunk.prefix(64)))
+                    guard container != nil else {
+                        throw AudioSourceMiss.noStream("解密后仍不是音频文件，密钥可能不对")
+                    }
+                }
+                try output.write(contentsOf: chunk)
+                offset += chunk.count
             }
-            try output.write(contentsOf: bytes)
-            offset += bytes.count
+            guard let container else { throw AudioSourceMiss.noStream("加密文件为空") }
+            return container
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw error
         }
-        guard let container else { throw AudioSourceMiss.noStream("加密文件为空") }
-        return container
     }
 
     private static func prune() {

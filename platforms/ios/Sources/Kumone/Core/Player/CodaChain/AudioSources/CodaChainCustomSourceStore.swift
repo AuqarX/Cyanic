@@ -91,6 +91,23 @@ final class CodaChainCustomSourceStore: ObservableObject {
     private var runtimes: [String: LXScriptRuntime] = [:]
     /// Finishes only once the runtime is registered, so every waiter can use it.
     private var loading: [String: (token: UUID, task: Task<LXScriptRuntime.Capabilities, Error>)] = [:]
+    /// Idle-release interval (memory optimization A): a
+    /// loaded host with no resolve/lyric activity for this
+    /// long is closed and rebuilt cold on the next resolve.
+    static let hostIdleReleaseInterval: TimeInterval = 300
+    /// Official-mode grace (memory optimization A): custom
+    /// sources are never asked there, so hosts release this
+    /// long after their last activity instead of 5 minutes
+    /// — long enough that a host handed out by
+    /// `runtime(for:)` is never closed before its first
+    /// call lands, short enough to read as immediate.
+    static let hostReleaseGraceInterval: TimeInterval = 5
+    /// One-shot delayed idle-release check; rescheduled at
+    /// every activity end and load, never polled.
+    private var idleReleaseTask: Task<Void, Never>?
+    /// Hosts closed by idle/official release, so their next
+    /// load logs as a cold rebuild instead of a first load.
+    private var releasedHostIDs: Set<String> = []
     private let fileURL: URL
     /// Split storage (perf fix 1.2): `index.json` holds the
     /// metadata (kilobytes, read synchronously in init) and
@@ -592,6 +609,10 @@ final class CodaChainCustomSourceStore: ObservableObject {
     func runtime(for id: String) async throws -> (LXScriptRuntime, LXScriptRuntime.Capabilities) {
         let capabilities = try await capabilities(of: id)
         guard let runtime = runtimes[id] else { throw LXScriptRuntime.RuntimeError.notLoaded }
+        // Handout counts as activity (memory optimization
+        // A): the idle clock restarts here, so a host is
+        // never released between handout and first call.
+        runtime.noteActivity()
         return (runtime, capabilities)
     }
 
@@ -617,6 +638,9 @@ final class CodaChainCustomSourceStore: ObservableObject {
         let runtime = LXScriptRuntime(name: source.name)
         runtime.onUpdateNotice = { [weak self] notice in
             Task { @MainActor in self?.updateNotices[id] = notice }
+        }
+        runtime.onActivityEnded = { [weak self] in
+            Task { @MainActor in self?.scheduleIdleReleaseCheck() }
         }
         statuses[id] = .loading
         let token = UUID()
@@ -659,10 +683,18 @@ final class CodaChainCustomSourceStore: ObservableObject {
                     level: .warning, category: "LX 音源",
                     message: "音源已加载，但没有声明可用的平台", detail: source.name, runCategory: .source)
             } else {
-                DiagnosticLogStore.shared.append(
-                    level: .info, category: "LX 音源",
-                    message: "自定义源宿主就绪",
-                    detail: "「\(source.name)」平台=\(capabilities.keys.sorted().joined(separator: "、"))", runCategory: .source)
+                if releasedHostIDs.remove(id) != nil {
+                    DiagnosticLogStore.shared.append(
+                        level: .info, category: "LX 音源",
+                        message: "LX 宿主冷启重建",
+                        detail: "「\(source.name)」平台=\(capabilities.keys.sorted().joined(separator: "、"))", runCategory: .source)
+                    DiagnosticLogStore.shared.recordMemorySample(scene: "LX 宿主冷启重建")
+                } else {
+                    DiagnosticLogStore.shared.append(
+                        level: .info, category: "LX 音源",
+                        message: "自定义源宿主就绪",
+                        detail: "「\(source.name)」平台=\(capabilities.keys.sorted().joined(separator: "、"))", runCategory: .source)
+                }
                 // Tiers in words CodaChain does not know are never asked: say which, to add them.
                 let unknown = Set(capabilities.values.flatMap(LXQualityToken.unknown)).sorted()
                 if !unknown.isEmpty {
@@ -679,6 +711,7 @@ final class CodaChainCustomSourceStore: ObservableObject {
                 // instead of rewriting on every script load.
                 scheduleSave(after: .seconds(2))
             }
+            scheduleIdleReleaseCheck()
             return capabilities
         } catch {
             runtime.close()
@@ -703,6 +736,108 @@ final class CodaChainCustomSourceStore: ObservableObject {
         runtimes.removeValue(forKey: id)?.close()
         statuses[id] = .idle
         updateNotices[id] = nil
+        releasedHostIDs.remove(id)
+        scheduleIdleReleaseCheck()
+    }
+
+    // MARK: - Idle host release (memory optimization A)
+
+    /// Schedules the next one-shot idle-release check at
+    /// the earliest host deadline. Event-driven only:
+    /// called at load, at every activity end, and after
+    /// each release pass; there is no polling timer.
+    func scheduleIdleReleaseCheck() {
+        idleReleaseTask?.cancel()
+        idleReleaseTask = nil
+        guard !runtimes.isEmpty else { return }
+        let interval = effectiveReleaseInterval()
+        let now = Date()
+        let official = SettingsManager.shared.playbackSourceMode == .official
+        let servingHostID = PlayerService.shared.servingPin?.sourceID
+        let playbackActive = PlayerService.shared.isPlaying || PlayerService.shared.isBuffering
+        var earliest = now.addingTimeInterval(interval)
+        for (id, runtime) in runtimes {
+            let snapshot = runtime.activitySnapshot()
+            // A host that cannot release yet (call in flight,
+            // load running, or serving the playing track)
+            // rechecks one interval out instead of spinning
+            // on a past deadline; its activity end or the
+            // next resolve reschedules sooner anyway.
+            let guarded = snapshot.hasInFlightWork
+                || loading[id] != nil
+                || (!official && playbackActive && servingHostID == id)
+            let deadline = guarded
+                ? now.addingTimeInterval(interval)
+                : snapshot.lastActivityAt.addingTimeInterval(interval)
+            if deadline < earliest { earliest = deadline }
+        }
+        let delay = max(1, earliest.timeIntervalSince(now))
+        idleReleaseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            self?.releaseIdleHosts()
+        }
+    }
+
+    private func effectiveReleaseInterval() -> TimeInterval {
+        SettingsManager.shared.playbackSourceMode == .official
+            ? Self.hostReleaseGraceInterval
+            : Self.hostIdleReleaseInterval
+    }
+
+    /// Official-mode entry point: release every custom
+    /// host now. In-flight calls finish first; their
+    /// activity end re-runs this pass, so nothing is
+    /// closed mid-resolve.
+    func releaseAllHostsForOfficialMode() {
+        releaseIdleHosts()
+    }
+
+    /// Releases hosts past their idle deadline: 5 minutes
+    /// without resolve/lyric activity, or the short grace
+    /// after activity ends in official mode. A host is
+    /// never released while a call is in flight, while
+    /// its load is running, or while the currently
+    /// playing track is served by it (the stall watchdog
+    /// may re-ask it for a continuation or a source
+    /// switch); official mode skips the playback guard
+    /// because re-resolves there never ask custom
+    /// sources. The next resolve rebuilds a released host
+    /// through the existing cold path (`capabilities(of:)`
+    /// creates a fresh runtime and loads it, coalescing
+    /// concurrent waiters on the same load task).
+    func releaseIdleHosts() {
+        let official = SettingsManager.shared.playbackSourceMode == .official
+        let interval = official ? Self.hostReleaseGraceInterval : Self.hostIdleReleaseInterval
+        let now = Date()
+        let servingHostID = PlayerService.shared.servingPin?.sourceID
+        let playbackActive = PlayerService.shared.isPlaying || PlayerService.shared.isBuffering
+        var releasedAny = false
+        for (id, runtime) in Array(runtimes) {
+            guard loading[id] == nil else { continue }
+            let snapshot = runtime.activitySnapshot()
+            guard !snapshot.hasInFlightWork else { continue }
+            let idleSeconds = now.timeIntervalSince(snapshot.lastActivityAt)
+            guard idleSeconds >= interval else { continue }
+            if !official, playbackActive, servingHostID == id { continue }
+            runtimes.removeValue(forKey: id)
+            runtime.close()
+            statuses[id] = .idle
+            releasedHostIDs.insert(id)
+            releasedAny = true
+            let name = sources.first(where: { $0.id == id })?.name ?? runtime.name
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "LX 音源",
+                message: "LX 宿主空闲释放",
+                detail: official
+                    ? "「\(name)」官方模式下释放自定义宿主"
+                    : "「\(name)」空闲 \(Int(idleSeconds / 60)) 分钟后释放",
+                runCategory: .source)
+        }
+        if releasedAny {
+            DiagnosticLogStore.shared.recordMemorySample(scene: "LX 宿主空闲释放")
+        }
+        scheduleIdleReleaseCheck()
     }
 
     /// Structural saves coalesce briefly, then write off

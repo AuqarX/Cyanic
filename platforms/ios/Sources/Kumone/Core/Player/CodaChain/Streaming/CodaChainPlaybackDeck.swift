@@ -193,9 +193,21 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
             decryptorProvider: settings.decryptorProvider)
         // The start deadline may have passed while the format was read.
         guard itemID == id, error == nil, !Task.isCancelled else { return false }
+        // 低内存档回落（内存优化 B 组）：建缓冲处在
+        // 现行 max(bufferDuration, 8) 之上叠加分档上限，
+        // 覆盖全部调用方（含直传 30 秒的路径）；低档
+        // 封顶 8 秒，中高档原样生效。回落记诊断日志，
+        // 同模板在合并窗口内只计数。
+        let requestedBuffer = max(bufferDuration, 8)
+        let effectiveBuffer = DeviceMemoryTier.current.cappedBufferDuration(requestedBuffer)
+        if effectiveBuffer < requestedBuffer {
+            CodaChainLog.info(category: CodaChainLog.engineCategory,
+                              message: "扩展缓冲低内存回落 8 秒",
+                              runCategory: .energy)
+        }
         let player = CodaChainAudioPlayer(
             configuration: CodaChainAudioPlayerConfiguration(
-                bufferSizeInSeconds: max(bufferDuration, 8),
+                bufferSizeInSeconds: effectiveBuffer,
                 secondsRequiredToStartPlaying: 0.3, gracePeriodAfterSeekInSeconds: 0.1),
             outputFormat: format, httpDataSink: httpDataSink,
             decryptorProvider: settings.decryptorProvider,

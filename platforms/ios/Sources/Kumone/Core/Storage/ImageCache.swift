@@ -1,4 +1,4 @@
-﻿import CryptoKit
+import CryptoKit
 import Foundation
 import SwiftUI
 import ImageIO
@@ -93,8 +93,13 @@ actor ImageCache {
     private var writesSinceTrim = 0
 
     private init() {
-        memory.countLimit = 800
-        memory.totalCostLimit = 64 * 1024 * 1024
+        // 内存分档上限（内存优化 B 组）：高档与分档前
+        // 一致（64MB/800），中低档收上限；只改上限，
+        // 取图、解码与磁盘层行为不变。
+        let tier = DeviceMemoryTier.current
+        memory.countLimit = tier.imageCacheCountLimit
+        memory.totalCostLimit = tier.imageCacheCostLimit
+        MemoryWarningReclaimer.install()
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         diskURL = caches.appendingPathComponent("im.missuo.Kumone/images", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskURL, withIntermediateDirectories: true)
@@ -258,6 +263,11 @@ actor ImageCache {
         // 分辨率，后续请求直接用磁盘数据，不再为凑
         // 档位重复拉网络。
         if let fetched = result.fetchedLongEdge, fetched <= result.storedLongEdge {
+            // 封顶（内存优化 B 组）：会话内备忘加 4096 条
+            // 上限，与 CacheKeyMemo 的整表清空口径一致；
+            // 该集合只作「已达磁盘上限」备忘，清空后至多
+            // 多一次磁盘检查，行为等价。
+            if maxedDiskKeys.count >= 4096 { maxedDiskKeys.removeAll(keepingCapacity: true) }
             maxedDiskKeys.insert(diskKey)
         }
         if let image = result.image {
@@ -460,6 +470,14 @@ actor ImageCache {
             }
         }
         return nil
+    }
+
+    /// 内存警告回收（内存优化 B 组）：只清内存层位图，
+    /// 不取消在途请求、不动磁盘层与已达最大分辨率备忘
+    /// ——滚动中的图片请求继续完成，之后按需从磁盘
+    /// 重新解码。NSCache 线程安全，可从通知队列直调。
+    nonisolated func handleMemoryWarning() {
+        memory.removeAllObjects()
     }
 
     /// Drops the in-memory tier as well as any in-flight image requests. The

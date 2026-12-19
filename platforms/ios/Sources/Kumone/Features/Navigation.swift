@@ -186,6 +186,28 @@ enum Destination: Hashable {
             return nil
         }
     }
+
+    /// 详情页判定（内存优化 A 组采样用）：歌单/专辑/
+    /// 歌手详情及其子页、本地歌单与账号歌单详情、
+    /// 每日/最近/红心等曲目列表页。搜索、索引列表、
+    /// 账号页与报告/排行页不算（报告页有独立采样场
+    /// 景）。穷举全部 case，新增路由时编译器强制归类。
+    var isDetailPage: Bool {
+        switch self {
+        case .playlist, .toplist, .lxPlaylist, .album, .lxAlbum,
+             .artist, .lxArtist, .daily, .recents, .localPlaylist,
+             .likedSongs, .accountPlaylist, .artistAllSongs,
+             .artistAlbums, .lxArtistAllSongs, .lxArtistAlbums:
+            return true
+        case .accountSync, .toplists, .collections, .cloud, .search,
+             .localPlaylists, .neteaseSocial, .neteaseUser,
+             .neteaseAccountPlaylists, .accountPlaylists,
+             .platformPlaylistsAll, .listeningRank, .listeningReport,
+             .providerProfile, .homePlaylistsAll, .likedSimilarAll,
+             .followedArtistsAll:
+            return false
+        }
+    }
 }
 
 extension View {
@@ -546,6 +568,15 @@ struct AppDestinationsView<Content: View>: View {
             .navigationDestination(for: Destination.self) { destination in
             destinationView(destination)
             .playerContentInset()
+            .onAppear {
+                // 内存采样（内存优化 A 组）：进详情页记
+                // 一行；挂在导航分发处一处覆盖全部详情
+                // 页（含 LX 变体），等价于各详情页
+                // onAppear，同场景 180 秒内合并计数。
+                if destination.isDetailPage {
+                    DiagnosticLogStore.shared.recordMemorySample(scene: "详情页")
+                }
+            }
         }
     }
 

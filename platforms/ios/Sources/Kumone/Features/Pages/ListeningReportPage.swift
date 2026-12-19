@@ -75,6 +75,11 @@ struct ListeningReportPage: View {
         .navigationBarTitleDisplayMode(.inline)
         .compatHiddenToolbarBackground()
         .refreshable { refresh() }
+        .onAppear {
+            // 内存采样（内存优化 A 组）：进听歌报告页
+            // 记一行，同场景 180 秒内合并计数。
+            DiagnosticLogStore.shared.recordMemorySample(scene: "听歌报告")
+        }
         .task(id: rebuildKey) { rebuild() }
         .task(id: distRebuildKey) { rebuildDistribution() }
         .onChange(of: kind) { _, newKind in

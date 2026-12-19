@@ -64,6 +64,18 @@ struct CodaChainQMCDecryptor: Sendable {
         return output
     }
 
+    /// Decrypts `data` in place (its first byte sits at
+    /// `offset` in the file): the chunked file decryptor's
+    /// single-buffer path, so a chunk is never copied just
+    /// to be XOR-ed. Same keystream as `decrypt(_:offset:)`.
+    func decryptInPlace(_ data: inout Data, offset: Int) {
+        guard !data.isEmpty else { return }
+        data.withUnsafeMutableBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            decrypt(UnsafeMutableBufferPointer(start: base, count: raw.count), offset: offset)
+        }
+    }
+
     private func decrypt(_ bytes: UnsafeMutableBufferPointer<UInt8>, offset: Int) {
         switch cipher {
         case .map(let key): Self.mapDecrypt(bytes, offset: offset, key: key)

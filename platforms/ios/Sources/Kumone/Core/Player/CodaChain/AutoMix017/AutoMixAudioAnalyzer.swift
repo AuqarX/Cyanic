@@ -231,7 +231,13 @@ actor AutoMix017AudioAnalyzer {
     }
 
     private static let maximumCachedFullTracks = 24
-    private static let maximumCachedSegments = 64
+    /// Segment results only stage an in-progress full-track
+    /// pass (the merge reads the pass's local array, and a
+    /// finished track's segments are dropped below), so this
+    /// cap bounds resume-after-cancel reuse, not planning
+    /// coverage: 24 segments hold two concurrent pair
+    /// analyses of typical-length tracks outright.
+    private static let maximumCachedSegments = 24
 
     private var cachedAnalyses: [CacheKey: AutoMix017TrackAnalysis] = [:]
     private var cachedAnalysisOrder: [CacheKey] = []

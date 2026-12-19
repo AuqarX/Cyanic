@@ -73,6 +73,10 @@ final class LXHostCoordinator {
     /// Loads every enabled script's resident host in the store.
     /// Safe to call repeatedly; loaded scripts are left alone.
     func warmUp() {
+        // Official mode never asks custom sources (memory
+        // optimization A): hosts stay released there and
+        // rebuild on demand after a mode switch back.
+        guard SettingsManager.shared.playbackSourceMode.usesCustom else { return }
         Task { @MainActor in
             await CodaChainCustomSourceStore.shared.loadEnabled()
         }
@@ -99,7 +103,14 @@ final class LXHostCoordinator {
                     }
                 case .loading:
                     loading = true
-                case .idle, .failed:
+                case .idle:
+                    // A released (or never-loaded) enabled
+                    // host: the load task above rebuilds it
+                    // cold, so wait for it within the same
+                    // 6 s budget instead of reporting no
+                    // hosts (memory optimization A).
+                    loading = true
+                case .failed:
                     break
                 }
             }
