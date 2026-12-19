@@ -390,10 +390,11 @@ private struct MiniPlayerBarContent: View, Equatable {
     }
 
     /// F5-05：缓冲期保留暂停入口——按钮恒可点，
-    /// 缓冲指示以小转圈徽标与暂停/播放字形并存，
     /// 不再整键替换为不可点的 ProgressView。
+    /// 加载转圈徽标已按用户定版（2026-12-19）整删，
+    /// 缓冲状态只保留无障碍标签的「，正在缓冲」后缀。
     /// Melisma 弹簧控件开启时换形变按钮（命中框与
-    /// 18pt 字形舞台不变，缓冲徽标保留）。
+    /// 18pt 字形舞台不变）。
     @ViewBuilder
     private var playPauseButton: some View {
         if melismaControls.enabled {
@@ -404,15 +405,6 @@ private struct MiniPlayerBarContent: View, Equatable {
                 guardedTap(onTogglePlayPause)
             }
             .frame(width: playButtonWidth, height: controlButtonHeight)
-            .overlay(alignment: .topTrailing) {
-                if isBuffering {
-                    ProgressView()
-                        .tint(ink)
-                        .controlSize(.mini)
-                        .offset(x: 4, y: 2)
-                        .accessibilityHidden(true)
-                }
-            }
         } else {
             classicPlayPauseButton
         }
@@ -467,15 +459,6 @@ private struct MiniPlayerBarContent: View, Equatable {
                 )
                 .frame(width: playButtonWidth, height: controlButtonHeight)
                 .contentShape(.circle)
-                .overlay(alignment: .topTrailing) {
-                    if isBuffering {
-                        ProgressView()
-                            .tint(ink)
-                            .controlSize(.mini)
-                            .offset(x: 4, y: 2)
-                            .accessibilityHidden(true)
-                    }
-                }
         }
         .buttonStyle(.plain)
         .accessibilityLabel(
