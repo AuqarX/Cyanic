@@ -176,29 +176,35 @@ struct PluginManagerView: View {
                     Text(plugin.manifest.name.localized)
                         .font(AppFont.font(.body, weight: .semibold))
                         .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     Text(plugin.manifest.version)
                         .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .layoutPriority(1)
                     if plugin.isDevelopment {
                         Text("开发")
                             .font(AppFont.font(.caption, weight: .semibold))
                             .foregroundStyle(.orange)
+                            .fixedSize()
                     }
                 }
                 Text(installedSummary(plugin))
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
+                    .truncationMode(.tail)
             }
-            .layoutPriority(1)
-            Spacer(minLength: Theme.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
             Image(systemName: "chevron.forward")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.tertiary)
+                .fixedSize()
         }
         .padding(.horizontal, Theme.Spacing.page)
         .padding(.vertical, Theme.Spacing.xxl)
-        .frame(minHeight: 60)
+        .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
         .contentShape(Rectangle())
     }
 
@@ -300,21 +306,28 @@ struct PluginManagerView: View {
                             Text(plugin.manifest.name.localized)
                                 .font(AppFont.font(.body, weight: .semibold))
                                 .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                             Text("\(plugin.manifest.version) → \(update.version)")
                                 .font(AppFont.font(.caption))
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
-                        .layoutPriority(1)
-                        Spacer(minLength: Theme.Spacing.md)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         Button("更新") {
                             Task { await stageUpdate(plugin, update: update) }
                         }
                         .font(AppFont.font(.body, weight: .semibold))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
+                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                        .contentShape(Rectangle())
                         .disabled(isWorking)
                     }
                     .padding(.horizontal, Theme.Spacing.page)
                     .padding(.vertical, Theme.Spacing.xxl)
-                    .frame(minHeight: 60)
+                    .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
                 }
             }
         }
@@ -578,10 +591,16 @@ struct PluginIndexesView: View {
                 Text(index.name)
                     .font(AppFont.font(.headline))
                     .foregroundStyle(.secondary)
-                Spacer(minLength: Theme.Spacing.md)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Button("移除") { manager.removeIndex(index.url) }
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.red)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+                    .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                    .contentShape(Rectangle())
             }
             .padding(.horizontal, Theme.Spacing.xxl)
             VStack(alignment: .leading, spacing: Theme.Spacing.none) {
@@ -594,6 +613,9 @@ struct PluginIndexesView: View {
             Text(index.url)
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
+                .lineLimit(3)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, Theme.Spacing.xxl)
         }
     }
@@ -601,32 +623,47 @@ struct PluginIndexesView: View {
     private func entryRow(_ index: PluginIndex, entry: PluginIndex.Entry) -> some View {
         HStack(spacing: Theme.Spacing.xxl) {
             VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                Text("\(entry.name) \(entry.version)")
-                    .font(AppFont.font(.body, weight: .semibold))
-                    .foregroundStyle(.primary)
+                HStack(spacing: Theme.Spacing.sm) {
+                    Text(entry.name)
+                        .font(AppFont.font(.body, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text(entry.version)
+                        .font(AppFont.font(.caption))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                }
                 if let author = entry.author, !author.isEmpty {
                     Text(author)
                         .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
                 if let description = entry.description, !description.isEmpty {
                     Text(description)
                         .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
+                        .truncationMode(.tail)
                 }
             }
-            .layoutPriority(1)
-            Spacer(minLength: Theme.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
             Button(entryActionTitle(entry)) {
                 Task { await stageEntry(index, entry: entry) }
             }
             .font(AppFont.font(.body, weight: .semibold))
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
+            .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+            .contentShape(Rectangle())
             .disabled(isWorking || entryActionTitle(entry) == "已安装")
         }
         .padding(.horizontal, Theme.Spacing.page)
         .padding(.vertical, Theme.Spacing.xxl)
-        .frame(minHeight: 60)
+        .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
     }
 
     private func entryActionTitle(_ entry: PluginIndex.Entry) -> String {

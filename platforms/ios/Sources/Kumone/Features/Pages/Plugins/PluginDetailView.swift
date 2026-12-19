@@ -107,11 +107,17 @@ struct PluginDetailView: View {
                 Text(PluginUIText.statusText(status, approved: plugin.isApproved))
                     .font(AppFont.font(.body))
                     .foregroundStyle(.primary)
-                Spacer(minLength: Theme.Spacing.md)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if plugin.isApproved {
                     Button("重新启动") { manager.restart(plugin.id) }
                         .font(AppFont.font(.body, weight: .semibold))
                         .foregroundStyle(.red)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
+                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                        .contentShape(Rectangle())
                 }
             }
             .padding(.horizontal, Theme.Spacing.page)

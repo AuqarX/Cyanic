@@ -136,11 +136,12 @@ struct PluginInfoRow: View {
             Text(label)
                 .font(AppFont.font(.body))
                 .foregroundStyle(.primary)
-            Spacer(minLength: Theme.Spacing.md)
+                .fixedSize(horizontal: true, vertical: false)
             Text(value)
                 .font(AppFont.font(.body))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.trailing)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(.horizontal, Theme.Spacing.page)
         .padding(.vertical, Theme.Spacing.xxl)
