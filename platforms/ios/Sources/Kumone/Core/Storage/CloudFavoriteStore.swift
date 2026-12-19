@@ -42,6 +42,13 @@ final class CloudFavoriteStore {
         }
     }
     @ObservationIgnored private var lastRefreshAt: Date?
+
+    /// 限流冷却（build-164）：插件到达后的批量读（资料库/
+    /// 喜欢列表/收藏）曾同秒并发撞网易云「操作频繁」。
+    /// 喜欢列表读到限流错误后该平台冷却 60 秒，冷却内
+    /// 批量刷新跳过该平台保留旧分片；写后回读
+    /// （refreshPlatform 单读）不受冷却限制。
+    @ObservationIgnored private var rateLimitCooldownUntil: [LXCatalogPlatform: Date] = [:]
     @ObservationIgnored private var isRefreshing = false
     /// 本次运行内已成功回读过的平台：星星状态只对这些平台
     /// 把 contains 当官方事实，未回读过的平台状态未知。
@@ -109,6 +116,7 @@ final class CloudFavoriteStore {
     }
 
     func handlePluginAccountChange() async {
+        await Task.yield()
         lastPluginFingerprint = nil
         await handlePluginPlatformChange()
     }
@@ -206,6 +214,14 @@ final class CloudFavoriteStore {
         return parts.prefix(2).joined(separator: "|")
     }
 
+    private static func isRateLimited(_ error: Error) -> Bool {
+        let text = error.localizedDescription.lowercased()
+        return text.contains("操作频繁") || text.contains("过于频繁")
+            || text.contains("请求频繁") || text.contains("too many requests")
+            || text.contains("rate limit") || text.contains("frequency")
+            || text.contains("429")
+    }
+
     func refreshIfNeeded(force: Bool = false) async {
         guard !isRefreshing else { return }
         if !force, let lastRefreshAt,
@@ -227,10 +243,23 @@ final class CloudFavoriteStore {
         // the single official entry; a failed read keeps the
         // previous shard so stars never misreport.
         for platform in [LXCatalogPlatform.wy, .tx] where OfficialCollectionsService.isLoggedIn(platform) {
-            if let platformKeys = try? await OfficialCollectionsService.officialLikedKeys(platform: platform) {
+            if let until = rateLimitCooldownUntil[platform], Date() < until {
+                continue
+            }
+            do {
+                let platformKeys = try await OfficialCollectionsService.officialLikedKeys(platform: platform)
                 collected.formUnion(platformKeys)
                 succeeded.insert(platform)
                 loadedPlatforms.insert(platform)
+            } catch {
+                if Self.isRateLimited(error) {
+                    rateLimitCooldownUntil[platform] = Date().addingTimeInterval(60)
+                    DiagnosticLogStore.shared.append(
+                        level: .info, category: "我的收藏",
+                        message: "喜欢列表限流冷却 60 秒",
+                        detail: "platform=\(platform.rawValue) error=\(error.localizedDescription)",
+                        runCategory: .network)
+                }
             }
         }
 

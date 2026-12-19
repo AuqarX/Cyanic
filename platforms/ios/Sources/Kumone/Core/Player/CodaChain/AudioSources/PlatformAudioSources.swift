@@ -464,9 +464,14 @@ struct LXCustomAudioSource: AudioSource {
 
     func resolve(_ query: AudioSourceQuery, goal: QualityRace.Goal,
                  within deadline: QualityRace.Deadline?) async throws -> AudioSourceStream? {
-        try await LXHostCoordinator.shared.customResolve(
-            query: query, goal: goal, within: deadline,
-            priority: CodaChainCustomSourcePriority.current)
+        // 显式经 MainActor 进入（build-164 崩溃修复）：协调器
+        // 为 @MainActor，从非隔离竞速上下文直调时执行器切换
+        // 曾丢失、部分函数落在合作线程池触发执行器断言。
+        try await MainActor.run {
+            try await LXHostCoordinator.shared.customResolve(
+                query: query, goal: goal, within: deadline,
+                priority: CodaChainCustomSourcePriority.current)
+        }
     }
 
     /// Custom tiers are listed by the search object on demand

@@ -153,7 +153,7 @@ struct ImmersiveCoverHero: View {
     private func creatorRow(_ name: String) -> some View {
         let row = HStack(spacing: Theme.Spacing.sm) {
             if let creatorAvatarURL {
-                CachedAsyncImage(url: creatorAvatarURL, animated: false)
+                CachedAsyncImage(url: creatorAvatarURL, animated: false, maxPixelSize: 64)
                     .frame(width: 20, height: 20)
                     .clipShape(Circle())
                     .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.6))

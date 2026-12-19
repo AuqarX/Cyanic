@@ -137,6 +137,17 @@ enum OfficialCollectionsService {
     /// Read-path fallback journal: one plugin-category line per
     /// fallback so the diagnostics page shows which read degraded.
     private static func logPluginFallback(_ platform: LXCatalogPlatform, operation: String, error: Error) {
+        // An unregistered capability is not a read failure:
+        // the built-in path serves by design (info line only).
+        if let platformError = error as? PluginPlatformError,
+           case .unsupported = platformError {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "插件",
+                message: "\(platform.displayName)插件未声明该能力，已用内置供数",
+                detail: "operation=\(operation) error=\(error.localizedDescription)",
+                runCategory: .source)
+            return
+        }
         DiagnosticLogStore.shared.append(
             level: .warning, category: "插件",
             message: "\(platform.displayName)插件读取失败，已回退内置",
@@ -148,6 +159,16 @@ enum OfficialCollectionsService {
         if error is CancellationError { return true }
         if let urlError = error as? URLError, urlError.code == .cancelled { return true }
         return Task.isCancelled
+    }
+
+    /// 限流判定（复核 S-c）：网易云「操作频繁」与 QQ
+    /// 「过于频繁/请求频繁」等文案同口径。
+    private static func isRateLimitError(_ error: Error) -> Bool {
+        let text = error.localizedDescription.lowercased()
+        return text.contains("操作频繁") || text.contains("过于频繁")
+            || text.contains("请求频繁") || text.contains("too many requests")
+            || text.contains("rate limit") || text.contains("frequency")
+            || text.contains("429")
     }
 
     // MARK: - Reads
@@ -430,7 +451,30 @@ enum OfficialCollectionsService {
             }
             let entityID = pluginArtistID(plugin, artistID)
             try await plugin.setArtistFollowed(id: entityID, followed: followed)
-            guard try await plugin.isArtistFollowed(id: entityID) == followed else {
+            // Read-back can lag the write (sublist eventual
+            // consistency): verify with a short retry window
+            // before declaring the write ineffective. A
+            // plugin without the read-back member cannot
+            // verify; its accepted write stands.
+            var verified = false
+            for attempt in 0..<3 {
+                if Task.isCancelled { throw CancellationError() }
+                if attempt > 0 { try? await Task.sleep(for: .milliseconds(500)) }
+                do {
+                    if try await plugin.isArtistFollowed(id: entityID) == followed {
+                        verified = true
+                        break
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let platformError as PluginPlatformError {
+                    if case .unsupported = platformError { verified = true }
+                    break
+                } catch {
+                    break
+                }
+            }
+            guard verified else {
                 throw ServiceError.message(followed ? "\(platform.displayName)关注歌手未生效，请稍后重试" : "\(platform.displayName)取消关注未生效，请稍后重试")
             }
             return
@@ -441,8 +485,20 @@ enum OfficialCollectionsService {
                 throw ServiceError.message("未能识别该歌手在网易云音乐的账号")
             }
             try await NeteaseAPI.subscribeArtist(id: id, subscribe: followed)
-            await AccountStore.shared.refreshSublists()
-            guard AccountStore.shared.likedArtists.contains(where: { $0.id == id }) == followed else {
+            // /api/artist/sublist can lag the subscribe write;
+            // verify over a short retry window instead of one
+            // immediate read (the single read produced the
+            // repeating 未生效 queue entries).
+            var verified = false
+            for attempt in 0..<3 {
+                if attempt > 0 { try? await Task.sleep(for: .milliseconds(500)) }
+                await AccountStore.shared.refreshSublists()
+                if AccountStore.shared.likedArtists.contains(where: { $0.id == id }) == followed {
+                    verified = true
+                    break
+                }
+            }
+            guard verified else {
                 throw ServiceError.message(followed ? "网易云关注歌手未生效，请稍后重试" : "网易云取消关注未生效，请稍后重试")
             }
         case .tx:
@@ -450,8 +506,16 @@ enum OfficialCollectionsService {
                 throw ServiceError.message("请先登录 QQ 音乐")
             }
             try await QQMusicAPI.shared.setSingerFollowed(mid: artistID, followed: followed, cookie: cookie)
-            let singers = try await QQMusicAPI.shared.followedSingers(cookie: cookie)
-            guard singers.contains(where: { $0.mid == artistID }) == followed else {
+            var verified = false
+            for attempt in 0..<3 {
+                if attempt > 0 { try? await Task.sleep(for: .milliseconds(500)) }
+                let singers = try await QQMusicAPI.shared.followedSingers(cookie: cookie)
+                if singers.contains(where: { $0.mid == artistID }) == followed {
+                    verified = true
+                    break
+                }
+            }
+            guard verified else {
                 throw ServiceError.message(followed ? "QQ 关注歌手未生效，请稍后重试" : "QQ 取消关注未生效，请稍后重试")
             }
         case .kg, .kw, .aggregate:
@@ -528,7 +592,7 @@ enum OfficialCollectionsService {
             switch platform {
             case .wy:
                 guard let id = Int(playlistID) else { return nil }
-                await AccountStore.shared.refreshLibrary()
+                await AccountStore.shared.refreshLibrary(force: true)
                 return AccountStore.shared.userPlaylists.first { $0.id == id }?.subscribed
             case .tx:
                 guard let cookie = await QQMusicSessionStore.shared.freshCookie() else { return nil }
@@ -546,6 +610,13 @@ enum OfficialCollectionsService {
     static func syncPlaylistCollectedOfficially(platform: LXCatalogPlatform, playlistID: String,
                                      name: String, coverURL: String?,
                                      collected: Bool) async throws {
+        // Own playlists (incl. the liked-songs list) are
+        // inherently in the library; official subscribe is
+        // meaningless for them and NetEase answers 401
+        // privacy. The local intent stands; nothing to sync.
+        if await playlistOwnership(platform: platform, playlistID: playlistID) == true {
+            return
+        }
         if let plugin = pluginPlatform(platform) {
             guard plugin.hasSession else {
                 throw ServiceError.message("请先登录\(platform.displayName)")
@@ -565,7 +636,7 @@ enum OfficialCollectionsService {
                 throw ServiceError.message("未能识别这张网易云歌单")
             }
             try await NeteaseAPI.subscribePlaylist(id: id, subscribe: collected)
-            await AccountStore.shared.refreshLibrary()
+            await AccountStore.shared.refreshLibrary(force: true)
             guard AccountStore.shared.userPlaylists.first(where: { $0.id == id })?.subscribed == collected else {
                 throw ServiceError.message(collected ? "网易云收藏歌单未生效，请稍后重试" : "网易云取消收藏未生效，请稍后重试")
             }
@@ -853,7 +924,7 @@ enum OfficialCollectionsService {
             // shard so hearts and stars follow immediately.
             CloudFavoriteStore.shared.applyTrack(track, liked: liked)
             if platform == .wy {
-                await AccountStore.shared.refreshLibrary()
+                await AccountStore.shared.refreshLibrary(force: true)
             } else {
                 try? await CloudFavoriteStore.shared.refreshPlatform(.tx)
             }
@@ -865,7 +936,7 @@ enum OfficialCollectionsService {
                 throw ServiceError.message("未能识别这首网易云歌曲")
             }
             try await NeteaseAPI.likeTrack(id: track.id, like: liked)
-            await AccountStore.shared.refreshLibrary()
+            await AccountStore.shared.refreshLibrary(force: true)
             guard AccountStore.shared.isLiked(track.id) == liked else {
                 throw ServiceError.message(liked ? "网易云收藏歌曲未生效，请稍后重试" : "网易云取消收藏未生效，请稍后重试")
             }
@@ -909,6 +980,10 @@ enum OfficialCollectionsService {
                     return try await pluginLikedKeys(plugin, platform: platform)
                 } catch {
                     if isCancellation(error) { throw CancellationError() }
+                    // 限流不回退内置同账号读取（复核 S-c）：回退
+                    // 会被资料库冷却挡下后以旧数据「成功」返回，
+                    // 掩盖限流；直接上抛让调用方开冷却。
+                    if Self.isRateLimitError(error) { throw error }
                     logPluginFallback(platform, operation: "likedSongs", error: error)
                 }
             }
@@ -939,7 +1014,10 @@ enum OfficialCollectionsService {
     private static func builtinLikedKeys(_ platform: LXCatalogPlatform) async throws -> Set<String> {
         switch platform {
         case .wy:
-            await AccountStore.shared.refreshLibrary()
+            await AccountStore.shared.refreshLibrary(force: true)
+            if AccountStore.shared.isLibraryRateLimited {
+                throw ServiceError.message("操作频繁，请稍候再试")
+            }
             guard AccountStore.shared.isLoggedIn, AccountStore.shared.likedIDsLoaded else {
                 throw ServiceError.message("网易云收藏状态回读失败，请稍后重试")
             }

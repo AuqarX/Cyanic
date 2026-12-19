@@ -213,8 +213,12 @@ enum NeteaseNCBLReporter {
     /// is logged alongside for day-over-day comparison.
     private static func confirmInRecentPlays(song: NeteaseNCBLSong) async -> NeteaseNCBLOutcome {
         guard let uid = AccountStore.shared.profile?.userId else { return .unconfirmed }
-        for delay in [5.0, 15.0, 40.0] {
-            try? await Task.sleep(for: .seconds(delay))
+        for delay in [5.0, 15.0, 40.0, 120.0] {
+            do {
+                try await Task.sleep(for: .seconds(delay))
+            } catch {
+                return .unconfirmed
+            }
             guard AccountStore.shared.isLoggedIn else { return .unconfirmed }
             if let records = try? await NeteaseAPI.playRecords(uid: uid, week: true),
                records.contains(where: { $0.song.id == song.trackID }) {
@@ -225,8 +229,11 @@ enum NeteaseNCBLReporter {
                 return .confirmed
             }
         }
-        log(level: .warning, message: "NCBL 上报已接收但回读未确认",
-            detail: "trackID=\(song.trackID) 最近播放暂未出现（可能延迟入账）")
+        // 终态（build-164）：服务端已接收，回读窗口内未出现属
+        // 延迟入账预期，不再以重要警告刷屏；累计以周结算核对。
+        log(level: .info, message: "NCBL 上报已接收，回读未确认（延迟入账待结算核对）",
+            detail: "trackID=\(song.trackID) 最近播放暂未出现（终态：已接收）",
+            importance: .normal)
         return .unconfirmed
     }
 
@@ -234,10 +241,11 @@ enum NeteaseNCBLReporter {
         UserDefaults.standard.string(forKey: "netease.loginChannel") ?? "legacy"
     }
 
-    private static func log(level: DiagnosticLogStore.Level, message: String, detail: String) {
+    private static func log(level: DiagnosticLogStore.Level, message: String, detail: String,
+                            importance: DiagnosticLogImportance? = nil) {
         DiagnosticLogStore.shared.append(
             level: level, category: "网易云时长", message: message,
-            detail: detail, runCategory: .network)
+            detail: detail, runCategory: .network, importance: importance)
     }
 }
 

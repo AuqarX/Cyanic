@@ -14,6 +14,20 @@ final class MetricKitDiagnostics: NSObject, MXMetricManagerSubscriber {
         MXMetricManager.shared.add(self)
     }
 
+    /// MetricKit 同一诊断可能重复交付（build-163 日志中同一
+    /// timeStampEnd 出现 ×3）；按交付窗口+计数去重，只记一次。
+    private func isDuplicate(_ payload: MXDiagnosticPayload,
+                             crashes: Int, hangs: Int, cpu: Int, disk: Int) -> Bool {
+        let key = "\(payload.timeStampEnd.timeIntervalSince1970)-\(crashes)-\(hangs)-\(cpu)-\(disk)"
+        let storeKey = "metrickit.seenDiagnosticKeys"
+        var seen = UserDefaults.standard.stringArray(forKey: storeKey) ?? []
+        if seen.contains(key) { return true }
+        seen.append(key)
+        if seen.count > 50 { seen.removeFirst(seen.count - 50) }
+        UserDefaults.standard.set(seen, forKey: storeKey)
+        return false
+    }
+
     func didReceive(_ payloads: [MXDiagnosticPayload]) {
         for payload in payloads {
             let crashes = payload.crashDiagnostics?.count ?? 0
@@ -21,6 +35,7 @@ final class MetricKitDiagnostics: NSObject, MXMetricManagerSubscriber {
             let cpu = payload.cpuExceptionDiagnostics?.count ?? 0
             let disk = payload.diskWriteExceptionDiagnostics?.count ?? 0
             guard crashes + hangs + cpu + disk > 0 else { continue }
+            guard !isDuplicate(payload, crashes: crashes, hangs: hangs, cpu: cpu, disk: disk) else { continue }
             let summary = "崩溃 \(crashes) · 卡死 \(hangs) · CPU 异常 \(cpu) · 磁盘写入异常 \(disk)"
             let detail = String(data: payload.jsonRepresentation(), encoding: .utf8)
             let crashDetails = (payload.crashDiagnostics ?? []).map { crash in

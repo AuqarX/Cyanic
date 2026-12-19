@@ -2495,8 +2495,12 @@ struct LikedSimilarPagerSection: View {
     }
 
     private static func chunked(_ tracks: [Track]) -> [[Track]] {
-        stride(from: 0, to: tracks.count, by: 3).map { start in
-            Array(tracks[start..<min(start + 3, tracks.count)])
+        // 去重（build-164 崩溃修复）：插件供数可能带重复
+        // playbackKey，ForEach 重复 id 会触发 SwiftUI 图断言。
+        var seen = Set<String>()
+        let unique = tracks.filter { seen.insert($0.playbackKey).inserted }
+        return stride(from: 0, to: unique.count, by: 3).map { start in
+            Array(unique[start..<min(start + 3, unique.count)])
         }
     }
 
@@ -2536,7 +2540,9 @@ struct LikedSimilarPagerSection: View {
     /// 重叠过半（后台小更新）时钳制页码不回第一页；
     /// 重叠不足半（刷新换批等实质变化）才重置第一页。
     private func reconcilePages() {
-        let newKeys = tracks.map(\.playbackKey)
+        // 与 chunked 同步去重（复核 S-d）：锚点页码按去重后
+        // 序列计算，避免重复项使页码越界。
+        let newKeys = HomeTrackDedupe.unique(tracks).map(\.playbackKey)
         let newPages = Self.chunked(tracks)
         let oldKeys = renderedKeys
         let page = currentPage ?? 0
@@ -2637,7 +2643,7 @@ struct LikedSimilarAllView: View {
             LazyVStack(spacing: Theme.Spacing.none) {
                 if !tracks.isEmpty {
                     let currentKey = player.currentTrack?.playbackKey
-                    ForEach(tracks, id: \.playbackKey) { track in
+                    ForEach(HomeTrackDedupe.unique(tracks), id: \.playbackKey) { track in
                         LikedSimilarTrackRow(
                             track: track,
                             reason: model.likedSimilarSeedNames[track.playbackKey],
@@ -3330,4 +3336,14 @@ private func echoCoverURLs(from tracks: [Track], limit: Int = 8) -> [URL] {
         if urls.count >= limit { break }
     }
     return urls
+}
+
+
+/// 首页曲目去重（build-164）：按 playbackKey 保首现，
+/// 防插件供数重复 id 触发 SwiftUI 图断言崩溃。
+enum HomeTrackDedupe {
+    static func unique(_ tracks: [Track]) -> [Track] {
+        var seen = Set<String>()
+        return tracks.filter { seen.insert($0.playbackKey).inserted }
+    }
 }

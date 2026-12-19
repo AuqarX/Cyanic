@@ -422,9 +422,13 @@ struct ArtistFusedBackground: View {
     /// 源卡片已驻留的同图位图先行模糊上屏，主图就绪
     /// 后占位自动移出，不与主图双层叠加不透明度。
     private func fieldImage(url: URL) -> some View {
+        // 解码档 256（build-164 内存削减）：背景以 1/12 尺寸
+        // 渲染+强模糊再放大，256px 源图与 1024px 无视觉差，
+        // 本档解码与栅格成本显著下降；取色仍走默认档，
+        // 其驻留不变（多档并存，净增本档小图）。
         CachedAsyncImage(
             url: url.absoluteString.resizedImageURL(1024) ?? url,
-            animated: false
+            animated: false, maxPixelSize: 256
         ) {
             if let seed = ImageCache.shared.cachedImageVariant(for: url) {
                 Image(platformImage: seed)
@@ -975,7 +979,7 @@ struct ArtistInfoSheet: View {
         NavigationView {
             ScrollView {
                 VStack(spacing: Theme.Spacing.xxl) {
-                    CachedAsyncImage(url: imageURL)
+                    CachedAsyncImage(url: imageURL, maxPixelSize: 384)
                         .frame(width: 110, height: 110)
                         .clipShape(Circle())
                         .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8))

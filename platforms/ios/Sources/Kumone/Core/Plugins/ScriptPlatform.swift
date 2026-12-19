@@ -1349,6 +1349,12 @@ final class ScriptPlatform: PluginPlatform {
     }
 
     static func mapped(_ error: PluginError, capability: String, member: String) -> Error {
+        // 取消静默（build-164）：插件以 cancelled 码回取消时
+        // 映射为 CancellationError，消费面既有取消分支直接
+        // 上抛，不回退内置、不报读取失败。
+        if error.code == "cancelled" || error.code == "canceled" {
+            return CancellationError()
+        }
         switch error.code {
         case "unsupported":
             return PluginPlatformError.unsupported(capability: capability, member: member)

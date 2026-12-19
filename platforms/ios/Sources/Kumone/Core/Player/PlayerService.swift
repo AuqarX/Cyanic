@@ -1065,6 +1065,14 @@ final class PlayerService {
     @ObservationIgnored fileprivate var stallAnchorWall: Date?
     @ObservationIgnored fileprivate var stallAnchorPosition: TimeInterval = -1
     @ObservationIgnored fileprivate var stallRecoverySuppressedUntil: Date = .distantPast
+    /// 卡住换源轮次（build-164 复核 M2）：streamFailureRounds
+    /// 被 startPlaying 与装载成功双清零，卡住路径的 12 轮
+    /// 上限永不触发；专用计数在真正换源时 +1，位置实质
+    /// 推进（≥15 秒）或切歌时清零，≥4 走终态。
+    @ObservationIgnored private var stallRecoveryRounds = 0
+    /// 健康推进累计（复核 N1）：单锚窗增量只有 0.1–2 秒，
+    /// 「单窗 ≥15 秒」永不触发；改为累计满 15 秒清零轮次。
+    @ObservationIgnored private var stallHealthyAdvance: TimeInterval = 0
     @ObservationIgnored fileprivate var lastPrepareDuration: TimeInterval = 0
     @ObservationIgnored private var resolveDurationSamples: [TimeInterval] = []
 
@@ -1414,7 +1422,9 @@ final class PlayerService {
         startAt: TimeInterval
     ) async -> ChainOpenOutcome {
         chainLoadInFlight = true
-        defer { chainLoadInFlight = false }
+        // generation 化清零（复核 S-a）：被 force 作废的旧
+        // 装载恢复时不得清掉新装载的在途标志。
+        defer { if generation == resolveGeneration { chainLoadInFlight = false } }
 #if os(iOS)
         // A prepared handoff answer that still matches the
         // request opens directly (the LX start fast path).
@@ -1837,7 +1847,7 @@ final class PlayerService {
             track: track, loaded: loaded,
             resolved: resolved,
             startAt: position, generation: generation)
-        chainLoadInFlight = false
+        if generation == resolveGeneration { chainLoadInFlight = false }
         guard generation == resolveGeneration,
               currentTrack?.playbackKey == track.playbackKey else { return false }
         if started {
@@ -2057,8 +2067,11 @@ final class PlayerService {
     /// frozen position. Exhaustion is the resolver's: when
     /// every source is set aside the re-resolve fails and
     /// `handleOpenFailure` skips or stops.
-    private func handleChainFailure(_ error: Error) {
-        guard let track = currentTrack, !chainLoadInFlight else { return }
+    private func handleChainFailure(_ error: Error, forceDuringLoad: Bool = false) {
+        // forceDuringLoad（build-164 卡住恢复）：装载等待超时后
+        // 强制换源，startPlaying 会取消旧 resolveTask 并递增
+        // generation 使旧装载作废，不与在途装载竞态发布。
+        guard let track = currentTrack, forceDuringLoad || !chainLoadInFlight else { return }
         let position = backendPosition
         if position.isFinite, duration > 30, position > duration - 3 { return }
         streamFailureRounds += 1
@@ -2706,7 +2719,7 @@ final class PlayerService {
     /// retried on a backoff instead of every position tick (which
     /// would also burn the track's resolve-burst budget before its
     /// real start).
-    @ObservationIgnored private var preResolveFailure: (key: String, at: Date)?
+    @ObservationIgnored private var preResolveFailure: (key: String, at: Date, attempts: Int)?
     /// Safety net for a missed end-of-track event.
     @ObservationIgnored private var endWatchdogTask: Task<Void, Never>?
     /// resolveGeneration whose end event was already handled, so the
@@ -3593,6 +3606,10 @@ final class PlayerService {
         }
 
         if isPlaying { return true }
+        // 系统播放键/远程命令重播：卡住换源轮次清零
+        // （复核 P2，终态后锁屏按播放不得立即再终态）。
+        stallRecoveryRounds = 0
+        stallHealthyAdvance = 0
         if !backendHasItem {
             // Restored session: re-resolve the source.
             let resumeAt = SettingsManager.shared.resumePlaybackPosition ? pendingSeek : nil
@@ -3714,12 +3731,18 @@ final class PlayerService {
             handoffAwaitingFirstAudio = false
             endHandoffBackgroundTask(reason: "用户暂停")
         } else if !backendHasItem {
+            // 用户手动重播：卡住换源轮次清零（复核 N1，
+            // 终态停止后同曲重播不得立即再终态）。
+            stallRecoveryRounds = 0
+            stallHealthyAdvance = 0
             // Restored session: re-resolve the source and keep the saved position.
             let resumeAt = SettingsManager.shared.resumePlaybackPosition ? pendingSeek : nil
             startPlaying(track, indexUnchanged: true, resumeAt: resumeAt,
                          autoAdvance: currentStartWasAutoAdvance)
             return
         } else {
+            stallRecoveryRounds = 0
+            stallHealthyAdvance = 0
             resumeWithFade()
         }
         NowPlayingManager.shared.updateElapsed(nowPlayingAnchorElapsed, rate: nowPlayingAnchorRate)
@@ -4734,6 +4757,10 @@ final class PlayerService {
     /// completion.
     private func adoptAutoMixHandoff(_ context: PreparedAutoMix017Context) {
         let incoming = context.incoming
+        // AutoMix 采纳绕过 startPlaying 切歌：卡住换源轮次
+        // 在此清零，新曲不继承旧曲预算（复核 P1）。
+        stallRecoveryRounds = 0
+        stallHealthyAdvance = 0
         scrobbleIfNeeded(completed: true)
         advanceQueueIdentity(to: incoming)
         resolveGeneration += 1
@@ -5242,12 +5269,24 @@ final class PlayerService {
         let advanced = position - stallAnchorPosition
         let expected = wallDelta * Double(max(playbackRate, 0.5))
         if advanced < 0 || advanced >= expected * 0.5 {
+            // 健康推进累计满 15 秒：卡住换源轮次清零
+            // （复核 M2/N1；位置倒退视为新语境，累计归零）。
+            if advanced > 0 {
+                stallHealthyAdvance += advanced
+                if stallHealthyAdvance >= 15 {
+                    stallRecoveryRounds = 0
+                    stallHealthyAdvance = 0
+                }
+            } else {
+                stallHealthyAdvance = 0
+            }
             stallAnchorWall = now
             stallAnchorPosition = position
             return
         }
         guard wallDelta >= 8 else { return }
         guard now >= stallRecoverySuppressedUntil else { return }
+        stallHealthyAdvance = 0
         stallAnchorWall = nil
         stallRecoverySuppressedUntil = now.addingTimeInterval(20)
         DiagnosticLogStore.shared.append(
@@ -5261,7 +5300,79 @@ final class PlayerService {
                 "地址主机：\(currentResolvedURL?.host ?? "-")",
                 "处理：拒绝当前地址、重新解析并从卡住位置续播（上限四轮）",
             ].joined(separator: "\n"), runCategory: .playback)
-        handleChainFailure(URLError(.timedOut))
+        recoverFromStall(trackKey: track.playbackKey, position: position)
+    }
+
+    /// 卡住恢复（build-164）：handleChainFailure 在
+    /// chainLoadInFlight 时直接返回，卡住恢复曾被静默吞掉
+    /// （23:30:35 看门狗触发后无换源日志、38 秒后用户重开
+    /// App）。装载中则每 3 秒重试、最多 5 次，装载结束仍
+    /// 卡住才真正换源；位置已推进或已切歌则放弃。
+    private func recoverFromStall(trackKey: String, position: TimeInterval, attempt: Int = 0) {
+        guard currentTrack?.playbackKey == trackKey else { return }
+        // 等待期内用户暂停/拖动/歌词跳转：取消恢复，绝不
+        // 经 startPlaying 把播放拉起（复核 M1）。
+        guard isPlaying, !isScrubbing, lyricSeekTarget == nil else {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "播放卡住",
+                message: "用户已暂停或操作中，取消卡住恢复",
+                detail: "等待装载期间播放状态变化", runCategory: .playback)
+            return
+        }
+        if chainLoadInFlight {
+            guard attempt < 5 else {
+                if backendPosition > position + 2 {
+                    DiagnosticLogStore.shared.append(
+                        level: .info, category: "播放卡住",
+                        message: "卡住已自行恢复，取消换源",
+                        detail: "位置已推进至 \(String(format: "%.1f", backendPosition)) 秒", runCategory: .playback)
+                    return
+                }
+                DiagnosticLogStore.shared.append(
+                    level: .warning, category: "播放卡住",
+                    message: "卡住恢复等待装载超时，强制换源",
+                    detail: "等待 \(attempt * 3) 秒后装载仍未结束", runCategory: .playback)
+                stallSwitchSource(forceDuringLoad: true)
+                return
+            }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(3))
+                guard let self, !Task.isCancelled else { return }
+                self.recoverFromStall(trackKey: trackKey, position: position, attempt: attempt + 1)
+            }
+            return
+        }
+        if attempt > 0, backendPosition > position + 2 {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "播放卡住",
+                message: "卡住已自行恢复，取消换源",
+                detail: "位置已推进至 \(String(format: "%.1f", backendPosition)) 秒", runCategory: .playback)
+            return
+        }
+        stallSwitchSource(forceDuringLoad: false)
+    }
+
+    /// 卡住换源入口（复核 M2）：专用轮次计数封顶 4 轮，
+    /// 超限走终态（自动续播跳下一首、手动停止），不再
+    /// 无界 ping-pong 换源。
+    private func stallSwitchSource(forceDuringLoad: Bool) {
+        guard let track = currentTrack else { return }
+        guard stallRecoveryRounds < 4 else {
+            if currentStartWasAutoAdvance {
+                skipAfterHandoffFailure(
+                    track: track, reason: "播放反复卡住，换源四轮仍未恢复")
+            } else {
+                DiagnosticLogStore.shared.append(
+                    level: .error, category: "播放卡住",
+                    message: "《\(track.name)》反复卡住，换源四轮仍未恢复，已停止播放",
+                    detail: "卡住换源轮次达到上限", runCategory: .playback)
+                FeedbackCenter.shared.show("《\(track.name)》播放反复卡住，已停止播放", kind: .failure)
+                stopAfterPlaybackFailure()
+            }
+            return
+        }
+        stallRecoveryRounds += 1
+        handleChainFailure(URLError(.timedOut), forceDuringLoad: forceDuringLoad)
     }
 
     /// Per-tick handoff upkeep, driven by the position
@@ -5292,9 +5403,15 @@ final class PlayerService {
         }
 #endif
         if preResolveTargetKey == key, preResolveTask != nil { return }
-        if let failure = preResolveFailure, failure.key == key,
-           Date().timeIntervalSince(failure.at) < 6 {
-            return
+        // 失败退避递增（build-164）：同一首下一曲预备连续失败时
+        // 间隔 6→12→24→48→96→120 秒封顶，避免源不可用期每
+        // 6 秒重问一轮解析（日志 ×345 重试风暴）；换曲或成功
+        // 后计数清零，正常预备节奏不受影响。
+        if let failure = preResolveFailure, failure.key == key {
+            let backoff = min(120.0, 6.0 * pow(2.0, Double(min(failure.attempts - 1, 5))))
+            if Date().timeIntervalSince(failure.at) < backoff {
+                return
+            }
         }
         preResolveTask?.cancel()
         preResolveTargetKey = key
@@ -5359,6 +5476,8 @@ final class PlayerService {
         }
         recordResolveDuration(Date().timeIntervalSince(startedAt))
         lastPrepareDuration = Date().timeIntervalSince(startedAt)
+        // 预备成功清零失败退避计数（复核 S-f）。
+        if preResolveFailure?.key == key { preResolveFailure = nil }
         dropPreparedNextResolved()
         preparedNextResolved = PreparedNextResolved(
             trackKey: key,
@@ -5398,7 +5517,8 @@ final class PlayerService {
     }
 
     private func logPreResolveFailure(next: Track, reason: String) {
-        preResolveFailure = (next.playbackKey, Date())
+        let attempts = (preResolveFailure?.key == next.playbackKey ? preResolveFailure!.attempts : 0) + 1
+        preResolveFailure = (next.playbackKey, Date(), attempts)
         // A failed preparation is not yet a failed handoff: the real
         // start resolves again (and its failure path retries/skips).
         DiagnosticLogStore.shared.append(
@@ -5613,6 +5733,12 @@ final class PlayerService {
         listeningAnchor = nil
         stopChain()
         streamFailureRounds = 0
+        // 切歌或用户重新点播清零卡住换源轮次；同曲换源
+        // 续播（indexUnchanged）不清（复核 M2/N1）。
+        if currentTrack?.playbackKey != track.playbackKey || !indexUnchanged {
+            stallRecoveryRounds = 0
+            stallHealthyAdvance = 0
+        }
 #if os(iOS)
         // A new song starts with every source available.
         CodaChainSourceResolver.shared.resetStreamAttempts()
@@ -6244,7 +6370,7 @@ final class PlayerService {
     /// logs under the same 已入账确认 wording, marked as the
     /// plugin channel.
     private func confirmPluginReportInRecentPlays(song: NeteaseNCBLSong) async {
-        for delay in [5.0, 15.0, 40.0] {
+        for delay in [5.0, 15.0, 40.0, 120.0] {
             try? await Task.sleep(for: .seconds(delay))
             guard AccountStore.shared.isLoggedIn,
                   let platform = PluginManager.shared.platform(for: .netease)
@@ -6262,10 +6388,10 @@ final class PlayerService {
             }
         }
         DiagnosticLogStore.shared.append(
-            level: .warning, category: "网易云时长",
-            message: "NCBL 上报已接收但回读未确认（插件通道）",
-            detail: "trackID=\(song.trackID) 最近播放暂未出现（可能延迟入账）",
-            runCategory: .network)
+            level: .info, category: "网易云时长",
+            message: "NCBL 上报已接收，回读未确认（插件通道，延迟入账待结算核对）",
+            detail: "trackID=\(song.trackID) 最近播放暂未出现（终态：已接收）",
+            runCategory: .network, importance: .normal)
     }
 
     private func takePendingScrobbleSegments() -> [PendingScrobbleSegment] {

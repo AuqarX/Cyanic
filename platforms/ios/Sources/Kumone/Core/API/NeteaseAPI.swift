@@ -1023,7 +1023,7 @@ enum NeteaseAPI {
                 }
                 let line = "请求=\(level) 返回level=\(data.level ?? "-") 返回档=\(actual?.lxType ?? "未知") br=\(data.br) 结果=\(decision)"
                 Task { @MainActor in
-                    DiagnosticLogStore.shared.append(level: decision == "命中" ? .info : .warning, category: "网易云音源", message: "取流判定 \(level)", detail: line, runCategory: .source)
+                    DiagnosticLogStore.shared.append(level: .info, category: "网易云音源", message: "取流判定 \(level)", detail: line, runCategory: .source, importance: .normal)
                 }
                 if let actualRank, let levelRank, actualRank <= levelRank {
                     return data
@@ -1513,11 +1513,17 @@ enum NeteaseAPI {
     }
 
     static func similarSongs(id: Int, limit: Int = 30, offset: Int = 0) async throws -> [Track] {
+        // simiSong 的 offset 非条目偏移：真机 offset=5/10 恒返回
+        // 0 条、limit 亦被服务端固定窗口忽略（build-164 日志）。
+        // 改为 offset=0 拉满窗口后客户端切片，轮换偏移在本地实现。
+        let want = max(1, limit)
+        let skip = max(0, offset)
         let response: MeloXSimilarSongsResponse = try await client.weapi(
             "/api/v1/discovery/simiSong",
-            data: ["songid": id, "limit": limit, "offset": max(0, offset)]
+            data: ["songid": id, "limit": want + skip, "offset": 0]
         )
-        return MeloXNeteaseAdapter.tracks(from: response.songs)
+        let tracks = MeloXNeteaseAdapter.tracks(from: response.songs)
+        return Array(tracks.dropFirst(skip).prefix(want))
     }
 
     // MARK: - Albums

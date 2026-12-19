@@ -411,7 +411,29 @@ final class DiagnosticLogStore {
     /// 明细与末条时间，计数见 repeatCount，文本
     /// 日志在窗口关闭时补一行合并汇总（×N 与首末
     /// 时间），不丢计数。
-    func append(level: Level, category: String, message: String, detail: String? = nil,
+    /// 线程安全漏斗（build-164 崩溃修复）：append 的调用方遍布
+    /// 非隔离上下文（解析竞速、JS 回调、后台任务），Swift 5 语言
+    /// 模式下对 @MainActor 同步函数的直调不跳线程，entries 的
+    /// @Observable 变更会与主线程视图更新竞态并触发执行器断言
+    /// （build-163 七次 SIGABRT 的共同根因）。非主线程调用一律
+    /// 转投主线程执行，主线程调用保持同步语义不变。
+    nonisolated func append(level: Level, category: String, message: String, detail: String? = nil,
+                runCategory: DiagnosticLogCategory = .system,
+                importance: DiagnosticLogImportance? = nil) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                appendOnMain(level: level, category: category, message: message,
+                             detail: detail, runCategory: runCategory, importance: importance)
+            }
+        } else {
+            Task { @MainActor in
+                self.appendOnMain(level: level, category: category, message: message,
+                                  detail: detail, runCategory: runCategory, importance: importance)
+            }
+        }
+    }
+
+    private func appendOnMain(level: Level, category: String, message: String, detail: String? = nil,
                 runCategory: DiagnosticLogCategory = .system,
                 importance: DiagnosticLogImportance? = nil) {
         let now = Date()

@@ -98,6 +98,11 @@ actor QQMusicAPI {
     /// encrypt_uin per numeric uin, resolved once per account for the
     /// musicu collection modules (they key on the encrypted form).
     private var encryptedUINCache: [String: String] = [:]
+
+    /// 「我喜欢」路线 A（GetPlaylistDetail 设备通道）失败记忆
+    /// （build-164）：真机恒 code=40000 时记住失败时刻，30 分钟
+    /// 内直走 B 不再白试 A；到期后自动重试 A 一次。
+    private var likedRouteAFailedAt: [String: Date] = [:]
     /// Android-channel device identity for the strict RelationList module:
     /// QIMEI pair plus the GetSession uid/sid, bootstrapped lazily and
     /// persisted so the account keeps one stable device across launches.
@@ -395,6 +400,15 @@ actor QQMusicAPI {
     /// uin. Same homepage endpoint the profile read uses; c6 host first
     /// (the QQMusicApi reference route), then the profile host. The euin
     /// value itself is never logged, only whether it was obtained.
+    /// 插件会话派生补 euin（build-164）：内置 cookie 常不带
+    /// euin（运行时经 GetLoginUserInfo 解析、只进内存缓存），
+    /// QQ 插件 dailySongs 等 musicu 面认不出会话报
+    /// authRequired。派生时经此补齐，取不到返回 nil 不阻断恢复。
+    func pluginEncryptedUIN(cookie: String) async -> String? {
+        guard let auth = try? collectionAuth(cookie: cookie) else { return nil }
+        return try? await encryptedUIN(cookie: cookie, uin: auth.uin, gtk: auth.gtk)
+    }
+
     private func encryptedUIN(cookie: String, uin: String, gtk: Int) async throws -> String {
         if let cached = encryptedUINCache[uin], !cached.isEmpty { return cached }
         if let flight = encryptedUINFlights[uin] {
@@ -753,8 +767,16 @@ actor QQMusicAPI {
         let tid = await likedPlaylistTID(cookie: cookie, auth: auth)
         var lastError: Error?
 
-        // 路线 A
+        // 路线 A（失败记忆期内跳过直走 B）
+        let routeAKey = auth.uin
+        let routeASkipped = likedRouteAFailedAt[routeAKey].map {
+            Date().timeIntervalSince($0) < 1800
+        } ?? false
+        if routeASkipped {
+            Self.collectionLog("QQ 我喜欢读取 A 跳过（失败记忆期内）", detail: "直走 B")
+        }
         do {
+            if routeASkipped { throw APIError.serverMessage("QQ 我喜欢读取 A 失败记忆期内") }
             var rows: [[String: Any]] = []
             var begin = 0
             for _ in 0..<10 {
@@ -776,7 +798,10 @@ actor QQMusicAPI {
         } catch {
             if Self.isCancellation(error) { throw CancellationError() }
             lastError = error
-            Self.collectionLog("QQ 我喜欢读取 A 失败，转 B", detail: error.localizedDescription, failed: true)
+            if !routeASkipped {
+                likedRouteAFailedAt[routeAKey] = Date()
+                Self.collectionLog("QQ 我喜欢读取 A 失败，转 B", detail: error.localizedDescription, failed: true)
+            }
         }
 
         // 路线 B

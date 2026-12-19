@@ -1855,7 +1855,7 @@ private struct ReportPeriodCardView: View {
                                    startPoint: .topTrailing, endPoint: .bottomLeading)
                 }
         } else if let coverURL = snapshot.coverURL {
-            CachedAsyncImage(url: coverURL, animated: false) {
+            CachedAsyncImage(url: coverURL, animated: false, maxPixelSize: 512) {
                 Color.clear
             }
             .frame(width: 230, height: 230)
@@ -2198,7 +2198,7 @@ private struct ReportMonthCalendar: View {
     @ViewBuilder
     private func cellBackground(_ cell: ReportMonthCell) -> some View {
         if let coverURL = cell.coverURL, !cell.isFuture {
-            CachedAsyncImage(url: coverURL, animated: false) {
+            CachedAsyncImage(url: coverURL, animated: false, maxPixelSize: 160) {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(cellEmptyFill)
             }

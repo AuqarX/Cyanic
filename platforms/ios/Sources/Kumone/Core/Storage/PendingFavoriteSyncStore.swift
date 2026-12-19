@@ -29,6 +29,12 @@ final class PendingFavoriteSyncStore {
         /// fresh user intent (upsert) resets both.
         var attemptCount: Int? = nil
         var nextRetryAt: Date? = nil
+        /// Deterministic failure marker (privacy 401,
+        /// membership, unsupported, attempts exhausted):
+        /// the entry keeps the local intent but leaves the
+        /// retry rotation until the user re-toggles it
+        /// (upsert writes a fresh entry without the marker).
+        var blockedReason: String? = nil
 
         var entityKey: String { "\(kind)|\(source)|\(providerID)" }
     }
@@ -76,6 +82,9 @@ final class PendingFavoriteSyncStore {
     /// wait for the next trigger. User-initiated syncNow
     /// bypasses the due filter.
     private static let retryBatchLimit = 20
+    /// Consecutive failures after which an entry is treated
+    /// as deterministic and leaves the retry rotation.
+    private static let maxSyncAttempts = 8
     private static let retryBackoffBase: TimeInterval = 60
     private static let retryBackoffCap: TimeInterval = 30 * 60
     @ObservationIgnored private var pendingBackoffs: [(key: String, liked: Bool, updatedAt: Date,
@@ -107,6 +116,7 @@ final class PendingFavoriteSyncStore {
         if lastQQLoggedIn {
             Task { await PendingFavoriteSyncStore.shared.retry(platform: .tx, ignoreBackoff: true) }
         }
+        lastNeteaseProfileUserID = AccountStore.shared.profile?.userId
         if AccountStore.shared.profile != nil {
             Task { await PendingFavoriteSyncStore.shared.retry(platform: .wy, ignoreBackoff: true) }
         }
@@ -115,6 +125,7 @@ final class PendingFavoriteSyncStore {
     }
 
     @ObservationIgnored private var lastQQLoggedIn = false
+    @ObservationIgnored private var lastNeteaseProfileUserID: Int?
 
     private func observeQQLogin() {
         withObservationTracking {
@@ -140,8 +151,17 @@ final class PendingFavoriteSyncStore {
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if AccountStore.shared.profile != nil {
-                    Task { await PendingFavoriteSyncStore.shared.retry(platform: .wy, ignoreBackoff: true) }
+                // Only an identity change (sign-in / account
+                // switch) justifies ignoring backoff; profile
+                // republishes under the same account (plugin
+                // arrivals, refreshes) used to re-fire the
+                // whole queue every few seconds.
+                let userID = AccountStore.shared.profile?.userId
+                if userID != self.lastNeteaseProfileUserID {
+                    self.lastNeteaseProfileUserID = userID
+                    if userID != nil {
+                        Task { await PendingFavoriteSyncStore.shared.retry(platform: .wy, ignoreBackoff: true) }
+                    }
                 }
                 self.observeNeteaseProfile()
             }
@@ -283,7 +303,25 @@ final class PendingFavoriteSyncStore {
             return (true, nil)
         } catch {
             if error is CancellationError { return (false, nil) }
+            if let reason = Self.deterministicFailureReason(error) {
+                markBlocked(entry, reason: reason)
+                DiagnosticLogStore.shared.append(
+                    level: .warning, category: "收藏同步",
+                    message: "官方同步不可重试，已封顶",
+                    detail: "kind=\(entry.kind) platform=\(entry.source) liked=\(entry.liked) name=\(entry.name) \(reason)", runCategory: .network)
+                return (false, reason)
+            }
+            if (entry.attemptCount ?? 0) + 1 >= Self.maxSyncAttempts {
+                let reason = "重试 \(Self.maxSyncAttempts) 次仍未生效，已停止自动重试"
+                markBlocked(entry, reason: reason)
+                DiagnosticLogStore.shared.append(
+                    level: .warning, category: "收藏同步",
+                    message: "官方同步不可重试，已封顶",
+                    detail: "kind=\(entry.kind) platform=\(entry.source) liked=\(entry.liked) name=\(entry.name) \(reason)（末次错误：\(error.localizedDescription)）", runCategory: .network)
+                return (false, reason)
+            }
             markRetryBackoff(entry)
+            persistReconciledFailure(entry)
             DiagnosticLogStore.shared.append(
                 level: .error, category: "收藏同步",
                 message: "官方同步失败，保留队列",
@@ -343,6 +381,51 @@ final class PendingFavoriteSyncStore {
         persist()
     }
 
+    /// Failures retrying cannot fix: privacy/permission
+    /// answers and capability gaps. Returns the user-facing
+    /// reason, or nil for transient failures.
+    private static func deterministicFailureReason(_ error: Error) -> String? {
+        if let platformError = error as? PluginPlatformError {
+            switch platformError {
+            case .membershipRequired:
+                return "当前账号会员权限不足，官方同步已停止自动重试"
+            case .unsupported:
+                return "插件不支持该同步操作，已停止自动重试"
+            case .notFound:
+                return "官方内容不存在，已停止自动重试"
+            case .authRequired, .malformed:
+                return nil
+            }
+        }
+        let text = error.localizedDescription
+        if text.contains("隐私") || text.contains("401") {
+            return "歌单创建者已设置隐私，官方同步已停止自动重试"
+        }
+        if text.contains("暂无官方") || text.contains("未能识别") {
+            return "\(text)，已停止自动重试"
+        }
+        return nil
+    }
+
+    private func markBlocked(_ entry: Entry, reason: String) {
+        if let index = entries.firstIndex(where: { $0.entityKey == entry.entityKey }) {
+            guard entries[index].liked == entry.liked,
+                  entries[index].updatedAt == entry.updatedAt else { return }
+            entries[index].blockedReason = reason
+            entries[index].nextRetryAt = nil
+        } else {
+            // Reconcile-synthesized entries are not stored
+            // yet; persist the blocked marker so the next
+            // reconcile round does not synthesize it again.
+            var blocked = entry
+            blocked.blockedReason = reason
+            blocked.nextRetryAt = nil
+            entries.append(blocked)
+            pruneEntries()
+        }
+        persist()
+    }
+
     private func applyBackoff(key: String, liked: Bool, updatedAt: Date,
                               attemptCount: Int, nextRetryAt: Date) {
         guard let index = entries.firstIndex(where: { $0.entityKey == key }),
@@ -350,6 +433,22 @@ final class PendingFavoriteSyncStore {
               entries[index].updatedAt == updatedAt else { return }
         entries[index].attemptCount = attemptCount
         entries[index].nextRetryAt = nextRetryAt
+    }
+
+    /// Backoff bookkeeping for reconcile-synthesized entries
+    /// (not stored yet): persist them with their attempt
+    /// state so the throttle and the attempt cap apply
+    /// across rounds instead of resetting every trigger.
+    private func persistReconciledFailure(_ entry: Entry) {
+        guard entries.firstIndex(where: { $0.entityKey == entry.entityKey }) == nil else { return }
+        var stored = entry
+        stored.attemptCount = (entry.attemptCount ?? 0) + 1
+        let delay = min(Self.retryBackoffBase * pow(2, Double((stored.attemptCount ?? 1) - 1)),
+                        Self.retryBackoffCap)
+        stored.nextRetryAt = Date().addingTimeInterval(delay)
+        entries.append(stored)
+        pruneEntries()
+        persist()
     }
 
     private func applyPendingBackoffs() {
@@ -438,9 +537,13 @@ final class PendingFavoriteSyncStore {
         // queue against a failing endpoint cannot turn one
         // foreground trigger into hundreds of requests.
         let now = Date()
+        // Blocked entries (deterministic failures) never
+        // re-enter the rotation, login flips included; a
+        // fresh user toggle upserts an unblocked entry.
+        let activeWork = work.filter { $0.blockedReason == nil }
         let dueWork = ignoreBackoff
-            ? work
-            : work.filter { ($0.nextRetryAt ?? .distantPast) <= now }
+            ? activeWork
+            : activeWork.filter { ($0.nextRetryAt ?? .distantPast) <= now }
         let backoffSkipped = work.count - dueWork.count
         let orderedWork = dueWork.sorted { $0.updatedAt < $1.updatedAt }
         let batchWork = Array(orderedWork.prefix(Self.retryBatchLimit))

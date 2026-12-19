@@ -50,9 +50,11 @@ enum CodaChainCustomSourceDownload {
         }
         let goal = QualityRace.Goal(
             wanted: quality, strict: quality != .master, spatial: false)
-        guard let stream = try await LXHostCoordinator.shared.customResolve(
-            query: AudioSourceQuery(track: track), goal: goal, within: nil,
-            priority: .user) else {
+        guard let stream = try await MainActor.run({
+            try await LXHostCoordinator.shared.customResolve(
+                query: AudioSourceQuery(track: track), goal: goal, within: nil,
+                priority: .user)
+        }) else {
             throw AudioSourceMiss.noStream("自定义音源没有返回可下载的地址")
         }
         try Task.checkCancellation()

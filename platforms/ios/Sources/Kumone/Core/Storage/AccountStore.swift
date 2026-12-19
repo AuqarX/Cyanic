@@ -148,6 +148,9 @@ final class AccountStore {
     }
 
     func handlePluginAccountChange() async {
+        // 让出一拍（build-164 崩溃修复）：插件状态变更的门面
+        // 写不得落在 SwiftUI 视图更新同一轮内。
+        await Task.yield()
         lastPluginFingerprint = nil
         await handlePluginPlatformChange()
     }
@@ -164,6 +167,17 @@ final class AccountStore {
     }
 
     private func logPluginFallback(_ operation: String, _ error: Error) {
+        // An unregistered capability is not a read failure:
+        // the built-in path serves by design (info line only).
+        if let platformError = error as? PluginPlatformError,
+           case .unsupported = platformError {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "插件",
+                message: "网易云插件未声明该能力，已用内置供数",
+                detail: "operation=\(operation) error=\(error.localizedDescription)",
+                runCategory: .source)
+            return
+        }
         DiagnosticLogStore.shared.append(
             level: .warning, category: "插件",
             message: "网易云插件读取失败，已回退内置",
@@ -234,7 +248,7 @@ final class AccountStore {
             return false
         }
         async let membership = try? plugin.membership(of: pluginSavedAccount(plugin))
-        await refreshLibrary()
+        await refreshLibrary(force: true)
         pluginMembership = await membership
         await ListeningSyncStore.shared.refreshRemoteRecords(uid: profile.userId)
         return true
@@ -262,7 +276,7 @@ final class AccountStore {
         // run them together so the playlist list is not held
         // behind the membership round-trip.
         async let vip = NeteaseAPI.vipInfo()
-        await refreshLibrary()
+        await refreshLibrary(force: true)
         vipInfo = await vip
         await ListeningSyncStore.shared.refreshRemoteRecords(uid: profile.userId)
     }
@@ -273,15 +287,66 @@ final class AccountStore {
     /// the full request + mirror-sync cost.
     @ObservationIgnored private var libraryRefreshTask: Task<Void, Never>?
 
-    func refreshLibrary() async {
+    /// Refresh pacing (plugin-arrival storms): repeated
+    /// platform arrivals used to chain full library refreshes
+    /// back to back until NetEase rate-limited the account
+    /// （操作频繁）. A refresh that just landed satisfies
+    /// callers for a short window, and a rate-limit answer
+    /// opens a cooldown with one trailing retry instead of
+    /// hammering both the plugin and built-in paths.
+    @ObservationIgnored private var lastLibraryRefreshAt: Date?
+    @ObservationIgnored private var libraryRateLimitUntil: Date?
+
+    /// 资料库刷新是否处于限流冷却（复核 S-c）：冷却内
+    /// likedTrackIDs 为旧数据，调用方不得当作新鲜回读。
+    var isLibraryRateLimited: Bool {
+        guard let until = libraryRateLimitUntil else { return false }
+        return Date() < until
+    }
+    @ObservationIgnored private var libraryTrailingTask: Task<Void, Never>?
+    private static let libraryRefreshMinInterval: TimeInterval = 10
+    private static let libraryRateLimitCooldown: TimeInterval = 60
+
+    /// `force` bypasses the min-interval coalescing (write
+    /// verification reads must observe post-write state) but
+    /// never the rate-limit cooldown.
+    func refreshLibrary(force: Bool = false) async {
         if let inFlight = libraryRefreshTask {
             await inFlight.value
+            return
+        }
+        if let until = libraryRateLimitUntil, Date() < until {
+            scheduleLibraryTrailingRefresh(at: until)
+            return
+        }
+        if !force, let last = lastLibraryRefreshAt,
+           Date().timeIntervalSince(last) < Self.libraryRefreshMinInterval {
             return
         }
         let task = Task { await performRefreshLibrary() }
         libraryRefreshTask = task
         await task.value
         libraryRefreshTask = nil
+    }
+
+    private func scheduleLibraryTrailingRefresh(at date: Date) {
+        guard libraryTrailingTask == nil else { return }
+        libraryTrailingTask = Task { @MainActor [weak self] in
+            let delay = max(0, date.timeIntervalSinceNow)
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, !Task.isCancelled else { return }
+            self.libraryTrailingTask = nil
+            self.libraryRateLimitUntil = nil
+            await self.refreshLibrary()
+        }
+    }
+
+    private static func isRateLimitError(_ error: Error) -> Bool {
+        let text = error.localizedDescription.lowercased()
+        return text.contains("操作频繁") || text.contains("过于频繁")
+            || text.contains("请求频繁") || text.contains("too many requests")
+            || text.contains("rate limit") || text.contains("frequency")
+            || text.contains("429")
     }
 
     private func performRefreshLibrary() async {
@@ -311,10 +376,26 @@ final class AccountStore {
             likedTrackIDs = Set(fetchedLiked.map(\.id))
             likedIDsLoaded = true
             lastPlaylistSyncAt = .now
+            lastLibraryRefreshAt = Date()
             Task { await syncImportedPlaylistCopies() }
             return true
         } catch {
             if error is CancellationError { return true }
+            if Self.isRateLimitError(error) {
+                // Rate-limited: keep the stale library, open a
+                // cooldown, and retry once after it. Falling
+                // through to the built-in path would hit the
+                // same account limit again.
+                let until = Date().addingTimeInterval(Self.libraryRateLimitCooldown)
+                libraryRateLimitUntil = until
+                scheduleLibraryTrailingRefresh(at: until)
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "插件",
+                    message: "网易云刷新被限流，冷却后重试",
+                    detail: "operation=refreshLibrary error=\(error.localizedDescription)",
+                    runCategory: .network)
+                return true
+            }
             logPluginFallback("refreshLibrary", error)
             return false
         }
@@ -324,11 +405,35 @@ final class AccountStore {
         guard let uid = profile?.userId else { return }
         let started = Date()
         lastPlaylistSyncError = nil
-        async let playlists = try? NeteaseAPI.userPlaylists(uid: uid)
-        async let liked = try? NeteaseAPI.likedTrackIDs(uid: uid)
+        // liked 拉取保留错误（复核 T3）：限流时与歌单同开
+        // 冷却，不以旧 likedTrackIDs 冒充新鲜回读。
+        let likedTask = Task { () async -> Result<[Int], Error> in
+            do {
+                return .success(try await NeteaseAPI.likedTrackIDs(uid: uid))
+            } catch {
+                return .failure(error)
+            }
+        }
         // Publish the playlists the moment they land; the liked-IDs
         // request and the mirror sync must not hold the list hostage.
-        let fetchedPlaylists = await playlists
+        // The playlist fetch keeps its error so a rate-limit answer
+        // opens the same cooldown as the plugin path instead of
+        // being retried on every arrival.
+        var fetchedPlaylists: [PlaylistSummary]? = nil
+        do {
+            fetchedPlaylists = try await NeteaseAPI.userPlaylists(uid: uid)
+        } catch {
+            if Self.isRateLimitError(error) {
+                let until = Date().addingTimeInterval(Self.libraryRateLimitCooldown)
+                libraryRateLimitUntil = until
+                scheduleLibraryTrailingRefresh(at: until)
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "插件",
+                    message: "网易云刷新被限流，冷却后重试",
+                    detail: "operation=refreshLibrary source=builtin error=\(error.localizedDescription)",
+                    runCategory: .network)
+            }
+        }
         if let fetchedPlaylists {
             userPlaylists = fetchedPlaylists
             PlaylistLoadTiming.log(
@@ -337,9 +442,22 @@ final class AccountStore {
         } else {
             lastPlaylistSyncError = "云端歌单暂时无法获取，稍后可重试。"
         }
-        if let fetchedLiked = await liked {
+        if fetchedPlaylists != nil { lastLibraryRefreshAt = Date() }
+        switch await likedTask.value {
+        case .success(let fetchedLiked):
             likedTrackIDs = Set(fetchedLiked)
             likedIDsLoaded = true
+        case .failure(let error):
+            if Self.isRateLimitError(error), !isLibraryRateLimited {
+                let until = Date().addingTimeInterval(Self.libraryRateLimitCooldown)
+                libraryRateLimitUntil = until
+                scheduleLibraryTrailingRefresh(at: until)
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "插件",
+                    message: "网易云刷新被限流，冷却后重试",
+                    detail: "operation=refreshLibrary source=builtin-liked error=\(error.localizedDescription)",
+                    runCategory: .network)
+            }
         }
 
         // Do not show a successful sync timestamp when the playlist request
@@ -370,7 +488,7 @@ final class AccountStore {
             if let refreshed = await plugin.enrichedSessionProfile() ?? plugin.sessionProfile {
                 profile = refreshed
             }
-            await refreshLibrary()
+            await refreshLibrary(force: force)
             if let uid = profile?.userId {
                 await ListeningSyncStore.shared.refreshRemoteRecords(uid: uid)
             }
@@ -380,7 +498,7 @@ final class AccountStore {
         if let refreshed = try? await NeteaseAPI.userAccount() {
             profile = refreshed
         }
-        await refreshLibrary()
+        await refreshLibrary(force: force)
         if let uid = profile?.userId {
             await ListeningSyncStore.shared.refreshRemoteRecords(uid: uid)
         }
@@ -819,12 +937,23 @@ final class ListeningSyncStore {
             if let plugin = AccountStore.shared.pluginPlatform {
                 do {
                     records = try await plugin.playRanking(userID: plugin.activeUserID, week: true)
+                } catch is CancellationError {
+                    return
                 } catch {
-                    DiagnosticLogStore.shared.append(
-                        level: .warning, category: "插件",
-                        message: "网易云插件读取失败，已回退内置",
-                        detail: "operation=playRanking error=\(error.localizedDescription)",
-                        runCategory: .source)
+                    if let platformError = error as? PluginPlatformError,
+                       case .unsupported = platformError {
+                        DiagnosticLogStore.shared.append(
+                            level: .info, category: "插件",
+                            message: "网易云插件未声明该能力，已用内置供数",
+                            detail: "operation=playRanking error=\(error.localizedDescription)",
+                            runCategory: .source)
+                    } else {
+                        DiagnosticLogStore.shared.append(
+                            level: .warning, category: "插件",
+                            message: "网易云插件读取失败，已回退内置",
+                            detail: "operation=playRanking error=\(error.localizedDescription)",
+                            runCategory: .source)
+                    }
                     records = try await NeteaseAPI.playRecords(uid: uid, week: true)
                 }
             } else {

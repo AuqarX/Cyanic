@@ -105,6 +105,12 @@ final class PluginAccountBridge {
     // MARK: - State
 
     private var installed = false
+    /// Last restored session fingerprint per provider: a
+    /// re-arrival carrying the identical session (plugin
+    /// restart, state toggle round-trip) must not re-run the
+    /// full cache invalidation + facade refresh chain, which
+    /// chained library refreshes into NetEase rate limiting.
+    private var lastRestoredFingerprints: [String: String] = [:]
     private var changeObserver: NSObjectProtocol?
     private var maintainTasks: [String: Task<Void, Never>] = [:]
     private var restoreTasks: [String: Task<Void, Never>] = [:]
@@ -177,12 +183,31 @@ final class PluginAccountBridge {
     @discardableResult
     func restoreDerivedSession(for provider: MusicProvider) async -> Bool {
         guard let platform = PluginManager.shared.platform(for: provider) else { return false }
-        guard let account = deriveAccount(for: provider) else {
+        guard var account = deriveAccount(for: provider) else {
             journal(.info, "\(provider.rawValue)：无内置凭证，插件保持未登录")
             return false
         }
+        // QQ 派生补 euin（build-164）：cookie 缺 euin 时经内置
+        // 解析补齐再恢复，否则插件 dailySongs 等面 authRequired。
+        if provider == .qq,
+           (account.credentials["euin"] ?? "").isEmpty,
+           (account.credentials["encryptUin"] ?? "").isEmpty,
+           let cookie = ProviderSessionSupport.readCookie(service: Self.qqKeychainService),
+           let euin = await QQMusicAPI.shared.pluginEncryptedUIN(cookie: cookie),
+           !euin.isEmpty {
+            account.credentials["euin"] = euin
+            account.credentials["encryptUin"] = euin
+            journal(.info, "qq：插件会话派生已补 euin")
+        }
         let restored = await restore(account: account, on: platform, provider: provider)
         guard restored, !Task.isCancelled else { return false }
+        let fingerprint = ScriptPlatform.sessionFingerprint(
+            sourceID: account.sourceID, credentials: account.credentials)
+        if let fingerprint, lastRestoredFingerprints[provider.rawValue] == fingerprint {
+            journal(.info, "\(provider.rawValue)：插件会话未变化，跳过缓存失效")
+            return true
+        }
+        lastRestoredFingerprints[provider.rawValue] = fingerprint
         await refreshFacade(for: provider)
         writeLegacyCredentials(for: provider, account: account)
         invalidateCaches(for: provider, reason: .platformArrived)
@@ -585,6 +610,7 @@ final class PluginAccountBridge {
         case .arrived:
             break
         case .departed, .stopped, .uninstalled:
+            lastRestoredFingerprints[provider.rawValue] = nil
             stopMaintain(for: provider)
             removeLegacyCredentials(for: provider)
             invalidateCaches(for: provider, reason: .platformDeparted)

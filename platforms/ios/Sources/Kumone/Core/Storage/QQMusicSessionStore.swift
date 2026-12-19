@@ -140,6 +140,7 @@ final class QQMusicSessionStore {
     /// `handlePluginAccountChange` when the signed-in account
     /// itself changes under the same plugin.
     func handlePluginPlatformChange() async {
+        await Task.yield()
         let fingerprint = pluginPlatform.map { "plugin:\($0.sessionFingerprint ?? "nosession")" } ?? "builtin"
         guard fingerprint != lastPluginFingerprint else { return }
         lastPluginFingerprint = fingerprint
@@ -182,6 +183,18 @@ final class QQMusicSessionStore {
     }
 
     private func logPluginFallback(_ operation: String, _ error: Error) {
+        // A capability the plugin never registered is not a read
+        // failure: the built-in path serves by design, so this
+        // stays an info line instead of a warning.
+        if let platformError = error as? PluginPlatformError,
+           case .unsupported = platformError {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "插件",
+                message: "QQ 插件未声明该能力，已用内置供数",
+                detail: "operation=\(operation) error=\(error.localizedDescription)",
+                runCategory: .source)
+            return
+        }
         DiagnosticLogStore.shared.append(
             level: .warning, category: "插件",
             message: "QQ 插件读取失败，已回退内置",
@@ -405,6 +418,34 @@ final class QQMusicSessionStore {
         }
         _ = await plugin.refreshSessionProfile()
         let profile = plugin.sessionProfile
+        // Capability pre-check: a plugin that never registered
+        // coda.stats@1.getProfileStatistics (the QQ plugin) must
+        // not be called at all — its counts come from the
+        // built-in profile endpoint directly, with no failure
+        // journaled.
+        guard plugin.hasCapability("coda.stats@1", "getProfileStatistics") else {
+            if let cookie = await freshCookie(),
+               let builtinProfile = try? await QQMusicAPI.shared.profile(cookie: cookie) {
+                profileName = (profile?.nickname.isEmpty == false) ? profile?.nickname : builtinProfile.name
+                if let avatar = profile?.avatarUrl ?? builtinProfile.avatarURL { avatarURL = avatar }
+                applyCounts(builtinProfile)
+            } else if profile != nil {
+                profileName = (profile?.nickname.isEmpty == false) ? profile?.nickname : "QQ 音乐用户"
+                if let avatar = profile?.avatarUrl { avatarURL = avatar }
+                level = profile?.level ?? 0
+                fans = (profile?.followeds).flatMap { $0 > 0 ? $0 : nil }
+                follows = (profile?.follows).flatMap { $0 > 0 ? $0 : nil }
+                listenSongs = (profile?.listenSongs).flatMap { $0 > 0 ? $0 : nil }
+                profileError = "QQ 音乐未返回完整的粉丝/关注统计"
+            } else {
+                return false
+            }
+            isLoggedIn = true
+            sessionRevision &+= 1
+            _ = await freshCookie()
+            refreshVIP()
+            return true
+        }
         do {
             let statistics = try await plugin.profileStatistics(userID: plugin.activeUserID)
             profileName = (profile?.nickname.isEmpty == false) ? profile?.nickname : "QQ 音乐用户"

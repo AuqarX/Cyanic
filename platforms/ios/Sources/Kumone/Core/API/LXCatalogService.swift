@@ -159,11 +159,22 @@ enum LXCatalogService {
     /// same call retries on the built-in implementation once.
     /// One line per fallback, under the 插件 category.
     private static func logPluginFallback(platform: LXCatalogPlatform, surface: String, error: Error) {
+        // 取消静默（build-164）：取消不是读取失败，不记回退日志。
+        if error is CancellationError { return }
+        if let pluginError = error as? PluginError,
+           pluginError.code == "cancelled" || pluginError.code == "canceled" { return }
         let detail = "platform=\(platform.rawValue) surface=\(surface) error=\(String(describing: error))"
+        // An unregistered capability is not a read failure:
+        // the built-in path serves by design (info line only).
+        let unsupported: Bool = {
+            if let platformError = error as? PluginPlatformError,
+               case .unsupported = platformError { return true }
+            return false
+        }()
         Task { @MainActor in
             DiagnosticLogStore.shared.append(
-                level: .warning, category: "插件",
-                message: "目录·插件回退内置",
+                level: unsupported ? .info : .warning, category: "插件",
+                message: unsupported ? "目录·插件未声明该能力，已用内置供数" : "目录·插件回退内置",
                 detail: detail, runCategory: .network)
         }
     }

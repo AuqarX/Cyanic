@@ -22,6 +22,12 @@ final class LXHostCoordinator {
 
     /// Recent custom-resolve durations (seconds) for the P95 budget.
     private var resolveSamples: [TimeInterval] = []
+
+    /// 预取失败冷却（build-164）：同一曲目同一档位在预取/
+    /// 后台优先级下连续失败时，按 10→20→40→80→120 秒递增
+    /// 冷却，冷却内直接返回缓存失败不再问脚本；用户主动
+    /// 解析（.user）不受冷却限制，成功即清零。
+    private var prefetchFailures: [String: (at: Date, attempts: Int, reason: String)] = [:]
     /// In-flight / finished pre-resolves by `playbackKey|quality`.
     private var preResolveTasks: [String: Task<ResolvedSource?, Never>] = [:]
     private var preResolved: [String: ResolvedSource] = [:]
@@ -177,6 +183,16 @@ final class LXHostCoordinator {
                        priority: CodaChainCustomSourcePriority = .user) async throws -> AudioSourceStream? {
         let started = Date()
         defer { recordSample(Date().timeIntervalSince(started)) }
+        let failureKey = "\(query.playbackKey)|\(AudioSourceTiers.rank(goal.wanted))"
+        if priority != .user, let cached = prefetchFailures[failureKey] {
+            let cooldown = min(120.0, 10.0 * pow(2.0, Double(min(cached.attempts - 1, 4))))
+            if Date().timeIntervalSince(cached.at) < cooldown {
+                throw CodaChainResolveError.allSourcesFailed([
+                    .init(source: .custom, kind: .noStream,
+                          reason: cached.reason.isEmpty ? "LX 音源没有返回可播放地址" : cached.reason),
+                ])
+            }
+        }
         let store = CodaChainCustomSourceStore.shared
         let entries = await Self.entries(query, quality: goal.wanted, spatial: goal.spatial, store: store)
         guard !entries.isEmpty else { return nil }
@@ -217,6 +233,7 @@ final class LXHostCoordinator {
             if (found.stream.quality.map { AudioSourceTiers.rank($0) * 10 } ?? -1) >= next { break }
         }
         if let stream = best?.stream {
+            prefetchFailures[failureKey] = nil
             if let pin = stream.pin { CodaChainCustomSourceResults.shared.choose(query, pin) }
             return stream
         }
@@ -226,6 +243,10 @@ final class LXHostCoordinator {
             message: "自定义源解析失败",
             detail: "《\(query.track.name)》条目 \(states.count) 个，耗时 \(String(format: "%.1f", Date().timeIntervalSince(started)))s：\(failure.errorDescription ?? "")", runCategory: .source)
         let reason = failure.errorDescription ?? ""
+        if priority != .user {
+            let attempts = (prefetchFailures[failureKey]?.attempts ?? 0) + 1
+            prefetchFailures[failureKey] = (Date(), attempts, reason)
+        }
         throw CodaChainResolveError.allSourcesFailed([
             .init(source: .custom, kind: .noStream,
                   reason: reason.isEmpty ? "LX 音源没有返回可播放地址" : reason),
