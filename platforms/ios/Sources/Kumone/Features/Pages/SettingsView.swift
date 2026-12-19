@@ -50,6 +50,7 @@ struct SettingsView: View {
     /// 已注入 AppSettings.shared。
     @Environment(AppSettings.self) private var appSettings
     @Environment(PlayerService.self) private var player
+    @ObservedObject private var pluginManager = PluginManager.shared
     private var account = AccountStore.shared
 #if os(iOS)
     @Environment(\.dismiss) private var dismiss
@@ -340,6 +341,18 @@ struct SettingsView: View {
                         .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                 }
+                if page == .pluginManager {
+                    if !pluginManager.plugins.isEmpty {
+                        Text("\(pluginManager.plugins.count)")
+                            .font(AppFont.font(.subheadline))
+                            .foregroundStyle(.secondary)
+                    }
+                    if !pluginManager.updates.isEmpty {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 8, height: 8)
+                    }
+                }
                 Image(systemName: "chevron.forward")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
@@ -406,6 +419,10 @@ struct SettingsView: View {
                 // Coda 形态：设置里直达「自定义源管理」页，
                 // 不再经旧「音乐插件源」中间页与 sheet。
                 CodaChainCustomSourcesView(showsDoneButton: false)
+            case .pluginManager:
+                // 插件 A 方案阶段2：Coda 插件宿主的管理界面
+                // （源/安装/三态/日志/卸载），平台职责阶段3 接管。
+                PluginManagerView()
             default:
                 ScrollView {
                     VStack(alignment: .leading, spacing: Theme.Spacing.huge) {
@@ -502,6 +519,14 @@ struct SettingsView: View {
             // CodaChainCustomSourcesView；此处仅 macOS 内联占位。
             settingsGroupCard("自定义源管理") {
                 Text("自定义源管理在 iOS 上提供。")
+                    .font(AppFont.font(.caption))
+                    .foregroundStyle(.secondary)
+            }
+        case .pluginManager:
+            // iOS 上由 settingsDetailPage 直接呈现
+            // PluginManagerView；此处仅 macOS 内联占位。
+            settingsGroupCard("插件") {
+                Text("插件管理在 iOS 上提供。")
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
@@ -1389,6 +1414,7 @@ struct SettingsView: View {
         "系统歌词显示": "锁屏 灵动岛 控制中心 实时活动 歌词通知 系统歌词 格式 收藏 沉浸封面 动态封面 动态效果 低分辨率",
         "悬浮窗歌词": "悬浮窗 画中画 pip 翻译 下一句 字号",
         "自定义源管理": "lx 音源 脚本 导入 自定义源",
+        "插件": "插件 插件源 平台插件 网易云插件 qq插件 安装 卸载",
         "存储管理": "缓存 清理 下载 空间",
         "数据备份与恢复": "备份 导入 导出 恢复 icloud",
         "页面与标签栏": "底栏 液态 玻璃 漂浮 特效 触摸 震动 120hz 刷新率 帧率 性能 我的页 沉浸 背景 封面",
@@ -1407,7 +1433,7 @@ struct SettingsView: View {
     private static let sections: [SettingsSection] = [
         SettingsSection(title: "播放器", pages: [.playbackAudio, .autoMix, .playerInterface, .lyrics]),
         SettingsSection(title: "系统与扩展歌词", pages: [.systemLyrics, .floatingLyrics]),
-        SettingsSection(title: "内容与存储", pages: [.plugins, .storage]),
+        SettingsSection(title: "内容与存储", pages: [.plugins, .pluginManager, .storage]),
         SettingsSection(title: "界面与应用", pages: [.pageAndTabBar, .general]),
         SettingsSection(title: "关于与开发", pages: [.about])
     ]
@@ -1420,6 +1446,7 @@ struct SettingsView: View {
         case systemLyrics
         case floatingLyrics
         case plugins
+        case pluginManager
         case storage
         case pageAndTabBar
         case general
@@ -1436,6 +1463,7 @@ struct SettingsView: View {
             case .systemLyrics: return "系统歌词显示"
             case .floatingLyrics: return "悬浮窗歌词"
             case .plugins: return "自定义源管理"
+            case .pluginManager: return "插件"
             case .storage: return "存储管理"
             case .pageAndTabBar: return "页面与标签栏"
             case .general: return "通用"
@@ -1452,6 +1480,7 @@ struct SettingsView: View {
             case .systemLyrics: return "lock.display"
             case .floatingLyrics: return "pip"
             case .plugins: return "waveform.badge.plus"
+            case .pluginManager: return "puzzlepiece.extension"
             case .storage: return "internaldrive.fill"
             case .pageAndTabBar: return "rectangle.bottomthird.inset.filled"
             case .general: return "paintpalette.fill"
@@ -1468,6 +1497,7 @@ struct SettingsView: View {
             case .systemLyrics: return "锁屏与控制中心歌词、实时活动与通知"
             case .floatingLyrics: return "画中画悬浮歌词的显示与字号"
             case .plugins: return "导入脚本、管理自定义音源"
+            case .pluginManager: return "插件源、平台插件与权限管理"
             case .storage: return "缓存、下载与数据备份"
             case .pageAndTabBar: return "底栏、液态模式与刷新率"
             case .general: return "主题、强调色、语言、字体与壁纸"
@@ -1484,6 +1514,7 @@ struct SettingsView: View {
             case .systemLyrics: return ["系统歌词显示"]
             case .floatingLyrics: return ["悬浮窗歌词"]
             case .plugins: return ["自定义源管理"]
+            case .pluginManager: return ["插件"]
             case .storage: return ["存储管理", "数据备份与恢复"]
             case .pageAndTabBar: return ["页面与标签栏"]
             case .general: return ["通用", "壁纸"]
