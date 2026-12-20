@@ -70,15 +70,37 @@ final class DiscoverViewModel {
         case .wy:
             return category != "推荐歌单" && category != "排行榜" && category != "精品歌单"
         case .tx:
+            // QQ 插件分类路带官方排序参数（广场
+            // order 5/2）；宿主分类内容路无排序
+            // 参数，是否客户端排序由路线判定
+            // （routeClientSorts，fix182 复核
+            // 必挂 5），不在此一刀切。
             return category != "排行榜"
         case .aggregate, .kg, .kw:
             return false
         }
     }
 
-    /// 当前平台下该分区是否走客户端排序（build131）。
+    /// QQ 插件当前是否注册分类能力（fix182）：
+    /// 每次 load 前刷新（插件启停即时生效），
+    /// 决定 QQ 分类走官方序还是客户端序。
+    @ObservationIgnored private var qqBrowseCapable = false
+
+    /// QQ 本分类的实际供数路线是否客户端排序
+    /// （fix182 复核必挂 5）：插件有分类能力
+    /// 时全部分类走官方序（切排序重拉）；宿主
+    /// 供数时只有广场全部（推荐/全部）带官方
+    /// order，精品与各分类走客户端排序。
+    private func routeClientSorts(_ category: String) -> Bool {
+        guard platform == .tx, !qqBrowseCapable else { return false }
+        return category != "推荐歌单" && category != "全部"
+    }
+
+    /// 当前平台下该分区是否走客户端排序
+    /// （build131，fix182 路线感知）。
     private func usesClientSort(_ category: String) -> Bool {
-        !Self.officialSortApplicable(category, platform: platform)
+        routeClientSorts(category)
+            || !Self.officialSortApplicable(category, platform: platform)
     }
 
     /// 客户端排序（build131）：最热按播放量降序、
@@ -131,10 +153,12 @@ final class DiscoverViewModel {
 
     init() {
         // build130：记住上次选的分类与排序，冷启动直接
-        // 停在该分类（数据按该分类加载）；存量值不在
-        // 现行分类表内时回退推荐歌单。
+        // 停在该分类（数据按该分类加载）。QQ 官方
+        // 分类名不在静态表内（fix182）：先原样恢复，
+        // 平台归一在 followHome 按当前平台映射/
+        // 回退，不在此丢弃。
         if let saved = UserDefaults.standard.string(forKey: Self.categoryStorageKey),
-           Self.categories.contains(saved) {
+           !saved.isEmpty {
             category = saved
         }
         if let savedSort = UserDefaults.standard.string(forKey: Self.sortStorageKey),
@@ -233,6 +257,121 @@ final class DiscoverViewModel {
 
     var platform: LXCatalogPlatform = .wy
     var category = "推荐歌单"
+
+    /// QQ 官方分类树（fix182）：宿主直连
+    /// get_all_categories 全量分组（热门/主题/
+    /// 场景/心情/年代/流派/语种），分类条「更多」
+    /// 按组展开。未拉到时回退静态分类表（别名
+    /// 在目录层映射到官方 id）。
+    var qqCategoryGroups: [LXCatalogService.QQPlazaCategoryGroup] = []
+    @ObservationIgnored private var qqCategoriesTask: Task<Void, Never>?
+
+    /// 当前平台广场分类全集：网易云静态 13 类；
+    /// QQ 为推荐/排行榜/精品/全部 + 官方分类树
+    /// 全量（精品与广场「精品歌单」同指官方
+    /// 精品分类，不重复列）。
+    var plazaCategories: [String] {
+        guard platform == .tx, !qqCategoryGroups.isEmpty else {
+            return Self.categories
+        }
+        var names = ["推荐歌单", "排行榜", "精品歌单", "全部"]
+        var seen = Set(names)
+        for group in qqCategoryGroups {
+            for category in group.categories where category.name != "精品" {
+                if seen.insert(category.name).inserted {
+                    names.append(category.name)
+                }
+            }
+        }
+        return names
+    }
+
+    /// 分类条一级项：QQ 按官方名（国语即华语
+    /// 官方分类），网易云不变。
+    var plazaPrimaryCategories: [String] {
+        platform == .tx
+            ? ["推荐歌单", "精品歌单", "国语", "流行", "摇滚", "民谣"]
+            : Self.primaryCategories
+    }
+
+    /// 「更多」菜单分组：QQ 按官方分类组展开
+    /// 全分类（排行榜/全部置顶无组名），网易云
+    /// 静态更多表。
+    var plazaMoreGroups: [(title: String?, names: [String])] {
+        guard platform == .tx, !qqCategoryGroups.isEmpty else {
+            return [(nil, Self.moreCategories)]
+        }
+        var groups: [(title: String?, names: [String])] = [(nil, ["排行榜", "全部"])]
+        for group in qqCategoryGroups {
+            let names = group.categories.map(\.name).filter { $0 != "精品" }
+            if !names.isEmpty {
+                groups.append((group.name, names))
+            }
+        }
+        return groups
+    }
+
+    var plazaMoreCategories: [String] {
+        plazaMoreGroups.flatMap(\.names)
+    }
+
+    /// 拉 QQ 官方分类树（fix182）：单飞、失败
+    /// 静默保留静态表，下次进页再试。
+    func loadQQCategoriesIfNeeded() {
+        guard platform == .tx, qqCategoryGroups.isEmpty,
+              qqCategoriesTask == nil else { return }
+        qqCategoriesTask = Task { @MainActor [weak self] in
+            let groups = await LXCatalogService.qqPlazaCategoryGroups()
+            guard let self else { return }
+            self.qqCategoriesTask = nil
+            guard self.platform == .tx, !groups.isEmpty else { return }
+            self.qqCategoryGroups = groups
+            // 树到达先别名归一再判定（fix182 复核
+            // 必挂 4）：树未到时静态菜单选的欧美/
+            // 影视原声归一到英语/影视仍在官方
+            // 全集，不被 yank 回推荐。
+            let normalized = Self.normalizedCategory(self.category, for: .tx)
+            if normalized != self.category {
+                // 走 select 同步缓存键与加载（直接
+                // 改名会让 loadedKey 与新键错位、
+                // 续页被守卫挡住）。
+                self.select(normalized)
+                return
+            }
+            // 当前分类不在官方全集内时回推荐。
+            if !self.plazaCategories.contains(self.category) {
+                self.select("推荐歌单")
+            }
+        }
+    }
+
+    /// 切平台分类名归一（fix182）：QQ 官方名与
+    /// 网易云分类名互转（华语↔国语、欧美↔英语、
+    /// 影视原声↔影视），QQ 独有分类切回网易云
+    /// 时回推荐歌单。
+    private static func normalizedCategory(
+        _ category: String, for platform: LXCatalogPlatform
+    ) -> String {
+        switch platform {
+        case .tx:
+            switch category {
+            case "华语": return "国语"
+            case "欧美": return "英语"
+            case "影视原声": return "影视"
+            default: return category
+            }
+        case .wy:
+            switch category {
+            case "国语": return "华语"
+            case "英语": return "欧美"
+            case "影视": return "影视原声"
+            default:
+                return Self.categories.contains(category) ? category : "推荐歌单"
+            }
+        default:
+            return category
+        }
+    }
     /// 广场排序偏好（build130）：全局记一份、重启
     /// 保留；默认最新（#123 定版口径不变）。
     var sort: PlazaSort = .newest
@@ -364,8 +503,17 @@ final class DiscoverViewModel {
         let key = "\(mode)-\(platform.rawValue)"
         guard key != lastHomeKey else { return }
         lastHomeKey = key
-        guard platform != self.platform else { return }
+        // 分类名先归一再判平台变化（fix182 复核
+        // 必挂 3）：冷启动平台与默认值相同也会
+        // 早退，存量异平台分类名（如 QQ 粤语在
+        // 网易云首屏）必须先映射/回退。
+        category = Self.normalizedCategory(category, for: platform)
+        guard platform != self.platform else {
+            loadQQCategoriesIfNeeded()
+            return
+        }
         self.platform = platform
+        loadQQCategoriesIfNeeded()
         requestGeneration += 1
         loadTask?.cancel()
         resetPaginationUI()
@@ -516,6 +664,12 @@ final class DiscoverViewModel {
         if !platform.isPluginAvailable {
             enterPluginUnavailable()
             return
+        }
+        // QQ 排序路线能力先行刷新（fix182）：缓存
+        // 键的排序段按路线算，能力变化（插件
+        // 启停/换插件）不沿用旧路线键。
+        if platform == .tx {
+            qqBrowseCapable = await LXCatalogService.qqBrowseCategoryCapable()
         }
         let key = cacheKey(requested)
         if !force {
@@ -787,11 +941,12 @@ final class DiscoverViewModel {
         return hash &+ UInt64(bitPattern: Int64(generation)) &* 2654435761
     }
 
-    /// 失败文案带服务端 code/message，不再只报笼统描述。
-    /// 阶段4插件单路：映射目录错误与插件错误，
-    /// 内置 NeteaseAPIError 分支随内置删除。
+    /// 失败文案用用户语言（fix182）：只说发生了
+    /// 什么、怎么办，不暴露插件方法名、错误码
+    /// 与服务端原文（细节进诊断日志）。限流单
+    /// 独保留「操作频繁」口径。
     private static func failureMessage(for error: Error?) -> String {
-        guard let error else { return "加载失败，请稍后重试" }
+        guard let error else { return "歌单广场暂时加载失败，请稍后重试" }
         if let catalogError = error as? LXCatalogError {
             if catalogError == .platformUnavailable {
                 return "该平台插件未启用"
@@ -799,24 +954,15 @@ final class DiscoverViewModel {
             if catalogError == .rateLimited {
                 return "加载失败（操作频繁），请稍后再试"
             }
-            if catalogError == .invalidResponse {
-                return "加载失败（数据解析失败），请重试"
-            }
-            if catalogError == .unsupported {
-                return "当前平台暂不支持此功能"
-            }
-            return "加载失败（服务暂时不可用），请重试"
+            return "歌单广场暂时加载失败，请稍后重试"
         }
-        if let pluginError = error as? PluginError {
-            if pluginError.code == "405" {
-                return "加载失败（操作频繁），请稍后再试"
-            }
-            return "加载失败（\(pluginError.code)）：\(pluginError.message)"
+        if let pluginError = error as? PluginError, pluginError.code == "405" {
+            return "加载失败（操作频繁），请稍后再试"
         }
-        if let urlError = error as? URLError {
-            return "加载失败（\(urlError.code.rawValue)）：\(urlError.localizedDescription)"
+        if error is URLError {
+            return "网络连接失败，请检查网络后重试"
         }
-        return "加载失败：\(error.localizedDescription)"
+        return "歌单广场暂时加载失败，请稍后重试"
     }
 
     private func fetch(category: String, rotating: Bool) async throws
@@ -969,22 +1115,32 @@ final class DiscoverViewModel {
         // 窗口都按代次推进，连刷不重复同一批。
         var next = state
         next.generation = rotating ? state.generation + 1 : state.generation
-        // 广场推荐走官方排序第一页（#123 最新优先、
+        // 广场推荐走官方排序（#123 最新优先、
         // build131 全分区排序）：QQ 最新 order=2、
-        // 最热 order=5，刷新真重拉第一页。直走广场
-        // 歌单接口（recommendedContent 的歌曲拼装
-        // 在广场不消费，不再白拉详情）。
-        let playlists = try await LXCatalogService.recommendedSonglists(
-            platform: platform, limit: 30, page: 1,
+        // 最热 order=5。换一批按广场分页推进到
+        // 下一窗（fix182），到尾回绕第一页；直走
+        // 广场歌单接口（recommendedContent 的
+        // 歌曲拼装在广场不消费，不再白拉详情）。
+        var batchPage = rotating ? state.lxPage + 1 : 1
+        var playlists = try await LXCatalogService.recommendedSonglists(
+            platform: platform, limit: 30, page: batchPage,
             preferNewest: sort == .newest)
+        if playlists.isEmpty, batchPage > 1 {
+            playlists = try await LXCatalogService.recommendedSonglists(
+                platform: platform, limit: 30, page: 1,
+                preferNewest: sort == .newest)
+            batchPage = 1
+            next.cycleReset = true
+        }
+        next.lxPage = batchPage
         LXCatalogService.logSection(platform, page: "发现", section: "推荐歌单",
-            endpoint: "playlist.PlayListPlazaServer/get_playlist_by_tag(order=\(sort == .newest ? 2 : 5),page=1)",
+            endpoint: "playlist.PlayListPlazaServer/get_playlist_by_tag(order=\(sort == .newest ? 2 : 5),page=\(batchPage))",
             count: playlists.count)
         // build130 分页：QQ 推荐续页走广场同接口
         // page 推进（recommendedSonglists 既有分页
         // 参数）；满页才推断还有下一页。
         var page = PaginationState()
-        page.qqPage = 2
+        page.qqPage = batchPage + 1
         page.hasMore = playlists.count >= 30
         return (playlists.map(Item.playlist), [], next, page)
     }
@@ -1002,28 +1158,35 @@ final class DiscoverViewModel {
 
     private func fetchFeatured(rotating: Bool, state: RotationState) async throws
         -> (items: [Item], tracks: [Track], nextRotation: RotationState?, pagination: PaginationState) {
-        // QQ 没有网易云式精品歌单官方分类：精品位派生自
-        // 官方歌单广场排序第一页（#123 最新优先、
-        // build131 按当前排序 order=2/5），刷新真
-        // 重拉，不再分页轮换到旧批。走广场歌单接口
-        // 直取（sortedSonglists 的「最新」分类名会
-        // 强制最新排序，最热档走不通）。
-        let sorted = try await LXCatalogService.recommendedSonglists(
-            platform: platform, limit: 30, page: 1,
+        // QQ 精品走官方「精品」分类（fix182，
+        // get_all_categories 主题组精品 id）：
+        // 分类内容无官方排序参数，展示序走客户
+        // 端排序（最热播放量、最新更新时间）；
+        // 换一批按分类分页推进、到尾回绕。
+        var batchPage = rotating ? state.lxPage + 1 : 1
+        var routed = try await LXCatalogService.tagSonglistsWithRoute(
+            platform: platform, category: "精品歌单", page: batchPage, limit: 30,
             preferNewest: sort == .newest)
         var next = state
         next.generation = rotating ? state.generation + 1 : state.generation
-        next.lxPage = 1
-        next.cycleReset = false
+        if routed.playlists.isEmpty, batchPage > 1 {
+            routed = try await LXCatalogService.tagSonglistsWithRoute(
+                platform: platform, category: "精品歌单", page: 1, limit: 30,
+                preferNewest: sort == .newest)
+            batchPage = 1
+            next.cycleReset = true
+        }
+        next.lxPage = batchPage
         LXCatalogService.logSection(platform, page: "发现", section: "精品歌单",
-            endpoint: "playlist.PlayListPlazaServer/get_playlist_by_tag(order=\(sort == .newest ? 2 : 5),page=1)",
-            count: sorted.count)
-        // build130 分页：QQ 精品续页走同接口 page
-        // 推进（order 随当前排序，build131）。
+            endpoint: "QQ 官方精品分类(page=\(batchPage))",
+            count: routed.playlists.count)
+        // build130 分页：QQ 精品续页走同分类
+        // page 推进。
         var page = PaginationState()
-        page.qqPage = 2
-        page.hasMore = sorted.count >= 30
-        return (sorted.map(Item.playlist), [], next, page)
+        page.qqPage = batchPage + 1
+        page.hasMore = routed.playlists.count >= 30
+        page.qqSearchFallback = routed.searchFallback
+        return (routed.playlists.map(Item.playlist), [], next, page)
     }
 
     private func fetchGenre(keyword: String, rotating: Bool, state: RotationState) async throws
@@ -1055,22 +1218,33 @@ final class DiscoverViewModel {
                 if batch.count < 30 { break }
             }
             // 首屏已合并两页：续页从第 3 页起，第二页
-            // 不满即已耗尽。
+            // 不满即已耗尽；换一批自第 3 页起推进
+            // （fix182，不与首屏合并批重叠）。
             page.qqPage = 3
             page.hasMore = lastBatchFull
+            next.lxPage = 2
             LXCatalogService.logSection(platform, page: "发现", section: "分类歌单·\(keyword)",
                 endpoint: "QQ 分类歌单（标签广场优先，实际路线见目录层日志）",
                 count: merged.count)
             return (merged.map(Item.playlist), [], next, page)
         }
-        let routed = try await LXCatalogService.tagSonglistsWithRoute(
-            platform: platform, category: keyword, page: 1, limit: 30,
+        // 换一批按分类分页推进到下一窗（fix182），
+        // 到尾回绕第一页。
+        var batchPage = rotating ? state.lxPage + 1 : 1
+        var routed = try await LXCatalogService.tagSonglistsWithRoute(
+            platform: platform, category: keyword, page: batchPage, limit: 30,
             preferNewest: preferNewest)
+        if routed.playlists.isEmpty, batchPage > 1 {
+            routed = try await LXCatalogService.tagSonglistsWithRoute(
+                platform: platform, category: keyword, page: 1, limit: 30,
+                preferNewest: preferNewest)
+            batchPage = 1
+            next.cycleReset = true
+        }
         page.qqSearchFallback = routed.searchFallback
         let batch = routed.playlists
-        next.lxPage = 1
-        next.cycleReset = false
-        page.qqPage = 2
+        next.lxPage = batchPage
+        page.qqPage = batchPage + 1
         page.hasMore = batch.count >= 30
         LXCatalogService.logSection(platform, page: "发现", section: "分类歌单·\(keyword)",
             endpoint: "QQ 分类歌单（标签广场优先，实际路线见目录层日志）",
@@ -1174,12 +1348,14 @@ final class DiscoverViewModel {
             next.hasMore = batch.count >= 30
             return (batch.map(Item.playlist), next)
         case "精品歌单":
-            let batch = try await LXCatalogService.recommendedSonglists(
-                platform: platform, limit: 30, page: pagination.qqPage,
+            let routed = try await LXCatalogService.tagSonglistsWithRoute(
+                platform: platform, category: "精品歌单",
+                page: pagination.qqPage, limit: 30,
                 preferNewest: sort == .newest)
+            next.qqSearchFallback = pagination.qqSearchFallback || routed.searchFallback
             next.qqPage = pagination.qqPage + 1
-            next.hasMore = batch.count >= 30
-            return (batch.map(Item.playlist), next)
+            next.hasMore = routed.playlists.count >= 30
+            return (routed.playlists.map(Item.playlist), next)
         case "排行榜":
             next.hasMore = false
             return ([], next)
@@ -1207,7 +1383,7 @@ struct PlazaCategoryBar: View {
     @Namespace private var thumbNamespace
 
     private var selectedInMore: Bool {
-        DiscoverViewModel.moreCategories.contains(model.category)
+        model.plazaMoreCategories.contains(model.category)
     }
 
     var body: some View {
@@ -1222,7 +1398,7 @@ struct PlazaCategoryBar: View {
 
     private var segmentedBar: some View {
         HStack(spacing: Theme.Spacing.micro) {
-            ForEach(DiscoverViewModel.primaryCategories, id: \.self) { category in
+            ForEach(model.plazaPrimaryCategories, id: \.self) { category in
                 segmentButton(
                     label: DiscoverViewModel.shortLabel(for: category),
                     selected: model.category == category
@@ -1262,25 +1438,40 @@ struct PlazaCategoryBar: View {
         .buttonStyle(.plain)
     }
 
+    @ViewBuilder
+    private func moreMenuItems(_ names: [String]) -> some View {
+        ForEach(names, id: \.self) { category in
+            Button {
+                Haptics.tap()
+                withAnimation(Theme.Animation.springStandard) {
+                    model.select(category)
+                }
+            } label: {
+                // build131：更多菜单不带对号（旧版
+                // Label 图标对每项都渲染、透明度
+                // 切换在菜单里不生效、每项都带红
+                // 对号）；选中态由分类条滑块表达，
+                // 菜单内当前项只加粗区分。
+                Text(category)
+                    .fontWeight(model.category == category ? .semibold : .regular)
+            }
+        }
+    }
+
     /// 「更多」段：点按展开其余分类菜单；当前分类在
     /// 更多内时段面显示该分类名并带滑块，选定后
     /// 菜单收起、段面保留分类名（横条不跳变）。
     private var moreSegment: some View {
         Menu {
-            ForEach(DiscoverViewModel.moreCategories, id: \.self) { category in
-                Button {
-                    Haptics.tap()
-                    withAnimation(Theme.Animation.springStandard) {
-                        model.select(category)
+            // QQ 按官方分类组展开全分类（fix182）；
+            // 网易云单组静态表（组名为空不加头）。
+            ForEach(Array(model.plazaMoreGroups.enumerated()), id: \.offset) { _, group in
+                if let title = group.title {
+                    Section(title) {
+                        moreMenuItems(group.names)
                     }
-                } label: {
-                    // build131：更多菜单不带对号（旧版
-                    // Label 图标对每项都渲染、透明度
-                    // 切换在菜单里不生效、每项都带红
-                    // 对号）；选中态由分类条滑块表达，
-                    // 菜单内当前项只加粗区分。
-                    Text(category)
-                        .fontWeight(model.category == category ? .semibold : .regular)
+                } else {
+                    moreMenuItems(group.names)
                 }
             }
         } label: {
@@ -1611,6 +1802,7 @@ struct DiscoverView: View {
             sectionsMounted = true
             model.followHome(platform: settings.homeRecommendationPlatform,
                              mode: settings.homeRecommendationMode.rawValue)
+            model.loadQQCategoriesIfNeeded()
             async let plaza: Void = model.load(category: model.category)
             await home.load(loggedIn: account.isLoggedIn,
                             mode: settings.homeRecommendationMode,

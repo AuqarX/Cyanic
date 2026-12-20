@@ -1114,13 +1114,14 @@ enum LXCatalogService {
                 // 货架走广场公共池（fix176）：此前第 1 页
                 // 用 getRecommendedCollections，与 QQ
                 // 专属推荐同源整批，展示层去重把专属
-                // 滤空。广场「全部」与专属数据源独立；
-                // 插件无分类能力时其兜底仍回推荐池，
-                // 由展示层专属优先口径兜住。
-                let result = try await plugin.categoryPlaylists(
-                    category: "全部", order: preferNewest ? "new" : "hot",
+                // 滤空。广场「全部」与专属数据源独立。
+                // 插件无分类能力时宿主直连官方广场
+                // 供数（fix182），不再回推荐池冒充。
+                let routed = try await categoryPlaylistsRouted(
+                    platform: platform, category: "全部",
+                    order: preferNewest ? "new" : "hot",
                     limit: limit, offset: (safePage - 1) * limit)
-                return result.playlists.map { lxPlaylistSummary($0, bridge: bridge, platform: platform) }
+                return routed.playlists
             case .kg, .kw, .aggregate:
                 throw LXCatalogError.unsupported
             }
@@ -1205,26 +1206,15 @@ enum LXCatalogService {
         case .kg, .kw, .aggregate: throw LXCatalogError.unsupported
         case .wy, .tx: break
         }
-        guard let plugin = await pluginPlatform(for: platform) else {
+        guard await pluginPlatform(for: platform) != nil else {
             throw LXCatalogError.platformUnavailable
         }
-        let mapped: [LXPlaylistSummary]
-        do {
-            let bridge = await pluginBridge(plugin)
-            let result = try await plugin.categoryPlaylists(
-                category: category == "最新" ? "全部" : category,
-                order: newest ? "new" : "hot",
-                limit: limit, offset: (effectivePage - 1) * limit)
-            mapped = result.playlists.map {
-                lxPlaylistSummary($0, bridge: bridge, platform: platform)
-            }
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            logPluginFailure(platform: platform, surface: "categoryPlaylists", error: error)
-            throw error
-        }
-        if !mapped.isEmpty { return mapped }
+        let routed = try await categoryPlaylistsRouted(
+            platform: platform,
+            category: category == "最新" ? "全部" : category,
+            order: newest ? "new" : "hot",
+            limit: limit, offset: (effectivePage - 1) * limit)
+        if !routed.playlists.isEmpty { return routed.playlists }
         return try await searchSonglists(
             category, platform: platform, page: effectivePage, limit: limit)
     }
@@ -1297,29 +1287,21 @@ enum LXCatalogService {
         async throws -> (playlists: [LXPlaylistSummary], searchFallback: Bool) {
         let effectivePage = page
         if platform == .wy || platform == .tx {
-            guard let plugin = await pluginPlatform(for: platform) else {
+            guard await pluginPlatform(for: platform) != nil else {
                 throw LXCatalogError.platformUnavailable
             }
-            let mapped: [LXPlaylistSummary]
-            do {
-                let bridge = await pluginBridge(plugin)
-                let result = try await plugin.categoryPlaylists(
-                    category: category, order: preferNewest ? "new" : "hot",
-                    limit: limit, offset: (effectivePage - 1) * limit)
-                mapped = result.playlists.map {
-                    lxPlaylistSummary($0, bridge: bridge, platform: platform)
-                }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                logPluginFailure(platform: platform, surface: "categoryPlaylists", error: error)
-                throw error
-            }
-            if !mapped.isEmpty {
+            let routed = try await categoryPlaylistsRouted(
+                platform: platform, category: category,
+                order: preferNewest ? "new" : "hot",
+                limit: limit, offset: (effectivePage - 1) * limit)
+            if !routed.playlists.isEmpty {
                 logSection(platform, page: "发现", section: "分类歌单·\(category)",
-                           endpoint: "插件 coda.browse@1/getCategoryPlaylists",
-                           count: mapped.count)
-                return (mapped, false)
+                           endpoint: routed.endpoint,
+                           count: routed.playlists.count)
+                // 宿主分类内容无官方排序参数（fix182）：
+                // 与搜索回退同口径标记，Explore 对已
+                // 加载全集客户端排序。
+                return (routed.playlists, !routed.officialOrder)
             }
             // 插件分类为空：搜索回退路无官方排序参数，
             // 回基础序并标记 searchFallback，Explore 对
@@ -1329,6 +1311,309 @@ enum LXCatalogService {
             return (searched, true)
         }
         return (try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit), false)
+    }
+
+    /// 分类歌单统一供数（fix182）：网易云走插件
+    /// coda.browse@1/getCategoryPlaylists；QQ 插件
+    /// 支持分类能力时走插件，插件不支持（能力未
+    /// 注册）或返回为空时宿主直连 QQ 官方歌单
+    /// 广场接口供数（分类树全量、分类内容分页、
+    /// 广场全部官方排序），插件其余错误也先试
+    /// 宿主、宿主失败才抛插件错误。officialOrder
+    /// 标记本批是否带官方排序参数（插件路与广场
+    /// 全部为真，宿主分类内容为假、由上层客户端
+    /// 排序）。
+    private static func categoryPlaylistsRouted(
+        platform: LXCatalogPlatform, category: String, order: String,
+        limit: Int, offset: Int
+    ) async throws -> (playlists: [LXPlaylistSummary], total: Int?,
+                       officialOrder: Bool, endpoint: String) {
+        guard let plugin = await pluginPlatform(for: platform) else {
+            throw LXCatalogError.platformUnavailable
+        }
+        var pluginError: Error?
+        // QQ 先判分类能力（fix182 复核必挂 1）：
+        // 无能力时插件对全部/推荐回推荐池冒充
+        // 广场（fix176 同源问题），不得见非空就
+        // 走插件——无能力直接宿主供数。
+        let pluginCapable = platform != .tx
+            || (await qqBrowseCategoryCapable())
+        if pluginCapable {
+            do {
+                let bridge = await pluginBridge(plugin)
+                let result = try await plugin.categoryPlaylists(
+                    category: category, order: order, limit: limit, offset: offset)
+                let mapped = result.playlists.map {
+                    lxPlaylistSummary($0, bridge: bridge, platform: platform)
+                }
+                if !mapped.isEmpty {
+                    return (mapped, result.total, true,
+                            "插件 coda.browse@1/getCategoryPlaylists")
+                }
+                if platform != .tx {
+                    return (mapped, result.total, true,
+                            "插件 coda.browse@1/getCategoryPlaylists")
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if platform != .tx {
+                    logPluginFailure(platform: platform, surface: "categoryPlaylists", error: error)
+                    throw error
+                }
+                pluginError = error
+                logPluginFailure(platform: platform, surface: "categoryPlaylists", error: error)
+            }
+        }
+        // QQ 宿主供数（fix182）：插件不支持分类或
+        // 分类为空时直连官方广场。宿主没抛错就回
+        // 宿主结果（含空：换一批到尾的回绕与搜索
+        // 回退都靠空结果推进，复核必挂 2）；宿主
+        // 抛错才上抛插件错误。
+        let page = limit > 0 ? offset / limit + 1 : 1
+        do {
+            let host = try await qqPlazaPlaylists(
+                categoryName: category, order: order, page: page, limit: limit)
+            return (host.playlists, host.total, host.officialOrder, host.endpoint)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if let pluginError { throw pluginError }
+            throw error
+        }
+    }
+
+    /// QQ 插件当前是否注册分类歌单能力
+    /// （fix182）：广场排序路线判定（插件路
+    /// 官方序、宿主分类路客户端序）与供数路线
+    /// 共用。
+    static func qqBrowseCategoryCapable() async -> Bool {
+        guard let plugin = await pluginPlatform(for: .tx) else { return false }
+        return await MainActor.run {
+            plugin.hasCapability("coda.browse@1", "getCategoryPlaylists")
+        }
+    }
+
+    // MARK: - QQ 歌单广场宿主供数（fix182）
+
+    /// QQ 官方歌单分类（get_all_categories 全量
+    /// 分类树：热门/主题/场景/心情/年代/流派/
+    /// 语种分组）。
+    struct QQPlazaCategory: Equatable, Sendable {
+        let id: Int
+        let name: String
+    }
+
+    struct QQPlazaCategoryGroup: Equatable, Sendable {
+        let name: String
+        let categories: [QQPlazaCategory]
+    }
+
+    private actor QQPlazaCategoryCache {
+        private var groups: [QQPlazaCategoryGroup]?
+        func cached() -> [QQPlazaCategoryGroup]? { groups }
+        func store(_ value: [QQPlazaCategoryGroup]) { groups = value }
+    }
+
+    private static let qqPlazaCategoryCache = QQPlazaCategoryCache()
+
+    /// QQ 官方分类树（进程内缓存一次；拉取失败回
+    /// 空，调用方按静态分类名走搜索回退，不编
+    /// 分类）。
+    static func qqPlazaCategoryGroups() async -> [QQPlazaCategoryGroup] {
+        if let cached = await qqPlazaCategoryCache.cached() { return cached }
+        do {
+            let data = try await qqPlazaData(key: "tags", payload: [
+                "tags": ["method": "get_all_categories",
+                         "param": ["qq": ""],
+                         "module": "playlist.PlaylistAllCategoriesServer"],
+            ])
+            let rawGroups = (data["v_group"] as? [[String: Any]]) ?? []
+            let groups: [QQPlazaCategoryGroup] = rawGroups.compactMap { group in
+                guard let name = firstText(group["group_name"]) else { return nil }
+                let items = (group["v_item"] as? [[String: Any]]) ?? []
+                let categories: [QQPlazaCategory] = items.compactMap { item in
+                    guard let id = int(item["id"]), id > 0,
+                          let itemName = firstText(item["name"]) else { return nil }
+                    return QQPlazaCategory(id: id, name: itemName)
+                }
+                return categories.isEmpty ? nil
+                    : QQPlazaCategoryGroup(name: name, categories: categories)
+            }
+            if !groups.isEmpty {
+                await qqPlazaCategoryCache.store(groups)
+            }
+            return groups
+        } catch {
+            return []
+        }
+    }
+
+    /// 广场分类名 → 官方分类 id：官方名直配，
+    /// 旧广场名走别名（华语→国语、欧美→英语、
+    /// 影视原声→影视、精品歌单→精品）。
+    private static func qqPlazaCategoryID(
+        forName name: String, groups: [QQPlazaCategoryGroup]
+    ) -> Int? {
+        let aliases = ["华语": "国语", "欧美": "英语", "日韩": "韩语",
+                       "影视原声": "影视", "精品歌单": "精品"]
+        let target = aliases[name] ?? name
+        for group in groups {
+            for category in group.categories where category.name == target {
+                return category.id
+            }
+        }
+        // 分类树拉取失败时的常用官方 id 兜底
+        // （fix182 复核建议）：树不可用不等于
+        // 分类不存在，常用分类仍走官方内容，
+        // 其余回空走搜索回退。
+        let fallbackIDs = ["国语": 1, "英语": 3, "韩语": 4, "日语": 5,
+                           "粤语": 146, "流行": 3152, "摇滚": 41, "民谣": 48,
+                           "电子": 45, "轻音乐": 49, "ACG": 3202, "影视": 3201,
+                           "精品": 3819, "官方歌单": 3317]
+        return fallbackIDs[target]
+    }
+
+    /// 宿主 QQ 广场歌单：全部/推荐走
+    /// get_playlist_by_tag（官方 order 5 最热 /
+    /// 2 最新、sin 分页），其余分类走
+    /// get_category_content（官方分类内容分页，
+    /// 无排序参数、上层客户端排序）。接口形态
+    /// 与 LX tx songList 同口径（musicu.fcg
+    /// wk_v15，免登录公共广场数据）。
+    private static func qqPlazaPlaylists(
+        categoryName: String, order: String, page: Int, limit: Int
+    ) async throws -> (playlists: [LXPlaylistSummary], total: Int?,
+                       officialOrder: Bool, endpoint: String) {
+        let safePage = max(1, page)
+        let safeLimit = max(1, limit)
+        if ["全部", "推荐歌单", "热门"].contains(categoryName) {
+            let data = try await qqPlazaData(key: "playlist", payload: [
+                "comm": ["cv": 1602, "ct": 20],
+                "playlist": ["method": "get_playlist_by_tag",
+                             "param": ["id": 10000000,
+                                       "sin": safeLimit * (safePage - 1),
+                                       "size": safeLimit,
+                                       "order": order == "new" ? 2 : 5,
+                                       "cur_page": safePage],
+                             "module": "playlist.PlayListPlazaServer"],
+            ])
+            let items = (data["v_playlist"] as? [[String: Any]]) ?? []
+            let playlists = items.compactMap { qqPlazaSummary($0) }
+            logSection(.tx, page: "发现", section: "分类歌单·\(categoryName)",
+                       endpoint: "宿主 QQ 官方广场 get_playlist_by_tag(order=\(order == "new" ? 2 : 5),page=\(safePage))",
+                       count: playlists.count)
+            return (playlists, int(data["total"]), true,
+                    "宿主 QQ 官方广场 get_playlist_by_tag")
+        }
+        let groups = await qqPlazaCategoryGroups()
+        guard let categoryID = qqPlazaCategoryID(forName: categoryName, groups: groups) else {
+            return ([], nil, false, "宿主 QQ 官方分类（未匹配）")
+        }
+        let data = try await qqPlazaData(key: "playlist", payload: [
+            "comm": ["cv": 1602, "ct": 20],
+            "playlist": ["method": "get_category_content",
+                         "param": ["titleid": categoryID, "caller": "0",
+                                   "category_id": categoryID,
+                                   "size": safeLimit,
+                                   "page": safePage - 1, "use_page": 1],
+                         "module": "playlist.PlayListCategoryServer"],
+        ])
+        let content = (data["content"] as? [String: Any]) ?? [:]
+        let items = (content["v_item"] as? [[String: Any]]) ?? []
+        let playlists = items.compactMap { item -> LXPlaylistSummary? in
+            guard let basic = item["basic"] as? [String: Any] else { return nil }
+            return qqCategorySummary(basic)
+        }
+        logSection(.tx, page: "发现", section: "分类歌单·\(categoryName)",
+                   endpoint: "宿主 QQ 官方分类 get_category_content(id=\(categoryID),page=\(safePage))",
+                   count: playlists.count)
+        return (playlists, int(content["total_cnt"]), false,
+                "宿主 QQ 官方分类 get_category_content")
+    }
+
+    /// 广场全部条目 → LX 摘要（tid/title/
+    /// access_num/cover_url_medium/creator_info/
+    /// modify_time/song_ids 计数）。
+    private static func qqPlazaSummary(_ item: [String: Any]) -> LXPlaylistSummary? {
+        guard let tid = int(item["tid"]), tid > 0,
+              let title = firstText(item["title"]) else { return nil }
+        let creator = item["creator_info"] as? [String: Any]
+        return LXPlaylistSummary(
+            id: String(tid), name: title,
+            coverURL: firstText(item["cover_url_medium"], item["cover_url_big"],
+                                item["cover_url_small"]),
+            playCount: int(item["access_num"]) ?? 0,
+            trackCount: (item["song_ids"] as? [Any])?.count ?? 0,
+            description: firstText(item["desc"]),
+            author: firstText(creator?["nick"]),
+            source: .tx,
+            sortTime: int(item["modify_time"]) ?? int(item["create_time"]) ?? 0)
+    }
+
+    /// 分类内容条目 → LX 摘要（basic.tid/title/
+    /// play_cnt/song_cnt/cover.medium_url/
+    /// creator.nick/modify_time）。
+    private static func qqCategorySummary(_ basic: [String: Any]) -> LXPlaylistSummary? {
+        guard let tid = int(basic["tid"]), tid > 0,
+              let title = firstText(basic["title"]) else { return nil }
+        let cover = basic["cover"] as? [String: Any]
+        let creator = basic["creator"] as? [String: Any]
+        return LXPlaylistSummary(
+            id: String(tid), name: title,
+            coverURL: firstText(cover?["medium_url"], cover?["default_url"],
+                                cover?["big_url"]),
+            playCount: int(basic["play_cnt"]) ?? 0,
+            trackCount: int(basic["song_cnt"]) ?? 0,
+            description: firstText(basic["desc"]),
+            author: firstText(creator?["nick"]),
+            source: .tx,
+            sortTime: int(basic["modify_time"]) ?? int(basic["create_time"]) ?? 0)
+    }
+
+    /// musicu.fcg GET 形态（wk_v15 公共广场口径，
+    /// 与 LX tx songList 同参）：回 key 节点的
+    /// data 对象，code 非 0 或形态不识别抛
+    /// invalidResponse，不把空答冒充无内容。
+    private static func qqPlazaData(
+        key: String, payload: [String: Any]
+    ) async throws -> [String: Any] {
+        let json = try JSONSerialization.data(withJSONObject: payload)
+        var components = URLComponents(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!
+        components.queryItems = [
+            URLQueryItem(name: "loginUin", value: "0"),
+            URLQueryItem(name: "hostUin", value: "0"),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "inCharset", value: "utf-8"),
+            URLQueryItem(name: "outCharset", value: "utf-8"),
+            URLQueryItem(name: "notice", value: "0"),
+            URLQueryItem(name: "platform", value: "wk_v15.json"),
+            URLQueryItem(name: "needNewCode", value: "0"),
+            URLQueryItem(name: "data", value: String(decoding: json, as: UTF8.self)),
+        ]
+        guard let url = components.url else { throw LXCatalogError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 20
+        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            throw LXCatalogError.unavailable
+        }
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              int(root["code"]) == 0,
+              let node = root[key] as? [String: Any],
+              int(node["code"]) == 0,
+              let nodeData = node["data"] as? [String: Any] else {
+            throw LXCatalogError.invalidResponse
+        }
+        return nodeData
     }
 
     /// LX Search has two catalogue types: music and songlists. Songlists are
