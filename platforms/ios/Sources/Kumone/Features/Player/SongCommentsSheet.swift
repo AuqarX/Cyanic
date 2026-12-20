@@ -1,11 +1,25 @@
 import SwiftUI
 
-/// Song comments route through `LXCatalogService` (stage 4, plugin
-/// only): a track whose own platform has an active plugin reads that
-/// plugin's comments; otherwise the NetEase plugin's comments are used
-/// (a non-NetEase track is matched to its NetEase record first). With
-/// no NetEase plugin the sheet shows the plugin-unavailable state
-/// instead of matching against a missing search leg.
+/// Song comments (fix173 rework).
+///
+/// Routing: a track whose own platform has an active
+/// plugin reads that platform's comments — NetEase
+/// through the plugin (hot/latest/post/like/delete/
+/// reply), QQ through the host official read side
+/// (latest H5 endpoint + hot musicu list, floor replies
+/// inline; the QQ plugin merges both sorts into one
+/// list and cannot page them apart). Other tracks match
+/// to their NetEase record first. QQ has no plugin
+/// write capability, so its composer is an explicit
+/// read-only note, never a fake post box or a false
+/// "please log in".
+///
+/// Login-state alignment (fix173): the posting state is
+/// computed only after the account bridge has restored
+/// the plugin session for the route platform, and write
+/// calls re-push the session first — a signed-in user
+/// no longer meets a stale "login to comment" prompt
+/// from a session that had not landed yet.
 struct SongCommentsSheet: View {
     private enum Sort: String, CaseIterable, Identifiable {
         case hot
@@ -13,28 +27,32 @@ struct SongCommentsSheet: View {
 
         var id: String { rawValue }
         var title: String { self == .hot ? "热门评论" : "最新评论" }
+        var pluginSort: PluginCommentSort { self == .hot ? .hot : .newest }
+    }
+
+    private struct SegmentState {
+        var entries: [DisplayComment] = []
+        var total = 0
+        var hasMore = false
+        var nextOffset = 0
+        var beforeCursor: Double = 0
+        var settled = false
+        var failed = false
+        var loadingMore = false
     }
 
     let track: Track
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openLogin) private var openLogin
-    @State private var hotComments: [DisplayComment] = []
-    @State private var latestComments: [DisplayComment] = []
-    /// 两段各自的加载失败标记（#137 F4-11）：一段
-    /// 失败不拖垮另一段，选中段失败时明确提示
-    /// 并给重试，不回退另一段数据冒充。
-    @State private var hotLoadFailed = false
-    @State private var latestLoadFailed = false
+    @State private var segments: [Sort: SegmentState] = [.hot: SegmentState(), .latest: SegmentState()]
     @State private var sort: Sort = .hot
     @State private var isLoading = true
     @State private var error: String?
     @State private var retryToken = 0
     @State private var metadataNotice: String?
     @State private var draft = ""
-    /// 评论路由状态（加载时现查 PluginManager 定路由）：
-    /// 发表可用性、生效平台、是否插件路由、点赞/删除
-    /// 能力。插件评论只读（无 commentChanges）时
-    /// 发表入口隐藏。
+    @State private var replyTarget: DisplayComment?
+
     private enum PostingState: Equatable {
         case available
         case loginRequired
@@ -44,44 +62,27 @@ struct SongCommentsSheet: View {
     @State private var commentPlatform: LXCatalogPlatform = .wy
     @State private var canLikeComments = false
     @State private var canDeleteComments = false
-    /// 评论实际作用的曲目：自身平台插件路由时为原曲，
-    /// 网易云匹配路时为匹配到的网易云曲目。
     @State private var commentTrack: Track?
     @State private var pluginLoginTarget: PluginLoginTarget?
-
-    private var canPost: Bool { postingState == .available }
     @State private var isPosting = false
-    @State private var postStatusIsError = false
     @State private var backdropImage: PlatformImage?
-    /// 错误态是否属插件未启用（决定是否给「去插件
-    /// 管理」按钮；普通网络错误只给重新加载）。
     @State private var pluginUnavailable = false
 
-    /// 当前选中段的评论（#137 F4-11）：选中段为空
-    /// 就如实为空，不再静默回退另一段数据造成
-    /// 标签与内容脱钩；空段在界面明确提示。
-    private var visibleComments: [DisplayComment] {
-        sort == .hot ? hotComments : latestComments
-    }
-
-    private var visibleLoadFailed: Bool {
-        sort == .hot ? hotLoadFailed : latestLoadFailed
-    }
-
+    private var canPost: Bool { postingState == .available }
+    private var visible: SegmentState { segments[sort] ?? SegmentState() }
     private var otherSegmentHasComments: Bool {
-        sort == .hot ? !latestComments.isEmpty : !hotComments.isEmpty
+        segments[sort == .hot ? .latest : .hot]?.entries.isEmpty == false
     }
 
     private var emptySegmentTitle: String {
-        if hotComments.isEmpty, latestComments.isEmpty { return "暂无评论" }
+        let hotEmpty = segments[.hot]?.entries.isEmpty ?? true
+        let latestEmpty = segments[.latest]?.entries.isEmpty ?? true
+        if hotEmpty, latestEmpty { return "暂无评论" }
         return sort == .hot ? "暂无热门评论" : "暂无最新评论"
     }
 
     private var emptySegmentDetail: String {
-        if otherSegmentHasComments {
-            return "另一排序下有评论，可切换上方分段查看"
-        }
-        return "这首歌还没有评论"
+        otherSegmentHasComments ? "另一排序下有评论，可切换上方分段查看" : "这首歌还没有评论"
     }
 
     var body: some View {
@@ -105,10 +106,6 @@ struct SongCommentsSheet: View {
                     }
                 } else {
                     VStack(spacing: Theme.Spacing.none) {
-                        // 系统液态玻璃分段滑块（与资料库/搜索分类同款）：
-                        // 可点选可拖动、松手吸附，两段等宽。
-                        // 加载成功后恒显示：选中段为空/失败
-                        // 时用户仍可切换另一段（#137 F4-11）。
                         Picker("评论排序", selection: $sort) {
                             ForEach(Sort.allCases) { item in
                                 Text(item.title).tag(item)
@@ -121,17 +118,26 @@ struct SongCommentsSheet: View {
                             #endif
                         }
                         .padding(.horizontal)
-                        .padding(.vertical, Theme.Spacing.lg)
+                        .padding(.top, Theme.Spacing.lg)
 
+                        if visible.total > 0 {
+                            Text("共 \(visible.total) 条评论")
+                                .font(AppFont.font(.caption))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal)
+                                .padding(.top, Theme.Spacing.sm)
+                        }
                         if let metadataNotice {
                             Text(metadataNotice)
                                 .font(AppFont.font(.caption))
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal)
+                                .padding(.top, Theme.Spacing.sm)
                         }
 
-                        if visibleLoadFailed {
+                        if visible.failed && visible.entries.isEmpty {
                             VStack(spacing: Theme.Spacing.xxl) {
                                 emptyState(title: sort == .hot ? "热门评论加载失败" : "最新评论加载失败",
                                            detail: "请检查网络后重试",
@@ -139,60 +145,12 @@ struct SongCommentsSheet: View {
                                 Button("重新加载") { retryToken += 1 }
                                     .buttonStyle(.borderedProminent)
                             }
-                        } else if visibleComments.isEmpty {
+                        } else if visible.entries.isEmpty {
                             emptyState(title: emptySegmentTitle,
                                        detail: emptySegmentDetail,
                                        icon: "text.bubble")
                         } else {
-                        List(visibleComments) { comment in
-                            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                                HStack(alignment: .firstTextBaseline) {
-                                    Text(comment.author ?? "匿名用户")
-                                        .font(AppFont.font(.subheadline, weight: .medium))
-                                    if let date = commentDate(comment.date) {
-                                        Text(date)
-                                            .font(AppFont.font(.caption))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    if canLikeComments {
-                                        Button {
-                                            Task { await toggleLike(comment) }
-                                        } label: {
-                                            Text("赞 \(comment.likedCount)")
-                                                .font(AppFont.font(.caption))
-                                                .foregroundStyle(comment.liked ? Theme.accent : Color.secondary)
-                                        }
-                                        .buttonStyle(.plain)
-                                    } else {
-                                        Text("赞 \(comment.likedCount)")
-                                            .font(AppFont.font(.caption))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                Text(comment.content)
-                                    .font(AppFont.font(.body))
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .padding(.horizontal, Theme.Spacing.xxl)
-                            .padding(.vertical, Theme.Spacing.xl)
-                            .liquidGlassSurface(cornerRadius: Theme.Radius.card)
-                            .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
-                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                            .listRowBackground(Color.clear)
-                            .contextMenu {
-                                if canDeleteComments, comment.isOwn {
-                                    Button(role: .destructive) {
-                                        Task { await deleteComment(comment) }
-                                    } label: {
-                                        Label("删除评论", systemImage: "trash")
-                                    }
-                                }
-                            }
-                        }
-                        .listStyle(.plain)
-                        .scrollContentBackground(.hidden)
-                        .animation(Theme.Animation.standard, value: sort)
+                            commentList
                         }
                     }
                 }
@@ -216,15 +174,167 @@ struct SongCommentsSheet: View {
         .sheet(item: $pluginLoginTarget) { target in
             PluginLoginRouting.sheetContent(for: target)
         }
+        .onChange(of: pluginLoginTarget) { _, target in
+            // Login sheet dismissed: re-align the posting
+            // state with the (possibly new) session.
+            if target == nil {
+                Task { await alignPostingState() }
+            }
+        }
+    }
+
+    private var commentList: some View {
+        List {
+            ForEach(visible.entries) { comment in
+                commentRow(comment)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                    .listRowBackground(Color.clear)
+                    .onAppear {
+                        if comment.id == visible.entries.last?.id {
+                            Task { await loadMore() }
+                        }
+                    }
+            }
+            if visible.hasMore {
+                HStack(spacing: Theme.Spacing.md) {
+                    if visible.loadingMore { ProgressView() }
+                    Text(visible.loadingMore ? "正在加载更多…" : "加载更多")
+                        .font(AppFont.font(.subheadline))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .listRowBackground(Color.clear)
+                .onAppear { Task { await loadMore() } }
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .animation(Theme.Animation.standard, value: sort)
+    }
+
+    @ViewBuilder
+    private func commentRow(_ comment: DisplayComment) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            HStack(alignment: .center, spacing: Theme.Spacing.lg) {
+                CachedAsyncImage(url: comment.avatarURL?.resizedImageURL(128), maxPixelSize: 128) {
+                    Image(systemName: "person.crop.circle.fill")
+                        .resizable().scaledToFit().foregroundStyle(.tertiary)
+                }
+                .frame(width: 36, height: 36)
+                .clipShape(Circle())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(comment.author ?? "匿名用户")
+                        .font(AppFont.font(.subheadline, weight: .medium))
+                        .lineLimit(1)
+                    HStack(spacing: Theme.Spacing.sm) {
+                        if let date = commentDate(comment.date) {
+                            Text(date)
+                        }
+                        if let location = comment.location, !location.isEmpty {
+                            Text(location)
+                        }
+                    }
+                    .font(AppFont.font(.caption))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+                Spacer()
+                if canLikeComments {
+                    Button {
+                        Task { await toggleLike(comment) }
+                    } label: {
+                        Label("\(comment.likedCount)", systemImage: comment.liked ? "hand.thumbsup.fill" : "hand.thumbsup")
+                            .font(AppFont.font(.caption))
+                            .foregroundStyle(comment.liked ? Theme.accent : Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Label("\(comment.likedCount)", systemImage: "hand.thumbsup")
+                        .font(AppFont.font(.caption))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text(comment.content)
+                .font(AppFont.font(.body))
+                .fixedSize(horizontal: false, vertical: true)
+            if let replyTo = comment.replyTo {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("@\(replyTo.nickname)")
+                        .font(AppFont.font(.caption, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Text(replyTo.content)
+                        .font(AppFont.font(.caption))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                }
+                .padding(Theme.Spacing.md)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+            }
+            if !comment.replies.isEmpty {
+                VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                    ForEach(comment.replies) { reply in
+                        HStack(alignment: .top, spacing: Theme.Spacing.md) {
+                            CachedAsyncImage(url: reply.avatarURL?.resizedImageURL(96), maxPixelSize: 96) {
+                                Image(systemName: "person.crop.circle.fill")
+                                    .resizable().scaledToFit().foregroundStyle(.tertiary)
+                            }
+                            .frame(width: 24, height: 24)
+                            .clipShape(Circle())
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(reply.author ?? "匿名用户")
+                                    .font(AppFont.font(.caption, weight: .semibold))
+                                Text(reply.content)
+                                    .font(AppFont.font(.subheadline))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: Theme.Spacing.none)
+                            if reply.likedCount > 0 {
+                                Label("\(reply.likedCount)", systemImage: "hand.thumbsup")
+                                    .font(AppFont.font(.caption))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .padding(.leading, Theme.Spacing.xxl)
+                .padding(.vertical, Theme.Spacing.sm)
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(.primary.opacity(0.12))
+                        .frame(width: 2)
+                }
+            }
+            if canPost {
+                Button {
+                    replyTarget = comment
+                } label: {
+                    Label("回复", systemImage: "arrowshape.turn.up.left")
+                        .font(AppFont.font(.caption))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, Theme.Spacing.xxl)
+        .padding(.vertical, Theme.Spacing.xl)
+        .liquidGlassSurface(cornerRadius: Theme.Radius.card)
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+        .contextMenu {
+            if canDeleteComments, comment.isOwn {
+                Button(role: .destructive) {
+                    Task { await deleteComment(comment) }
+                } label: {
+                    Label("删除评论", systemImage: "trash")
+                }
+            }
+        }
     }
 
     /// 沉浸模糊封面背景（与播放页同源封面，静态模糊一次）。
     private var commentsBackdrop: some View {
         Group {
             if let backdropImage {
-                // 降采样后模糊（Coda 借鉴 #4）：1/4 分辨率
-                // 渲染 + 半径 15 模糊栅格化再放大，等效
-                // 半径 60 全屏实时模糊。
                 GeometryReader { proxy in
                     Image(platformImage: backdropImage)
                         .resizable()
@@ -251,68 +361,95 @@ struct SongCommentsSheet: View {
     @ViewBuilder
     private var commentComposer: some View {
         if postingState == .readOnly {
-            // 插件评论只读（如 QQ 插件无发表能力）：隐藏发表入口。
-            EmptyView()
+            // 插件无写能力（QQ 评论）：明确只读呈现，
+            // 不假装可发、也不误报未登录。
+            Text(commentPlatform == .tx
+                ? "QQ 音乐评论暂不支持在 Cyanic 内发表"
+                : "当前平台评论为只读")
+                .font(AppFont.font(.caption))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 40)
+                .liquidGlassSurface(cornerRadius: Theme.Radius.panel)
+                .padding(.horizontal, Theme.Spacing.md)
+                .padding(.bottom, Theme.Spacing.md)
         } else {
-        VStack(spacing: Theme.Spacing.sm) {
-            if canPost {
-                HStack(alignment: .bottom, spacing: Theme.Spacing.md) {
-                    TextField(commentPlatform == .tx ? "发表评论（QQ 音乐）" : "发表评论（网易云）",
-                              text: $draft, axis: .vertical)
-                        .lineLimit(1...4)
-                        .textFieldStyle(.plain)
-                        .padding(.horizontal, Theme.Spacing.xxl)
-                        .padding(.vertical, Theme.Spacing.lg)
-                        .liquidGlassSurface(cornerRadius: Theme.Radius.panel)
-
-                    Button {
-                        Task { await postComment() }
-                    } label: {
-                        if isPosting {
-                            ProgressView()
-                                .frame(width: 44, height: 44)
-                        } else {
-                            Image(systemName: "paperplane.fill")
-                                .frame(width: 44, height: 44)
+            VStack(spacing: Theme.Spacing.sm) {
+                if canPost {
+                    if let replyTarget {
+                        HStack(spacing: Theme.Spacing.sm) {
+                            Text("回复 @\(replyTarget.author ?? "匿名用户")")
+                                .font(AppFont.font(.caption))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer()
+                            Button {
+                                self.replyTarget = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("取消回复")
                         }
                     }
-                    .foregroundStyle(.white)
-                    .background(Theme.accent, in: Circle())
-                    .buttonStyle(.plain)
-                    .disabled(isPosting || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .opacity(isPosting || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1)
-                    .accessibilityLabel("发表评论")
-                }
-            } else {
-                Button {
-                    if let target = PluginLoginRouting.target(for: commentPlatform) {
-                        pluginLoginTarget = target
-                    } else {
-                        // 无插件：先关 sheet 再落账号页未启用
-                        // 态，避免 sheet 盖住账号页。
-                        dismiss()
-                        openLogin()
+                    HStack(alignment: .bottom, spacing: Theme.Spacing.md) {
+                        TextField(commentPlatform == .tx ? "发表评论（QQ 音乐）" : "发表评论（网易云）",
+                                  text: $draft, axis: .vertical)
+                            .lineLimit(1...4)
+                            .textFieldStyle(.plain)
+                            .padding(.horizontal, Theme.Spacing.xxl)
+                            .padding(.vertical, Theme.Spacing.lg)
+                            .liquidGlassSurface(cornerRadius: Theme.Radius.panel)
+
+                        Button {
+                            Task { await postComment() }
+                        } label: {
+                            if isPosting {
+                                ProgressView()
+                                    .frame(width: 44, height: 44)
+                            } else {
+                                Image(systemName: "paperplane.fill")
+                                    .frame(width: 44, height: 44)
+                            }
+                        }
+                        .foregroundStyle(.white)
+                        .background(Theme.accent, in: Circle())
+                        .buttonStyle(.plain)
+                        .disabled(isPosting || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .opacity(isPosting || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1)
+                        .accessibilityLabel("发表评论")
                     }
-                } label: {
-                    Label(commentPlatform == .tx ? "登录 QQ 音乐后发表评论" : "登录网易云后发表评论",
-                          systemImage: "person.crop.circle.badge.plus")
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                } else {
+                    Button {
+                        if let target = PluginLoginRouting.target(for: commentPlatform) {
+                            pluginLoginTarget = target
+                        } else {
+                            dismiss()
+                            openLogin()
+                        }
+                    } label: {
+                        Label(commentPlatform == .tx ? "登录 QQ 音乐后发表评论" : "登录网易云后发表评论",
+                              systemImage: "person.crop.circle.badge.plus")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .foregroundStyle(.primary)
+                    .liquidGlassSurface(cornerRadius: Theme.Radius.panel)
                 }
-                .foregroundStyle(.primary)
-                .liquidGlassSurface(cornerRadius: Theme.Radius.panel)
             }
-        }
-        .padding(.horizontal, Theme.Spacing.page)
-        .padding(.vertical, Theme.Spacing.lg)
-        .liquidGlassSurface(cornerRadius: Theme.Radius.sheet)
-        .padding(.horizontal, Theme.Spacing.md)
-        .padding(.bottom, Theme.Spacing.md)
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.vertical, Theme.Spacing.lg)
+            .liquidGlassSurface(cornerRadius: Theme.Radius.sheet)
+            .padding(.horizontal, Theme.Spacing.md)
+            .padding(.bottom, Theme.Spacing.md)
         }
     }
 
+    // MARK: - Loading
+
     private func refreshComments() async {
         await loadComments()
-        if error != nil || hotLoadFailed || latestLoadFailed {
+        let anyFailed = segments.values.contains { $0.failed && $0.entries.isEmpty }
+        if error != nil || anyFailed {
             FeedbackCenter.shared.show("评论刷新失败", kind: .failure)
         } else {
             FeedbackCenter.shared.show("已刷新", kind: .success)
@@ -322,28 +459,22 @@ struct SongCommentsSheet: View {
     private func loadComments() async {
         isLoading = true
         error = nil
-        hotComments = []
-        latestComments = []
-        hotLoadFailed = false
-        latestLoadFailed = false
+        segments = [.hot: SegmentState(), .latest: SegmentState()]
         metadataNotice = nil
-        postStatusIsError = false
         pluginUnavailable = false
+        replyTarget = nil
 
         do {
             let source = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
             let sourceIsNetease = source.isEmpty || source == "wy" || source == "netease" || source == "163"
             let trackIsQQ = source == "tx" || source == "qq" || source == "qqmusic"
 
-            // 评论路由现查（阶段4 插件单路）：曲目自身
-            // 平台插件活跃时走该插件评论；其余走网易云
-            // 插件评论（非网易云曲目先匹配网易云记录）。
-            // 网易云插件缺失时短路落未启用态，不进
-            // 匹配（匹配的网易云搜索腿同为插件单路，
-            // 必失败且错误文案误导）。
             var resolvedTrack = track
             var routePlatform: LXCatalogPlatform = .wy
-            if trackIsQQ, PluginManager.shared.platform(for: .qq) != nil {
+            if trackIsQQ {
+                // QQ comments read through the host official
+                // read side (fix173), which needs no QQ
+                // plugin: the plugin only gates posting.
                 routePlatform = .tx
             } else if sourceIsNetease {
                 routePlatform = .wy
@@ -362,9 +493,6 @@ struct SongCommentsSheet: View {
             do {
                 try await loadSegments(for: resolvedTrack, routePlatform: routePlatform)
             } catch {
-                // QQ 插件评论失败（无评论能力或抛错）：跨
-                // 平台回退网易云插件匹配路一次（插件→插件
-                // 回退，非内置回退），不整页报错。
                 guard routePlatform == .tx else { throw error }
                 resolvedTrack = try await matchedNeteaseTrack()
                 routePlatform = .wy
@@ -373,7 +501,7 @@ struct SongCommentsSheet: View {
 
             commentTrack = resolvedTrack
             commentPlatform = routePlatform
-            applyPostingState(routePlatform: routePlatform)
+            await alignPostingState()
 
             if (routePlatform == .wy && !sourceIsNetease)
                 || (routePlatform == .tx && !trackIsQQ) {
@@ -391,69 +519,106 @@ struct SongCommentsSheet: View {
         isLoading = false
     }
 
-    /// 热门/最新两段并发拉取（#137 F4-11）：切换分段
-    /// 只换展示不重拉；一段失败只标记该段，两段全
-    /// 失败才抛错。热门段取入口 hotComments、最新段
-    /// 取 comments，与改前两请求口径一致。
+    /// 两段首屏并发拉取：热门取 hotComments、最新取
+    /// comments；后续分页按段续拉（loadMore）。
     private func loadSegments(for commentTrack: Track,
                               routePlatform: LXCatalogPlatform) async throws {
+        async let hotLoad: Void = loadSegmentPage(.hot, track: commentTrack, routePlatform: routePlatform, reset: true)
+        async let latestLoad: Void = loadSegmentPage(.latest, track: commentTrack, routePlatform: routePlatform, reset: true)
+        _ = await (hotLoad, latestLoad)
+        let hotFailed = segments[.hot]?.failed ?? false
+        let latestFailed = segments[.latest]?.failed ?? false
+        if hotFailed, latestFailed {
+            throw SongCommentsError.loadFailed
+        }
+    }
+
+    private func loadMore() async {
+        guard let commentTrack, visible.hasMore, !visible.loadingMore else { return }
+        await loadSegmentPage(sort, track: commentTrack, routePlatform: commentPlatform, reset: false)
+    }
+
+    /// 一页续拉：网易云最新段带 beforeTime 游标（末条
+    /// 时间毫秒）稳定分页，热门段与 QQ 两段按 offset
+    /// 分页；全程按评论 id 去重。
+    @MainActor
+    private func loadSegmentPage(
+        _ segment: Sort, track: Track,
+        routePlatform: LXCatalogPlatform, reset: Bool
+    ) async {
+        var state = segments[segment] ?? SegmentState()
+        if reset { state = SegmentState() }
+        guard !state.loadingMore else { return }
+        if !reset, !state.hasMore { return }
+        state.loadingMore = true
+        segments[segment] = state
         let ownUserID = routePlatform == .wy
             ? (PluginManager.shared.platform(for: .netease)?.activeUserID ?? "")
             : (PluginManager.shared.platform(for: .qq)?.activeUserID ?? "")
-        async let hotResponse = LXCatalogService.comments(track: commentTrack, sort: .hot)
-        async let latestResponse = LXCatalogService.comments(track: commentTrack, sort: .newest)
-        var hotError: Error?
-        var latestError: Error?
         do {
-            let page = try await hotResponse
-            hotComments = uniqueComments(page.hotComments.map {
-                DisplayComment($0, ownUserID: ownUserID)
-            })
+            let page = try await LXCatalogService.comments(
+                track: track, sort: segment.pluginSort,
+                offset: state.nextOffset, limit: 25,
+                before: state.beforeCursor)
+            guard !Task.isCancelled else {
+                // 取消时复位续拉标志（fix173 复核）：
+                // 直接返回会让该段 loadingMore 永久为
+                // true、续拉被守卫挡死。
+                state.loadingMore = false
+                segments[segment] = state
+                return
+            }
+            let raw = segment == .hot ? page.hotComments : page.comments
+            var seen = Set(state.entries.map(\.id))
+            let fresh = raw.map { DisplayComment($0, ownUserID: ownUserID) }
+                .filter { seen.insert($0.id).inserted }
+            state.entries += fresh
+            state.total = page.total
+            state.nextOffset += raw.count
+            if let last = raw.last, last.time.timeIntervalSince1970 > 0 {
+                state.beforeCursor = last.time.timeIntervalSince1970 * 1_000
+            }
+            state.hasMore = page.hasMore && !raw.isEmpty
+            state.failed = false
+        } catch is CancellationError {
+            state.loadingMore = false
+            segments[segment] = state
+            return
         } catch {
-            if error is CancellationError || Task.isCancelled { throw CancellationError() }
-            hotError = error
+            state.failed = true
+            state.hasMore = false
         }
-        do {
-            let page = try await latestResponse
-            latestComments = uniqueComments(page.comments.map {
-                DisplayComment($0, ownUserID: ownUserID)
-            })
-        } catch {
-            if error is CancellationError || Task.isCancelled { throw CancellationError() }
-            latestError = error
-        }
-        if let hotError, latestError != nil {
-            throw hotError
-        }
-        hotLoadFailed = hotError != nil
-        latestLoadFailed = latestError != nil
+        state.loadingMore = false
+        state.settled = true
+        segments[segment] = state
     }
 
-    /// 依生效路由定发表/点赞/删除状态：看插件
-    /// descriptor 能力与会话（无 commentChanges 即
-    /// 只读隐藏发表入口）。无插件时评论已在加载段
-    /// 落未启用态，防御性置只读。
-    private func applyPostingState(routePlatform: LXCatalogPlatform) {
-        let provider: MusicProvider = routePlatform == .wy ? .netease : .qq
-        if let plugin = PluginManager.shared.platform(for: provider) {
-            canLikeComments = plugin.hasCapability("coda.comments@1", "likeComment")
-            canDeleteComments = plugin.hasCapability("coda.comments@1", "deleteComment")
-            if !plugin.descriptor.has(.commentChanges) {
-                postingState = .readOnly
-            } else if !plugin.hasSession {
-                postingState = .loginRequired
-            } else {
-                postingState = .available
-            }
-        } else {
+    /// 发表状态对齐（fix173）：先等账号桥把插件会话
+    /// 恢复到位再判定，宿主账号态与插件会话态不再
+    /// 脱节；无写能力 → 只读（明确呈现），有写能力
+    /// 且会话在场 → 可发，会话不在场 → 登录引导。
+    @MainActor
+    private func alignPostingState() async {
+        let provider: MusicProvider = commentPlatform == .wy ? .netease : .qq
+        _ = await PluginAccountBridge.shared.restoreDerivedSession(for: provider)
+        guard let plugin = PluginManager.shared.platform(for: provider) else {
             canLikeComments = false
             canDeleteComments = false
             postingState = .readOnly
+            return
+        }
+        canLikeComments = plugin.hasCapability("coda.comments@1", "likeComment")
+        canDeleteComments = plugin.hasCapability("coda.comments@1", "deleteComment")
+        if !plugin.descriptor.has(.commentChanges) {
+            postingState = .readOnly
+        } else if plugin.hasSession {
+            plugin.repushSession()
+            postingState = .available
+        } else {
+            postingState = .loginRequired
         }
     }
 
-    /// 非网易云曲目匹配网易云曲目：经目录入口的
-    /// 插件匹配搜索，匹配不到抛原有错误文案。
     private func matchedNeteaseTrack() async throws -> Track {
         guard let match = await LXCatalogService.matchingTrack(track, on: "wy") else {
             throw SongCommentsError.noMatchingSong
@@ -461,35 +626,41 @@ struct SongCommentsSheet: View {
         return match
     }
 
+    // MARK: - Writing
+
     private func postComment() async {
         let content = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty else { return }
         guard let commentTrack else {
-            postStatusIsError = true
             FeedbackCenter.shared.show("当前歌曲未匹配到网易云，暂时无法发表评论", kind: .failure)
             return
         }
-
         isPosting = true
-        postStatusIsError = false
         defer { isPosting = false }
-
         do {
-            try await LXCatalogService.postComment(track: commentTrack, content: content)
+            try await LXCatalogService.postComment(
+                track: commentTrack, content: content,
+                replyingTo: replyTarget?.id)
             draft = ""
+            replyTarget = nil
             await loadComments()
-            postStatusIsError = false
             FeedbackCenter.shared.show("评论已发送", kind: .success)
         } catch is CancellationError {
             return
         } catch {
-            // 写路径插件单路：失败直接报错，不回退
-            // 网页版发表（阶段4 取舍，插件风控拦截
-            // 时无网页兜底）。
-            postStatusIsError = true
-            FeedbackCenter.shared.show(
-                "发表失败：\(error.localizedDescription)", kind: .failure)
-            applyPostingState(routePlatform: commentPlatform)
+            if (error as? PluginPlatformError) == .authRequired {
+                // 会话确实失效：重新对齐状态后给准确
+                // 提示，不把能力/网络问题误报成未登录。
+                await alignPostingState()
+                FeedbackCenter.shared.show(
+                    postingState == .loginRequired
+                        ? "登录已过期，请重新登录后发表评论"
+                        : "发表失败：\(error.localizedDescription)",
+                    kind: .failure)
+            } else {
+                FeedbackCenter.shared.show(
+                    "发表失败：\(error.localizedDescription)", kind: .failure)
+            }
         }
     }
 
@@ -508,8 +679,8 @@ struct SongCommentsSheet: View {
     }
 
     private func applyLike(commentID: String, liked: Bool, delta: Int) {
-        func update(_ list: [DisplayComment]) -> [DisplayComment] {
-            list.map { item in
+        for key in segments.keys {
+            segments[key]?.entries = (segments[key]?.entries ?? []).map { item in
                 guard item.id == commentID else { return item }
                 var item = item
                 item.liked = liked
@@ -517,26 +688,23 @@ struct SongCommentsSheet: View {
                 return item
             }
         }
-        hotComments = update(hotComments)
-        latestComments = update(latestComments)
     }
 
     private func deleteComment(_ comment: DisplayComment) async {
         do {
             guard let commentTrack else { return }
             try await LXCatalogService.deleteComment(track: commentTrack, commentID: comment.id)
-            hotComments.removeAll { $0.id == comment.id }
-            latestComments.removeAll { $0.id == comment.id }
+            for key in segments.keys {
+                if var segment = segments[key] {
+                    segment.entries.removeAll { $0.id == comment.id }
+                    segments[key] = segment
+                }
+            }
             FeedbackCenter.shared.show("评论已删除", kind: .success)
         } catch {
             FeedbackCenter.shared.show(
                 "删除失败：\(error.localizedDescription)", kind: .failure)
         }
-    }
-
-    private func uniqueComments(_ comments: [DisplayComment]) -> [DisplayComment] {
-        var seen = Set<String>()
-        return comments.filter { seen.insert($0.id).inserted }
     }
 
     private func commentDate(_ date: Date?) -> String? {
@@ -547,7 +715,7 @@ struct SongCommentsSheet: View {
     private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
         return formatter
     }()
 
@@ -570,28 +738,46 @@ struct SongCommentsSheet: View {
 }
 
 private struct DisplayComment: Identifiable, Hashable {
+    struct ReplyTo: Hashable {
+        var nickname: String
+        var content: String
+    }
+
     let id: String
     let content: String
     let author: String?
+    let avatarURL: String?
+    let location: String?
     var likedCount: Int
     var liked: Bool = false
     var isOwn: Bool = false
     let date: Date?
+    let replyTo: ReplyTo?
+    let replies: [DisplayComment]
 
     init(_ comment: PluginComment, ownUserID: String) {
         id = comment.id
         content = comment.content
         author = comment.user.nickname.isEmpty ? nil : comment.user.nickname
+        avatarURL = comment.user.avatarURL
+        location = comment.location
         likedCount = comment.likedCount
         liked = comment.liked
         isOwn = !ownUserID.isEmpty && comment.user.id == ownUserID
         date = comment.time.timeIntervalSince1970 > 0 ? comment.time : nil
+        if let nickname = comment.replyToNickname, let content = comment.replyToContent {
+            replyTo = ReplyTo(nickname: nickname, content: content)
+        } else {
+            replyTo = nil
+        }
+        replies = comment.replies.map { DisplayComment($0, ownUserID: ownUserID) }
     }
 }
 
 private enum SongCommentsError: LocalizedError, Equatable {
     case noMatchingSong
     case pluginUnavailable
+    case loadFailed
 
     var errorDescription: String? {
         switch self {
@@ -599,6 +785,8 @@ private enum SongCommentsError: LocalizedError, Equatable {
             return "暂未找到对应的网易云歌曲，无法读取或发表评论。"
         case .pluginUnavailable:
             return "网易云插件未启用，评论不可用。"
+        case .loadFailed:
+            return "评论读取失败，请检查网络后重试。"
         }
     }
 }

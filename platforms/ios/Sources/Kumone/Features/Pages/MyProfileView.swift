@@ -376,7 +376,9 @@ struct MyProfileView: View {
             membershipBadge: OfficialMembershipBadge.netease(
                 name: account.pluginMembership?.name,
                 vipType: account.vipType,
-                isMember: account.hasActiveVIP),
+                isMember: account.hasActiveVIP,
+                level: account.membershipLevel,
+                iconURL: account.membershipIconURL),
             membershipText: account.isLoggedIn
                 ? (account.hasActiveVIP ? nil : (account.vipLabel ?? "非会员"))
                 : (PluginLoginRouting.isPluginManaged(.wy)
@@ -388,16 +390,18 @@ struct MyProfileView: View {
                 // 跳转目标，点按改走登录引导（见
                 // cardStatCell）。歌单格计数未落地时
                 // 显示「—」，不拿空数组的 0 冒充。
-                // 关注/粉丝只展示插件统计数值，不再跳转
-                // 社交页（阶段4 社交整删，插件无社交能力）。
+                // 关注进关注歌手页（插件 library 通道
+                // 供数）；粉丝只有官方计数、插件无粉
+                // 丝列表能力，进账号页如实呈现计数
+                // （fix173，不编列表）。
                 CardStat(slot: HeaderSlot(label: "关注", value: account.profile?.follows),
-                         destination: nil),
+                         destination: account.isLoggedIn ? .followedArtistsAll(.wy) : nil),
                 CardStat(slot: HeaderSlot(label: "歌单",
                                           value: account.isLoggedIn && neteasePlaylistsSettled
                                             ? account.userPlaylists.count : nil),
                          destination: account.isLoggedIn ? .neteaseAccountPlaylists : nil),
                 CardStat(slot: HeaderSlot(label: "粉丝", value: account.profile?.followeds),
-                         destination: nil),
+                         destination: account.isLoggedIn ? .providerProfile(.wy, section: .fans) : nil),
                 CardStat(slot: HeaderSlot(label: "听歌", value: account.profile?.listenSongs),
                          destination: account.isLoggedIn ? .listeningRank(.wy) : nil),
             ],
@@ -609,7 +613,8 @@ struct MyProfileView: View {
             // 无会员信息不显示，不编等级。
             membershipBadge: OfficialMembershipBadge.qq(
                 name: qqMusic.vipLabel,
-                isMember: qqMusic.isVIP == true),
+                isMember: qqMusic.isVIP == true,
+                level: qqMusic.level > 0 ? qqMusic.level : nil),
             membershipText: qqMusic.isLoggedIn
                 ? (qqMusic.isVIP == false ? "非会员" : nil)
                 : (PluginLoginRouting.isPluginManaged(.tx)
@@ -617,24 +622,35 @@ struct MyProfileView: View {
                     : "QQ 音乐插件未启用 · 点击查看"),
             stats: [
                 CardStat(slot: HeaderSlot(label: "关注", value: qqMusic.follows),
-                         destination: .providerProfile(.tx)),
+                         destination: .providerProfile(.tx, section: .follows)),
                 CardStat(slot: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.tx]),
-                         destination: .providerProfile(.tx)),
+                         destination: .platformPlaylistsAll(.tx)),
                 CardStat(slot: HeaderSlot(label: "粉丝", value: qqMusic.fans),
-                         destination: .providerProfile(.tx)),
-                // 听歌格读插件官方统计；官方取不到时
-                // 本机逐曲事件去重数兜底并标注「本机」
-                // 口径（fix170，不冒充官方累计；两者皆
-                // 无时渲染「—」）。
-                CardStat(slot: HeaderSlot(
-                            label: qqMusic.listenSongsIsLocal ? "听歌·本机" : "听歌",
-                            value: qqMusic.effectiveListenSongs),
-                         destination: .providerProfile(.tx)),
+                         destination: .providerProfile(.tx, section: .fans)),
+                // 听歌格（fix173）：QQ 官方听歌口径是
+                // 时长不是首数——官方累计时长在场时显
+                // 小时数并标「听歌时长」；官方时长取不
+                // 到时才退插件统计首数，再退本机去重数
+                // 并标注「本机」，不冒充官方累计。
+                CardStat(slot: qqListenSlot,
+                         destination: .providerProfile(.tx, section: .listening)),
             ],
             avatarAction: { previewAvatar(urlString: qqMusic.avatarURL, title: qqMusic.profileName ?? "QQ 音乐") },
             login: { presentLogin(.tx) }
         )
         .task(id: headerLoadKey(.tx)) { await loadHeaderCounts(.tx) }
+    }
+
+    /// QQ 听歌格（fix173）：官方累计时长（小时）优先；
+    /// 无官方时长时退首数口径（插件统计 → 本机去重
+    /// 并标注），两者皆无渲染「—」。
+    private var qqListenSlot: HeaderSlot {
+        if let total = qqMusic.officialTotalSeconds {
+            return HeaderSlot(label: "听歌时长", value: total / 3_600)
+        }
+        return HeaderSlot(
+            label: qqMusic.listenSongsIsLocal ? "听歌·本机" : "听歌",
+            value: qqMusic.effectiveListenSongs)
     }
 
     // MARK: Header count loading

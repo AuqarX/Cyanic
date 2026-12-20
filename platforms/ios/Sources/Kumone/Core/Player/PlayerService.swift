@@ -6438,12 +6438,50 @@ final class PlayerService {
     /// 定上报，LX/缓存流留空由上报器补取一次真实
     /// vkey。捕获失败（无 songmid）不建上下文，上报
     /// 静默跳过、播放不受影响。
+    /// 身份解析（fix173）：songmid 依次取 sourceMetadata
+    /// songmid/qqMid/mid 与 plugin_data.qqMid；数字 ID
+    /// 取 songId/qqSongId/plugin_data.qqSongId/全数字
+    /// songmid；mediaMid 取 strMediaMid/media_mid 与
+    /// plugin_data.qqMediaMid。只有数字 ID 时以其字符串
+    /// 作 songMid 交上报器反查；QQ 曲目身份全缺时打
+    /// 一次具名日志（按曲目去重防刷屏）。
     private func captureQQListeningContext(track: Track) {
         let platform = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
         guard ["tx", "qq", "qqmusic", "qq-music"].contains(platform) else { return }
-        let songMid = track.sourceMetadata["songmid"] ?? ""
-        guard !songMid.isEmpty else { return }
-        let numericID = songMid.allSatisfy(\.isNumber) ? Int(songMid) : nil
+        let metadata = track.sourceMetadata
+        let pluginData = Self.qqPluginData(from: metadata["plugin_data"])
+        func metaValue(_ keys: [String]) -> String? {
+            for key in keys {
+                if let value = metadata[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !value.isEmpty {
+                    return value
+                }
+            }
+            return nil
+        }
+        var songMid = metaValue(["songmid", "qqMid", "mid"])
+            ?? pluginData["qqMid"] ?? ""
+        var numericID: Int? = metaValue(["songId", "qqSongId"]).flatMap(Int.init)
+            ?? pluginData["qqSongId"].flatMap(Int.init)
+        if numericID == nil, !songMid.isEmpty, songMid.allSatisfy(\.isNumber) {
+            numericID = Int(songMid)
+        }
+        if songMid.isEmpty, let numericID {
+            songMid = String(numericID)
+        }
+        guard !songMid.isEmpty else {
+            if qqIdentityMissLoggedKey != track.playbackKey {
+                qqIdentityMissLoggedKey = track.playbackKey
+                DiagnosticLogStore.shared.append(
+                    level: .warning, category: "QQ 时长上报",
+                    message: "QQ 曲目身份缺失",
+                    detail: "歌曲《\(track.name)》无 songmid/数字 ID 上下文，本曲不上报（metadata 键：\(metadata.keys.sorted().prefix(16).joined(separator: ","))）",
+                    runCategory: .playback)
+            }
+            return
+        }
+        let mediaMid = metaValue(["strMediaMid", "media_mid", "mediaMid"])
+            ?? pluginData["qqMediaMid"]
         let durationMS = track.durationMS > 0
             ? track.durationMS
             : Int((track.duration * 1_000).rounded())
@@ -6455,14 +6493,20 @@ final class PlayerService {
         }
         qqListeningSong = QQReportSong(
             songMid: songMid, numericID: numericID, title: track.name,
-            artistNames: track.artists.map(\.name), durationMS: durationMS)
+            artistNames: track.artists.map(\.name), durationMS: durationMS,
+            mediaMid: mediaMid)
 #if os(iOS)
         qqServedOfficialQQ = servingSourceID == .qq
         qqStreamIsTrial = currentResolvedSource?.isTrial ?? false
-        if qqServedOfficialQQ, let url = currentResolvedURL,
+        // 实际流 vkey（fix173）：官方 QQ 流直接取；
+        // custom 流若落 QQ CDN 且 URL 带 vkey 参数，
+        // 该 vkey 即本曲真实 vkey，一并绑定（非 QQ
+        // CDN 的 vkey 参数不取，防误绑他源 token）。
+        if let url = currentResolvedURL,
            let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
            let vkey = components.queryItems?.first(where: { $0.name == "vkey" })?.value,
-           !vkey.isEmpty {
+           !vkey.isEmpty,
+           qqServedOfficialQQ || Self.isQQCDNURL(url) {
             qqStreamVKey = vkey
         } else {
             qqStreamVKey = nil
@@ -6472,6 +6516,30 @@ final class PlayerService {
         qqStreamIsTrial = false
         qqStreamVKey = nil
 #endif
+    }
+
+    private var qqIdentityMissLoggedKey: String?
+
+    private static func qqPluginData(from encoded: String?) -> [String: String] {
+        guard let encoded,
+              let object = (try? JSONSerialization.jsonObject(
+                with: Data(encoded.utf8))) as? [String: Any] else { return [:] }
+        var values: [String: String] = [:]
+        for (key, value) in object {
+            if let string = value as? String, !string.isEmpty {
+                values[key] = string
+            } else if let number = value as? NSNumber {
+                values[key] = number.stringValue
+            }
+        }
+        return values
+    }
+
+    private static func isQQCDNURL(_ url: URL) -> Bool {
+        let host = (url.host ?? "").lowercased()
+        return host.contains("qqmusic") || host.contains("gtimg")
+            || host.hasSuffix("music.tc.qq.com") || host.contains("y.qq.com")
+            || host.contains("stream.qqmusic")
     }
 
     /// 段结算分发 QQ 上报（fix170）：与 NCBL 段会计

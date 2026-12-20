@@ -1136,73 +1136,53 @@ enum LXCatalogService {
         return await MainActor.run { plugin.hasSession }
     }
 
-    /// 「你的专属推荐歌单」（fix170）：账号个性化推荐
-    /// 歌单，网易云走每日推荐歌单（recommend/resource，
-    /// 插件 coda.browse@1/getDailyCollections），QQ 走
-    /// 插件个性化推荐（recommendations@1/
-    /// getRecommendedCollections）。只问有登录会话的
-    /// 平台；插件缺失/未登录/未声明能力时该平台回空，
-    /// 不编数据。两平台并行，合并时网易云在前、按
-    /// compositeKey 去重。
-    static func personalRecommendedPlaylists(limit: Int = 30)
-        async -> (playlists: [LXPlaylistSummary], anySession: Bool) {
-        let platforms: [LXCatalogPlatform] = [.wy, .tx]
-        let results = await withTaskGroup(
-            of: (LXCatalogPlatform, [LXPlaylistSummary], Bool).self,
-            returning: [LXCatalogPlatform: ([LXPlaylistSummary], Bool)].self
-        ) { group in
-            for platform in platforms {
-                group.addTask {
-                    guard let plugin = await pluginPlatform(for: platform) else {
-                        return (platform, [], false)
-                    }
-                    let hasSession = await MainActor.run { plugin.hasSession }
-                    guard hasSession else { return (platform, [], false) }
-                    do {
-                        let bridge = await pluginBridge(plugin)
-                        let items: [PlaylistSummary]
-                        let endpoint: String
-                        switch platform {
-                        case .wy:
-                            items = try await plugin.dailyPlaylists()
-                            endpoint = "插件 coda.browse@1/getDailyCollections"
-                        case .tx:
-                            items = try await plugin.recommendedPlaylists(limit: limit)
-                            endpoint = "插件 recommendations@1/getRecommendedCollections"
-                        default:
-                            return (platform, [], hasSession)
-                        }
-                        let mapped = items.map {
-                            lxPlaylistSummary($0, bridge: bridge, platform: platform)
-                        }
-                        logSection(platform, page: "推荐", section: "专属推荐歌单",
-                                   endpoint: endpoint, count: mapped.count)
-                        return (platform, mapped, hasSession)
-                    } catch is CancellationError {
-                        return (platform, [], hasSession)
-                    } catch {
-                        logPluginFailure(platform: platform,
-                                         surface: "personalPlaylists", error: error)
-                        return (platform, [], hasSession)
-                    }
-                }
-            }
-            var collected: [LXCatalogPlatform: ([LXPlaylistSummary], Bool)] = [:]
-            for await (platform, playlists, hasSession) in group {
-                collected[platform] = (playlists, hasSession)
-            }
-            return collected
+    /// 「你的专属推荐歌单」（fix170，fix173 改跟随当前
+    /// 登录平台）：只问当前平台一个——网易云走每日
+    /// 推荐歌单（recommend/resource，插件
+    /// coda.browse@1/getDailyCollections），QQ 走插件
+    /// 个性化推荐（recommendations@1/
+    /// getRecommendedCollections）。插件缺失/未登录/
+    /// 未声明能力时回空，不编数据；两平台不再合并
+    /// 展示，标识与数据与「音乐动态」同规矩跟随
+    /// 当前平台。
+    static func personalRecommendedPlaylists(platform: LXCatalogPlatform,
+                                             limit: Int = 30)
+        async -> (playlists: [LXPlaylistSummary], hasSession: Bool) {
+        guard platform == .wy || platform == .tx,
+              let plugin = await pluginPlatform(for: platform) else {
+            return ([], false)
         }
-        var seen = Set<String>()
-        var merged: [LXPlaylistSummary] = []
-        for platform in platforms {
-            for playlist in results[platform]?.0 ?? []
-            where seen.insert(playlist.compositeKey).inserted {
-                merged.append(playlist)
+        let hasSession = await MainActor.run { plugin.hasSession }
+        guard hasSession else { return ([], false) }
+        do {
+            let bridge = await pluginBridge(plugin)
+            let items: [PlaylistSummary]
+            let endpoint: String
+            switch platform {
+            case .wy:
+                items = try await plugin.dailyPlaylists()
+                endpoint = "插件 coda.browse@1/getDailyCollections"
+            case .tx:
+                items = try await plugin.recommendedPlaylists(limit: limit)
+                endpoint = "插件 recommendations@1/getRecommendedCollections"
+            default:
+                return ([], hasSession)
             }
+            let mapped = items.map {
+                lxPlaylistSummary($0, bridge: bridge, platform: platform)
+            }
+            logSection(platform, page: "推荐", section: "专属推荐歌单",
+                       endpoint: endpoint, count: mapped.count)
+            var seen = Set<String>()
+            let deduped = mapped.filter { seen.insert($0.compositeKey).inserted }
+            return (deduped, hasSession)
+        } catch is CancellationError {
+            return ([], hasSession)
+        } catch {
+            logPluginFailure(platform: platform,
+                             surface: "personalPlaylists", error: error)
+            return ([], hasSession)
         }
-        let anySession = platforms.contains { results[$0]?.1 == true }
-        return (merged, anySession)
     }
 
     /// Loads the two real sorting feeds exposed by LX Mobile. Searching for
@@ -2700,17 +2680,28 @@ extension LXCatalogService {
         }
         let bridge = await pluginBridge(plugin)
         let intID = pluginArtistIntID(artistID, bridge: bridge)
+        // 官方总量与曲目批次并行预取（fix173 歌手页
+        // 提速）：总量缺失时原实现串行补一趟歌手详情
+        // 调用，首屏被拖住。预取任务独立运行并写入
+        // 总量缓存；首屏快路径不等待它（见下）。
+        let totalWarmTask = Task {
+            await pluginArtistSongTotal(
+                source: source, artistID: artistID, plugin: plugin, intID: intID)
+        }
+        let batchesStart = Date()
         var collected: [Track] = []
         var seen = Set<String>()
         var cursor = offset
         var total: Int?
         var hasMore = true
         var duplicatePage = false
+        var batchCount = 0
         for _ in 0..<8 {
             if collected.count >= limit { break }
             if Task.isCancelled { throw CancellationError() }
             let page = try await plugin.artistTracks(
                 id: intID, limit: max(50, limit - collected.count), offset: cursor)
+            batchCount += 1
             if total == nil { total = page.total }
             let converted = pluginTracks(page.tracks, platform: source)
             if converted.isEmpty {
@@ -2727,17 +2718,39 @@ extension LXCatalogService {
             hasMore = page.hasMore
             if !hasMore { break }
         }
-        if total == nil {
-            total = await pluginArtistSongTotal(
-                source: source, artistID: artistID, plugin: plugin, intID: intID)
+        let batchesMS = Int(Date().timeIntervalSince(batchesStart) * 1000)
+        // 首屏快路径（fix173）：首屏已拿到可播曲目且
+        // 插件自报还有后续时，总量与全量补齐都不挡
+        // 首屏——总量由预取任务后台落缓存（头部计数
+        // 先显示已加载数、续拉/重进时补齐），全量
+        // 语料延后到续拉页（offset>0）再建，语料
+        // 前缀与本页同序、切片口径不变。
+        let firstScreenFastPath = offset == 0 && !collected.isEmpty
+        if total == nil, !firstScreenFastPath {
+            total = await totalWarmTask.value
         }
         let totalUnreached = total.map { offset + collected.count < $0 } ?? false
         let needsCorpus = duplicatePage
             || (collected.isEmpty && (total == nil || totalUnreached))
             || (!hasMore && totalUnreached)
         if needsCorpus {
+            if firstScreenFastPath {
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "歌手详情",
+                    message: "歌手首屏先行（全量补齐延后）",
+                    detail: "platform=\(source.rawValue) artist=\(artistID) 首屏=\(collected.count) 首 批次=\(batchCount) 曲目耗时=\(batchesMS)ms duplicatePage=\(duplicatePage) hasMore=\(hasMore) total=\(total.map(String.init) ?? "未知")",
+                    runCategory: .interface, importance: .debug)
+                return (collected, total, cursor - offset, true)
+            }
+            let corpusStart = Date()
             let corpus = try await buildPluginArtistCorpus(
                 source: source, artistID: artistID, plugin: plugin, bridge: bridge)
+            let corpusMS = Int(Date().timeIntervalSince(corpusStart) * 1000)
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "歌手详情",
+                message: "歌手曲目分页耗时（全量补齐）",
+                detail: "platform=\(source.rawValue) artist=\(artistID) offset=\(offset) 批次=\(batchCount) 曲目耗时=\(batchesMS)ms 全量补齐耗时=\(corpusMS)ms corpus=\(corpus.tracks.count)",
+                runCategory: .interface, importance: .debug)
             // An empty or clearly-short corpus (transient
             // plugin failure mid-build) must not pin the
             // artist to a broken list for the whole
@@ -2749,6 +2762,13 @@ extension LXCatalogService {
                 await artistCorpusCache.store(cacheKey, corpus)
             }
             return artistCorpusSlice(corpus, offset: offset, limit: limit)
+        }
+        if offset == 0 {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "歌手详情",
+                message: "歌手曲目分页耗时",
+                detail: "platform=\(source.rawValue) artist=\(artistID) offset=0 批次=\(batchCount) 曲目耗时=\(batchesMS)ms 首屏=\(collected.count) 首 total=\(total.map(String.init) ?? "未知（后台预取）") hasMore=\(hasMore || totalUnreached)",
+                runCategory: .interface, importance: .debug)
         }
         return (collected, total, cursor - offset, hasMore || totalUnreached)
     }
@@ -4068,15 +4088,24 @@ extension LXCatalogService {
                        endpoint: "宿主直连 music.radioProxy.MbTrackRadioSvr/get_radio_track id=99 firstplay=\(first ? 1 : 0)",
                        count: tracks.count)
             return tracks
+        } catch is CancellationError {
+            // 任务取消不是取歌失败（fix173）：页面任务
+            // 重启/切平台取消在途请求时静默上抛，不打
+            // 失败行（日志 16:26:53 误报根因）。
+            throw CancellationError()
         } catch {
             // Failure detail for the first real-device
             // verdict (fix172 复核 S1): the reason plus
             // firstplay distinguish credential, session
-            // and module rejections in the log.
+            // and module rejections in the log. Wire code
+            // and response keys ride along (fix173).
+            let codeText = (error as? QQHostMusicuError)?.code
+                .map { " code=\($0)" } ?? ""
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "歌手漫游",
                 message: "猜你喜欢流取歌失败（firstplay=\(first ? 1 : 0)）",
-                detail: error.localizedDescription, runCategory: .network)
+                detail: "\(error.localizedDescription)\(codeText)",
+                runCategory: .network)
             throw error
         }
     }
@@ -4356,19 +4385,27 @@ extension LXCatalogService {
         }
     }
 
-    /// 歌曲评论（只读）。插件单路：无插件时抛
-    /// platformUnavailable，页面据此引导启用插件。
+    /// 歌曲评论。网易云走插件单路；QQ 走宿主官方读
+    /// 侧（fix173 恢复阶段4前行为：QQ 插件把热门/
+    /// 最新合并成同一列表且分页口径错位，宿主直读
+    /// 官方 H5 最新 + musicu 热门两路，含楼中楼与
+    /// 真实总数）。QQ 写操作仍插件单路（插件无写
+    /// 能力时界面只读呈现）。
     static func comments(track: Track, sort: PluginCommentSort = .hot,
-                         offset: Int = 0, limit: Int = 50) async throws -> PluginCommentsPage {
+                         offset: Int = 0, limit: Int = 50,
+                         before: Double = 0) async throws -> PluginCommentsPage {
         guard let platform = commentPlatform(for: track) else {
             throw LXCatalogError.unsupported
+        }
+        if platform == .tx {
+            return try await qqComments(track: track, sort: sort, offset: offset, limit: limit)
         }
         guard let plugin = await pluginPlatform(for: platform) else {
             throw LXCatalogError.platformUnavailable
         }
         do {
             return try await plugin.comments(
-                for: track, sort: sort, offset: offset, limit: limit, before: 0)
+                for: track, sort: sort, offset: offset, limit: limit, before: before)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -4377,15 +4414,113 @@ extension LXCatalogService {
         }
     }
 
+    /// plugin_data JSON payload flattened to string
+    /// values (numbers stringified), for QQ identity
+    /// fields (qqMid / qqMediaMid / qqSongId).
+    private static func qqPluginDataValues(_ encoded: String?) -> [String: String] {
+        guard let encoded,
+              let object = (try? JSONSerialization.jsonObject(
+                with: Data(encoded.utf8))) as? [String: Any] else { return [:] }
+        var values: [String: String] = [:]
+        for (key, value) in object {
+            if let string = value as? String, !string.isEmpty {
+                values[key] = string
+            } else if let number = value as? NSNumber {
+                values[key] = number.stringValue
+            }
+        }
+        return values
+    }
+
+    /// QQ host comment read: page-number paging over the
+    /// official endpoints, converted to the shared page
+    /// model. The numeric song id resolves from track
+    /// metadata or the reporter's cached detail lookup.
+    private static func qqComments(
+        track: Track, sort: PluginCommentSort, offset: Int, limit: Int
+    ) async throws -> PluginCommentsPage {
+        let songMid = track.sourceMetadata["songmid"] ?? ""
+        // Numeric id sources (fix173): plugin_data.qqSongId
+        // / metadata songId carry the real QQ song id;
+        // sourceMetadata["qqSongId"] alone has no writer
+        // and read nil for every plugin track.
+        let pluginData = Self.qqPluginDataValues(track.sourceMetadata["plugin_data"])
+        let knownID = track.sourceMetadata["qqSongId"].flatMap(Int.init)
+            ?? track.sourceMetadata["songId"].flatMap(Int.init)
+            ?? pluginData["qqSongId"].flatMap(Int.init)
+            ?? pluginData["songId"].flatMap(Int.init)
+            ?? (songMid.allSatisfy(\.isNumber) && !songMid.isEmpty ? Int(songMid) : nil)
+        guard let songID = await QQDurationReporter.shared.numericSongID(
+            songMid: songMid, knownID: knownID) else {
+            throw LXCatalogError.unsupported
+        }
+        let pageSize = max(1, min(limit, 50))
+        let page = max(0, offset / pageSize)
+        let result: QQDurationReporter.QQCommentPage
+        do {
+            result = sort == .hot
+                ? try await QQDurationReporter.shared.hotComments(
+                    songID: songID, page: page, pageSize: pageSize)
+                : try await QQDurationReporter.shared.latestComments(
+                    songID: songID, page: page, pageSize: pageSize)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            logPluginFailure(platform: .tx, surface: "comments-host", error: error)
+            throw error
+        }
+        let converted = result.entries.map { Self.pluginComment($0) }
+        return PluginCommentsPage(
+            comments: converted,
+            hotComments: sort == .hot ? converted : [],
+            total: result.total,
+            hasMore: result.hasMore)
+    }
+
+    private static func pluginComment(_ entry: QQDurationReporter.QQCommentEntry) -> PluginComment {
+        PluginComment(
+            id: entry.id,
+            content: entry.content,
+            time: entry.time ?? Date(timeIntervalSince1970: 0),
+            likedCount: entry.likedCount,
+            liked: false,
+            user: PluginCommentUser(
+                id: "", nickname: entry.nickname, avatarURL: entry.avatarURL),
+            replyToNickname: nil,
+            replyToContent: nil,
+            replies: entry.replies.map { pluginComment($0) },
+            location: entry.location)
+    }
+
     /// 发表评论。写操作：插件单路，失败抛错。
-    static func postComment(track: Track, content: String) async throws {
+    /// `replyingTo` 非空时作为楼中楼回复发表（插件
+    /// postComment 的 replyTo 参数，fix173 接通）。
+    static func postComment(
+        track: Track, content: String, replyingTo commentID: String? = nil
+    ) async throws {
         guard let platform = commentPlatform(for: track) else {
             throw LXCatalogError.unsupported
         }
         guard let plugin = await pluginPlatform(for: platform) else {
             throw LXCatalogError.platformUnavailable
         }
-        try await plugin.postComment(track: track, content: content, replyingTo: nil)
+        // 写前对齐插件侧会话（fix173）：宿主已登录而
+        // 插件运行时会话未推送到位时，插件写调用会
+        // 报 auth-required；先重推会话并续期一次，
+        // auth-required 时重推后重试一次。
+        await MainActor.run { plugin.repushSession() }
+        await plugin.prepareSession()
+        do {
+            try await plugin.postComment(track: track, content: content, replyingTo: commentID)
+        } catch {
+            guard Self.isAuthRequired(error) else { throw error }
+            await MainActor.run { plugin.repushSession() }
+            try await plugin.postComment(track: track, content: content, replyingTo: commentID)
+        }
+    }
+
+    private static func isAuthRequired(_ error: Error) -> Bool {
+        (error as? PluginPlatformError) == .authRequired
     }
 
     /// 评论点赞（插件独有面）。
@@ -4396,6 +4531,7 @@ extension LXCatalogService {
         guard let plugin = await pluginPlatform(for: platform) else {
             throw LXCatalogError.platformUnavailable
         }
+        await MainActor.run { plugin.repushSession() }
         try await plugin.likeComment(track: track, commentID: commentID, liked: liked)
     }
 
@@ -4407,6 +4543,7 @@ extension LXCatalogService {
         guard let plugin = await pluginPlatform(for: platform) else {
             throw LXCatalogError.platformUnavailable
         }
+        await MainActor.run { plugin.repushSession() }
         try await plugin.deleteComment(track: track, commentID: commentID)
     }
 

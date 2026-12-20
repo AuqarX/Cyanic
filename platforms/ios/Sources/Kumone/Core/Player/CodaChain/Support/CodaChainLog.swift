@@ -19,10 +19,38 @@ enum CodaChainLog {
     /// Category for stream/network lines.
     static let networkCategory = "播放网络"
 
+    /// trace 限频（fix173 能耗）：同一消息前缀 1 秒内
+    /// 只入账一条。deck.play 风暴（16:25 每秒约 90
+    /// 条）已由 deck.play 早返回从源头消除，此处为
+    /// 其余 trace 调用点的兜底：每条 trace 都 spawn
+    /// MainActor Task 并走日志模板归一化/合并/发布，
+    /// 高频重复 trace 只烧 CPU 不增加信息。error/
+    /// warning/info 不限频（失败取证优先）。
+    private final class TraceThrottle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastByPrefix: [String: Date] = [:]
+
+        func shouldEmit(_ message: String) -> Bool {
+            let prefix = String(message.prefix(while: { !$0.isWhitespace }))
+            let now = Date()
+            lock.lock()
+            defer { lock.unlock() }
+            if let last = lastByPrefix[prefix], now.timeIntervalSince(last) < 1 {
+                return false
+            }
+            if lastByPrefix.count > 64 { lastByPrefix.removeAll() }
+            lastByPrefix[prefix] = now
+            return true
+        }
+    }
+
+    private static let traceThrottle = TraceThrottle()
+
     /// Deck trace line (Coda's `zzTrace` replacement). Info level:
     /// these are state breadcrumbs, not failures — journaled as
     /// 播放/调试 so they stay out of the default 重要 view.
     nonisolated static func trace(_ message: String) {
+        guard traceThrottle.shouldEmit(message) else { return }
         append(level: .info, category: engineCategory, message: message, detail: nil,
                runCategory: .playback, importance: .debug)
     }

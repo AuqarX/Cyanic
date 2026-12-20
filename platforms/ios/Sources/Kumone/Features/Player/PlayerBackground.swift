@@ -90,7 +90,14 @@ extension NowPlayingView {
                 urlString = match.album.picUrl
             }
         }
-        guard let urlString, let url = urlString.resizedImageURL(768) else {
+        // 播放页封面按最高清档取图（fix173）：封面槽
+        // 在 iPhone 上约 340pt×3=1020px、iPad 更大，
+        // 此前 768 档被放大发糊；QQ 链接在 768 请求
+        // 下也不触发 R800 升档（升档阈值 ≥800）。
+        // 1500 档：网易云 param=1500、QQ 升 R800，
+        // 与锁屏喂图同档；列表小图仍走小档省流量，
+        // ImageCache 按尺寸档分键不串图。
+        guard let urlString, let url = urlString.resizedImageURL(1500) else {
             return
         }
         if let loaded = await ImageCache.shared.image(for: url) {

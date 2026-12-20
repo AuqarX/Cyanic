@@ -5,28 +5,50 @@ struct NeteaseAccountPlaylistsView: View {
     @Environment(AccountStore.self) private var account
 
     var body: some View {
-        List {
-            if account.userPlaylists.isEmpty {
-                Text(account.isLoggedIn ? "暂无网易云歌单" : "登录网易云后查看歌单")
-                    .foregroundStyle(.secondary)
-            }
-            ForEach(account.userPlaylists) { playlist in
-                NavigationLink(value: Destination.playlist(playlist.id)) {
-                    HStack(spacing: Theme.Spacing.xl) {
-                        CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(160)) {
-                            Color.secondary.opacity(0.15)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: Theme.Spacing.none) {
+                if account.userPlaylists.isEmpty {
+                    EmptyStateView(
+                        icon: "music.note.list",
+                        title: account.isLoggedIn ? "暂无网易云歌单" : "登录网易云后查看歌单",
+                        subtitle: account.isLoggedIn ? "创建或收藏歌单后会显示在这里" : nil)
+                        .frame(minHeight: 300)
+                } else {
+                    ForEach(account.userPlaylists) { playlist in
+                        NavigationLink(value: Destination.playlist(playlist.id)) {
+                            HStack(spacing: Theme.Spacing.xl) {
+                                CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(160)) {
+                                    Color.secondary.opacity(0.15)
+                                }
+                                .frame(width: 52, height: 52)
+                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+                                .libraryZoomSource(Destination.playlist(playlist.id).zoomSourceID)
+                                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                                    Text(playlist.name).font(AppFont.font(.body, weight: .semibold)).lineLimit(1)
+                                    Text("\(playlist.trackCount) 首").font(AppFont.font(.caption)).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: Theme.Spacing.none)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, Theme.Spacing.xxl)
+                            .padding(.vertical, Theme.Spacing.lg)
+                            .contentShape(Rectangle())
                         }
-                        .frame(width: 52, height: 52)
-                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
-                        .libraryZoomSource(Destination.playlist(playlist.id).zoomSourceID)
-                        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                            Text(playlist.name).font(AppFont.font(.body, weight: .semibold)).lineLimit(1)
-                            Text("\(playlist.trackCount) 首").font(AppFont.font(.caption)).foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
+                        .collectionContextMenu(.netEasePlaylist(playlist))
+                        if playlist.id != account.userPlaylists.last?.id {
+                            Divider().padding(.leading, 84)
                         }
                     }
+                    .cyanStaticSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                 }
-                .collectionContextMenu(.netEasePlaylist(playlist))
+                PlayerClearanceSpacer()
             }
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.vertical, Theme.Spacing.page)
         }
         .navigationTitle("网易云歌单")
         .navigationBarTitleDisplayMode(.inline)
@@ -67,33 +89,57 @@ struct AccountPlaylistsView: View {
     @State private var qqError: String?
 
     var body: some View {
-        List {
-            if !qqMusic.isLoggedIn {
-                Text("登录 QQ 音乐后，这里会显示你的歌单。")
-                    .foregroundStyle(.secondary)
-            }
-            if qqMusic.isLoggedIn {
-                Section {
-                    if let qqError, qqLists.isEmpty {
-                        Text(qqError).font(AppFont.font(.footnote)).foregroundStyle(.secondary)
-                    }
-                    ForEach(qqLists, id: \.id) { list in
-                        NavigationLink(value: Destination.accountPlaylist(AccountPlaylistRoute(
-                            platform: .tx, id: list.id, name: list.name,
-                            coverURL: list.coverURL, trackCount: list.trackCount))) {
-                            row(name: list.name, count: list.trackCount, cover: list.coverURL,
-                                zoomSourceID: "playlist|tx|\(list.id)")
-                        }
-                        .collectionContextMenu(.qqAccountPlaylist(list))
-                    }
-                } header: {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
+                if !qqMusic.isLoggedIn {
+                    EmptyStateView(
+                        icon: "person.crop.circle.badge.plus",
+                        title: "登录 QQ 音乐后，这里会显示你的歌单",
+                        subtitle: nil)
+                        .frame(minHeight: 300)
+                } else {
                     HStack(spacing: Theme.Spacing.md) {
                         PlatformGlyph(platform: .tx, size: 20)
                             .foregroundStyle(.primary)
                         Text("QQ 音乐")
+                            .font(AppFont.font(.title3, weight: .semibold))
+                    }
+                    if let qqError, qqLists.isEmpty {
+                        EmptyStateView(
+                            icon: "wifi.exclamationmark",
+                            title: "歌单读取失败",
+                            subtitle: LocalizedStringKey(qqError))
+                            .frame(minHeight: 240)
+                    } else if qqLists.isEmpty && !isLoading {
+                        EmptyStateView(
+                            icon: "music.note.list",
+                            title: "暂无 QQ 音乐歌单",
+                            subtitle: "创建或收藏歌单后会显示在这里")
+                            .frame(minHeight: 240)
+                    } else {
+                        LazyVStack(spacing: Theme.Spacing.none) {
+                            ForEach(qqLists, id: \.id) { list in
+                                NavigationLink(value: Destination.accountPlaylist(AccountPlaylistRoute(
+                                    platform: .tx, id: list.id, name: list.name,
+                                    coverURL: list.coverURL, trackCount: list.trackCount))) {
+                                    row(name: list.name, count: list.trackCount, cover: list.coverURL,
+                                        zoomSourceID: "playlist|tx|\(list.id)")
+                                }
+                                .buttonStyle(.plain)
+                                .collectionContextMenu(.qqAccountPlaylist(list))
+                                if list.id != qqLists.last?.id {
+                                    Divider().padding(.leading, 84)
+                                }
+                            }
+                        }
+                        .cyanStaticSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                     }
                 }
+                PlayerClearanceSpacer()
             }
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.vertical, Theme.Spacing.page)
         }
         .navigationTitle("账号歌单")
         .navigationBarTitleDisplayMode(.inline)

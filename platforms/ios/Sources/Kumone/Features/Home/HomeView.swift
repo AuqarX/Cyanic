@@ -71,14 +71,29 @@ final class HomeViewModel {
     var lxHotArtists: [LXCatalogService.LXArtistSummary] = []
     /// LX「根据你喜爱的歌曲为你推荐」：本地红心歌手的同歌手歌曲汇总。
     var lxLikedSimilarTracks: [Track] = []
-    /// 「你的专属推荐歌单」（fix170）：网易云每日推荐
-    /// 歌单 + QQ 个性化推荐歌单合并，条目 source 标
-    /// 平台；与首页模式无关，两平台有会话即供数。
+    /// 「你的专属推荐歌单」（fix170，fix173 改跟随当前
+    /// 登录平台）：只装当前平台的账号个性化歌单
+    /// （网易云每日推荐歌单 / QQ 个性化推荐歌单），
+    /// 标识与数据与发现页「音乐动态」同规矩单平台
+    /// 切换，不再双平台合并。
     var personalPlaylists: [LXPlaylistSummary] = []
-    /// 专属板块是否适用：任一平台插件有登录会话。
+    /// 专属板块是否适用：当前平台插件有登录会话。
     /// 加载落定前为 false，视图以 homeSettled 区分
     /// 「未判定」与「不适用」，不闪空态。
     private(set) var personalApplicable = false
+
+    /// 专属板块归属平台（fix173）：跟随当前登录平台
+    /// ——QQ 平台取 QQ，其余（网易云模式/网易云平台/
+    /// 搜索源平台）取网易云，与「音乐动态」的
+    /// dynamicsPlatform 同一口径。
+    var personalPlatform: LXCatalogPlatform {
+        activePlatform == .tx ? .tx : .wy
+    }
+
+    static func personalPlatform(mode: HomeRecommendationMode,
+                                 platform: LXCatalogPlatform) -> LXCatalogPlatform {
+        mode == .netease ? .wy : (platform == .tx ? .tx : .wy)
+    }
     /// 部分分区加载失败时的页面提示（整页仍有内容时展示）。
     var lxSectionError: String?
     /// 下拉刷新代次：每次手动刷新递增，各分区据此推进官方
@@ -736,7 +751,12 @@ final class HomeViewModel {
         lxNewSongsFromChart = snapshot.lxNewSongsFromChart
         lxHotArtists = Self.dedupedByID(snapshot.lxHotArtists)
         lxLikedSimilarTracks = snapshot.lxLikedSimilarTracks
-        personalPlaylists = Self.deduped(snapshot.personalPlaylists, by: \.compositeKey)
+        // 专属歌单只认当前平台（fix173）：旧版快照可能
+        // 带双平台合并条目，上屏前按当前平台过滤，
+        // 不串显他平台数据。
+        personalPlaylists = Self.deduped(
+            snapshot.personalPlaylists.filter { $0.source == personalPlatform },
+            by: \.compositeKey)
         // 快照带专属数据即视为适用（fix170）：占位判定
         // 在首轮加载落定前不收起板块；无数据时等加载
         // 的会话判定落定再决定。
@@ -827,9 +847,10 @@ final class HomeViewModel {
     /// 快照是否缺适用补充区数据（fix170）：喜爱推荐
     /// （网易登录看 likedSimilarTracks、LX 非网易看
     /// 本地红心种子与 lxLikedSimilarTracks）与专属
-    /// 歌单（任一平台有会话而快照无数据）。本会话已
-    /// 完整跑过补充区的请求不再判定（合法为空不
-    /// 重复补拉）。
+    /// 歌单（当前平台有会话而快照无该平台数据，
+    /// fix173 起专属只认当前平台）。本会话已完整
+    /// 跑过补充区的请求不再判定（合法为空不重复
+    /// 补拉）。
     private func snapshotNeedsDeferredLoad(
         _ snapshot: HomeRecommendationCache.Snapshot?,
         request: LoadRequest
@@ -844,9 +865,11 @@ final class HomeViewModel {
             }
             if hasSeeds, snapshot.lxLikedSimilarTracks.isEmpty { return true }
         }
-        if snapshot.personalPlaylists.isEmpty {
-            if await LXCatalogService.hasPluginSession(platform: .wy) { return true }
-            if await LXCatalogService.hasPluginSession(platform: .tx) { return true }
+        let platform = Self.personalPlatform(mode: request.mode,
+                                             platform: request.platform)
+        if snapshot.personalPlaylists.allSatisfy({ $0.source != platform }),
+           await LXCatalogService.hasPluginSession(platform: platform) {
+            return true
         }
         return false
     }
@@ -1572,20 +1595,23 @@ final class HomeViewModel {
         _ = await (previews, daily, radar, liked, personal)
     }
 
-    /// 「你的专属推荐歌单」（fix170）：网易云每日推荐
-    /// 歌单 + QQ 个性化推荐歌单，入口内按会话判定
-    /// 平台适用性；无会话平台不供数、板块不出现。
+    /// 「你的专属推荐歌单」（fix170，fix173 改跟随当前
+    /// 登录平台）：只拉当前平台的账号个性化歌单，
+    /// 入口内按该平台会话判定适用性；无会话时板块
+    /// 不出现。切平台时旧平台条目不保留兜底。
     private func loadPersonalPlaylists(generation: Int) async {
         defer { removePending(.personal, generation: generation) }
-        let result = await LXCatalogService.personalRecommendedPlaylists()
+        let platform = personalPlatform
+        let result = await LXCatalogService.personalRecommendedPlaylists(platform: platform)
         guard generation == loadGeneration else { return }
-        personalApplicable = result.anySession
+        personalApplicable = result.hasSession
         personalPlaylists = keptIfEmpty(
             Self.deduped(result.playlists.filter {
-                !NotInterestedStore.shared.isPlaylistFiltered(
-                    platform: $0.source, id: $0.id)
+                $0.source == platform
+                    && !NotInterestedStore.shared.isPlaylistFiltered(
+                        platform: $0.source, id: $0.id)
             }, by: \.compositeKey),
-            personalPlaylists)
+            personalPlaylists.filter { $0.source == platform })
     }
 
     /// 每日推荐卡封面（fix170 平台绑定）：按当前平台
@@ -2772,7 +2798,8 @@ struct HomeView: View {
             || !model.homeSettled
     }
 
-    /// 专属板块展示数据（fix170）：与推荐歌单货架
+    /// 专属板块展示数据（fix170，fix173 改跟随当前
+    /// 平台）：只展示当前平台条目，与推荐歌单货架
     /// 重复的条目剔除（网易按 id、LX 按 compositeKey），
     /// 同一歌单不在两板块双卡。
     private var personalDisplayPlaylists: [LXPlaylistSummary] {
@@ -2780,7 +2807,8 @@ struct HomeView: View {
             .union(filteredRadarPlaylists.map { String($0.id) })
         let shelfLXKeys = Set(lxShelfPlaylists.map(\.compositeKey))
         return model.personalPlaylists.filter { playlist in
-            !notInterested.isPlaylistFiltered(platform: playlist.source, id: playlist.id)
+            playlist.source == model.personalPlatform
+                && !notInterested.isPlaylistFiltered(platform: playlist.source, id: playlist.id)
                 && !shelfLXKeys.contains(playlist.compositeKey)
                 && !(playlist.source == .wy && shelfWYIDs.contains(playlist.id))
         }
@@ -2791,16 +2819,10 @@ struct HomeView: View {
             && (model.isPending(.personal) || !model.homeSettled)
     }
 
-    /// 专属板块标题平台图标：实际供数平台（网易在前）。
+    /// 专属板块标题平台图标：当前登录平台一枚
+    /// （fix173，与「音乐动态」同规矩）。
     private var personalSectionPlatforms: [LXCatalogPlatform] {
-        var platforms: [LXCatalogPlatform] = []
-        if personalDisplayPlaylists.contains(where: { $0.source == .wy }) {
-            platforms.append(.wy)
-        }
-        if personalDisplayPlaylists.contains(where: { $0.source == .tx }) {
-            platforms.append(.tx)
-        }
-        return platforms
+        [model.personalPlatform]
     }
 
     private var personalPlaylistsSection: some View {
@@ -2808,9 +2830,10 @@ struct HomeView: View {
             HomeSectionHeader(title: "你的专属推荐歌单",
                               platforms: personalSectionPlatforms)
             HorizontalShelfRow(rowHeight: 196) {
-                // Merged NetEase+QQ list: identity must be the
-                // composite key — bare native ids collide across
-                // platforms (Models build131 rule).
+                // Single-platform list (fix173); identity
+                // stays the composite key so a platform
+                // switch never reuses another platform's
+                // card identity.
                 ForEach(personalDisplayPlaylists, id: \.compositeKey) { playlist in
                     LXPlaylistCard(playlist: playlist).equatable()
                 }
@@ -2984,6 +3007,9 @@ struct HomeView: View {
         .task(id: pageTwoKey) {
             await loadPageTwoCards()
         }
+        .task(id: listeningChartKey) {
+            await loadListeningCard()
+        }
         .onChange(of: model.activePlatform) { _, _ in
             heroPage = 0
         }
@@ -3049,8 +3075,18 @@ struct HomeView: View {
     }
 
     private var pageTwoKey: String {
+        // 猜你喜欢/相似艺人一路不依赖榜单（fix173）：
+        // 榜单 id 不进本键，避免榜单落地重启任务把
+        // 在途的猜你喜欢请求取消掉（日志 16:26:53
+        // CancellationError 误报失败）。「在听」卡
+        // 单独按榜单键加载（listeningChartKey）。
         "\(pageTwoPlatform?.rawValue ?? "-")|\(model.refreshGeneration)"
-            + "|\(model.lxToplists.first?.id ?? "-")|\(pluginManager.isBootstrapped)"
+            + "|\(pluginManager.isBootstrapped)"
+    }
+
+    private var listeningChartKey: String {
+        "\(pageTwoPlatform?.rawValue ?? "-")|\(listeningChart?.id ?? "-")"
+            + "|\(model.refreshGeneration)"
     }
 
     /// 相似歌曲卡曲目：喜爱推荐 simiSong 轮换批次
@@ -3085,11 +3121,12 @@ struct HomeView: View {
         case .tx:
             similarArtistCard = nil
             starMixSettled = false
-            listeningSettled = false
             // Star Mix 宿主直连猜你喜欢流（fix172）：
             // 固定电台 id=99 首拉一批，卡面封面取首曲
             // 专辑图；无货/未登录时卡隐藏，不回退插件
-            // 电台列表。
+            // 电台列表。「在听」卡由 listeningChartKey
+            // 任务单独加载（fix173），榜单未落地时不
+            // 取消本路请求。
             let guessTracks = (try? await LXCatalogService.qqGuessTracks(first: true)) ?? []
             guard !Task.isCancelled else { return }
             if let first = guessTracks.first {
@@ -3102,23 +3139,32 @@ struct HomeView: View {
                 starMixCard = nil
             }
             starMixSettled = true
-            if let chart = listeningChart {
-                let chartID = chart.id.hasPrefix("top:")
-                    ? String(chart.id.dropFirst(4)) : chart.id
-                let detail = try? await LXCatalogService.toplistDetail(
-                    source: .tx, id: chartID)
-                guard !Task.isCancelled else { return }
-                let tracks = detail?.tracks ?? model.lxChartPreviews[chart.id] ?? []
-                listeningCard = tracks.isEmpty
-                    ? nil : ListeningCardData(
-                        chartID: chart.id, chartName: chart.name, tracks: tracks)
-            } else {
-                listeningCard = nil
-            }
-            listeningSettled = true
         default:
             break
         }
+    }
+
+    /// 「在听」卡（fix173 从 loadPageTwoCards 拆出）：
+    /// 依赖 QQ 热歌榜落地，单独按榜单键触发；榜单
+    /// 未到时保持未落定占位，不拿别的榜冒充。
+    private func loadListeningCard() async {
+        guard pageTwoPlatform == .tx else {
+            listeningCard = nil
+            listeningSettled = true
+            return
+        }
+        listeningSettled = false
+        guard let chart = listeningChart else { return }
+        let chartID = chart.id.hasPrefix("top:")
+            ? String(chart.id.dropFirst(4)) : chart.id
+        let detail = try? await LXCatalogService.toplistDetail(
+            source: .tx, id: chartID)
+        guard !Task.isCancelled, pageTwoPlatform == .tx else { return }
+        let tracks = detail?.tracks ?? model.lxChartPreviews[chart.id] ?? []
+        listeningCard = tracks.isEmpty
+            ? nil : ListeningCardData(
+                chartID: chart.id, chartName: chart.name, tracks: tracks)
+        listeningSettled = true
     }
 
     private func heroPageTwo(height: CGFloat, gap: CGFloat) -> some View {
@@ -3865,8 +3911,12 @@ private struct HomeFollowedArtistsSection: View {
         .onChange(of: player.recentArtistNames) { _, _ in refreshFollowedEntries() }
         .onChange(of: platform) { _, _ in
             // 切平台后回到 pending：官方关注落地前以等
-            // 高占位顶位，不先收起后插入跳动。
+            // 高占位顶位，不先收起后插入跳动。旧平台
+            // 官方关注先清掉（fix173 全扫）：派生合并
+            // 按新平台键重算时不得把旧平台官方歌手
+            // 挂到新平台标识下。
             followedSettled = false
+            officialFollowedArtists = []
             refreshFollowedEntries()
         }
         .onChange(of: followedEntries.isEmpty && followedSettled) { _, value in

@@ -191,6 +191,10 @@ struct PluginComment: Sendable, Identifiable, Equatable {
     var user: PluginCommentUser
     var replyToNickname: String?
     var replyToContent: String?
+    /// Floor replies （楼中楼） carried inline by the
+    /// source (QQ host read, fix173); empty otherwise.
+    var replies: [PluginComment] = []
+    var location: String? = nil
 }
 
 enum PluginCommentSort: String, Sendable {
@@ -1615,6 +1619,19 @@ final class ScriptPlatform: PluginPlatform {
             followeds: 0,
             listenSongs: 0,
             playlistBeSubscribedCount: 0)
+        pushSession("restoreSession", .from(credentials))
+    }
+
+    /// Re-pushes the held credentials into the plugin
+    /// runtime (fix173): the push is queued behind the
+    /// session-update chain, so a runtime that restarted
+    /// (plugin re-enable, runtime crash recovery) can
+    /// briefly hold no plugin-side session while the host
+    /// already counts the account signed in — write calls
+    /// then fail auth-required against a logged-in user.
+    /// Write paths call this before acting.
+    func repushSession() {
+        guard hasSession else { return }
         pushSession("restoreSession", .from(credentials))
     }
 

@@ -44,7 +44,12 @@ enum DeviceMemoryTier: String, Sendable {
         // 60.1MB）；44MB 仍可驻留约 430 张 160 档行
         // 封面，淘汰后按需从磁盘重解码（160 档解码
         // 为毫秒级），滚动窗口预取不变。
-        case .high: return 44 * 1024 * 1024
+        // fix173 能耗/内存：169 段长时采样 528MB、
+        // 峰值 599.6MB，主缓存 44MB 饱和驻留是常驻
+        // 大项之一；高档再收至 36MB（约 350 张 160
+        // 档行封面，播放页 1500 档单张约 9MB 由大档
+        // 互斥只留最新一张），淘汰后磁盘重解码毫秒级。
+        case .high: return 36 * 1024 * 1024
         }
     }
 
@@ -52,7 +57,8 @@ enum DeviceMemoryTier: String, Sendable {
         switch self {
         case .low: return 400
         case .medium: return 520
-        case .high: return 560
+        // fix173：高档 560 → 480，与 36MB 成本上限同收。
+        case .high: return 480
         }
     }
 
@@ -168,6 +174,11 @@ enum MemoryWarningReclaimer {
             NeteasePlaylistDetailCache.shared.clear()
             LXPlaylistDetailCache.shared.clear()
             AccountPlaylistTracksCache.shared.clear()
+            // fix173：歌手页短时快照缓存（LX/网易云）
+            // 同属详情会话缓存面，警告时一并清空，
+            // 重进歌手页走网络重拉。
+            LXArtistSnapshotCacheReclaimer.clearAll()
+            NetEaseArtistPageCache.clear()
             #if os(iOS)
             LXHostCoordinator.shared.handleMemoryWarning()
             #endif

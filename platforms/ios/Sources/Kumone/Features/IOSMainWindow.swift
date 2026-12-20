@@ -60,6 +60,26 @@ public struct IOSMainWindow: View {
     private var showNowPlayingAnchor: Bool { player.showNowPlaying }
 
     @State private var selectedTab: IOSTab = .home
+    /// tab 切换过渡（fix173，用户 2026-12-20 16:45
+    /// 定版，参考视频逐帧量测）：内容交叉滑动——
+    /// 离开页向退出侧滑移并淡出，进入页自进入侧
+    /// 滑入并淡入，方向按 tab 序（序高者自右入、
+    /// 序低者自左入）；量测值：进入页起始位移约
+    /// 屏宽 45%（约 180pt）、总时长约 0.30s、减速
+    /// 曲线（首帧步长最大、随后指数收敛）。底栏与
+    /// 迷你栏不动（系统 TabView 层）。实现为两段：
+    /// 离开页先行 50ms 滑出淡出，随后提交选中、
+    /// 进入页弹簧滑入；全程只改 offset/opacity 渲染
+    /// 变换，不重建页面、不触发数据重拉，滚动位置
+    /// 与页面状态由 TabView 原生保留。动画有限时长、
+    /// 结束即停，无常驻能耗；减动效时直接切换。
+    @State private var activeOutgoingTab: IOSTab?
+    @State private var activeIncomingTab: IOSTab?
+    @State private var outgoingOffset: CGFloat = 0
+    @State private var outgoingOpacity: Double = 1
+    @State private var incomingOffset: CGFloat = 0
+    @State private var incomingOpacity: Double = 1
+    @State private var tabTransitionTask: Task<Void, Never>?
     /// iPad 双栏：右侧默认常驻播放页，点左侧功能项才换成对应页面。
     @State private var padPlayerActive = true
     /// 左侧功能栏折叠后完全隐藏，播放页占满整窗（可随时展开）。
@@ -130,13 +150,13 @@ public struct IOSMainWindow: View {
             // synchronisation only; audio URLs still come exclusively from LX.
             .environment(\.openLogin, {
                 padPlayerActive = false
-                selectedTab = .profile
+                requestTab(.profile)
                 profilePath = NavigationPath()
                 profilePath.append(Destination.accountSync)
             })
             .environment(\.openProfile, {
                 padPlayerActive = false
-                selectedTab = .profile
+                requestTab(.profile)
                 profilePath = NavigationPath()
             })
             .environment(\.openPluginManager, {
@@ -644,13 +664,147 @@ public struct IOSMainWindow: View {
             get: { selectedTab },
             set: { newValue in
                 if newValue == selectedTab {
-                    popToRoot(newValue)
+                    // 过渡未提交的窗口内点回当前 tab：
+                    // 先取消在途过渡停在当前页，不回根
+                    // （fix173 复核：否则守卫误杀回切、
+                    // 最终仍落到目标 tab）。
+                    if tabTransitionTask != nil {
+                        cancelTabTransition()
+                    } else {
+                        popToRoot(newValue)
+                    }
                 } else {
-                    if newValue != .search { lastPrimaryTab = newValue }
-                    selectedTab = newValue
+                    requestTab(newValue)
                 }
             }
         )
+    }
+
+    /// tab 序（过渡方向判定）：底栏视觉序 推荐→发现
+    /// →资料库→我的→搜索球；settings 不在底栏
+    /// （iPad 侧栏），序值仅占位不参与手机过渡。
+    private func tabOrder(_ tab: IOSTab) -> Int {
+        switch tab {
+        case .home: return 0
+        case .explore: return 1
+        case .playlists: return 2
+        case .profile: return 3
+        case .search: return 4
+        case .settings: return 5
+        }
+    }
+
+    /// 进入/离开页的水平位移量（pt）：参考视频量测
+    /// 约屏宽 45%（402pt 屏约 182pt）；固定 180pt
+    /// 在 393–430pt 机型上占 42–46%，与量测一致。
+    private var tabTransitionDistance: CGFloat { 180 }
+
+    private func tabOffset(for tab: IOSTab) -> CGFloat {
+        if tab == activeOutgoingTab { return outgoingOffset }
+        if tab == activeIncomingTab { return incomingOffset }
+        return 0
+    }
+
+    private func tabOpacity(for tab: IOSTab) -> Double {
+        if tab == activeOutgoingTab { return outgoingOpacity }
+        if tab == activeIncomingTab { return incomingOpacity }
+        return 1
+    }
+
+    /// 切 tab 请求（底栏点选与程序化切换共用）：
+    /// 离开页先行滑出淡出 50ms 后提交选中，进入页
+    /// 弹簧滑入淡入；快速连点时取消在途段并以当前
+    /// 渲染位置为新离开页起点（不跳帧、不闪烁）。
+    /// 减动效或同 tab 时不走过渡（同 tab 由调用方
+    /// 回根）。选中提交延迟 50ms，底栏选中形变随
+    /// 提交走系统动画，与内容滑动基本同步。
+    private func requestTab(_ newValue: IOSTab) {
+        if newValue == selectedTab {
+            // 程序化切回当前 tab 且有在途过渡：取消
+            // 过渡停在当前页（与底栏点回同处理）。
+            if tabTransitionTask != nil {
+                cancelTabTransition()
+            }
+            return
+        }
+        if newValue != .search { lastPrimaryTab = newValue }
+        tabTransitionTask?.cancel()
+        guard !reduceMotion else {
+            activeOutgoingTab = nil
+            activeIncomingTab = nil
+            outgoingOffset = 0
+            outgoingOpacity = 1
+            incomingOffset = 0
+            incomingOpacity = 1
+            selectedTab = newValue
+            return
+        }
+        let from = selectedTab
+        let direction: CGFloat = tabOrder(newValue) >= tabOrder(from) ? 1 : -1
+        // 上一段进入动画未走完就再次切换：当前页的
+        // 渲染位置即其进入位移，离开段以此为起点。
+        if activeIncomingTab == from {
+            outgoingOffset = incomingOffset
+            outgoingOpacity = incomingOpacity
+        } else {
+            outgoingOffset = 0
+            outgoingOpacity = 1
+        }
+        activeIncomingTab = nil
+        activeOutgoingTab = from
+        withAnimation(.easeOut(duration: 0.12)) {
+            outgoingOffset = -direction * tabTransitionDistance
+            outgoingOpacity = 0.25
+        }
+        tabTransitionTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(50))
+            guard !Task.isCancelled else { return }
+            activeOutgoingTab = nil
+            outgoingOffset = 0
+            outgoingOpacity = 1
+            activeIncomingTab = newValue
+            incomingOffset = direction * tabTransitionDistance
+            incomingOpacity = 0.25
+            selectedTab = newValue
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.92)) {
+                incomingOffset = 0
+                incomingOpacity = 1
+            }
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            activeIncomingTab = nil
+        }
+    }
+
+    /// 取消在途 tab 过渡并停在当前选中页：离开/
+    /// 进入段都滑回原位，标记保留到动画结束再清
+    /// （避免 offset 来源切换跳帧）；减动效直接复位。
+    private func cancelTabTransition() {
+        tabTransitionTask?.cancel()
+        tabTransitionTask = nil
+        if reduceMotion {
+            activeOutgoingTab = nil
+            activeIncomingTab = nil
+            outgoingOffset = 0
+            outgoingOpacity = 1
+            incomingOffset = 0
+            incomingOpacity = 1
+            return
+        }
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.92)) {
+            outgoingOffset = 0
+            outgoingOpacity = 1
+            incomingOffset = 0
+            incomingOpacity = 1
+        }
+        let outgoing = activeOutgoingTab
+        let incoming = activeIncomingTab
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard tabTransitionTask == nil else { return }
+            if activeOutgoingTab == outgoing { activeOutgoingTab = nil }
+            if activeIncomingTab == incoming { activeIncomingTab = nil }
+        }
     }
 
     /// 迷你栏/accessory 诊断：类别「迷你栏」，设置-诊断
@@ -789,7 +943,7 @@ public struct IOSMainWindow: View {
         Color.clear
             .frame(width: 0, height: 0)
             .onReceive(NotificationCenter.default.publisher(for: .echoOpenLibrary)) { _ in
-                selectedTab = .playlists
+                requestTab(.playlists)
                 padPlayerActive = false
             }
     }
@@ -801,16 +955,17 @@ public struct IOSMainWindow: View {
         padPlayerActive = false
         // 选中搜索 tab：系统搜索球随之形变为底部搜索条。
         // 查询清空由 SearchView 监听同一通知完成。
-        selectedTab = .search
+        // 经 requestTab 走同一套切换过渡（搜索球序最高，
+        // 自右滑入）。
+        requestTab(.search)
     }
 
     private func closeSearch() {
         // 回到打开搜索前的主 tab，并把搜索栈清回根，下次打开
-        // 搜索是干净的搜索页。
+        // 搜索是干净的搜索页。切回经 requestTab 走过渡
+        // （序低于搜索，自左滑入）。
         let target = lastPrimaryTab
-        withAnimation(Theme.Animation.standard) {
-            selectedTab = target
-        }
+        requestTab(target)
         popToRoot(.search)
     }
 
@@ -909,6 +1064,16 @@ public struct IOSMainWindow: View {
                     .tint(Theme.accent)
             }
             .environment(\.detailTopBarInset, proxy.safeAreaInsets.top)
+            // tab 切换过渡（fix173）：整栈（根页+已 push
+            // 详情页）随过渡位移/淡入淡出；仅渲染变换，
+            // 不重建视图、不触发重拉、滚动位置保留。
+            // 离开页在滑出段关命中，避免点到正在退出的
+            // 页面；底栏与迷你栏在 TabView 层不受影响。
+            .offset(x: tabOffset(for: tab))
+            .opacity(tabOpacity(for: tab))
+            // 离开页仅在过渡任务在途时关命中；取消
+            // 过渡滑回期间（任务已清）当前页可点。
+            .allowsHitTesting(activeOutgoingTab != tab || tabTransitionTask == nil)
         }
         // 导航栏背景走系统默认：顶部透明、滚动时系统毛玻璃，
         // 大标题折叠后的小标题由系统放在导航栏行，天然避开灵动岛。

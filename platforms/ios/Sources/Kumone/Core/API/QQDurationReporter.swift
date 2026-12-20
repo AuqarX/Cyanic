@@ -12,6 +12,12 @@ struct QQReportSong: Sendable {
     let title: String
     let artistNames: [String]
     let durationMS: Int
+    /// QQ media mid (strMediaMid) when the track carries
+    /// it: the vkey fetch filenames are built from it
+    /// (plugin vkeyResult pref), and without it the
+    /// CgiGetVkey answer comes back empty for tracks
+    /// whose file name differs from the songmid.
+    var mediaMid: String? = nil
 }
 
 /// One settled listening segment for the QQ reporter: real
@@ -39,14 +45,25 @@ struct QQOfficialCounts: Sendable {
     var level: Int?
     var follows: Int?
     var fans: Int?
+    /// QQ's official listening metric is duration, not a
+    /// song count; the read side no longer fills this
+    /// (fix173). Kept for the plugin-statistics fallback
+    /// merge in the session store.
     var listenSongs: Int?
     var todaySeconds: Int?
     var totalDurationSeconds: Int?
+    var powerValue: Int?
+    var nickname: String?
+    var avatarURL: String?
+    var backgroundURL: String?
+    var encryptedID: String?
 
     var hasAnyField: Bool {
         level != nil || follows != nil || fans != nil
             || listenSongs != nil || todaySeconds != nil
-            || totalDurationSeconds != nil
+            || totalDurationSeconds != nil || powerValue != nil
+            || nickname != nil || avatarURL != nil
+            || backgroundURL != nil
     }
 }
 
@@ -164,13 +181,21 @@ final class QQDurationReporter {
         guard let cred = await credentials() else {
             return .preSendFailed("QQ 凭证不可用")
         }
+        // Device identity first (fix173): GetSession and
+        // the report comm must carry the bootstrapped
+        // QIMEI; without it the statistics gateway sees
+        // an unregistered device profile.
+        await ensureDeviceBootstrap()
         let session: (uid: String, sid: String)
         do {
             session = try await ensureSession(cred: cred)
+            log(.info, "QQ 上报会话已建立",
+                "uid=\(session.uid.isEmpty ? "无" : "已获取") sid=\(session.sid.isEmpty ? "无" : "已获取")")
         } catch {
+            log(.warning, "QQ 上报会话失败", "统计会话获取失败（\(describe(error))）")
             return .preSendFailed("统计会话获取失败（\(describe(error))）")
         }
-        let identity: (songMid: String, numericID: Int)
+        let identity: (songMid: String, numericID: Int, mediaMid: String?)
         do {
             identity = try await resolveIdentity(song: segment.song, cred: cred)
         } catch {
@@ -184,12 +209,13 @@ final class QQDurationReporter {
             // 实际流 vkey 不入缓存（fix170 复核 S6）：
             // 流 vkey 过期后复用会绑失效 vkey 被拒且
             // 不重发；补取 vkey 才走缓存。
-        } else if let fetched = await fetchVKey(songMid: identity.songMid, cred: cred) {
+        } else if let fetched = await fetchVKey(
+            songMid: identity.songMid, mediaMid: identity.mediaMid, cred: cred) {
             vkey = fetched
             vkeySource = "补取"
         } else {
             log(.info, "QQ 上报跳过",
-                "歌曲《\(segment.song.title)》无真实 vkey（补取失败），不上报")
+                "歌曲《\(segment.song.title)》无真实 vkey（补取失败，具名原因见「QQ vkey 补取失败」行），不上报")
             return .skipped("无真实 vkey")
         }
 
@@ -239,43 +265,85 @@ final class QQDurationReporter {
         let scene = Self.scenePayload(seconds: seconds)
         var comm: [(String, String)] = deviceFields()
         comm += [
+            ("guid", deviceGUID()),
             ("qq", cred.musicID),
             ("authst", cred.authst),
             ("tmeLoginType", String(cred.loginType)),
             ("uid", session.uid),
             ("sid", session.sid),
         ]
+        // Item attributes mirror the community-verified
+        // Android client shape (fix173 audit against
+        // L-1124/QQMusicApi): the gateway validates the
+        // playback-context fields (songtype / paytype /
+        // filetype / playmode …), and the earlier thin
+        // attribute set (songtype=0, paytype=0,
+        // filetype=0, no XML declaration) is the most
+        // likely silent-rejection cause.
         let itemAttributes: [(String, String)] = [
             ("cmd", "1"),
             ("optime", String(optime)),
+            ("nettype", "1030"),
             ("QQ", cred.musicID),
             ("uid", session.uid),
             ("os", "10"),
             ("model", "MI 6"),
             ("version", "14.9.0.8"),
-            ("songtype", "0"),
+            ("songtype", "1"),
             ("playtype", "5"),
-            ("songid", String(numericID)),
+            ("from", "8,"),
+            ("openstore", "0"),
+            ("crytype", "2"),
+            ("paytype", "1"),
+            ("hijackflag", "1001"),
+            ("desktoplyric", "0"),
+            ("playdevice", "0"),
+            ("playlist_mode", "0"),
+            ("outdev", "0"),
+            ("url", "16"),
+            ("playmode", "1"),
+            ("repeat_times", "-1"),
+            ("string25", "free"),
+            ("string26", "n"),
+            ("string29", "0"),
+            ("supersound", "5"),
+            ("cdn", ""),
+            ("cdnip", ""),
+            ("hasFirstBuffer", "3"),
+            ("filetype", "4"),
+            ("err", "0"),
+            ("time2", "161"),
+            ("issoftdecode", "1"),
+            ("component_type", "-1"),
+            ("wait_time", "325"),
+            ("player_retry", "0"),
             ("audiotime", String(max(0, durationMS))),
+            ("timekey", timekey),
+            ("co_singer", artistNames.joined(separator: ",")),
+            ("vkey", vkey),
             ("time", String(seconds)),
             ("play_duration_mi", String(seconds * 1_000)),
-            ("vkey", vkey),
-            ("co_singer", artistNames.joined(separator: ",")),
-            ("timekey", timekey),
+            ("errcode", ""),
+            ("play_speed", "1.0"),
+            ("vip_level", "69632"),
+            ("audio_effect", "0:0"),
             ("string27", scene),
-            ("nettype", "4"),
-            ("paytype", "0"),
-            ("filetype", "0"),
+            ("songid", String(numericID)),
+            ("singerid", "0"),
+            ("fversion", "0"),
+            ("buildver", "1"),
         ]
-        var xml = "<root>"
+        var xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<root>\r\n"
         for (key, value) in comm {
-            xml += "<\(key)>\(Self.xmlEscaped(value))</\(key)>"
+            xml += "    <\(key)>\(Self.xmlEscaped(value))</\(key)>\r\n"
         }
-        xml += "<cid>228</cid><item"
+        xml += "    <cid>228</cid>\r\n    <item"
         for (key, value) in itemAttributes {
             xml += " \(key)=\"\(Self.xmlEscaped(value))\""
         }
-        xml += "/></root>"
+        xml += "/>\r\n</root>"
+        log(.info, "QQ 上报发送",
+            "songId=\(numericID) 秒数=\(seconds) optime=\(optime) XML字节=\(xml.utf8.count)")
 
         guard let url = URL(string: "https://stat6.y.qq.com/android/fcgi-bin/imusic_tj") else {
             return .preSendFailed("上报地址不可用")
@@ -297,14 +365,18 @@ final class QQDurationReporter {
             return .uncertain("网络请求失败")
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        log(.info, "QQ 上报响应", "HTTP \(status) 回执字节=\(data.count)")
         guard status == 200 else {
             return status >= 500
                 ? .uncertain("HTTP \(status)")
                 : .rejected("HTTP \(status)")
         }
         guard let code = Self.parseReportCode(data) else {
+            log(.warning, "QQ 上报响应不可判读",
+                "回执前16字节=\(data.prefix(16).map { String(format: "%02x", $0) }.joined())")
             return .uncertain("回执不可判读")
         }
+        log(.info, "QQ 上报响应码", "code=\(code)")
         return code == 0 ? .accepted : .rejected("服务端 code=\(code)")
     }
 
@@ -315,9 +387,15 @@ final class QQDurationReporter {
     }
 
     private static func scenePayload(seconds: Int) -> String {
+        // Community-verified scene shape: foreground
+        // playback with the play-page share at 40% and
+        // the tag fields the Android client sends.
         let object: [String: Int] = [
             "screen_on": 1, "app_in": 1,
-            "app_time": seconds, "playpage_time": seconds,
+            "app_time": seconds,
+            "playpage_time": Int(Double(seconds) * 0.4),
+            "tag_id": 10001, "tag_type": 15,
+            "start_playtype": 0, "start_playtime": 0,
         ]
         let data = (try? JSONSerialization.data(withJSONObject: object)) ?? Data()
         return data.base64EncodedString()
@@ -539,64 +617,505 @@ final class QQDurationReporter {
     /// Session-expired wire codes (plugin EXPIRED_CODES).
     private static let expiredSessionCodes: Set<Int> = [1000, 4000, 104400, 104401]
 
-    /// Host official read for the account card: homepage
-    /// header counts plus SoundPower's level / today /
-    /// total duration. Nil when no usable QQ credential
-    /// exists; per-field nil when a read returned nothing
-    /// readable.
+    /// Host official read for the account card (fix173):
+    /// homepage-header counts, SoundPower today/total
+    /// duration and level, with relation-list totals as
+    /// the fallback when the header omits a count. The
+    /// transport bootstraps the Android device identity
+    /// first (QIMEI + GetSession, the same bootstrap the
+    /// QQ plugin runs before its collection RPCs) —
+    /// without it the official endpoints answer with
+    /// device-rejection codes and every field stays nil.
+    /// Every call lands a diagnostic line (interface /
+    /// wire code / fields hit / response key names, never
+    /// credential values) so a device log can name the
+    /// exact failing leg.
     func readOfficialCounts() async -> QQOfficialCounts? {
-        guard let cred = await credentials() else { return nil }
-        var counts = QQOfficialCounts()
-        if let data = try? await musicu(
-            module: "music.UnifiedHomepage.UnifiedHomepageSrv",
-            method: "GetHomepageHeader",
-            param: ["uin": cred.encryptedID.isEmpty ? cred.musicID : cred.encryptedID,
-                    "IsQueryTabDetail": 1],
-            cred: cred) {
-            counts.follows = Self.findCount(in: data, keys: [
-                "followcount", "follownum", "followingcount", "followingnum", "followcnt"])
-            counts.fans = Self.findCount(in: data, keys: [
-                "fanscount", "fansnum", "followercount", "followernum", "fanscnt"])
-            counts.listenSongs = Self.findCount(in: data, keys: [
-                "listensongcount", "listeningsongcount", "totallistencount",
-                "listencount", "listennum", "totallistentrackcount"])
-            counts.level = Self.findCount(in: data, keys: ["level", "listenlevel"])
+        guard let cred = await credentials() else {
+            logRead("官方读侧跳过", "无可用 QQ 登录凭证")
+            return nil
         }
-        if let data = try? await musicu(
+        await ensureDeviceBootstrap()
+        var counts = QQOfficialCounts()
+        counts.encryptedID = cred.encryptedID.isEmpty ? nil : cred.encryptedID
+        // Header target order mirrors the plugin profile
+        // read (fix173): encrypted uin first, numeric id
+        // as the fallback when the encrypted target
+        // answers without counts or profile. The log
+        // names only the target kind, never the value.
+        var headerTargets: [(uin: String, kind: String)] = []
+        if !cred.encryptedID.isEmpty {
+            headerTargets.append((cred.encryptedID, "加密uin"))
+        }
+        headerTargets.append((cred.musicID, "数字uin"))
+        var header: [String: Any]?
+        for target in headerTargets {
+            header = await readCall(
+                module: "music.UnifiedHomepage.UnifiedHomepageSrv",
+                method: "GetHomepageHeader",
+                param: ["uin": target.uin, "IsQueryTabDetail": 1],
+                cred: cred)
+            guard let header else { continue }
+            let info = (header["Info"] as? [String: Any]) ?? header
+            let hasCounts = Self.intValue(info["FollowNum"]) != nil
+                || Self.intValue(info["FansNum"]) != nil
+            let hasProfile = (info["BaseInfo"] as? [String: Any]) != nil
+            if hasCounts || hasProfile {
+                logRead("GetHomepageHeader 命中目标", "目标=\(target.kind)")
+                break
+            }
+            logRead("GetHomepageHeader 空响应换目标", "目标=\(target.kind) Info键=\(Self.keyNames(info))")
+            header = nil
+        }
+        if let header {
+            let info = (header["Info"] as? [String: Any]) ?? header
+            counts.follows = Self.intValue(info["FollowNum"])
+            counts.fans = Self.intValue(info["FansNum"])
+            if let base = info["BaseInfo"] as? [String: Any] {
+                counts.nickname = Self.stringValue(base["Name"])
+                counts.avatarURL = Self.stringValue(base["Avatar"])
+                    ?? Self.stringValue(base["BigAvatar"])
+                counts.backgroundURL = Self.stringValue(base["BackgroundImage"])
+                if let discovered = Self.stringValue(base["EncryptedUin"]),
+                   !discovered.isEmpty {
+                    counts.encryptedID = discovered
+                    UserDefaults.standard.set(discovered, forKey: "qq.encryptedUin")
+                }
+            }
+            logRead("GetHomepageHeader 字段命中",
+                    "FollowNum=\(counts.follows.map(String.init) ?? "无") FansNum=\(counts.fans.map(String.init) ?? "无") Info键=\(Self.keyNames(info))")
+        }
+        let levelPage = await readCall(
             module: "music.soundPower.SoundPowerSvr",
             method: "QueryLevelDetailPage",
-            param: [:], cred: cred) {
-            counts.todaySeconds = Self.findDuration(in: data, keys: [
-                "todayduration", "todaytime", "todayseconds",
-                "todaylistentime", "todayvalidtime", "todayvalidduration",
-                "todaylistenminute", "todayminute"])
-            counts.totalDurationSeconds = Self.findDuration(in: data, keys: [
-                "totalduration", "totaltime", "totallistenduration",
-                "totallistentime", "listentotalduration"])
-            counts.level = counts.level ?? Self.findCount(in: data, keys: [
-                "level", "soundpowerlevel", "listenlevel"])
+            param: [:], cred: cred)
+        if let levelPage {
+            counts.todaySeconds = Self.intValue(levelPage["todayLT"])
+            if let power = levelPage["powerInfo"] as? [String: Any] {
+                counts.level = Self.intValue(power["level"])
+                counts.powerValue = Self.intValue(power["value"])
+                    ?? Self.intValue(power["currentValue"])
+            }
+            logRead("QueryLevelDetailPage 字段命中",
+                    "todayLT=\(counts.todaySeconds.map(String.init) ?? "无") level=\(counts.level.map(String.init) ?? "无") 键=\(Self.keyNames(levelPage))")
         }
+        let rule = await readCall(
+            module: "music.soundPower.SoundPowerSvr",
+            method: "QueryHugevipLevelRule",
+            param: [:], cred: cred)
+        if let rule {
+            // currentDuration is the settled valid listening
+            // duration in minutes (same unit as needDuration
+            // in the rule table); converted to seconds here
+            // and sanity-checked against todayLT below.
+            if let minutes = Self.intValue(rule["currentDuration"]), minutes >= 0 {
+                counts.totalDurationSeconds = minutes * 60
+            }
+            if counts.level == nil {
+                counts.level = Self.intValue(rule["level"])
+            }
+            logRead("QueryHugevipLevelRule 字段命中",
+                    "currentDuration=\(Self.intValue(rule["currentDuration"]).map(String.init) ?? "无") 键=\(Self.keyNames(rule))")
+        }
+        if let total = counts.totalDurationSeconds, let today = counts.todaySeconds,
+           total > 0, today > total {
+            // Unit guard: a cumulative total below today's
+            // seconds cannot be minutes; treat the raw
+            // value as seconds rather than publish a total
+            // smaller than today.
+            counts.totalDurationSeconds = total / 60
+            logRead("累计时长单位校正", "currentDuration 按秒口径（今日 \(today) > 累计 \(total)）")
+        }
+        if counts.follows == nil || counts.fans == nil {
+            // Relation lists take the encrypted uin as
+            // HostUin: prefer the one this read just
+            // discovered over the cookie's (fix173).
+            let hostUin = counts.encryptedID ?? cred.encryptedID
+            let relations = await readRelationTotals(cred: cred, hostUin: hostUin)
+            if counts.follows == nil { counts.follows = relations.follows }
+            if counts.fans == nil { counts.fans = relations.fans }
+        }
+        logRead("官方读侧结果",
+                "关注=\(counts.follows.map(String.init) ?? "—") 粉丝=\(counts.fans.map(String.init) ?? "—") 今日=\(counts.todaySeconds.map(String.init) ?? "—") 累计=\(counts.totalDurationSeconds.map(String.init) ?? "—") 等级=\(counts.level.map(String.init) ?? "—")")
         return counts.hasAnyField ? counts : nil
     }
 
+    /// One official read call with a diagnostic line on
+    /// failure (interface + wire code / detail). An
+    /// expired-session code refreshes credentials once
+    /// and retries (fix173). Returns nil instead of
+    /// throwing: each leg degrades alone.
+    private func readCall(
+        module: String, method: String, param: [String: Any], cred: QQCredentials
+    ) async -> [String: Any]? {
+        do {
+            return try await musicu(module: module, method: method, param: param, cred: cred)
+        } catch let error as QQReportError {
+            if let code = error.code, Self.expiredSessionCodes.contains(code),
+               let refreshed = await credentials() {
+                logRead("\(method) 会话过期重试", "code=\(code) 已刷新凭证重试一次")
+                do {
+                    return try await musicu(
+                        module: module, method: method, param: param, cred: refreshed)
+                } catch let retryError as QQReportError {
+                    logRead("\(method) 重试失败",
+                            "code=\(retryError.code.map(String.init) ?? "无") \(retryError.detail)")
+                    return nil
+                } catch {
+                    logRead("\(method) 重试失败", "请求未完成")
+                    return nil
+                }
+            }
+            logRead("\(method) 失败", "code=\(error.code.map(String.init) ?? "无") \(error.detail)")
+            return nil
+        } catch {
+            logRead("\(method) 失败", "请求未完成")
+            return nil
+        }
+    }
+
+    private func logRead(_ message: String, _ detail: String) {
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "QQ 官方读侧", message: message,
+            detail: detail, runCategory: .network)
+    }
+
+    /// Sorted top-level key names of a response object
+    /// (names only, capped) for field-hit diagnostics.
+    private static func keyNames(_ dict: [String: Any]) -> String {
+        dict.keys.sorted().prefix(24).joined(separator: ",")
+    }
+
     private func readTodaySeconds(cred: QQCredentials) async -> Int? {
+        await ensureDeviceBootstrap()
         guard let data = try? await musicu(
             module: "music.soundPower.SoundPowerSvr",
             method: "QueryLevelDetailPage",
             param: [:], cred: cred) else { return nil }
-        return Self.findDuration(in: data, keys: [
-            "todayduration", "todaytime", "todayseconds",
-            "todaylistentime", "todayvalidtime", "todayvalidduration",
-            "todaylistenminute", "todayminute"])
+        return Self.intValue(data["todayLT"])
     }
+
+    // MARK: - Relation lists (fix173)
+
+    /// One row of a QQ relation list （关注歌手 / 关注用户 /
+    /// 粉丝 / 好友）.
+    struct QQRelationEntry: Sendable, Identifiable {
+        var id: String
+        var name: String
+        var avatarURL: String?
+        var detail: String?
+        var artistMID: String?
+    }
+
+    struct QQRelationPage: Sendable {
+        var entries: [QQRelationEntry]
+        var total: Int?
+        var hasMore: Bool
+        var nextPos: String
+    }
+
+    enum QQRelationKind: String, Sendable {
+        case singers, users, fans, friends
+    }
+
+    /// Relation totals for the account-card fallback:
+    /// follows = followed singers + followed users,
+    /// fans = fans list total. Each leg degrades alone.
+    private func readRelationTotals(
+        cred: QQCredentials, hostUin: String
+    ) async -> (follows: Int?, fans: Int?) {
+        var follows: Int?
+        let singers = await relationPage(
+            kind: .singers, from: 0, size: 1, pos: "", cred: cred, hostUin: hostUin)
+        let users = await relationPage(
+            kind: .users, from: 0, size: 1, pos: "", cred: cred, hostUin: hostUin)
+        if let singerTotal = singers?.total, let userTotal = users?.total {
+            follows = singerTotal + userTotal
+        } else {
+            follows = singers?.total ?? users?.total
+        }
+        let fans = await relationPage(
+            kind: .fans, from: 0, size: 1, pos: "", cred: cred, hostUin: hostUin)
+        logRead("关系列表总数兜底",
+                "歌手=\(singers?.total.map(String.init) ?? "无") 用户=\(users?.total.map(String.init) ?? "无") 粉丝=\(fans?.total.map(String.init) ?? "无")")
+        return (follows, fans?.total)
+    }
+
+    /// One page of a relation list through the official
+    /// RelationList / Friendship endpoints.
+    func relationPage(
+        kind: QQRelationKind, from: Int, size: Int, pos: String
+    ) async -> QQRelationPage? {
+        guard let cred = await credentials() else { return nil }
+        await ensureDeviceBootstrap()
+        return await relationPage(kind: kind, from: from, size: size, pos: pos, cred: cred)
+    }
+
+    private func relationPage(
+        kind: QQRelationKind, from: Int, size: Int, pos: String, cred: QQCredentials,
+        hostUin: String? = nil
+    ) async -> QQRelationPage? {
+        let hostUin = (hostUin?.isEmpty == false ? hostUin! : nil)
+            ?? (cred.encryptedID.isEmpty ? cred.musicID : cred.encryptedID)
+        let module: String
+        let method: String
+        let param: [String: Any]
+        switch kind {
+        case .singers:
+            module = "music.concern.RelationList"
+            method = "GetFollowSingerList"
+            // Plugin-identical singer-list shape (fix173):
+            // {HostUin, From, Size} only.
+            param = ["HostUin": hostUin, "From": from, "Size": size]
+        case .users:
+            module = "music.concern.RelationList"
+            method = "GetFollowUserList"
+            param = ["HostUin": hostUin, "MID": "", "From": from, "Size": size, "FromPos": pos]
+        case .fans:
+            module = "music.concern.RelationList"
+            method = "GetFansList"
+            param = ["HostUin": hostUin, "From": from, "Size": size, "FromPos": pos]
+        case .friends:
+            module = "music.homepage.Friendship"
+            method = "GetFriendList"
+            param = ["Page": from, "PageSize": size]
+        }
+        guard let data = await readCall(module: module, method: method, param: param, cred: cred) else {
+            return nil
+        }
+        if kind == .friends {
+            let rows = (data["Friends"] as? [[String: Any]]) ?? []
+            let entries = rows.compactMap { row -> QQRelationEntry? in
+                guard let name = Self.stringValue(row["UserName"]), !name.isEmpty else { return nil }
+                let id = Self.stringValue(row["EncryptUin"]) ?? name
+                return QQRelationEntry(
+                    id: "friend-\(id)", name: name,
+                    avatarURL: Self.stringValue(row["AvatarUrl"]),
+                    detail: nil, artistMID: nil)
+            }
+            let hasMore = (Self.intValue(data["HasMore"]) ?? 0) != 0
+            logRead("GetFriendList 字段命中", "条数=\(entries.count) HasMore=\(hasMore) 键=\(Self.keyNames(data))")
+            return QQRelationPage(entries: entries, total: nil, hasMore: hasMore, nextPos: "")
+        }
+        let rows = (data["List"] as? [[String: Any]]) ?? []
+        let entries = rows.compactMap { row -> QQRelationEntry? in
+            guard let name = Self.stringValue(row["Name"]), !name.isEmpty else { return nil }
+            let mid = Self.stringValue(row["MID"])
+            let encUin = Self.stringValue(row["EncUin"])
+            let id = mid ?? encUin ?? name
+            var detail = Self.stringValue(row["Desc"])
+            if let fanNum = Self.intValue(row["FanNum"]), fanNum > 0 {
+                detail = (detail?.isEmpty == false ? detail! + " · " : "") + "\(fanNum) 粉丝"
+            }
+            return QQRelationEntry(
+                id: "\(kind.rawValue)-\(id)", name: name,
+                avatarURL: Self.stringValue(row["AvatarUrl"]),
+                detail: detail,
+                artistMID: kind == .singers ? mid : nil)
+        }
+        let hasMore = (data["HasMore"] as? Bool)
+            ?? ((Self.intValue(data["HasMore"]) ?? 0) != 0)
+        let total = Self.intValue(data["Total"])
+        logRead("\(method) 字段命中",
+                "条数=\(entries.count) Total=\(total.map(String.init) ?? "无") HasMore=\(hasMore) 键=\(Self.keyNames(data))")
+        return QQRelationPage(
+            entries: entries, total: total, hasMore: hasMore,
+            nextPos: Self.stringValue(data["LastPos"]) ?? "")
+    }
+
+    // MARK: - Device bootstrap (fix173)
+
+    private var deviceBootstrapTask: Task<Void, Never>?
+
+    /// Establishes the Android device identity the
+    /// official endpoints expect: QIMEI (24 h validity)
+    /// plus a GetSession uid/sid pair, persisted across
+    /// launches. Mirrors the QQ plugin's readyDevice
+    /// bootstrap; failures degrade to the previous
+    /// empty-QIMEI profile and land a diagnostic line
+    /// instead of blocking the read.
+    func ensureDeviceBootstrap() async {
+        if let deviceBootstrapTask {
+            await deviceBootstrapTask.value
+            return
+        }
+        let task = Task { await self.performDeviceBootstrap() }
+        deviceBootstrapTask = task
+        await task.value
+        deviceBootstrapTask = nil
+    }
+
+    private func performDeviceBootstrap() async {
+        let defaults = UserDefaults.standard
+        let expiry = defaults.double(forKey: "qq.deviceQIMEIExpiry")
+        let hasQIMEI = !(defaults.string(forKey: "qq.deviceQIMEI") ?? "").isEmpty
+            && expiry > Date().timeIntervalSince1970
+        if !hasQIMEI {
+            await fetchQIMEI(date: Date())
+        }
+        // Always run the session leg (fix173): a persisted
+        // uid/sid from an earlier day must not ride the
+        // comm stale — ensureSession returns the cached
+        // pair same-day and refreshes it otherwise.
+        if let cred = await credentials() {
+            _ = try? await ensureSession(cred: cred)
+        }
+        let qimeiNow = !(defaults.string(forKey: "qq.deviceQIMEI") ?? "").isEmpty
+        let uidNow = !(defaults.string(forKey: "qq.reportSessionUID") ?? "").isEmpty
+        let sidNow = !(defaults.string(forKey: "qq.reportSessionSID") ?? "").isEmpty
+        logRead("设备引导结果",
+                "QIMEI=\(qimeiNow ? "有" : "无") uid=\(uidNow ? "有" : "无") sid=\(sidNow ? "有" : "无")")
+    }
+
+    private func fetchQIMEI(date: Date) async {
+        let ts = Int(date.timeIntervalSince1970)
+        let appKey = "0AND0HD6FE4HY80F"
+        let key = Self.randomHex(16)
+        let nonce = Self.randomHex(16)
+        let extra = "{\"appKey\":\"\(appKey)\"}"
+        let payload = qimeiPayload(date: date, appKey: appKey)
+        guard let wrapped = try? PluginCrypto.rsa(
+                Data(key.utf8), publicKey: Self.qimeiRSAPublicKeyDER, padding: "pkcs1"),
+              let cipher = try? PluginCrypto.cipher(
+                Data(payload.utf8),
+                PluginCrypto.CipherOptions(
+                    algorithm: "aes", mode: "cbc", encrypt: true,
+                    key: Data(key.utf8), iv: Data(key.utf8), padding: true))
+        else {
+            logRead("QIMEI 获取失败", "本地加密失败")
+            return
+        }
+        let wrappedKey = wrapped.base64EncodedString()
+        let params = cipher.base64EncodedString()
+        let sign = Self.md5Hex(wrappedKey + params + String(ts * 1000) + nonce + "ZdJqM15EeO2zWc08" + extra)
+        let body: [String: Any] = [
+            "app": 0, "os": 1,
+            "qimeiParams": [
+                "key": wrappedKey, "params": params, "time": String(ts),
+                "nonce": nonce, "sign": sign, "extra": extra,
+            ],
+        ]
+        guard let url = URL(string: "https://api.tencentmusic.com/tme/trpc/proxy") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("GetQimei", forHTTPHeaderField: "method")
+        request.setValue("trpc.tme_datasvr.qimeiproxy.QimeiProxy", forHTTPHeaderField: "service")
+        request.setValue("qimei_qq_android", forHTTPHeaderField: "appid")
+        request.setValue(
+            Self.md5Hex("qimei_qq_androidpzAuCmaFAaFaHrdakPjLIEqKrGnSOOvH" + String(ts)),
+            forHTTPHeaderField: "sign")
+        request.setValue("QQMusic", forHTTPHeaderField: "User-Agent")
+        request.setValue(String(ts), forHTTPHeaderField: "timestamp")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            var inner = root?["data"] as? [String: Any]
+            if inner == nil, let text = root?["data"] as? String,
+               let parsed = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] {
+                inner = parsed
+            }
+            let fields = (inner?["data"] as? [String: Any]) ?? inner
+            let q16 = fields.flatMap { Self.stringValue($0["q16"]) } ?? ""
+            let q36 = fields.flatMap { Self.stringValue($0["q36"]) } ?? ""
+            guard status == 200, !q16.isEmpty, !q36.isEmpty else {
+                // Clock-skew retry once with the server date,
+                // mirroring the plugin bootstrap.
+                if let dateHeader = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Date"),
+                   let serverDate = Self.httpDate(dateHeader),
+                   abs(serverDate.timeIntervalSince(date)) > 300 {
+                    await fetchQIMEI(date: serverDate)
+                    return
+                }
+                logRead("QIMEI 获取失败", "HTTP \(status) q16=\(!q16.isEmpty) q36=\(!q36.isEmpty)")
+                return
+            }
+            let defaults = UserDefaults.standard
+            defaults.set(q16, forKey: "qq.deviceQIMEI")
+            defaults.set(q36, forKey: "qq.deviceQIMEI36")
+            defaults.set(Date().timeIntervalSince1970 + 86_400, forKey: "qq.deviceQIMEIExpiry")
+            logRead("QIMEI 已获取", "有效期 24 小时")
+        } catch {
+            logRead("QIMEI 获取失败", "网络请求失败")
+        }
+    }
+
+    private func qimeiPayload(date: Date, appKey: String) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyyy-MM"
+        let month = formatter.string(from: date)
+        let beaconDate = month + "-01" + String(Int.random(in: 100_000...999_999))
+            + "." + String(Int.random(in: 100_000_000...999_999_999))
+        let dated: Set<Int> = [1, 2, 13, 14, 17, 18, 21, 22, 25, 26, 29, 30, 33, 34, 37, 38]
+        var beacon = ""
+        for i in 1...40 {
+            let value: String
+            if i == 3 { value = "0000000000000000" }
+            else if i == 4 { value = Self.randomHex(16).replacingOccurrences(of: "0", with: "1") }
+            else if dated.contains(i) { value = beaconDate }
+            else { value = String(Int.random(in: 0...9_999)) }
+            beacon += "k\(i):\(value);"
+        }
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let uptime = formatter.string(
+            from: date.addingTimeInterval(-Double(Int.random(in: 0...14_400))))
+        let reserved = "{\"harmony\":\"0\",\"clone\":\"0\",\"containe\":\"\",\"oz\":\"UhYmelwouA+V2nPWbOvLTgN2/m8jwGB+yUB5v9tysQg=\",\"oo\":\"Xecjt+9S1+f8Pz2VLSxgpw==\",\"kelong\":\"0\",\"uptimes\":\"\(uptime)\",\"multiUser\":\"0\",\"bod\":\"Xiaomi\",\"dv\":\"sagit\",\"firstLevel\":\"\",\"manufact\":\"Xiaomi\",\"name\":\"MI 6\",\"host\":\"se.infra\",\"kernel\":\"\(deviceKernel())\"}"
+        let payload: [String: Any] = [
+            "androidId": androidID(), "platformId": 1, "appKey": appKey,
+            "appVersion": "14.9.0.8", "beaconIdSrc": beacon, "brand": "Xiaomi",
+            "channelId": "10003505", "cid": "", "imei": deviceIMEI(), "imsi": "",
+            "mac": "", "model": "MI 6", "networkType": "unknown", "oaid": "",
+            "osVersion": "Android 10,level 29", "qimei": "", "qimei36": "",
+            "sdkVersion": "1.2.13.6", "targetSdkVersion": "33", "audit": "",
+            "userId": "{}", "packageId": "com.tencent.qqmusic",
+            "deviceType": "Phone", "sdkName": "", "reserved": reserved,
+        ]
+        let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func deviceIMEI() -> String {
+        persisted("qq.deviceIMEI") {
+            String((0..<15).map { _ in Character(String(Int.random(in: 0...9))) })
+        }
+    }
+
+    private func deviceKernel() -> String {
+        persisted("qq.deviceKernel") {
+            "Linux 5.4.0-54-generic-\(Self.randomHex(8)) (android-build@google.com)"
+        }
+    }
+
+    private static func md5Hex(_ text: String) -> String {
+        Insecure.MD5.hash(data: Data(text.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func httpDate(_ text: String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter.date(from: text)
+    }
+
+    private static let qimeiRSAPublicKeyDER =
+        "MIGJAoGBAMQjGDCi61/CgnFwZB552A/sUb2poi5LSrN9HyBaSuRNkozaJYefZqNCkFFmMxKhJ/r4oka9qvY5GEF+kNfJW1kIqmotD4UuSmdwKUpUisHC/o8fJS+4JvSshquaAOfOR9ACpW58S1HriJrMYMpq28n3LoH00xsd10ZIBSZFMKsdAgMBAAE="
 
     // MARK: - Identity and vkey resolution
 
     private func resolveIdentity(
         song: QQReportSong, cred: QQCredentials
-    ) async throws -> (songMid: String, numericID: Int) {
+    ) async throws -> (songMid: String, numericID: Int, mediaMid: String?) {
         var songMid = song.songMid.trimmingCharacters(in: .whitespacesAndNewlines)
         var numericID = song.numericID
+        var mediaMid = song.mediaMid?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if mediaMid?.isEmpty == true { mediaMid = nil }
         if numericID == nil, !songMid.isEmpty, songMid.allSatisfy(\.isNumber) {
             numericID = Int(songMid)
             songMid = ""
@@ -607,25 +1126,69 @@ final class QQDurationReporter {
         guard !songMid.isEmpty else {
             throw QQReportError(detail: "歌曲缺少 songmid")
         }
-        if let numericID, numericID > 0 {
-            return (songMid, numericID)
+        if mediaMid == nil {
+            mediaMid = mediaMidCache[songMid]
         }
-        if let cached = cachedNumericID(songMid: songMid) {
-            return (songMid, cached)
+        if let numericID, numericID > 0, mediaMid != nil {
+            return (songMid, numericID, mediaMid)
         }
-        let data = try await musicu(
-            module: "music.pf_song_detail_svr", method: "get_song_detail_yqq",
-            param: ["song_type": 0, "song_mid": songMid], cred: cred)
-        guard let trackInfo = data["track_info"] as? [String: Any],
-              let resolved = Self.intValue(trackInfo["id"]), resolved > 0 else {
+        if let cached = cachedNumericID(songMid: songMid), mediaMid != nil {
+            return (songMid, cached, mediaMid)
+        }
+        // Detail fetch fills whichever of numeric id /
+        // mediaMid is still missing (the vkey filenames
+        // need the mediaMid; the report needs the numeric
+        // id). When the numeric id is already known a
+        // detail failure only loses the mediaMid, so it
+        // degrades instead of failing the identity.
+        let knownNumeric = numericID ?? cachedNumericID(songMid: songMid)
+        let data: [String: Any]
+        do {
+            data = try await musicu(
+                module: "music.pf_song_detail_svr", method: "get_song_detail_yqq",
+                param: ["song_type": 0, "song_mid": songMid], cred: cred)
+        } catch {
+            if let knownNumeric, knownNumeric > 0 {
+                log(.info, "QQ 歌曲详情补取失败",
+                    "songmid=\(songMid) 数字编号已知、mediaMid 未补到（\(describe(error))），vkey 按 songmid 文件名补取")
+                return (songMid, knownNumeric, mediaMid)
+            }
+            throw error
+        }
+        guard let trackInfo = data["track_info"] as? [String: Any] else {
+            if let knownNumeric, knownNumeric > 0 {
+                return (songMid, knownNumeric, mediaMid)
+            }
             throw QQReportError(detail: "歌曲详情未返回数字编号")
         }
         if let detailMid = trackInfo["mid"] as? String,
            !detailMid.isEmpty, detailMid != songMid {
             throw QQReportError(detail: "歌曲详情编号与 songmid 不一致")
         }
+        if mediaMid == nil {
+            mediaMid = Self.mediaMid(fromTrackInfo: trackInfo)
+            if let mediaMid { mediaMidCache[songMid] = mediaMid }
+        }
+        guard let resolved = Self.intValue(trackInfo["id"]) ?? knownNumeric,
+              resolved > 0 else {
+            throw QQReportError(detail: "歌曲详情未返回数字编号")
+        }
         cacheNumericID(resolved, songMid: songMid)
-        return (songMid, resolved)
+        return (songMid, resolved, mediaMid)
+    }
+
+    private var mediaMidCache: [String: String] = [:]
+
+    private static func mediaMid(fromTrackInfo trackInfo: [String: Any]) -> String? {
+        if let file = trackInfo["file"] as? [String: Any] {
+            for key in ["media_mid", "strMediaMid", "mediaMid"] {
+                if let value = stringValue(file[key]), !value.isEmpty { return value }
+            }
+        }
+        for key in ["strMediaMid", "media_mid", "mediaMid"] {
+            if let value = stringValue(trackInfo[key]), !value.isEmpty { return value }
+        }
+        return nil
     }
 
     private func resolveSongMid(numericID: Int, cred: QQCredentials) async throws -> String {
@@ -642,60 +1205,138 @@ final class QQDurationReporter {
         throw QQReportError(detail: "编号反查未返回 songmid")
     }
 
-    private func fetchVKey(songMid: String, cred: QQCredentials) async -> String? {
-        if let cached = vkeyCache[songMid],
+    /// Account-bound vkey fetch for custom/cache streams,
+    /// mirroring the QQ plugin's vkeyResult plain path
+    /// (fix173): filenames built from the mediaMid pref,
+    /// comm.authst = loginKey (qm_keyst first), g_tk from
+    /// the gtk key (qqmusic_key first), GET transport
+    /// with the web profile. The earlier host shape
+    /// (songmid-only filenames, musickey-first authst,
+    /// POST + Android UA) is what the 2026-12-20 log
+    /// showed failing on every QQ segment. Every failure
+    /// lands a named line (interface / HTTP / wire codes
+    /// / per-file results / uin echo) so the next device
+    /// log names the exact rejection.
+    private func fetchVKey(songMid: String, mediaMid: String?, cred: QQCredentials) async -> String? {
+        let cacheKey = "\(songMid)|\(mediaMid ?? "")"
+        if let cached = vkeyCache[cacheKey],
            Date().timeIntervalSince(cached.fetchedAt) < 15 * 60 {
             return cached.vkey
         }
-        if let until = vkeyFailureCooldownUntil[songMid], until > Date() {
+        if let until = vkeyFailureCooldownUntil[cacheKey], until > Date() {
+            log(.info, "QQ vkey 补取冷却中",
+                "songmid=\(songMid) 上次补取失败冷却未过，本段不上报")
             return nil
         }
-        let filenames = [
-            "M500\(songMid)\(songMid).mp3",
-            "M500\(songMid).mp3",
-            "M800\(songMid)\(songMid).mp3",
-        ]
-        let comm: [String: Any] = [
-            "uin": Int(cred.musicID) ?? 0, "format": "json",
-            "ct": 19, "cv": 0, "g_tk": Self.gtk(cred.authst),
-            "authst": cred.authst,
-        ]
+        let pref = (mediaMid?.isEmpty == false) ? mediaMid! : songMid
+        var filenames: [String] = []
+        for prefix in ["M500", "M800"] {
+            for name in ["\(prefix)\(songMid)\(pref).mp3", "\(prefix)\(pref).mp3",
+                         "\(prefix)\(songMid)\(songMid).mp3", "\(prefix)\(songMid).mp3"]
+            where !filenames.contains(name) {
+                filenames.append(name)
+            }
+        }
+        let guid = deviceGUID()
         let payload: [String: Any] = [
-            "comm": comm,
+            "comm": [
+                "uin": Int(cred.musicID) ?? 0, "format": "json",
+                "ct": 19, "cv": 0, "g_tk": Self.gtk(cred.gtkKey),
+                "authst": cred.loginKey,
+            ],
+            "req": [
+                "module": "CDN.SrfCdnDispatchServer", "method": "GetCdnDispatch",
+                "param": ["guid": guid, "calltype": 0, "userip": ""],
+            ],
             "req_0": [
                 "module": "vkey.GetVkeyServer", "method": "CgiGetVkey",
                 "param": [
-                    "filename": filenames, "guid": deviceGUID(),
+                    "filename": filenames, "guid": guid,
                     "songmid": filenames.map { _ in songMid },
                     "songtype": filenames.map { _ in 0 },
                     "uin": cred.musicID, "loginflag": 1, "platform": "20",
                 ],
             ],
         ]
-        guard let root = try? await postMusicu(payload: payload, cred: cred),
-              let block = root["req_0"] as? [String: Any],
-              Self.intValue(block["code"]) == 0,
-              let data = block["data"] as? [String: Any],
-              let infos = data["midurlinfo"] as? [[String: Any]] else {
-            vkeyFailureCooldownUntil[songMid] = Date().addingTimeInterval(3_600)
+        func fail(_ reason: String, transport: Bool) -> String? {
+            vkeyFailureCooldownUntil[cacheKey] =
+                Date().addingTimeInterval(transport ? 300 : 3_600)
+            log(.warning, "QQ vkey 补取失败",
+                "接口=vkey.GetVkeyServer/CgiGetVkey songmid=\(songMid) mediaMid=\(mediaMid != nil ? "有" : "无") 文件名数=\(filenames.count) \(reason)")
             return nil
         }
-        for info in infos {
+        guard let payloadData = try? JSONSerialization.data(withJSONObject: payload),
+              let encoded = String(decoding: payloadData, as: UTF8.self)
+                .addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+              let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&data=\(encoded)") else {
+            return fail("请求构造失败", transport: true)
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 15
+        request.setValue(Self.firefoxUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        request.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+        request.setValue(cred.cookieHeader, forHTTPHeaderField: "Cookie")
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            if Task.isCancelled {
+                log(.info, "QQ vkey 补取取消", "songmid=\(songMid) 请求被取消")
+                return nil
+            }
+            return fail("网络请求失败", transport: true)
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            return fail("HTTP \(status)", transport: true)
+        }
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return fail("HTTP 200 响应不是 JSON 对象", transport: true)
+        }
+        let topCode = Self.intValue(root["code"]) ?? 0
+        let block = root["req_0"] as? [String: Any]
+        let reqCode = block.flatMap { Self.intValue($0["code"]) } ?? -1
+        if topCode != 0 || reqCode != 0 {
+            let expired = Self.expiredSessionCodes.contains(topCode)
+                || Self.expiredSessionCodes.contains(reqCode)
+            return fail("topCode=\(topCode) reqCode=\(reqCode)\(expired ? "（会话过期码）" : "")",
+                        transport: false)
+        }
+        guard let reqData = block?["data"] as? [String: Any],
+              let infos = reqData["midurlinfo"] as? [[String: Any]] else {
+            return fail("响应缺少 midurlinfo 键=\(block.map { Self.keyNames($0) } ?? "无 req_0")",
+                        transport: false)
+        }
+        for (index, info) in infos.enumerated() {
             if let vkey = info["vkey"] as? String, !vkey.isEmpty {
-                vkeyCache[songMid] = (vkey, Date())
+                vkeyCache[cacheKey] = (vkey, Date())
+                log(.info, "QQ vkey 补取成功",
+                    "songmid=\(songMid) 命中文件名序号=\(index) mediaMid=\(mediaMid != nil ? "有" : "无")")
                 return vkey
             }
-            if let purl = info["purl"] as? String,
+            if let purl = info["purl"] as? String, !purl.isEmpty,
                let components = URLComponents(string: purl),
                let vkey = components.queryItems?.first(where: { $0.name == "vkey" })?.value,
                !vkey.isEmpty {
-                vkeyCache[songMid] = (vkey, Date())
+                vkeyCache[cacheKey] = (vkey, Date())
+                log(.info, "QQ vkey 补取成功",
+                    "songmid=\(songMid) 命中文件名序号=\(index) mediaMid=\(mediaMid != nil ? "有" : "无")")
                 return vkey
             }
         }
-        vkeyFailureCooldownUntil[songMid] = Date().addingTimeInterval(3_600)
-        return nil
+        let results = infos.map { Self.intValue($0["result"]).map(String.init) ?? "无" }
+            .joined(separator: ",")
+        let echoed = Self.stringValue(reqData["uin"])
+        let echoText = echoed == nil ? "无回显" : (echoed == "0" || echoed!.isEmpty ? "回显0（登录未被识别）" : "有回显")
+        return fail("midurlinfo 无可用 vkey results=[\(results)] uin=\(echoText)",
+                    transport: false)
     }
+
+    private static let firefoxUserAgent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:80.0) Gecko/20100101 Firefox/80.0"
 
     private static func gtk(_ key: String) -> Int {
         var hash = 5381
@@ -809,6 +1450,13 @@ final class QQDurationReporter {
     private struct QQCredentials {
         let musicID: String
         let authst: String
+        /// vkey-path login key (plugin loginKeyOf order:
+        /// qm_keyst first) — distinct from the collection
+        /// authst order above.
+        let loginKey: String
+        /// g_tk source key (plugin gtkOf order:
+        /// qqmusic_key first).
+        let gtkKey: String
         let loginType: Int
         let encryptedID: String
         let cookieHeader: String
@@ -850,12 +1498,30 @@ final class QQDurationReporter {
             }
         }
         guard let musicID, let authst else { return nil }
+        var loginKey = authst
+        for key in ["qm_keyst", "qqmusic_key", "music_key", "wxskey", "musickey", "p_skey"] {
+            if let value = fields[key], !value.isEmpty {
+                loginKey = value
+                break
+            }
+        }
+        var gtkKey = ""
+        for key in ["qqmusic_key", "qm_keyst", "wxskey", "p_skey", "skey"] {
+            if let value = fields[key], !value.isEmpty {
+                gtkKey = value
+                break
+            }
+        }
         let isWeChat = usableID(fields["wxuin"]) != nil
             || !(fields["wxopenid"] ?? "").isEmpty
         let loginType = fields["music_login_type"].flatMap(Int.init)
             ?? fields["tmelogintype"].flatMap(Int.init)
             ?? (isWeChat ? 1 : 2)
-        let encryptedID = fields["encryptuin"] ?? fields["encrypt_uin"] ?? fields["euin"] ?? ""
+        // EncryptedUin discovered by an earlier homepage
+        // read persists (fix173): relation lists need it
+        // as HostUin and the cookie often lacks it.
+        let encryptedID = fields["encryptuin"] ?? fields["encrypt_uin"] ?? fields["euin"]
+            ?? UserDefaults.standard.string(forKey: "qq.encryptedUin") ?? ""
         let order = ["uin", "wxuin", "p_uin", "wxopenid", "qm_keyst", "qqmusic_key",
                      "music_key", "wxskey", "wx_skey", "musickey", "p_skey", "skey",
                      "pt4_token", "str_musicid"]
@@ -865,17 +1531,20 @@ final class QQDurationReporter {
         }
         pairs.append("tmeLoginType=\(loginType)")
         return QQCredentials(
-            musicID: musicID, authst: authst, loginType: loginType,
+            musicID: musicID, authst: authst, loginKey: loginKey, gtkKey: gtkKey,
+            loginType: loginType,
             encryptedID: encryptedID, cookieHeader: pairs.joined(separator: "; "))
     }
 
     private static let androidUserAgent = "QQMusic 14090008(android 10)"
 
     private func deviceFields() -> [(String, String)] {
-        [
+        let defaults = UserDefaults.standard
+        return [
             ("ct", "11"), ("cv", "14090008"), ("v", "14090008"),
             ("chid", "10003505"), ("tmeAppID", "qqmusic"),
-            ("QIMEI", ""), ("QIMEI36", ""),
+            ("QIMEI", defaults.string(forKey: "qq.deviceQIMEI") ?? ""),
+            ("QIMEI36", defaults.string(forKey: "qq.deviceQIMEI36") ?? ""),
             ("OpenUDID", openUDID()), ("udid", openUDID()),
             ("OpenUDID2", openUDID()), ("aid", androidID()),
             ("os_ver", "10"), ("phonetype", "MI 6"),
@@ -885,17 +1554,18 @@ final class QQDurationReporter {
     }
 
     private func deviceComm() -> [String: Any] {
+        let defaults = UserDefaults.standard
         var comm: [String: Any] = [
             "ct": 11, "cv": 14090008, "v": 14090008,
             "chid": "10003505", "tmeAppID": "qqmusic",
-            "QIMEI": "", "QIMEI36": "",
+            "QIMEI": defaults.string(forKey: "qq.deviceQIMEI") ?? "",
+            "QIMEI36": defaults.string(forKey: "qq.deviceQIMEI36") ?? "",
             "OpenUDID": openUDID(), "udid": openUDID(),
             "OpenUDID2": openUDID(), "aid": androidID(),
             "os_ver": "10", "phonetype": "MI 6",
             "devicelevel": "29", "newdevicelevel": "29",
             "rom": romFingerprint(),
         ]
-        let defaults = UserDefaults.standard
         if let uid = defaults.string(forKey: "qq.reportSessionUID"), !uid.isEmpty {
             comm["uid"] = uid
         }
@@ -1091,4 +1761,258 @@ final class QQDurationReporter {
             for child in array { collectStrings(child, into: &strings) }
         }
     }
+
+    // MARK: - QQ comments (fix173, host read)
+
+    /// One QQ comment with its floor replies （楼中楼）.
+    struct QQCommentEntry: Sendable, Identifiable {
+        var id: String
+        var content: String
+        var time: Date?
+        var likedCount: Int
+        var nickname: String
+        var avatarURL: String?
+        var location: String?
+        var replies: [QQCommentEntry]
+    }
+
+    struct QQCommentPage: Sendable {
+        var entries: [QQCommentEntry]
+        var total: Int
+        var hasMore: Bool
+    }
+
+    /// Numeric QQ song id for comment endpoints: metadata
+    /// first, then the reporter's cached detail lookup.
+    func numericSongID(songMid: String, knownID: Int?) async -> Int? {
+        if let knownID, knownID > 0 { return knownID }
+        if let cached = cachedNumericID(songMid: songMid) { return cached }
+        guard let cred = await credentials() else { return nil }
+        await ensureDeviceBootstrap()
+        let probe = QQReportSong(
+            songMid: songMid, numericID: nil, title: "",
+            artistNames: [], durationMS: 0)
+        return (try? await resolveIdentity(song: probe, cred: cred))?.numericID
+    }
+
+    /// Latest comments through the official H5 comment
+    /// endpoint (cmd=8), paged by page number. This is
+    /// the pre-stage-4 host behaviour restored: the QQ
+    /// plugin merges hot+latest into one list and caps
+    /// its page size at 25 while advancing pages by the
+    /// host's limit, which made both tabs identical and
+    /// paging skip entries.
+    func latestComments(songID: Int, page: Int, pageSize: Int) async throws -> QQCommentPage {
+        guard let url = URL(string: "https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg") else {
+            throw QQHostMusicuError(code: nil, detail: "QQ 评论地址不可用")
+        }
+        let fields: [(String, String)] = [
+            ("uin", "0"), ("format", "json"), ("cid", "205360772"),
+            ("reqtype", "2"), ("biztype", "1"), ("topid", String(songID)),
+            ("cmd", "8"), ("needmusiccrit", "1"),
+            ("pagenum", String(max(0, page))), ("pagesize", String(pageSize)),
+        ]
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue(
+            "Mozilla/5.0 (compatible; MSIE 9.0; Windows NT 6.1; WOW64; Trident/5.0)",
+            forHTTPHeaderField: "User-Agent")
+        request.httpBody = Data(fields.map { "\($0.0)=\($0.1)" }.joined(separator: "&").utf8)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            throw QQHostMusicuError(code: nil, detail: "QQ 评论请求失败")
+        }
+        let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let root,
+              Self.intValue(root["code"]) == 0,
+              let comment = root["comment"] as? [String: Any] else {
+            throw QQHostMusicuError(
+                code: root.flatMap { Self.intValue($0["code"]) },
+                detail: "QQ 评论读取失败")
+        }
+        let rows = (comment["commentlist"] as? [[String: Any]]) ?? []
+        let total = Self.intValue(comment["commenttotal"]) ?? 0
+        let entries = rows.compactMap { Self.latestCommentEntry($0) }
+        logRead("QQ 最新评论", "页=\(page) 条数=\(entries.count) 总数=\(total)")
+        return QQCommentPage(
+            entries: entries, total: total,
+            hasMore: (page + 1) * pageSize < total)
+    }
+
+    /// Hot comments through the official musicu
+    /// GetHotCommentList (the pre-stage-4 host route),
+    /// paged by page number with floor replies inline.
+    func hotComments(songID: Int, page: Int, pageSize: Int) async throws -> QQCommentPage {
+        let payload: [String: Any] = [
+            "comm": [
+                "cv": 4747474, "ct": 24, "format": "json",
+                "inCharset": "utf-8", "outCharset": "utf-8",
+                "notice": 0, "platform": "yqq.json",
+                "needNewCode": 1, "uin": 0,
+            ],
+            "req": [
+                "module": "music.globalComment.CommentRead",
+                "method": "GetHotCommentList",
+                "param": [
+                    "BizType": 1, "BizId": String(songID),
+                    "LastCommentSeqNo": "", "PageSize": pageSize,
+                    "PageNum": max(0, page), "HotType": 1,
+                    "WithAirborne": 0, "PicEnable": 1,
+                ],
+            ],
+        ]
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else {
+            throw QQHostMusicuError(code: nil, detail: "QQ 评论地址不可用")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/113.0.0.0 Safari/537.36 Edg/113.0.0.0",
+            forHTTPHeaderField: "User-Agent")
+        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        request.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            throw QQHostMusicuError(code: nil, detail: "QQ 热门评论请求失败")
+        }
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              Self.intValue(root["code"]) == 0,
+              let block = root["req"] as? [String: Any],
+              Self.intValue(block["code"]) == 0,
+              let blockData = block["data"] as? [String: Any],
+              let list = blockData["CommentList"] as? [String: Any] else {
+            throw QQHostMusicuError(code: nil, detail: "QQ 热门评论读取失败")
+        }
+        let rows = (list["Comments"] as? [[String: Any]]) ?? []
+        let total = Self.intValue(list["Total"]) ?? 0
+        let entries = rows.compactMap { Self.hotCommentEntry($0) }
+        logRead("QQ 热门评论", "页=\(page) 条数=\(entries.count) 总数=\(total)")
+        return QQCommentPage(
+            entries: entries, total: total,
+            hasMore: (page + 1) * pageSize < total)
+    }
+
+    private static func latestCommentEntry(_ row: [String: Any]) -> QQCommentEntry? {
+        let rootID = stringValue(row["rootcommentid"]) ?? ""
+        let commentID = stringValue(row["commentid"]) ?? ""
+        var content = decodeCommentEmoji(stringValue(row["rootcommentcontent"]) ?? "")
+        content = content.replacingOccurrences(of: "\\n", with: "\n")
+        guard !content.isEmpty else { return nil }
+        var nickname = stringValue(row["rootcommentnick"]) ?? stringValue(row["nick"]) ?? ""
+        if nickname.hasPrefix("@") { nickname = String(nickname.dropFirst()) }
+        var avatar = stringValue(row["avatarurl"])
+        var liked = intValue(row["praisenum"]) ?? 0
+        var replies: [QQCommentEntry] = []
+        if let middles = row["middlecommentcontent"] as? [[String: Any]], !middles.isEmpty {
+            // The H5 payload puts the floor owner's avatar
+            // and praise on the first middle row; move them
+            // back to the root and read the floor in order.
+            var ordered = middles
+            if var first = ordered.first {
+                avatar = stringValue(first["avatarurl"]) ?? avatar
+                liked = intValue(first["praisenum"]) ?? liked
+                first["avatarurl"] = nil
+                ordered[0] = first
+            }
+            replies = ordered.reversed().compactMap { sub in
+                let text = decodeCommentEmoji(stringValue(sub["subcommentcontent"]) ?? "")
+                    .replacingOccurrences(of: "\\n", with: "\n")
+                guard !text.isEmpty else { return nil }
+                var subNick = stringValue(sub["replynick"]) ?? ""
+                if subNick.hasPrefix("@") { subNick = String(subNick.dropFirst()) }
+                return QQCommentEntry(
+                    id: "sub_\(rootID)_\(stringValue(sub["subcommentid"]) ?? "")",
+                    content: text, time: nil,
+                    likedCount: intValue(sub["praisenum"]) ?? 0,
+                    nickname: subNick,
+                    avatarURL: stringValue(sub["avatarurl"]),
+                    location: nil, replies: [])
+            }
+        }
+        let seconds = intValue(row["time"]) ?? 0
+        return QQCommentEntry(
+            id: "\(rootID)_\(commentID)", content: content,
+            time: seconds > 0 ? Date(timeIntervalSince1970: TimeInterval(seconds)) : nil,
+            likedCount: liked, nickname: nickname,
+            avatarURL: avatar, location: nil, replies: replies)
+    }
+
+    private static func hotCommentEntry(_ row: [String: Any]) -> QQCommentEntry? {
+        let content = decodeCommentEmoji(stringValue(row["Content"]) ?? "")
+            .replacingOccurrences(of: "\\n", with: "\n")
+        guard !content.isEmpty else { return nil }
+        let seqNo = stringValue(row["SeqNo"]) ?? ""
+        let cmID = stringValue(row["CmId"]) ?? ""
+        let seconds = intValue(row["PubTime"]) ?? 0
+        let replies = ((row["SubComments"] as? [[String: Any]]) ?? []).compactMap { sub -> QQCommentEntry? in
+            let text = decodeCommentEmoji(stringValue(sub["Content"]) ?? "")
+                .replacingOccurrences(of: "\\n", with: "\n")
+            guard !text.isEmpty else { return nil }
+            let subSeconds = intValue(sub["PubTime"]) ?? 0
+            return QQCommentEntry(
+                id: "sub_\(stringValue(sub["SeqNo"]) ?? "")_\(stringValue(sub["CmId"]) ?? "")",
+                content: text,
+                time: subSeconds > 0 ? Date(timeIntervalSince1970: TimeInterval(subSeconds)) : nil,
+                likedCount: intValue(sub["PraiseNum"]) ?? 0,
+                nickname: stringValue(sub["Nick"]) ?? "",
+                avatarURL: stringValue(sub["Avatar"]),
+                location: stringValue(row["Location"]), replies: [])
+        }
+        return QQCommentEntry(
+            id: "\(seqNo)_\(cmID)", content: content,
+            time: seconds > 0 ? Date(timeIntervalSince1970: TimeInterval(seconds)) : nil,
+            likedCount: intValue(row["PraiseNum"]) ?? 0,
+            nickname: stringValue(row["Nick"]) ?? "",
+            avatarURL: stringValue(row["Avatar"]),
+            location: stringValue(row["Location"]), replies: replies)
+    }
+
+    private static func decodeCommentEmoji(_ raw: String) -> String {
+        var result = raw
+        guard result.contains("[em]") else { return result }
+        for (code, emoji) in commentEmojis {
+            result = result.replacingOccurrences(of: "[em]\(code)[/em]", with: emoji)
+        }
+        // Unknown codes are dropped, never shown raw.
+        while let start = result.range(of: "[em]"),
+              let end = result.range(of: "[/em]", range: start.upperBound..<result.endIndex) {
+            result.removeSubrange(start.lowerBound..<end.upperBound)
+        }
+        return result
+    }
+
+    private static let commentEmojis: [String: String] = [
+        "e400846": "😘", "e400874": "😴", "e400825": "😃", "e400847": "😙",
+        "e400835": "😍", "e400873": "😳", "e400836": "😎", "e400867": "😭",
+        "e400832": "😊", "e400837": "😏", "e400875": "😫", "e400831": "😉",
+        "e400855": "😡", "e400823": "😄", "e400862": "😨", "e400844": "😖",
+        "e400841": "😓", "e400830": "😈", "e400828": "😆", "e400833": "😋",
+        "e400822": "😀", "e400843": "😕", "e400829": "😇", "e400824": "😂",
+        "e400834": "😌", "e400877": "😷", "e400132": "🍉", "e400181": "🍺",
+        "e401067": "☕️", "e400186": "🥧", "e400343": "🐷", "e400116": "🌹",
+        "e400126": "🍃", "e400613": "💋", "e401236": "❤️", "e400622": "💔",
+        "e400637": "💣", "e400643": "💩", "e400773": "🔪", "e400102": "🌛",
+        "e401328": "🌞", "e400420": "👏", "e400914": "🙌", "e400408": "👍",
+        "e400414": "👎", "e401121": "✋", "e400396": "👋", "e400384": "👉",
+        "e401115": "✊", "e400402": "👌", "e400905": "🙈", "e400906": "🙉",
+        "e400907": "🙊", "e400562": "👻", "e400932": "🙏", "e400644": "💪",
+        "e400611": "💉", "e400185": "🎁", "e400655": "💰", "e400325": "🐥",
+        "e400612": "💊", "e400198": "🎉", "e401685": "⚡️", "e400631": "💝",
+        "e400768": "🔥", "e400432": "👑",
+    ]
 }

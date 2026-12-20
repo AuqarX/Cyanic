@@ -256,6 +256,16 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
     func play() {
         wantsPlayback = true
         endedFlag = false
+        // 已在播放时 play() 是冗余调用（fix173 能耗）：
+        // AutoMix 包络 20ms 一拍写两台 deck 的 rate，
+        // rate setter 每次都走 play()，原实现每拍都
+        // 打 trace 日志并 resume 一次（日志 16:25 每秒
+        // 约 90 条 deck.play）。已播放态直接返回：
+        // rate 已由 setter 写到 player，resume 无事可做。
+        if playbackState == .playing, player?.state == .playing {
+            EnergyDiagnostics.shared.noteRedundantDeckPlay()
+            return
+        }
         #if os(iOS)
         CodaChainLog.trace("deck.play playerState=\(String(describing: player?.state)) progress=\(String(describing: player?.progress))")
         #endif

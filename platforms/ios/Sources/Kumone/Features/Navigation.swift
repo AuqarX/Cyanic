@@ -148,7 +148,7 @@ enum Destination: Hashable {
     case platformPlaylistsAll(LXCatalogPlatform)
     case listeningRank(LXCatalogPlatform)
     case listeningReport
-    case providerProfile(LXCatalogPlatform)
+    case providerProfile(LXCatalogPlatform, section: ProviderProfileSection)
     case homePlaylistsAll
     case likedSimilarAll
     case followedArtistsAll(LXCatalogPlatform)
@@ -278,50 +278,29 @@ private struct LibraryZoomSourceModifier: ViewModifier {
     }
 }
 
+/// 账号详情页的初始分区（fix173）：「我的」页四格
+/// 各自落到对应分区（关注/粉丝/听歌），总览为页顶。
+enum ProviderProfileSection: String, Hashable, Sendable {
+    case overview, follows, fans, listening
+}
+
 #if os(iOS)
+/// 平台账号详情页分发（fix173）：QQ 走重做的
+/// QQAccountDetailView（官方读侧 + 关系列表）；
+/// 网易云走 NeteaseAccountDetailView（插件统计 +
+/// 关注歌手入口，社交面阶段4已整删、粉丝无列表
+/// 能力时如实只显计数）。取代 Echo-Music 时代的
+/// ProviderProfileStatusView 裸 List 页。
 struct ProviderProfileStatusView: View {
     let platform: LXCatalogPlatform
-    @Environment(QQMusicSessionStore.self) private var qqMusic
-    @ObservedObject private var pluginManager = PluginManager.shared
-    @State private var loading = false
-    private var loggedIn: Bool { qqMusic.isLoggedIn }
+    let section: ProviderProfileSection
 
     var body: some View {
-        List {
-            if loggedIn {
-                Section("账号资料") {
-                    if let name = qqMusic.profileName { Text(name) }
-                    if let count = qqMusic.follows { Text("关注：\(count)") }
-                    if let count = qqMusic.fans { Text("粉丝：\(count)") }
-                    if let error = qqMusic.profileError {
-                        Text(error).foregroundStyle(.secondary)
-                    }
-                    Button(loading ? "刷新中…" : "刷新真实资料") { Task { await refresh() } }
-                        .disabled(loading)
-                }
-                Section("我的歌单") { PlatformAccountPlaylists(platform: platform) }
-            } else if PluginLoginRouting.isPluginManaged(platform) {
-                Text("尚未登录\(platform.displayName)，请返回我的页面登录。")
-            } else {
-                Text("\(platform.displayName)插件未启用，启用插件后可查看账号资料。")
-                NavigationLink(value: Destination.pluginManager) {
-                    Text("去插件管理")
-                }
-            }
-            PlayerClearanceSpacer()
+        if platform == .tx {
+            QQAccountDetailView(initialSection: section)
+        } else {
+            NeteaseAccountDetailView(initialSection: section)
         }
-        .navigationTitle("\(platform.displayName)账号资料")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-        .task { await refresh() }
-    }
-
-    @MainActor private func refresh() async {
-        guard loggedIn, !loading else { return }
-        loading = true
-        defer { loading = false }
-        await qqMusic.refreshProfile()
     }
 }
 
@@ -452,9 +431,9 @@ struct AppDestinationsView<Content: View>: View {
             #else
             EmptyView()
             #endif
-        case .providerProfile(let platform):
+        case .providerProfile(let platform, let section):
             #if os(iOS)
-            ProviderProfileStatusView(platform: platform)
+            ProviderProfileStatusView(platform: platform, section: section)
             #else
             EmptyView()
             #endif

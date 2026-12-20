@@ -196,8 +196,10 @@ enum DynamicCoverResolver {
     ///   change to a no-real-cover song without its breathing
     ///   cover until the app was reopened.
     static func artworks(for track: Track, fallbackImage: UIImage,
-                         lowResolution: Bool, cacheOnly: Bool = false) async -> Resolution {
+                         lowResolution: Bool, cacheOnly: Bool = false,
+                         deferSynthetic: Bool = false) async -> Resolution {
         ensureStoresLoaded()
+        EnergyDiagnostics.shared.noteDynamicCoverResolution()
         let started = Date()
         let box = PreviewBox(image: fallbackImage)
         let specs = variantSpecs(lowResolution: lowResolution)
@@ -211,11 +213,23 @@ enum DynamicCoverResolver {
         // shape they produce, and a synthetic render the
         // real cover displaces stays in the content-keyed
         // cache for the next play of the same artwork.
-        async let syntheticFill: [String: MPMediaItemAnimatedArtwork] = runAtUtilityPriority {
-            await syntheticArtworks(for: box.image, key: track.playbackKey,
-                                    specs: specs, lowResolution: lowResolution,
-                                    serializeVariants: cacheOnly)
-        }
+        //
+        // fix173 能耗：预取（deferSynthetic）在当前曲
+        // 播放期运行，并行合成会渲染两条 6 秒循环再被
+        // 真封面顶替——纯 CPU/发热。预取改为真动态腿
+        // 先行、只对缺失变体串行合成；交付路径保持
+        // fix170 并行（首屏时延优先）。
+        let syntheticTask: Task<(artworks: [String: MPMediaItemAnimatedArtwork], ms: Int), Never>? =
+            deferSynthetic ? nil : Task {
+                await runAtUtilityPriority {
+                    let fillStart = Date()
+                    let filled = await syntheticArtworks(
+                        for: box.image, key: track.playbackKey,
+                        specs: specs, lowResolution: lowResolution,
+                        serializeVariants: cacheOnly)
+                    return (artworks: filled, ms: Int(Date().timeIntervalSince(fillStart) * 1000))
+                }
+            }
         let prepared = await runAtUtilityPriority {
             await prepare(for: track, fallbackPreview: box.image,
                           lowResolution: lowResolution, cacheOnly: cacheOnly)
@@ -223,13 +237,20 @@ enum DynamicCoverResolver {
         var merged: [String: MPMediaItemAnimatedArtwork] = [:]
         var realNames: Set<String> = []
         var qqRealNames: Set<String> = []
+        var publishMs = 0
         if !prepared.variants.isEmpty, !Task.isCancelled {
+            let publishStart = Date()
             let published = await publishArtworks(from: prepared.variants)
+            publishMs = Int(Date().timeIntervalSince(publishStart) * 1000)
             merged = published.artworks
             realNames = published.specNames
             qqRealNames = published.qqSpecNames
         }
         guard !Task.isCancelled else {
+            // 非结构化合成任务随父任务取消（fix173）：
+            // async let 改 Task 后取消不再自动传播，
+            // 显式取消避免切歌后继续渲染。
+            syntheticTask?.cancel()
             return Resolution(artworks: [:], realVariantNames: [],
                               qqRealVariantNames: [],
                               timingText: prepared.timingText)
@@ -239,14 +260,34 @@ enum DynamicCoverResolver {
         // a miss renders locally at utility priority and is
         // cancelled by the next track change. Only the real
         // cover's network work stays foreground-only.
-        let synthetic = await syntheticFill
+        let synthetic: (artworks: [String: MPMediaItemAnimatedArtwork], ms: Int)
+        if let syntheticTask {
+            synthetic = await withTaskCancellationHandler {
+                await syntheticTask.value
+            } onCancel: {
+                syntheticTask.cancel()
+            }
+        } else {
+            let missingSpecs = specs.filter { merged[$0.infoKey] == nil }
+            synthetic = await runAtUtilityPriority {
+                let fillStart = Date()
+                let filled = await syntheticArtworks(
+                    for: box.image, key: track.playbackKey,
+                    specs: missingSpecs, lowResolution: lowResolution,
+                    serializeVariants: true)
+                return (artworks: filled, ms: Int(Date().timeIntervalSince(fillStart) * 1000))
+            }
+        }
         for spec in specs where merged[spec.infoKey] == nil {
-            if let artwork = synthetic[spec.infoKey] {
+            if let artwork = synthetic.artworks[spec.infoKey] {
                 merged[spec.infoKey] = artwork
             }
         }
         let totalMs = Int(Date().timeIntervalSince(started) * 1000)
-        let timingText = "\(prepared.timingText)，总耗时 \(totalMs)ms"
+        // 分段耗时（fix173）：真动态解析/下载/导出在
+        // prepared.timingText 内，合成腿与发布段单独
+        // 计时，预取总耗时可归因到具体腿。
+        let timingText = "\(prepared.timingText)，合成 \(synthetic.ms)ms，发布 \(publishMs)ms，总耗时 \(totalMs)ms"
         let syntheticNames = specs.filter { !realNames.contains($0.name) && merged[$0.infoKey] != nil }.map(\.name)
         logDiag("动态封面裁决", detail: "歌曲：\(track.name)\n真动态封面变体：\(realNames.isEmpty ? "无" : realNames.sorted().joined(separator: "、"))\n其中 QQ 真动态封面变体：\(qqRealNames.isEmpty ? "无" : qqRealNames.sorted().joined(separator: "、"))\n合成动态封面变体：\(syntheticNames.isEmpty ? "无" : syntheticNames.joined(separator: "、"))\n\(timingText)")
         // 分阶段内存采样（fix170）：与切歌采样对照，
@@ -274,12 +315,13 @@ enum DynamicCoverResolver {
                 // resolve runs at utility priority so it
                 // does not stack a full cover generation on
                 // the track-change burst, F1).
-                _ = await artworks(for: track, fallbackImage: box.image,
+                let resolution = await artworks(for: track, fallbackImage: box.image,
                                    lowResolution: lowResolution,
-                                   cacheOnly: cacheOnly)
+                                   cacheOnly: cacheOnly,
+                                   deferSynthetic: true)
                 if !Task.isCancelled {
                     let ms = Int(Date().timeIntervalSince(started) * 1000)
-                    logDiag("动态封面预取完成", detail: "歌曲：\(track.name)，耗时 \(ms)ms，切换时直接交付缓存")
+                    logDiag("动态封面预取完成", detail: "歌曲：\(track.name)，耗时 \(ms)ms（\(resolution.timingText)），切换时直接交付缓存")
                 }
             }
         }
@@ -712,7 +754,7 @@ enum DynamicCoverResolver {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let match = QQTextMatch(songMid: songMid,
                                 albumMid: (albumMid?.isEmpty == false) ? albumMid : nil,
-                                songID: best.candidate.id > 0 ? best.candidate.id : nil,
+                                songID: Self.qqNumericSongID(from: best.candidate),
                                 basis: best.basis)
         var fields: [String: Any] = ["songMid": songMid, "basis": best.basis]
         if let albumMid = match.albumMid { fields["albumMid"] = albumMid }
@@ -722,6 +764,38 @@ enum DynamicCoverResolver {
         clearNegativeCache(qqMatchFailKey(for: track))
         logDiag("QQ 跨平台匹配已定位", detail: "歌曲：\(track.name)\n命中 QQ songmid：\(songMid)（\(best.candidate.name) / \(best.candidate.artistNames)）\n匹配依据：\(best.basis)\nQQ 候选 \(candidates.count) 首，通过严格匹配 \(passing.count) 首")
         return match
+    }
+
+    /// Real numeric QQ song id of a catalogue candidate
+    /// (fix173): plugin tracks carry it in plugin_data
+    /// (qqSongId) or metadata songId; `Track.id` is a
+    /// bridge FNV hash for plugin tracks and must never
+    /// feed the F4 reverse lookup.
+    private static func qqNumericSongID(from track: Track) -> Int? {
+        if let value = track.sourceMetadata["songId"].flatMap(Int.init), value > 0 {
+            return value
+        }
+        if let value = track.sourceMetadata["qqSongId"].flatMap(Int.init), value > 0 {
+            return value
+        }
+        if let encoded = track.sourceMetadata["plugin_data"],
+           let object = (try? JSONSerialization.jsonObject(
+               with: Data(encoded.utf8))) as? [String: Any] {
+            for key in ["qqSongId", "songId"] {
+                if let number = object[key] as? NSNumber, number.intValue > 0 {
+                    return number.intValue
+                }
+                if let string = object[key] as? String,
+                   let value = Int(string), value > 0 {
+                    return value
+                }
+            }
+        }
+        let songMid = track.sourceMetadata["songmid"] ?? ""
+        if !songMid.isEmpty, songMid.allSatisfy(\.isNumber) {
+            return Int(songMid)
+        }
+        return nil
     }
 
     private enum QQMatchVerdict {
@@ -3234,10 +3308,15 @@ enum DynamicCoverResolver {
                                           specs: [VariantSpec],
                                           lowResolution: Bool,
                                           serializeVariants: Bool = false) async -> [String: MPMediaItemAnimatedArtwork] {
-        guard !specs.isEmpty, !Task.isCancelled, let cgImage = uprightCGImage(image),
-              let pixels = UIImage(cgImage: cgImage).pngData() else { return [:] }
-        // The normalized image content distinguishes a placeholder from its replacement.
-        let contentID = sha256Hex(pixels)
+        guard !specs.isEmpty, !Task.isCancelled, let cgImage = uprightCGImage(image) else { return [:] }
+        // 内容指纹（fix173 能耗）：原实现每次调用对整张
+        // 1500px 封面做 PNG 编码再哈希（数十 ms + 数 MB
+        // 瞬态），交付/预取/升级每曲付三次。改为 32×32
+        // 缩略像素哈希 + 原始尺寸，指纹语义不变（同图
+        // 同指纹、占位图与真图可区分）；指纹算法变更
+        // 使旧合成缓存一次性失效重渲染（可再生缓存，
+        // 旧文件由 96MB LRU 回收）。
+        let contentID = contentFingerprint(of: cgImage)
         // The loop is a pure function of the image content, size
         // and resolution tier — keying by content alone lets
         // every track of the same album reuse one render instead
@@ -3370,18 +3449,63 @@ enum DynamicCoverResolver {
         }.cgImage
     }
 
+    /// 合成视频校验备忘（fix173 能耗）：同一缓存文件
+    /// 在交付/预取/升级路径被反复校验，原实现每次都
+    /// 新建 AVURLAsset 并加载 duration/tracks。按
+    /// (路径, 文件大小, 修改时间) 备忘校验结果，文件
+    /// 未变时直接返回；备忘上限 64 条，超限整表清空。
+    private final class SyntheticValidationMemo: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: (size: Int64, modified: Date, valid: Bool)] = [:]
+
+        func value(for path: String, size: Int64, modified: Date) -> Bool? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = entries[path], entry.size == size,
+                  entry.modified == modified else { return nil }
+            return entry.valid
+        }
+
+        func store(_ valid: Bool, for path: String, size: Int64, modified: Date) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries.count > 64 { entries.removeAll() }
+            entries[path] = (size, modified, valid)
+        }
+    }
+
+    private static let syntheticValidationMemo = SyntheticValidationMemo()
+
     private static func validSyntheticVideo(at url: URL, size: CGSize) async -> Bool {
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let fileSize = Int64(values?.fileSize ?? -1)
+        let modified = values?.contentModificationDate ?? .distantPast
+        if fileSize >= 0,
+           let memoized = syntheticValidationMemo.value(for: url.path, size: fileSize, modified: modified) {
+            return memoized
+        }
+        let valid: Bool
         do {
             let asset = AVURLAsset(url: url)
-            guard try await asset.load(.isPlayable) else { return false }
-            let duration = try await asset.load(.duration)
-            let tracks = try await asset.loadTracks(withMediaType: .video)
-            guard let track = tracks.first else { return false }
-            let naturalSize = try await track.load(.naturalSize)
-            return duration.seconds.isFinite && abs(duration.seconds - 6) < 0.1 && naturalSize == size
+            if try await asset.load(.isPlayable) {
+                let duration = try await asset.load(.duration)
+                let tracks = try await asset.loadTracks(withMediaType: .video)
+                if let track = tracks.first {
+                    let naturalSize = try await track.load(.naturalSize)
+                    valid = duration.seconds.isFinite && abs(duration.seconds - 6) < 0.1 && naturalSize == size
+                } else {
+                    valid = false
+                }
+            } else {
+                valid = false
+            }
         } catch {
-            return false
+            valid = false
         }
+        if fileSize >= 0 {
+            syntheticValidationMemo.store(valid, for: url.path, size: fileSize, modified: modified)
+        }
+        return valid
     }
 
     /// Renders one 6 s / 24 fps loop. Only a completed, validated
@@ -3396,6 +3520,7 @@ enum DynamicCoverResolver {
             return Task.isCancelled ? nil : url
         }
         guard !Task.isCancelled else { return nil }
+        EnergyDiagnostics.shared.noteSyntheticRender()
         let temporaryURL = cacheDirectory.appendingPathComponent("\(identifier)-\(UUID().uuidString).tmp.mp4")
         var completed = false
         defer {
@@ -3508,6 +3633,33 @@ enum DynamicCoverResolver {
         components.query = nil
         components.fragment = nil
         return components.string ?? url.absoluteString
+    }
+
+    /// 封面内容指纹（fix173）：32×32 缩略像素哈希 +
+    /// 原始尺寸。缩略绘制失败时退化为尺寸串（同尺寸
+    /// 不同图会撞指纹，但绘制失败极罕见且后果只是
+    /// 合成循环复用错图一首，下一曲内容不同即自愈；
+    /// 为避免静默错图，失败时拼入当前时间使指纹
+    /// 唯一、强制重渲染）。
+    private static func contentFingerprint(of cgImage: CGImage) -> String {
+        let side = 32
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        let drawn: Bool = pixels.withUnsafeMutableBytes { raw in
+            guard let context = CGContext(
+                data: raw.baseAddress, width: side, height: side,
+                bitsPerComponent: 8, bytesPerRow: side * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.interpolationQuality = .low
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: side, height: side))
+            return true
+        }
+        guard drawn else {
+            return sha256Hex(Data("\(cgImage.width)x\(cgImage.height)-\(Date().timeIntervalSince1970)".utf8))
+        }
+        var data = Data(pixels)
+        data.append(Data("\(cgImage.width)x\(cgImage.height)".utf8))
+        return sha256Hex(data)
     }
 
     private static func sha256Hex(_ data: Data) -> String {

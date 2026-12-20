@@ -143,14 +143,16 @@ actor ImageCache {
     /// 磁盘层预算（build130 长时退化治理）：此前磁盘
     /// 缓存只进不出、无上限，长时使用目录无限增长。
     /// 上限 300MB，超限按修改时间从旧到新淘汰；
-    /// 每 50 次落盘检查一次（后台队列枚举，滚动
-    /// 路径零负担）。
+    /// 落盘计数触发检查（fix173 起每 200 次写且
+    /// 间隔 ≥300 秒，后台队列枚举，滚动路径零负担）。
     private static let diskBudgetBytes: Int64 = 300 * 1024 * 1024
     private var writesSinceTrim = 0
+    private var lastTrimAt = Date.distantPast
 
     private init() {
         // 内存分档上限（内存优化 B 组，fix166 收高档
-        // 至 44MB/560）：只改上限，取图、解码与磁盘
+        // 至 44MB/560，fix173 再收至 36MB/480）：只改
+        // 上限，取图、解码与磁盘
         // 层行为不变；同封面大档互斥与进后台削档
         // 见 ResidentBucketRegistry 与 trimLargeBuckets。
         let tier = DeviceMemoryTier.current
@@ -219,11 +221,20 @@ actor ImageCache {
         }
     }
 
-    /// 落盘计数：每 50 次写触发一次后台修剪检查。
+    /// 落盘计数触发修剪检查（fix173 能耗）：原每 50
+    /// 次写枚举全目录（真机 4407 个文件逐个 stat），
+    /// 目录贴预算运行时枚举后无事可删、纯 IO。改为
+    /// 每 200 次写且距上次修剪 ≥300 秒才枚举；预算
+    /// 超限最多滞后 300 秒回收，磁盘占用有界性不变
+    /// （单次写入量级 KB–MB，300 秒内新增远小于预算
+    /// 余量）。启动修剪不受此门控。
     private func noteDiskWrite() {
         writesSinceTrim += 1
-        guard writesSinceTrim >= 50 else { return }
+        guard writesSinceTrim >= 200 else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastTrimAt) >= 300 else { return }
         writesSinceTrim = 0
+        lastTrimAt = now
         let directory = diskURL
         Task.detached(priority: .utility) {
             Self.trimDiskCache(in: directory)

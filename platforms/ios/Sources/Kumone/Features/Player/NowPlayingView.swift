@@ -23,9 +23,10 @@ struct NowPlayingView: View {
         // 与取色。旧路径首帧为占位矩形+渐变背景，768
         // 变体异步到达后封面在形变中途跳入（实测团块
         // 帧 3-5 帧、封面于终值 71-89% 处单帧跳入）。
-        // 种子优先 768 内存缓存、其次迷你栏已缓存的
+        // 种子优先 1500 高清变体（fix173，与
+        // loadArtwork 同档）、其次迷你栏已缓存的
         // 128 变体（点按展开时必然在内存）；随后
-        // loadArtwork 异步升级 768 裁方版。
+        // loadArtwork 异步升级 1500 裁方版。
         let seed = Self.seedArtwork()
         _artworkImage = State(initialValue: seed?.image)
         _artworkPlaybackKey = State(initialValue: seed?.key)
@@ -41,7 +42,8 @@ struct NowPlayingView: View {
               let picUrl = track.album.picUrl else {
             return nil
         }
-        let image = picUrl.resizedImageURL(768).flatMap { ImageCache.shared.cachedImage(for: $0) }
+        let image = picUrl.resizedImageURL(1500).flatMap { ImageCache.shared.cachedImage(for: $0) }
+            ?? picUrl.resizedImageURL(768).flatMap { ImageCache.shared.cachedImage(for: $0) }
             ?? picUrl.resizedImageURL(128).flatMap { ImageCache.shared.cachedImage(for: $0) }
         guard let image else { return nil }
         return (image, track.playbackKey, ArtworkPalette.extract(from: image, cacheKey: picUrl))

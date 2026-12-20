@@ -67,6 +67,11 @@ final class AccountStore {
     }
     var vipStatusKnown: Bool { profile != nil }
     private(set) var pluginMembership: PluginMembershipInfo?
+    /// Official membership level （壹…柒 as 1…7) and the
+    /// official per-level badge image, from the host
+    /// badge read (fix173); nil until it answers.
+    private(set) var membershipLevel: Int?
+    private(set) var membershipIconURL: String?
     var hasActiveVIP: Bool {
         (profile?.hasActiveVIP ?? false) || (pluginMembership?.isMember ?? false)
     }
@@ -133,6 +138,8 @@ final class AccountStore {
         guard fingerprint != lastPluginFingerprint else { return }
         lastPluginFingerprint = fingerprint
         pluginMembership = nil
+        membershipLevel = nil
+        membershipIconURL = nil
         await bootstrap()
     }
 
@@ -180,6 +187,20 @@ final class AccountStore {
     func ensureVIPInfo() async {
         guard let plugin = pluginPlatform, plugin.hasSession, pluginMembership == nil else { return }
         pluginMembership = try? await plugin.membership(of: pluginSavedAccount(plugin))
+        await refreshMembershipBadge()
+    }
+
+    /// Host badge-level read (fix173): fills the level
+    /// suffix the plugin membership name cannot carry.
+    /// Runs once per account; failures leave the generic
+    /// tier badge in place.
+    func refreshMembershipBadge() async {
+        guard membershipLevel == nil, membershipIconURL == nil,
+              let uid = profile?.userId, uid > 0 else { return }
+        if let reading = await NeteaseMembershipBadgeReader.read(userID: uid) {
+            membershipLevel = reading.level
+            membershipIconURL = reading.iconURL
+        }
     }
 
     /// In-flight bootstrap, shared by every caller: the launch
@@ -232,6 +253,8 @@ final class AccountStore {
         guard let plugin = pluginPlatform else {
             profile = nil
             pluginMembership = nil
+        membershipLevel = nil
+        membershipIconURL = nil
             ListeningSyncStore.shared.markSignedOut()
             return
         }
@@ -259,6 +282,8 @@ final class AccountStore {
         guard plugin.hasSession else {
             profile = nil
             pluginMembership = nil
+        membershipLevel = nil
+        membershipIconURL = nil
             ListeningSyncStore.shared.markSignedOut()
             return
         }
@@ -274,6 +299,8 @@ final class AccountStore {
                 detail: "operation=bootstrap",
                 runCategory: .source)
             pluginMembership = nil
+        membershipLevel = nil
+        membershipIconURL = nil
             return
         }
         let account = pluginSavedAccount(plugin)
@@ -671,6 +698,8 @@ final class AccountStore {
         likedAlbums = []
         likedArtists = []
         pluginMembership = nil
+        membershipLevel = nil
+        membershipIconURL = nil
         isBootstrapped = true
         ListeningSyncStore.shared.markSignedOut()
     }

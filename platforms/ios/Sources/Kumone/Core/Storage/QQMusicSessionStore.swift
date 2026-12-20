@@ -50,6 +50,9 @@ final class QQMusicSessionStore {
     /// （fix170，SoundPower）：取不到为 nil，不编数。
     private(set) var officialTodaySeconds: Int?
     private(set) var officialTotalSeconds: Int?
+    /// Official homepage background image (fix173 header
+    /// read); nil when the header did not carry one.
+    private(set) var officialBackgroundURL: String?
     /// Real membership tier label （豪华绿钻 / 绿钻）; nil when not a
     /// member or the tier lookup has not answered yet.
     private(set) var vipLabel: String?
@@ -402,6 +405,7 @@ final class QQMusicSessionStore {
         listenSongs = nil
         officialTodaySeconds = nil
         officialTotalSeconds = nil
+        officialBackgroundURL = nil
     }
 
     /// Plugin profile refresh: name/avatar from the plugin
@@ -443,8 +447,11 @@ final class QQMusicSessionStore {
             }
         }
         if profile != nil || official != nil || statistics != nil {
-            profileName = (profile?.nickname.isEmpty == false) ? profile?.nickname : "QQ 音乐用户"
-            if let avatar = profile?.avatarUrl { avatarURL = avatar }
+            profileName = (profile?.nickname.isEmpty == false)
+                ? profile?.nickname
+                : (official?.nickname ?? "QQ 音乐用户")
+            if let avatar = profile?.avatarUrl ?? official?.avatarURL { avatarURL = avatar }
+            if let background = official?.backgroundURL { officialBackgroundURL = background }
             applyCounts(level: official?.level ?? statistics?.level ?? profile?.level ?? 0,
                         fans: official?.fans ?? statistics?.followeds
                             ?? (profile.flatMap { $0.followeds > 0 ? $0.followeds : nil }),
@@ -454,13 +461,22 @@ final class QQMusicSessionStore {
                             ?? (profile.flatMap { $0.listenSongs > 0 ? $0.listenSongs : nil }))
             officialTodaySeconds = official?.todaySeconds
             officialTotalSeconds = official?.totalDurationSeconds
-            logCountsOutcome(source: official != nil
+            // 来源标注区分计数与资料（fix173）：官方
+            // 读侧只回资料（昵称/头像/背景）而计数全
+            // 靠插件兜底时，不冒充官方计数来源。
+            let officialHasCounts = official.map {
+                $0.follows != nil || $0.fans != nil || $0.level != nil
+                    || $0.todaySeconds != nil || $0.totalDurationSeconds != nil
+            } ?? false
+            logCountsOutcome(source: officialHasCounts
                 ? "宿主官方读侧"
-                : statistics != nil
-                    ? "插件官方统计"
-                    : statisticsFailed
-                        ? "插件资料兜底（官方统计调用失败）"
-                        : "插件资料（无官方统计能力）")
+                : official != nil
+                    ? "宿主官方资料+插件计数兜底"
+                    : statistics != nil
+                        ? "插件官方统计"
+                        : statisticsFailed
+                            ? "插件资料兜底（官方统计调用失败）"
+                            : "插件资料（无官方统计能力）")
         } else {
             // 官方读侧本轮无数：清掉上一轮官方秒数，
             // 不残留旧值（fix170 复核 S9）。
@@ -536,7 +552,12 @@ final class QQMusicSessionStore {
         self.fans = fans
         self.follows = follows
         self.listenSongs = listenSongs
-        profileError = (fans == nil || follows == nil) ? "QQ 音乐未返回完整的粉丝/关注统计" : nil
+        // Counts that did not arrive render as "—" on the
+        // card; a missing count is not a profile error and
+        // no longer raises the legacy "未返回完整的粉丝/
+        // 关注统计" copy (fix173). profileError stays for
+        // a profile that could not be read at all.
+        profileError = nil
     }
 
     private static func hasUsableCredential(_ cookie: String) -> Bool {

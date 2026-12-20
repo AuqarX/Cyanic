@@ -250,6 +250,12 @@ private struct ProfileCardForeground<Style: ShapeStyle>: ViewModifier {
 struct OfficialMembershipBadge: Equatable {
     let title: String
     let assetName: String?
+    /// Official per-level badge image URL from the
+    /// account's own membership response (NetEase
+    /// `vipRights` iconUrl, fix173). Preferred over the
+    /// bundled asset when present: it is the platform's
+    /// own badge for this exact account and level.
+    var iconURL: String? = nil
 
     /// NetEase tiers per the official paid-membership
     /// agreement （黑胶 SVIP / 黑胶 VIP / 畅听会员 / 听书会员）
@@ -259,12 +265,35 @@ struct OfficialMembershipBadge: Equatable {
     /// never dressed in another tier's badge. With no name,
     /// an active `vipType` reads as 黑胶 VIP (the tier the
     /// profile field itself asserts).
-    static func netease(name: String?, vipType: Int, isMember: Bool) -> OfficialMembershipBadge? {
+    ///
+    /// Level dimension (fix173): 黑胶 VIP / SVIP badges
+    /// carry the membership level （壹…柒）. The account's
+    /// own official iconUrl wins; otherwise the bundled
+    /// per-level asset; otherwise the generic tier asset
+    /// plus the level suffix as text.
+    static func netease(
+        name: String?, vipType: Int, isMember: Bool,
+        level: Int? = nil, iconURL: String? = nil
+    ) -> OfficialMembershipBadge? {
         guard isMember || vipType > 0 else { return nil }
         let raw = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let compact = raw.replacingOccurrences(of: " ", with: "")
+        let levelText = level.flatMap { (1...7).contains($0) ? Self.neteaseLevelText($0) : nil }
+        func leveled(_ title: String, assetPrefix: String) -> OfficialMembershipBadge {
+            if let iconURL, !iconURL.isEmpty {
+                return OfficialMembershipBadge(
+                    title: levelText.map { "\(title)·\($0)" } ?? title,
+                    assetName: assetPrefix, iconURL: iconURL)
+            }
+            if let level, (1...7).contains(level) {
+                return OfficialMembershipBadge(
+                    title: "\(title)·\(Self.neteaseLevelText(level))",
+                    assetName: "\(assetPrefix)\(level)")
+            }
+            return OfficialMembershipBadge(title: title, assetName: assetPrefix)
+        }
         if compact.contains("SVIP") || compact.contains("黑胶SVIP") {
-            return OfficialMembershipBadge(title: "黑胶 SVIP", assetName: "MembershipBadgeWySVIP")
+            return leveled("黑胶 SVIP", assetPrefix: "MembershipBadgeWySVIP")
         }
         if compact.contains("红胶") {
             return OfficialMembershipBadge(title: "红胶", assetName: "MembershipBadgeWyRedVinyl")
@@ -282,41 +311,59 @@ struct OfficialMembershipBadge: Equatable {
             return OfficialMembershipBadge(title: "音乐包", assetName: "MembershipBadgeWyMusicPack")
         }
         if compact.contains("黑胶") || compact.uppercased().contains("VIP") {
-            return OfficialMembershipBadge(title: "黑胶 VIP", assetName: "MembershipBadgeWyVIP")
+            return leveled("黑胶 VIP", assetPrefix: "MembershipBadgeWyVIP")
         }
         if !raw.isEmpty {
             return OfficialMembershipBadge(title: raw, assetName: nil)
         }
-        return OfficialMembershipBadge(title: "黑胶 VIP", assetName: "MembershipBadgeWyVIP")
+        return leveled("黑胶 VIP", assetPrefix: "MembershipBadgeWyVIP")
+    }
+
+    private static func neteaseLevelText(_ level: Int) -> String {
+        ["壹", "贰", "叁", "肆", "伍", "陆", "柒"][level - 1]
     }
 
     /// QQ tiers from the plugin membership name （豪华绿钻 /
     /// 绿钻 / 付费音乐包 line / 超级会员）. A known member
     /// with no tier name reads as 绿钻， the generic QQ
     /// membership the plugin's `isMember` asserts.
-    static func qq(name: String?, isMember: Bool) -> OfficialMembershipBadge? {
+    ///
+    /// Level dimension (fix173): the official lv-icon
+    /// set carries Lv1…Lv9 (paid packs to Lv8); the
+    /// SoundPower level picks the bundled per-level
+    /// asset, clamped to the highest bundled level.
+    static func qq(name: String?, isMember: Bool, level: Int? = nil) -> OfficialMembershipBadge? {
         guard isMember else { return nil }
         let raw = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let compact = raw.replacingOccurrences(of: " ", with: "")
+        func leveled(_ title: String, assetPrefix: String, maxLevel: Int) -> OfficialMembershipBadge {
+            if let level, level > 0 {
+                let clamped = min(level, maxLevel)
+                return OfficialMembershipBadge(
+                    title: "\(title) Lv\(level)",
+                    assetName: "\(assetPrefix)\(clamped)")
+            }
+            return OfficialMembershipBadge(title: title, assetName: assetPrefix)
+        }
         if compact.contains("超级会员") || compact.uppercased().contains("SVIP") {
-            return OfficialMembershipBadge(title: "超级会员", assetName: "MembershipBadgeQQSuper")
+            return leveled("超级会员", assetPrefix: "MembershipBadgeQQSuper", maxLevel: 9)
         }
         if compact.contains("豪华付费音乐包") {
-            return OfficialMembershipBadge(title: "豪华付费音乐包", assetName: "MembershipBadgeQQLuxuryPaidMusicPack")
+            return leveled("豪华付费音乐包", assetPrefix: "MembershipBadgeQQLuxuryPaidMusicPack", maxLevel: 8)
         }
         if compact.contains("付费音乐包") {
-            return OfficialMembershipBadge(title: "付费音乐包", assetName: "MembershipBadgeQQPaidMusicPack")
+            return leveled("付费音乐包", assetPrefix: "MembershipBadgeQQPaidMusicPack", maxLevel: 8)
         }
         if compact.contains("豪华绿钻") || compact.contains("绿钻豪华版") {
-            return OfficialMembershipBadge(title: "豪华绿钻", assetName: "MembershipBadgeQQGreenDiamondLuxury")
+            return leveled("豪华绿钻", assetPrefix: "MembershipBadgeQQGreenDiamondLuxury", maxLevel: 9)
         }
         if compact.contains("绿钻") {
-            return OfficialMembershipBadge(title: "绿钻", assetName: "MembershipBadgeQQGreenDiamond")
+            return leveled("绿钻", assetPrefix: "MembershipBadgeQQGreenDiamond", maxLevel: 9)
         }
         if !raw.isEmpty {
             return OfficialMembershipBadge(title: raw, assetName: nil)
         }
-        return OfficialMembershipBadge(title: "绿钻", assetName: "MembershipBadgeQQGreenDiamond")
+        return leveled("绿钻", assetPrefix: "MembershipBadgeQQGreenDiamond", maxLevel: 9)
     }
 }
 
@@ -325,7 +372,16 @@ struct ProfileCardMembershipBadge: View {
     @Environment(\.profileCardInk) private var ink
 
     var body: some View {
-        if let assetName = badge.assetName, UIImage(named: assetName) != nil {
+        if let iconURL = badge.iconURL, let url = URL(string: iconURL) {
+            // The account's own official badge image
+            // (fix173): exact tier + level artwork from
+            // the platform's membership response.
+            CachedAsyncImage(url: url, animated: false, maxPixelSize: 192) {
+                badgeFallback
+            }
+            .frame(height: 20)
+            .accessibilityLabel(badge.title)
+        } else if let assetName = badge.assetName, UIImage(named: assetName) != nil {
             // Bundled official artwork for this tier.
             // The 畅听会员 wordmark is pale pink on
             // transparent (officially drawn for dark
@@ -342,6 +398,19 @@ struct ProfileCardMembershipBadge: View {
                     assetName == "MembershipBadgeWyChangTing"
                         ? Color.black.opacity(0.5) : Color.clear,
                     in: Capsule())
+                .accessibilityLabel(badge.title)
+        } else {
+            badgeFallback
+        }
+    }
+
+    @ViewBuilder
+    private var badgeFallback: some View {
+        if let assetName = badge.assetName, UIImage(named: assetName) != nil {
+            Image(assetName)
+                .resizable()
+                .scaledToFit()
+                .frame(height: 20)
                 .accessibilityLabel(badge.title)
         } else {
             // No official artwork bundled for this tier yet:

@@ -19,6 +19,12 @@ final class EnergyDiagnostics: @unchecked Sendable {
     private var beatAnalysesStarted = 0
     private var beatAnalysesSkipped = 0
     private var preResolvesStarted = 0
+    // fix173 能耗审计新增计数：冗余 deck.play 抑制、
+    // 动态封面解析/合成渲染、JS 定时器触发。
+    private var redundantDeckPlays = 0
+    private var dynamicCoverResolutions = 0
+    private var syntheticRenders = 0
+    private var jsTimerFires = 0
 
     private init() {}
 
@@ -70,6 +76,30 @@ final class EnergyDiagnostics: @unchecked Sendable {
         lock.unlock()
     }
 
+    func noteRedundantDeckPlay() {
+        lock.lock()
+        redundantDeckPlays += 1
+        lock.unlock()
+    }
+
+    func noteDynamicCoverResolution() {
+        lock.lock()
+        dynamicCoverResolutions += 1
+        lock.unlock()
+    }
+
+    func noteSyntheticRender() {
+        lock.lock()
+        syntheticRenders += 1
+        lock.unlock()
+    }
+
+    func noteJSTimerFire() {
+        lock.lock()
+        jsTimerFires += 1
+        lock.unlock()
+    }
+
     /// One-line counter summary for the diagnostic log. Resets
     /// the counters so each line covers the interval since the
     /// previous snapshot.
@@ -79,7 +109,10 @@ final class EnergyDiagnostics: @unchecked Sendable {
             + "Live Activity 推送 \(liveActivityPushes)，"
             + "缓存下载 启动 \(cacheDownloadsStarted)/跳过 \(cacheDownloadsSkipped)，"
             + "BeatNet 分析 启动 \(beatAnalysesStarted)/跳过 \(beatAnalysesSkipped)，"
-            + "LX 预解析 \(preResolvesStarted)"
+            + "LX 预解析 \(preResolvesStarted)，"
+            + "冗余 deck.play 抑制 \(redundantDeckPlays)，"
+            + "动态封面解析 \(dynamicCoverResolutions)/合成渲染 \(syntheticRenders)，"
+            + "JS 定时器 \(jsTimerFires)"
         positionTicks = 0
         lyricPublishes = 0
         liveActivityPushes = 0
@@ -88,6 +121,10 @@ final class EnergyDiagnostics: @unchecked Sendable {
         beatAnalysesStarted = 0
         beatAnalysesSkipped = 0
         preResolvesStarted = 0
+        redundantDeckPlays = 0
+        dynamicCoverResolutions = 0
+        syntheticRenders = 0
+        jsTimerFires = 0
         lock.unlock()
         return line
     }

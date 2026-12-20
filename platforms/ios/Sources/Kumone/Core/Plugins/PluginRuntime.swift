@@ -433,6 +433,7 @@ final class PluginRuntime: @unchecked Sendable {
             let delay = max(0, min(arg(1)?.toDouble() ?? 0, 24 * 3600 * 1000))
             queue.asyncAfter(deadline: .now() + .milliseconds(Int(delay))) { [weak self] in
                 guard let self, let context = self.context, !self.isClosed else { return }
+                EnergyDiagnostics.shared.noteJSTimerFire()
                 context.objectForKeyedSubscript("__coda_timer__")?.call(withArguments: [id])
             }
             return JSValue(undefinedIn: context)

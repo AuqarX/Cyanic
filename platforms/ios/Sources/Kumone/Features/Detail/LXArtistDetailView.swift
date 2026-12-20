@@ -1,6 +1,15 @@
 import SwiftUI
 import Observation
 
+/// LX 歌手快照缓存的内存警告回收入口（fix173）：
+/// LXArtistDetailViewModel 为文件私有类，回收器经此
+/// 内部入口转发。
+enum LXArtistSnapshotCacheReclaimer {
+    @MainActor static func clearAll() {
+        LXArtistDetailViewModel.clearSnapshotCache()
+    }
+}
+
 @MainActor
 @Observable
 private final class LXArtistDetailViewModel {
@@ -77,8 +86,23 @@ private final class LXArtistDetailViewModel {
         albums.filter { $0.isEPOrSingle }
     }
 
-    func load(source: LXCatalogPlatform, artistName: String, artistID: String? = nil) async {
+    func load(source: LXCatalogPlatform, artistName: String, artistID: String? = nil,
+              forceRefresh: Bool = false) async {
         guard !isLoading else { return }
+        let loadStart = Date()
+        let cacheKey = Self.snapshotKey(source: source, artistName: artistName,
+                                        artistID: artistID)
+        // 同歌手短时缓存（fix173 提速）：10 分钟内
+        // 重进同歌手页直接上屏缓存快照，不重拉；
+        // 手动刷新（forceRefresh）绕过缓存。
+        if !forceRefresh, let cached = Self.snapshotCache[cacheKey],
+           Date().timeIntervalSince(cached.storedAt) < 600 {
+            applySnapshot(cached.snapshot)
+            PlaylistLoadTiming.log(
+                category: "歌手详情", message: "LX 歌手页缓存命中",
+                detail: "歌手：\(artistName) · 平台：\(source.rawValue) · 歌曲：\(tracks.count) · 专辑：\(albums.count) · 缓存龄：\(Int(Date().timeIntervalSince(cached.storedAt)))s")
+            return
+        }
         isLoading = true
         hasLoaded = false
         errorMessage = nil
@@ -104,6 +128,15 @@ private final class LXArtistDetailViewModel {
         defer {
             isLoading = false
             hasLoaded = true
+            // 只缓存完整落地的快照：中途取消/部分
+            // 板块未齐时不写缓存，避免把残缺页钉住
+            // 10 分钟。
+            if !tracks.isEmpty, albumsLoaded {
+                Self.storeSnapshot(makeSnapshot(), for: cacheKey)
+            }
+            PlaylistLoadTiming.log(
+                category: "歌手详情", message: "LX 歌手页加载完成",
+                detail: "歌手：\(artistName) · 平台：\(source.rawValue) · 总耗时：\(PlaylistLoadTiming.milliseconds(since: loadStart))ms · 歌曲：\(tracks.count) · 专辑：\(albums.count) · 相似：\(similarArtists.count)")
         }
 
         // 带官方 ID 进入（搜索真结果/收藏）：走
@@ -118,6 +151,8 @@ private final class LXArtistDetailViewModel {
                 pagingSource = source
                 pagingArtistID = artistID
                 seedCorpusOfficial(page: page, source: source, artistID: artistID)
+                publishFirstScreen(start: loadStart, artistName: artistName,
+                                   route: "官方分页")
                 async let albumsDone: Void = loadAlbums(
                     source: source, artistName: artistName, artistID: artistID)
                 async let similarDone: Void = loadSimilar(
@@ -153,6 +188,11 @@ private final class LXArtistDetailViewModel {
             tracks = []
             errorMessage = "暂时无法读取该音源的歌手歌曲"
         }
+        // 名字搜索路线先上屏搜索结果（fix173）：官方
+        // ID 解析与官方首屏补拉在后台进行，首屏可
+        // 点播不等补拉完成。
+        publishFirstScreen(start: loadStart, artistName: artistName,
+                           route: "名字搜索")
         // 名字搜索路线拿到歌曲后，用歌曲带出的官方 ID
         // 补拉热门与专辑（官方优先，派生兜底）。
         if !tracks.isEmpty {
@@ -170,6 +210,8 @@ private final class LXArtistDetailViewModel {
                     pagingSource = source
                     pagingArtistID = resolved
                     seedCorpusOfficial(page: page, source: source, artistID: resolved)
+                    publishFirstScreen(start: loadStart, artistName: artistName,
+                                       route: "官方补拉")
                 }
             }
             if !corpusIsOfficial {
@@ -189,12 +231,116 @@ private final class LXArtistDetailViewModel {
         }
     }
 
+    /// 首屏发布（fix173）：热门单曲一落地就解除
+    /// 整页加载门，专辑/相似/简介渐进填充；首屏
+    /// 可点播耗时打分段日志供真机判定。
+    private func publishFirstScreen(start: Date, artistName: String, route: String) {
+        guard !tracks.isEmpty, !hasLoaded else { return }
+        hasLoaded = true
+        PlaylistLoadTiming.log(
+            category: "歌手详情", message: "LX 歌手页首屏可点播",
+            detail: "歌手：\(artistName) · 路线：\(route) · 耗时：\(PlaylistLoadTiming.milliseconds(since: start))ms · 首屏歌曲：\(tracks.count) · 总量：\(totalSongs.map(String.init) ?? "未知")")
+    }
+
+    // MARK: - 短时快照缓存（fix173）
+
+    private struct Snapshot {
+        var tracks: [Track]
+        var totalSongs: Int?
+        var totalAlbums: Int?
+        var albumsDerived: Bool
+        var pagingSource: LXCatalogPlatform?
+        var pagingArtistID: String?
+        var albums: [LXCatalogService.LXArtistAlbum]
+        var albumsLoaded: Bool
+        var similarArtists: [LXCatalogService.LXSimilarArtist]
+        var albumsRawLoaded: Int
+        var searchCorpus: [Track]
+        var searchCorpusIndex: [(name: String, album: String)]
+        var searchCorpusExhausted: Bool
+        var corpusSource: LXCatalogPlatform?
+        var corpusArtistID: String?
+        var corpusNextOffset: Int
+        var corpusTotal: Int?
+        var corpusIsOfficial: Bool
+    }
+
+    @ObservationIgnored
+    private static var snapshotCache: [String: (snapshot: Snapshot, storedAt: Date)] = [:]
+
+    /// 驻留上限（fix173 内存）：最多 6 位歌手快照，
+    /// 超限淘汰最旧；快照含全量曲目与语料数组，
+    /// 无界驻留随浏览歌手数线性涨内存。
+    private static func storeSnapshot(_ snapshot: Snapshot, for key: String) {
+        snapshotCache[key] = (snapshot, Date())
+        while snapshotCache.count > 6,
+              let oldest = snapshotCache.min(by: { $0.value.storedAt < $1.value.storedAt })?.key {
+            snapshotCache[oldest] = nil
+        }
+    }
+
+    /// 内存警告回收（经 LXArtistSnapshotCacheReclaimer
+    /// 转发，类本身为文件私有）。
+    static func clearSnapshotCache() {
+        snapshotCache.removeAll()
+    }
+
+    private static func snapshotKey(source: LXCatalogPlatform, artistName: String,
+                                    artistID: String?) -> String {
+        let idPart = (artistID?.isEmpty == false) ? artistID! : "name:\(artistName)"
+        return "\(source.rawValue)|\(idPart)"
+    }
+
+    private func makeSnapshot() -> Snapshot {
+        Snapshot(tracks: tracks, totalSongs: totalSongs, totalAlbums: totalAlbums,
+                 albumsDerived: albumsDerived, pagingSource: pagingSource,
+                 pagingArtistID: pagingArtistID, albums: albums,
+                 albumsLoaded: albumsLoaded, similarArtists: similarArtists,
+                 albumsRawLoaded: albumsRawLoaded, searchCorpus: searchCorpus,
+                 searchCorpusIndex: searchCorpusIndex,
+                 searchCorpusExhausted: searchCorpusExhausted,
+                 corpusSource: corpusSource, corpusArtistID: corpusArtistID,
+                 corpusNextOffset: corpusNextOffset, corpusTotal: corpusTotal,
+                 corpusIsOfficial: corpusIsOfficial)
+    }
+
+    private func applySnapshot(_ snapshot: Snapshot) {
+        corpusGeneration &+= 1
+        tracks = snapshot.tracks
+        totalSongs = snapshot.totalSongs
+        totalAlbums = snapshot.totalAlbums
+        albumsDerived = snapshot.albumsDerived
+        pagingSource = snapshot.pagingSource
+        pagingArtistID = snapshot.pagingArtistID
+        albums = snapshot.albums
+        albumsLoaded = snapshot.albumsLoaded
+        similarArtists = snapshot.similarArtists
+        albumsRawLoaded = snapshot.albumsRawLoaded
+        searchCorpus = snapshot.searchCorpus
+        searchCorpusIndex = snapshot.searchCorpusIndex
+        searchCorpusExhausted = snapshot.searchCorpusExhausted
+        searchCorpusLoadFailed = false
+        isLoadingSearchCorpus = false
+        corpusSource = snapshot.corpusSource
+        corpusArtistID = snapshot.corpusArtistID
+        corpusNextOffset = snapshot.corpusNextOffset
+        corpusTotal = snapshot.corpusTotal
+        corpusIsOfficial = snapshot.corpusIsOfficial
+        errorMessage = nil
+        isLoading = false
+        hasLoaded = true
+    }
+
     /// 相似歌手加载（fix170）：有官方 ID 才问插件；
     /// 无结果保持空数组，视图隐藏板块。
     private func loadSimilar(source: LXCatalogPlatform, artistID: String?) async {
         guard let artistID, !artistID.isEmpty else { return }
+        let start = Date()
         similarArtists = await LXCatalogService.similarArtists(
             source: source, artistID: artistID)
+        PlaylistLoadTiming.log(
+            category: "歌手详情", message: "LX 相似歌手耗时",
+            detail: "平台：\(source.rawValue) · 耗时：\(PlaylistLoadTiming.milliseconds(since: start))ms · 数量：\(similarArtists.count)")
     }
 
     /// 官方首屏播种搜索语料（build131）：语料即
@@ -371,23 +517,38 @@ private final class LXArtistDetailViewModel {
     private func loadAlbums(source: LXCatalogPlatform, artistName: String,
                             artistID: String?) async {
         albumsLoaded = false
+        let albumsStart = Date()
         var official: [LXCatalogService.LXArtistAlbum] = []
+        var pageCount = 0
         if let artistID, !artistID.isEmpty {
             // 专辑分页拉全（build127）：原实现只拉首屏
             // 一页，QQ 页大小参数修复前每页只回 30 张、
             // 专辑 >30 的歌手被截断。按原始行数推进
             // offset、专辑 id 去重累积，拉到官方总量
             // 或不足页/空页为止（上限 20 页防失控）。
+            // fix173 渐进发布：每页到达即上屏已拉部分，
+            // 后续分页不阻塞首屏与专辑区首现。
             var offset = 0
             var seen = Set<String>()
             for _ in 0..<20 {
                 let page = await LXCatalogService.artistAlbumsPage(
                     source: source, artistID: artistID, offset: offset, limit: 100)
+                pageCount += 1
                 if totalAlbums == nil { totalAlbums = page.total }
                 for album in page.albums where seen.insert(album.id).inserted {
                     official.append(album)
                 }
                 offset += page.rawCount
+                albumsRawLoaded = offset
+                if !official.isEmpty {
+                    albums = official
+                    albumsDerived = false
+                }
+                if pageCount == 1 {
+                    PlaylistLoadTiming.log(
+                        category: "歌手详情", message: "LX 专辑首屏耗时",
+                        detail: "歌手：\(artistName) · 平台：\(source.rawValue) · 耗时：\(PlaylistLoadTiming.milliseconds(since: albumsStart))ms · 首屏专辑：\(official.count) · 总量：\(totalAlbums.map(String.init) ?? "未知")")
+                }
                 if page.rawCount == 0 { break }
                 if let total = totalAlbums, offset >= total { break }
                 if totalAlbums == nil, page.rawCount < 100 { break }
@@ -403,6 +564,9 @@ private final class LXArtistDetailViewModel {
             totalAlbums = nil
         }
         albumsLoaded = true
+        PlaylistLoadTiming.log(
+            category: "歌手详情", message: "LX 专辑全量耗时",
+            detail: "歌手：\(artistName) · 平台：\(source.rawValue) · 耗时：\(PlaylistLoadTiming.milliseconds(since: albumsStart))ms · 页数：\(pageCount) · 专辑：\(albums.count) · 派生兜底：\(albumsDerived)")
     }
 
     private static func derivedAlbums(from tracks: [Track], source: LXCatalogPlatform,
@@ -486,6 +650,9 @@ struct LXArtistDetailView: View {
 
     private var effectiveArtistID: String? {
         if let artistID, !artistID.isEmpty { return artistID }
+        // 模型官方分页 ID（fix173）：load 已解析时
+        // 直接复用，关注/简介不再重复解析。
+        if let paging = model.pagingArtistID, !paging.isEmpty { return paging }
         return resolvedArtistID
     }
 
@@ -699,8 +866,13 @@ struct LXArtistDetailView: View {
         .artistNavigationChromeHidden()
         .task(id: "\(source.rawValue)-\(artistID ?? artistName)") {
             await model.load(source: source, artistName: artistName, artistID: artistID)
-            await refreshFollowState()
-            await loadBrief()
+            // 关注状态与简介并行（fix173）：先一次性
+            // 解析官方 ID（优先复用模型分页 ID），再
+            // 两路并发，不串行等待。
+            await resolveArtistIDIfNeeded()
+            async let followDone: Void = refreshFollowState()
+            async let briefDone: Void = loadBrief()
+            _ = await (followDone, briefDone)
         }
         .onChange(of: searchExpanded) { _, expanded in
             // 搜索展开即补齐全部歌曲（build131）。
@@ -747,9 +919,13 @@ struct LXArtistDetailView: View {
     /// to official catalogue basic info when no biography exists.
     private func loadBrief() async {
         await resolveArtistIDIfNeeded()
+        let start = Date()
         artistBrief = await LXCatalogService.artistBrief(
             source: source, name: artistName,
             artistID: effectiveArtistID, tracks: model.tracks)
+        PlaylistLoadTiming.log(
+            category: "歌手详情", message: "LX 歌手简介耗时",
+            detail: "歌手：\(artistName) · 平台：\(source.rawValue) · 耗时：\(PlaylistLoadTiming.milliseconds(since: start))ms · 有简介：\(artistBrief != nil)")
     }
 
     /// 回读官方关注状态并对齐本地镜像（有未同步本地
@@ -842,7 +1018,8 @@ struct LXArtistDetailView: View {
                 } else {
                     Task {
                         artistBrief = nil
-                        await model.load(source: source, artistName: artistName, artistID: artistID)
+                        await model.load(source: source, artistName: artistName, artistID: artistID,
+                                         forceRefresh: true)
                         // 刷新时搜索仍展开：重置后重启
                         // 全量补齐（build131）。
                         if searchExpanded {

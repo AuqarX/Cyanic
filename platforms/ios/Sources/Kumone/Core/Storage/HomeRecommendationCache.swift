@@ -52,9 +52,10 @@ final class HomeRecommendationCache {
         var lxHotArtists: [LXCatalogService.LXArtistSummary] = []
         /// LX 红心相似推荐。
         var lxLikedSimilarTracks: [Track] = []
-        /// 「你的专属推荐歌单」（fix170）：网易云每日推荐
-        /// 歌单 + QQ 个性化推荐歌单的合并快照，按条目
-        /// source 区分平台。
+        /// 「你的专属推荐歌单」（fix170，fix173 改跟随
+        /// 当前登录平台）：当前平台账号个性化歌单的
+        /// 快照；旧版双平台合并快照在 apply 时按当前
+        /// 平台过滤。
         var personalPlaylists: [LXPlaylistSummary] = []
 
         var hasContent: Bool {

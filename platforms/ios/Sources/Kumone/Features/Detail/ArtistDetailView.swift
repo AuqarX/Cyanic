@@ -1,5 +1,39 @@
 import SwiftUI
 
+/// 网易云歌手页短时快照缓存（fix173 提速）：
+/// 10 分钟内重进同歌手页直接上屏，不重拉；
+/// 手动刷新绕过。仅内存、按歌手 ID 索引。
+@MainActor
+enum NetEaseArtistPageCache {
+    struct Snapshot {
+        var artist: ArtistSummary?
+        var hotSongs: [Track]
+        var albums: [AlbumSummary]
+        var epsAndSingles: [AlbumSummary]
+        var albumsRawLoaded: Int
+        var fullBrief: String?
+        var similar: [ArtistSummary]
+    }
+
+    static var entries: [Int: (snapshot: Snapshot, storedAt: Date)] = [:]
+
+    /// 驻留上限（fix173 内存）：最多 6 位歌手快照，
+    /// 超限淘汰最旧；每份快照含全量曲目/专辑数组，
+    /// 无界驻留会随浏览歌手数线性涨内存。
+    static func store(_ snapshot: Snapshot, for artistID: Int) {
+        entries[artistID] = (snapshot, Date())
+        while entries.count > 6,
+              let oldest = entries.min(by: { $0.value.storedAt < $1.value.storedAt })?.key {
+            entries[oldest] = nil
+        }
+    }
+
+    /// 内存警告回收（MemoryWarningReclaimer 调用）。
+    static func clear() {
+        entries.removeAll()
+    }
+}
+
 struct ArtistDetailView: View {
     let artistID: Int
     /// 种子名/头像（#137 C9）：入口卡片携带，进页
@@ -274,7 +308,7 @@ struct ArtistDetailView: View {
                 showsDividerBefore: true
             ) {
                 Task {
-                    await load()
+                    await load(forceRefresh: true)
                     if errorMessage != nil {
                         FeedbackCenter.shared.show("刷新失败，已保留当前内容", kind: .failure)
                     } else {
@@ -705,7 +739,8 @@ struct ArtistDetailView: View {
         }
     }
 
-    private func load() async {
+    @MainActor
+    private func load(forceRefresh: Bool = false) async {
         // 可用性门（阶段4）：无插件落空态，种子
         // Hero 不呈现「正在载入歌手」永驻；已上屏
         // 旧歌手数据一并清除，不冒充可用。
@@ -723,6 +758,41 @@ struct ArtistDetailView: View {
             return
         }
         isPluginUnavailable = false
+        let loadStart = Date()
+        // 同歌手短时缓存（fix173 提速）：命中直接
+        // 上屏，关注状态随后对齐官方子列表（不挡
+        // 首屏）；手动刷新绕过缓存。
+        if !forceRefresh, let cached = NetEaseArtistPageCache.entries[artistID],
+           Date().timeIntervalSince(cached.storedAt) < 600 {
+            let snapshot = cached.snapshot
+            allSongsLoadGeneration &+= 1
+            allSongs = []
+            allSongsSearchIndex = []
+            allSongsExhausted = false
+            allSongsLoadFailed = false
+            isLoadingAllSongs = false
+            allSongsNextOffset = 0
+            artist = snapshot.artist
+            hotSongs = snapshot.hotSongs
+            albums = snapshot.albums
+            epsAndSingles = snapshot.epsAndSingles
+            albumsRawLoaded = snapshot.albumsRawLoaded
+            fullBrief = snapshot.fullBrief
+            similar = snapshot.similar
+            albumsLoaded = true
+            errorMessage = nil
+            isLoading = false
+            PlaylistLoadTiming.log(
+                category: "歌手详情", message: "网易云歌手页缓存命中",
+                detail: "歌手：\(artistID) · 热门：\(hotSongs.count) · 专辑：\(albums.count + epsAndSingles.count) · 缓存龄：\(Int(Date().timeIntervalSince(cached.storedAt)))s")
+            if let cachedArtist = snapshot.artist {
+                await alignFollowState(artist: cachedArtist)
+            }
+            if searchExpanded {
+                Task { await loadAllSongsForSearch() }
+            }
+            return
+        }
         isLoading = true
         errorMessage = nil
         // 全量搜索状态随歌手重置（build131）：同一
@@ -737,60 +807,34 @@ struct ArtistDetailView: View {
         allSongsNextOffset = 0
         albumsLoaded = false
         do {
+            let detailStart = Date()
             let response = try await LXCatalogService.artistDetail(artistID: artistID)
             artist = response.artist
             hotSongs = response.hotSongs
-            if account.isLoggedIn {
-                await account.refreshSublists()
-            }
+            // 首屏先行（fix173）：热门单曲一落地就解除
+            // 整页加载门，关注对齐/专辑/简介/相似并行
+            // 渐进填充，不再串行等子列表刷新。
+            isLoading = false
             isFollowed = OfficialCollectionsService.entityDisplayCollected(
                 kind: .artist, platform: .wy, providerID: String(artistID),
                 officialState: response.artist.followed || account.likedArtists.contains { $0.id == artistID })
-            if account.isLoggedIn {
-                // 官方状态对齐本地镜像（有未同步意图时不覆盖）。
-                OfficialCollectionsService.mirrorArtist(
-                    platform: .wy, artistID: String(artistID), name: response.artist.name,
-                    avatarURL: response.artist.picUrl,
-                    followed: response.artist.followed || account.likedArtists.contains { $0.id == artistID })
-            }
-            isLoading = false
-
-            // 专辑分页拉全（build127）：原实现只拉一页
-            // 60 张，专辑/EP 合计 >60 的歌手被截断；
-            // 按 more 逐页拉取、专辑 id 去重，拉到
-            // more=false 或空页为止（上限 20 页）。
-            // #137 C8：逐页增量落地——每页到达即按
-            // 官方 subType 分类赋值（C7），多产歌手
-            // 不再等 20 页拉完才整块弹出专辑区；
-            // albumsRawLoaded 同步推进，完整专辑页
-            // 续拉偏移恒与已落地原始条数一致。
-            var allAlbums: [AlbumSummary] = []
-            var seenAlbumIDs = Set<Int>()
-            var albumOffset = 0
-            for _ in 0..<20 {
-                guard let result = try? await LXCatalogService.artistAlbums(
-                    artistID: artistID, limit: 100, offset: albumOffset) else { break }
-                var freshCount = 0
-                for album in result.hotAlbums where seenAlbumIDs.insert(album.id).inserted {
-                    allAlbums.append(album)
-                    freshCount += 1
-                }
-                albumOffset += result.hotAlbums.count
-                albumsRawLoaded = albumOffset
-                albums = allAlbums.filter { !$0.isEPOrSingle }
-                epsAndSingles = allAlbums.filter { $0.isEPOrSingle }
-                // fix170: more 已按官方总量推导；整页
-                // 重复（插件忽略 offset）时停拉，不空转。
-                if result.hotAlbums.isEmpty || freshCount == 0 || !(result.more ?? false) { break }
-            }
-            albumsLoaded = true
-            // 插件简介（阶段4）：入口只回插件
-            // briefDesc（无全文能力，不编造；缺失
-            // 为 nil，sheet 回退 artist.briefDesc）。
-            fullBrief = await LXCatalogService.artistIntroduction(artistID: artistID)
-            if account.isLoggedIn {
-                similar = (try? await LXCatalogService.similarArtists(artistID: artistID)) ?? []
-            }
+            PlaylistLoadTiming.log(
+                category: "歌手详情", message: "网易云歌手页首屏可点播",
+                detail: "歌手：\(artistID) · 歌手详情耗时：\(PlaylistLoadTiming.milliseconds(since: detailStart))ms · 首屏总耗时：\(PlaylistLoadTiming.milliseconds(since: loadStart))ms · 热门：\(hotSongs.count)")
+            async let followDone: Void = alignFollowState(artist: response.artist)
+            async let albumsDone: Void = loadAlbumsProgressive()
+            async let briefDone: Void = loadBriefSection()
+            async let similarDone: Void = loadSimilarSection()
+            _ = await (followDone, albumsDone, briefDone, similarDone)
+            NetEaseArtistPageCache.store(
+                NetEaseArtistPageCache.Snapshot(
+                    artist: artist, hotSongs: hotSongs, albums: albums,
+                    epsAndSingles: epsAndSingles, albumsRawLoaded: albumsRawLoaded,
+                    fullBrief: fullBrief, similar: similar),
+                for: artistID)
+            PlaylistLoadTiming.log(
+                category: "歌手详情", message: "网易云歌手页加载完成",
+                detail: "歌手：\(artistID) · 总耗时：\(PlaylistLoadTiming.milliseconds(since: loadStart))ms · 专辑：\(albums.count + epsAndSingles.count) · 相似：\(similar.count)")
             // 刷新时搜索仍展开：重置后重启全量补齐
             // （onChange 不会因重置重触发）。
             if searchExpanded {
@@ -825,6 +869,92 @@ struct ArtistDetailView: View {
                 Task { await loadAllSongsForSearch() }
             }
         }
+    }
+
+    /// 关注状态对齐（fix173 从 load 拆出并行）：
+    /// 刷新官方子列表后重算关注态并对齐本地镜像
+    /// （有未同步意图时不覆盖）。
+    @MainActor
+    private func alignFollowState(artist: ArtistSummary) async {
+        let start = Date()
+        if account.isLoggedIn {
+            await account.refreshSublists()
+        }
+        let official = artist.followed
+            || account.likedArtists.contains { $0.id == artistID }
+        isFollowed = OfficialCollectionsService.entityDisplayCollected(
+            kind: .artist, platform: .wy, providerID: String(artistID),
+            officialState: official)
+        if account.isLoggedIn {
+            OfficialCollectionsService.mirrorArtist(
+                platform: .wy, artistID: String(artistID), name: artist.name,
+                avatarURL: artist.picUrl, followed: official)
+        }
+        PlaylistLoadTiming.log(
+            category: "歌手详情", message: "网易云歌手关注对齐耗时",
+            detail: "歌手：\(artistID) · 耗时：\(PlaylistLoadTiming.milliseconds(since: start))ms")
+    }
+
+    /// 专辑分页渐进拉取（build127/137，fix173 与
+    /// 其他板块并行）：逐页增量落地，拉到
+    /// more=false 或空页为止（上限 20 页）；
+    /// albumsRawLoaded 同步推进，完整专辑页续拉
+    /// 偏移恒与已落地原始条数一致。
+    @MainActor
+    private func loadAlbumsProgressive() async {
+        let start = Date()
+        var allAlbums: [AlbumSummary] = []
+        var seenAlbumIDs = Set<Int>()
+        var albumOffset = 0
+        var pageCount = 0
+        for _ in 0..<20 {
+            guard let result = try? await LXCatalogService.artistAlbums(
+                artistID: artistID, limit: 100, offset: albumOffset) else { break }
+            pageCount += 1
+            var freshCount = 0
+            for album in result.hotAlbums where seenAlbumIDs.insert(album.id).inserted {
+                allAlbums.append(album)
+                freshCount += 1
+            }
+            albumOffset += result.hotAlbums.count
+            albumsRawLoaded = albumOffset
+            albums = allAlbums.filter { !$0.isEPOrSingle }
+            epsAndSingles = allAlbums.filter { $0.isEPOrSingle }
+            if pageCount == 1 {
+                PlaylistLoadTiming.log(
+                    category: "歌手详情", message: "网易云专辑首屏耗时",
+                    detail: "歌手：\(artistID) · 耗时：\(PlaylistLoadTiming.milliseconds(since: start))ms · 首屏专辑：\(allAlbums.count)")
+            }
+            // fix170: more 已按官方总量推导；整页
+            // 重复（插件忽略 offset）时停拉，不空转。
+            if result.hotAlbums.isEmpty || freshCount == 0 || !(result.more ?? false) { break }
+        }
+        albumsLoaded = true
+        PlaylistLoadTiming.log(
+            category: "歌手详情", message: "网易云专辑全量耗时",
+            detail: "歌手：\(artistID) · 耗时：\(PlaylistLoadTiming.milliseconds(since: start))ms · 页数：\(pageCount) · 专辑：\(allAlbums.count)")
+    }
+
+    /// 插件简介（阶段4）：入口只回插件 briefDesc
+    /// （无全文能力，不编造；缺失为 nil，sheet
+    /// 回退 artist.briefDesc）。
+    @MainActor
+    private func loadBriefSection() async {
+        let start = Date()
+        fullBrief = await LXCatalogService.artistIntroduction(artistID: artistID)
+        PlaylistLoadTiming.log(
+            category: "歌手详情", message: "网易云歌手简介耗时",
+            detail: "歌手：\(artistID) · 耗时：\(PlaylistLoadTiming.milliseconds(since: start))ms · 有简介：\(fullBrief != nil)")
+    }
+
+    @MainActor
+    private func loadSimilarSection() async {
+        guard account.isLoggedIn else { return }
+        let start = Date()
+        similar = (try? await LXCatalogService.similarArtists(artistID: artistID)) ?? []
+        PlaylistLoadTiming.log(
+            category: "歌手详情", message: "网易云相似歌手耗时",
+            detail: "歌手：\(artistID) · 耗时：\(PlaylistLoadTiming.milliseconds(since: start))ms · 数量：\(similar.count)")
     }
 
     private func openAvatar(_ artist: ArtistSummary) {

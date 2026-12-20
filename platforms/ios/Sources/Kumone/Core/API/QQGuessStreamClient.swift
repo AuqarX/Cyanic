@@ -29,7 +29,12 @@ enum QQGuessStreamClient {
             method: "get_radio_track",
             param: ["id": 99, "firstplay": first ? 1 : 0, "num": 15])
         guard let rows = data["tracks"] as? [Any] else {
-            throw QQHostMusicuError(code: nil, detail: "猜你喜欢流响应缺少 tracks")
+            // Response-shape diagnostic (fix173): key
+            // names only, so a real failure names what
+            // the server actually sent.
+            let keys = data.keys.sorted().prefix(24).joined(separator: ",")
+            throw QQHostMusicuError(
+                code: nil, detail: "猜你喜欢流响应缺少 tracks（响应键：\(keys)）")
         }
         var seen = Set<String>()
         var tracks: [Track] = []
