@@ -20,6 +20,7 @@ final class HomeWidgetStatePublisher {
     private var anchorElapsed: TimeInterval = 0
     private var anchorDate = Date.distantPast
     private var didLogGroupResolution = false
+    private var lastLoggedProbes: [String: String] = [:]
 
     private init() {}
 
@@ -30,9 +31,13 @@ final class HomeWidgetStatePublisher {
                  next: Track?, reanchor: Bool) {
         guard let track else { return }
         let now = Date()
-        let effectiveDuration = duration > 0 ? duration : track.duration
-        let clampedElapsed = min(max(elapsed, 0),
-                                 effectiveDuration > 0 ? effectiveDuration : elapsed)
+        // NaN/无穷会让 JSONSerialization 整包失败：先净化再算签名，
+        // 否则一次坏值会让本曲所有发布静默丢失。
+        let safeElapsed = elapsed.isFinite ? max(elapsed, 0) : 0
+        let rawDuration = duration > 0 ? duration : track.duration
+        let effectiveDuration = rawDuration.isFinite ? max(rawDuration, 0) : 0
+        let clampedElapsed = min(safeElapsed,
+                                 effectiveDuration > 0 ? effectiveDuration : safeElapsed)
 
         if reanchor || track.playbackKey != lastTrackKey || isPlaying != lastIsPlaying {
             anchorElapsed = clampedElapsed
@@ -52,10 +57,9 @@ final class HomeWidgetStatePublisher {
             String(Int(anchorDate.timeIntervalSince1970)),
             String(format: "%.1f", effectiveDuration)
         ].joined(separator: "|")
+        // 探针回读在签名守卫之前：停播后最后一首的探针也能进日志。
+        logExtensionProbeIfChanged()
         guard signature != lastSignature else { return }
-        lastSignature = signature
-
-        writeArtworkIfNeeded(fingerprint: fingerprint, data: artworkData)
 
         var payload: [String: Any] = [
             "trackKey": track.playbackKey,
@@ -73,10 +77,84 @@ final class HomeWidgetStatePublisher {
             payload["nextTitle"] = next.name
             payload["nextArtist"] = next.artistNames
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else {
+            logPublishFailure("状态序列化失败（\(track.name)）")
+            return
+        }
+
         logGroupResolutionOnce()
-        Self.sharedDefaults?.set(data, forKey: Self.defaultsKey)
+        writeArtworkIfNeeded(fingerprint: fingerprint, data: artworkData)
+        let writtenTargets = writeStateToCandidates(data)
+        guard writtenTargets > 0 else {
+            // 写不进任何候选：不消费签名，下一次发布自动重试。
+            logPublishFailure("无可写 App Group 候选（\(track.name)）")
+            return
+        }
+        lastSignature = signature
+        DiagnosticLogStore.shared.append(
+            level: .info,
+            category: "桌面小组件",
+            message: "已发布状态：\(track.name)（\(data.count) 字节，写入 \(writtenTargets) 个候选，group \(Self.groupID)）",
+            runCategory: .playback)
         WidgetCenter.shared.reloadTimelines(ofKind: Self.widgetKind)
+    }
+
+    /// 状态冗余写入全部候选：defaults（set + synchronize 跨进程
+    /// 立即可见）与容器文件双写，任一成功即计一个目标。
+    private func writeStateToCandidates(_ data: Data) -> Int {
+        var written = 0
+        for id in Self.candidateGroupIDs {
+            // 容器不可用时该 suite 的 defaults 也不共享，不计成功。
+            guard let container = Self.containerURL(for: id) else { continue }
+            var targetWritten = false
+            if let defaults = UserDefaults(suiteName: id) {
+                defaults.set(data, forKey: Self.defaultsKey)
+                _ = defaults.synchronize()
+                targetWritten = true
+            }
+            let url = container.appendingPathComponent(Self.stateRelativePath)
+            try? FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            do {
+                try data.write(to: url, options: .atomic)
+                targetWritten = true
+            } catch {
+                // 容器写失败：靠 defaults 一路与下一次发布重试。
+            }
+            if targetWritten {
+                written += 1
+            }
+        }
+        return written
+    }
+
+    private func logPublishFailure(_ reason: String) {
+        DiagnosticLogStore.shared.append(
+            level: .warning,
+            category: "桌面小组件",
+            message: "状态发布失败：\(reason)，候选 \(Self.candidateGroupIDs.joined(separator: ","))",
+            runCategory: .playback)
+    }
+
+    /// 扩展读取侧探针回读：探针内容变化时写入诊断日志，
+    /// 使「扩展读到了什么」在 App 侧可核。
+    private func logExtensionProbeIfChanged() {
+        for id in Self.candidateGroupIDs {
+            guard let container = Self.containerURL(for: id) else { continue }
+            let url = container.appendingPathComponent(Self.probeRelativePath)
+            guard let probe = try? String(contentsOf: url, encoding: .utf8) else {
+                continue
+            }
+            if probe != lastLoggedProbes[id] {
+                lastLoggedProbes[id] = probe
+                DiagnosticLogStore.shared.append(
+                    level: .info,
+                    category: "桌面小组件",
+                    message: "扩展探针（\(id)）：\(probe)",
+                    runCategory: .playback)
+            }
+        }
     }
 
     // MARK: - 共享区（与 NowPlayingWidgetStore 同口径）
@@ -84,55 +162,112 @@ final class HomeWidgetStatePublisher {
     private static let widgetKind = "CyanicNowPlayingWidget"
     private static let defaultsKey = "widget.nowPlaying.v1"
     private static let artworkRelativePath = "NowPlayingWidget/artwork.jpg"
+    private static let stateRelativePath = "NowPlayingWidget/state.json"
+    private static let probeRelativePath = "NowPlayingWidget/probe.txt"
     private static let literalGroupID = "group.xiaxia.Auqarx.cyanic"
 
-    private static var groupID: String {
-        if let groups = Bundle.main.infoDictionary?["ALTAppGroups"] as? [String],
-           let rewritten = groups.first(where: { $0.hasPrefix("group.") }) {
-            return rewritten
+    /// 候选 group id，与扩展侧 `NowPlayingWidgetStore` 同一算法
+    /// （ALTAppGroups 容错解析 → bundle id 团队后缀 → 字面）。
+    private static let candidateGroupIDs: [String] = {
+        var result: [String] = []
+        func append(_ id: String) {
+            if id.hasPrefix("group."), !result.contains(id) {
+                result.append(id)
+            }
         }
-        return literalGroupID
-    }
-
-    private static var groupIDSource: String {
-        if let groups = Bundle.main.infoDictionary?["ALTAppGroups"] as? [String],
-           groups.contains(where: { $0.hasPrefix("group.") }) {
-            return "ALTAppGroups"
+        for id in Self.altAppGroups(in: Bundle.main.infoDictionary) {
+            append(id)
         }
-        return "字面"
+        // 扩展 plist 来源：个别重签工具只给 appex 写 ALTAppGroups。
+        let appexPlist = Bundle.main.bundleURL
+            .appendingPathComponent("PlugIns/EchoMusicWidget.appex/Info.plist")
+        for id in Self.altAppGroups(
+            in: NSDictionary(contentsOf: appexPlist) as? [String: Any]) {
+            append(id)
+        }
+        if let suffix = Self.bundleTeamSuffix() {
+            append(literalGroupID + "." + suffix)
+        }
+        append(literalGroupID)
+        return result
+    }()
+
+    private static let groupID: String = {
+        for id in Self.candidateGroupIDs where Self.containerURL(for: id) != nil {
+            return id
+        }
+        return Self.candidateGroupIDs.first ?? literalGroupID
+    }()
+
+    private nonisolated static func altAppGroups(in info: [String: Any]?) -> [String] {
+        guard let raw = info?["ALTAppGroups"] else { return [] }
+        if let list = raw as? [String] {
+            return list
+        }
+        if let single = raw as? String {
+            return [single]
+        }
+        if let mixed = raw as? [Any] {
+            return mixed.compactMap { $0 as? String }
+        }
+        return []
     }
 
-    private static var containerURL: URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID)
+    private nonisolated static func bundleTeamSuffix() -> String? {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return nil }
+        let knownPrefixes = ["xiaxia.Auqarx.cyanic.widget", "xiaxia.Auqarx.cyanic"]
+        for prefix in knownPrefixes where bundleID.hasPrefix(prefix + ".") {
+            let suffix = String(bundleID.dropFirst(prefix.count + 1))
+            let allowed = CharacterSet.alphanumerics
+            if suffix.count >= 6,
+               suffix.unicodeScalars.allSatisfy({ allowed.contains($0) }) {
+                return suffix
+            }
+        }
+        return nil
     }
 
-    private static var sharedDefaults: UserDefaults? {
-        UserDefaults(suiteName: groupID)
+    private nonisolated static func containerURL(for id: String) -> URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: id)
     }
 
     private func logGroupResolutionOnce() {
         guard !didLogGroupResolution else { return }
         didLogGroupResolution = true
-        let containerState = Self.containerURL == nil ? "容器 nil（小组件将显示占位态）" : "容器可用"
+        let probeStates = Self.candidateGroupIDs.map { id in
+            "\(id)=\(Self.containerURL(for: id) == nil ? "nil" : "可用")"
+        }.joined(separator: "，")
         DiagnosticLogStore.shared.append(
-            level: Self.containerURL == nil ? .warning : .info,
+            level: Self.containerURL(for: Self.groupID) == nil ? .warning : .info,
             category: "桌面小组件",
-            message: "App Group 解析：\(Self.groupID)（来源 \(Self.groupIDSource)），\(containerState)",
+            message: "App Group 解析：选用 \(Self.groupID)，候选容器 \(probeStates)",
             runCategory: .playback)
     }
 
     private func writeArtworkIfNeeded(fingerprint: String, data: Data?) {
         guard fingerprint != lastArtworkFingerprint else { return }
-        lastArtworkFingerprint = fingerprint
-        guard let container = Self.containerURL else { return }
-        let url = container.appendingPathComponent(Self.artworkRelativePath)
-        if let data {
-            try? FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? data.write(to: url, options: .atomic)
-        } else {
-            // 新曲封面未到：删旧封面，小组件先显示占位，不串上一首的图。
-            try? FileManager.default.removeItem(at: url)
+        var succeeded = false
+        for id in Self.candidateGroupIDs {
+            guard let container = Self.containerURL(for: id) else { continue }
+            let url = container.appendingPathComponent(Self.artworkRelativePath)
+            if let data {
+                try? FileManager.default.createDirectory(
+                    at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                do {
+                    try data.write(to: url, options: .atomic)
+                    succeeded = true
+                } catch {
+                    // 单候选写失败：靠其他候选与下一次发布重试。
+                }
+            } else {
+                // 新曲封面未到：删旧封面，小组件先显示占位，不串上一首的图。
+                try? FileManager.default.removeItem(at: url)
+                succeeded = true
+            }
+        }
+        // 全部候选失败时不消费指纹，下一次发布重试。
+        if succeeded {
+            lastArtworkFingerprint = fingerprint
         }
     }
 

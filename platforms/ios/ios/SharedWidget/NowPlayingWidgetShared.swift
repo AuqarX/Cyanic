@@ -52,44 +52,171 @@ enum NowPlayingWidgetStore {
     static let kind = "CyanicNowPlayingWidget"
     static let defaultsKey = "widget.nowPlaying.v1"
     static let artworkRelativePath = "NowPlayingWidget/artwork.jpg"
+    static let stateRelativePath = "NowPlayingWidget/state.json"
+    static let probeRelativePath = "NowPlayingWidget/probe.txt"
     static let literalGroupID = "group.xiaxia.Auqarx.cyanic"
 
-    /// App Group 运行时解析：AltStore/SideStore 重签会把 group 改写为
-    /// `group.<原id>.<TEAMID>` 并记录在 Info.plist 的 ALTAppGroups；
-    /// 直签时无此键，回退字面 id。主 App 与扩展共用同一逻辑。
-    static var groupID: String {
-        if let groups = Bundle.main.infoDictionary?["ALTAppGroups"] as? [String],
-           let rewritten = groups.first(where: { $0.hasPrefix("group.") }) {
-            return rewritten
+    // MARK: - App Group 候选与解析（fix189 多候选探测）
+
+    /// 候选 group id（去重保序）：ALTAppGroups（自身与宿主 App 两处、
+    /// 数组/字符串两形态）→ bundle id 团队后缀推导 → 字面 id。
+    /// 重签工具形态各异（AltStore 写 ALTAppGroups、证书直签可能只
+    /// 改写 entitlement 不写键），单候选解析会在改写形态下全灭；
+    /// 主 App 发布侧以同一算法生成候选并冗余写入，读取侧逐候选
+    /// 试读，两边不依赖解析结果恰好一致。
+    static let candidateGroupIDs: [String] = {
+        var result: [String] = []
+        func append(_ id: String) {
+            if id.hasPrefix("group."), !result.contains(id) {
+                result.append(id)
+            }
         }
-        return literalGroupID
-    }
+        for id in Self.altAppGroups(in: Bundle.main.infoDictionary) {
+            append(id)
+        }
+        #if WIDGET_EXTENSION
+        for id in Self.altAppGroups(in: Self.hostAppInfoDictionary()) {
+            append(id)
+        }
+        #endif
+        if let suffix = Self.bundleTeamSuffix() {
+            append(literalGroupID + "." + suffix)
+        }
+        append(literalGroupID)
+        return result
+    }()
+
+    /// 首选 group：第一个容器可用的候选；全不可用时取首候选
+    /// （诊断日志会报出每候选的容器可用性）。
+    static let groupID: String = {
+        for id in candidateGroupIDs
+        where FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: id) != nil {
+            return id
+        }
+        return candidateGroupIDs.first ?? literalGroupID
+    }()
 
     static var groupIDSource: String {
-        if let groups = Bundle.main.infoDictionary?["ALTAppGroups"] as? [String],
-           groups.contains(where: { $0.hasPrefix("group.") }) {
-            return "ALTAppGroups"
+        if candidateGroupIDs.contains(where: { $0 != literalGroupID }) {
+            return "候选探测"
         }
         return "字面"
     }
 
+    static func containerURL(for id: String) -> URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: id)
+    }
+
     static var containerURL: URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID)
+        containerURL(for: groupID)
     }
 
     static var sharedDefaults: UserDefaults? {
         UserDefaults(suiteName: groupID)
     }
 
+    /// ALTAppGroups 容错解析：数组、字符串、异构数组三形态都收。
+    private static func altAppGroups(in info: [String: Any]?) -> [String] {
+        guard let raw = info?["ALTAppGroups"] else { return [] }
+        if let list = raw as? [String] {
+            return list
+        }
+        if let single = raw as? String {
+            return [single]
+        }
+        if let mixed = raw as? [Any] {
+            return mixed.compactMap { $0 as? String }
+        }
+        return []
+    }
+
+    #if WIDGET_EXTENSION
+    /// 宿主 App 的 Info.plist：appex 位于 App.app/PlugIns 下，
+    /// 宿主 plist 在上两级。个别重签工具只给宿主写 ALTAppGroups。
+    private static func hostAppInfoDictionary() -> [String: Any]? {
+        let hostPlist = Bundle.main.bundleURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Info.plist")
+        return NSDictionary(contentsOf: hostPlist) as? [String: Any]
+    }
+    #endif
+
+    /// bundle id 团队后缀：重签常把 bundle id 改写为
+    /// `<原id>.<TEAMID>`、group 同步改写为 `<原group>.<TEAMID>`；
+    /// 从自身 bundle id 剥已知前缀，余下单段字母数字即候选后缀。
+    private static func bundleTeamSuffix() -> String? {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return nil }
+        let knownPrefixes = ["xiaxia.Auqarx.cyanic.widget", "xiaxia.Auqarx.cyanic"]
+        for prefix in knownPrefixes where bundleID.hasPrefix(prefix + ".") {
+            let suffix = String(bundleID.dropFirst(prefix.count + 1))
+            let allowed = CharacterSet.alphanumerics
+            if suffix.count >= 6,
+               suffix.unicodeScalars.allSatisfy({ allowed.contains($0) }) {
+                return suffix
+            }
+        }
+        return nil
+    }
+
+    // MARK: - 读取（逐候选试读：容器文件优先，defaults 兜底）
+
     static func loadState() -> NowPlayingWidgetState? {
-        guard let data = sharedDefaults?.data(forKey: defaultsKey) else { return nil }
-        return try? JSONDecoder().decode(NowPlayingWidgetState.self, from: data)
+        // 收集全部候选两通道的状态、按 updatedEpoch 取最新，
+        // 防某通道部分写失败后陈旧文件长期遮蔽 defaults 新值。
+        var newest: NowPlayingWidgetState?
+        func consider(_ state: NowPlayingWidgetState?) {
+            guard let state else { return }
+            if let current = newest, current.updatedEpoch >= state.updatedEpoch {
+                return
+            }
+            newest = state
+        }
+        for id in candidateGroupIDs {
+            if let container = containerURL(for: id),
+               let data = try? Data(contentsOf: container
+                    .appendingPathComponent(stateRelativePath)) {
+                consider(try? JSONDecoder()
+                    .decode(NowPlayingWidgetState.self, from: data))
+            }
+            if let data = UserDefaults(suiteName: id)?.data(forKey: defaultsKey) {
+                consider(try? JSONDecoder()
+                    .decode(NowPlayingWidgetState.self, from: data))
+            }
+        }
+        return newest
     }
 
     static func loadArtworkData() -> Data? {
-        guard let container = containerURL else { return nil }
-        let url = container.appendingPathComponent(artworkRelativePath)
-        return try? Data(contentsOf: url)
+        for id in candidateGroupIDs {
+            guard let container = containerURL(for: id) else { continue }
+            let url = container.appendingPathComponent(artworkRelativePath)
+            if let data = try? Data(contentsOf: url) {
+                return data
+            }
+        }
+        return nil
+    }
+
+    /// 读取侧探针：把解析结果与读到的曲目写进首个可写容器，
+    /// 主 App 下次发布时读回并写入诊断日志（扩展进程无日志通道）。
+    /// 内容未变不重复写。
+    static func writeProbe(state: NowPlayingWidgetState?) {
+        let probe = "group=\(groupID) candidates=\(candidateGroupIDs.joined(separator: ",")) title=\(state?.title ?? "nil")"
+        // 写全部可写候选：扩展与 App 候选集不一致时探针仍可见。
+        for id in candidateGroupIDs {
+            guard let container = containerURL(for: id) else { continue }
+            let url = container.appendingPathComponent(probeRelativePath)
+            if let existing = try? String(contentsOf: url, encoding: .utf8),
+               existing == probe {
+                continue
+            }
+            try? FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try? probe.write(to: url, atomically: true, encoding: .utf8)
+        }
     }
 }
 

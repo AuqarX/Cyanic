@@ -40,9 +40,10 @@ struct NowPlayingProvider: TimelineProvider {
                      completion: @escaping (Timeline<NowPlayingEntry>) -> Void) {
         let entry = loadEntry()
         var entries = [entry]
-        var policy: TimelineReloadPolicy = .never
-        // 播放中在预计曲末排一个 entry 兜底刷新；进度靠
-        // timerInterval 自外推，不逐秒重载。
+        // 非播放态 15 分钟兜底重读：App 侧 reload 万一丢失，
+        // 小组件不至于永久停在空态。播放中在预计曲末排一个
+        // entry 兜底刷新；进度靠 timerInterval 自外推。
+        var policy: TimelineReloadPolicy = .after(Date().addingTimeInterval(900))
         if let state = entry.state, let range = state.progressRange,
            range.upperBound > Date() {
             entries.append(NowPlayingEntry(date: range.upperBound,
@@ -53,9 +54,11 @@ struct NowPlayingProvider: TimelineProvider {
     }
 
     private func loadEntry() -> NowPlayingEntry {
-        NowPlayingEntry(date: Date(),
-                        state: NowPlayingWidgetStore.loadState(),
-                        artworkData: NowPlayingWidgetStore.loadArtworkData())
+        let state = NowPlayingWidgetStore.loadState()
+        NowPlayingWidgetStore.writeProbe(state: state)
+        return NowPlayingEntry(date: Date(),
+                               state: state,
+                               artworkData: NowPlayingWidgetStore.loadArtworkData())
     }
 }
 
