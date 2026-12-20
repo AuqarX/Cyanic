@@ -248,6 +248,14 @@ final class ListeningStatsStore {
         currentEventID = event.id
         pruneEvents()
         persistEvents()
+        // 落账诊断（fix170）：平台归属键随事件一起
+        // 记录，报告平台分布缺某平台时可从日志直接
+        // 核对事件是否落账、归属是否正确。
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "听歌统计",
+            message: "逐曲事件已落账",
+            detail: "平台=\(event.platformKey) 歌曲=\(track.name) 事件总数=\(events.count)",
+            runCategory: .playback)
     }
 
     /// 事件保留窗：最近 400 天且至多 4000 条，超限
@@ -346,10 +354,28 @@ struct ListeningEvent: Codable, Identifiable, Sendable {
         self.seconds = 0
     }
 
-    /// 平台桶键：曲目 source（缺省网易云），小写归一。
+    /// 平台桶键：曲目 source（缺省网易云），归一到
+    /// 目录码（wy/tx/kg/kw）。source 缺失时依次看
+    /// metadata 的 source 与 plugin_source（插件身份
+    /// 键 qq/netease 映射回目录码），避免插件曲目
+    /// 因身份键形态落进网易云桶（fix170）。
     var platformKey: String {
-        let raw = track.source ?? track.sourceMetadata["source"] ?? "wy"
-        return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let raw = track.source
+            ?? track.sourceMetadata["source"]
+            ?? track.sourceMetadata["plugin_source"]
+            ?? "wy"
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "wy", "163", "netease", "neteasecloudmusic", "netease-cloud-music", "cloudmusic":
+            return "wy"
+        case "tx", "qq", "qqmusic", "qq-music":
+            return "tx"
+        case "kg", "kugou":
+            return "kg"
+        case "kw", "kuwo":
+            return "kw"
+        case let other:
+            return other
+        }
     }
 }
 #endif

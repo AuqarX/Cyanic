@@ -457,8 +457,8 @@ protocol PluginPlatform: AnyObject {
     func playlistDetail(id: Int) async throws -> PluginPlaylistContent
     func albumDetail(id: Int) async throws -> AlbumDetailResponse
     func artistDetail(id: Int) async throws -> PluginArtistPage
-    func artistAlbums(id: Int, limit: Int, offset: Int) async throws -> (albums: [AlbumSummary], hasMore: Bool)
-    func artistTracks(id: Int, limit: Int, offset: Int) async throws -> (name: String, tracks: [Track], hasMore: Bool)
+    func artistAlbums(id: Int, limit: Int, offset: Int) async throws -> (albums: [AlbumSummary], hasMore: Bool, total: Int?)
+    func artistTracks(id: Int, limit: Int, offset: Int) async throws -> (name: String, tracks: [Track], hasMore: Bool, total: Int?)
     func similarArtists(id: Int) async throws -> [ArtistSummary]
     func similarSongs(id: Int, limit: Int) async throws -> [Track]
     func artistAliases(id: Int) async throws -> [String]
@@ -995,11 +995,50 @@ final class PluginModelBridge: @unchecked Sendable {
             backgroundUrl: nil,
             signature: nil,
             vipType: value["vipType"]?.int ?? 0,
-            level: 0,
-            follows: 0,
-            followeds: 0,
-            listenSongs: 0,
-            playlistBeSubscribedCount: 0)
+            // Counts ride the profile payload on both
+            // plugins (fix170): parse them instead of
+            // zeroing — the statistics capability merges
+            // over these, but a plugin whose statistics
+            // call fails or is absent must not lose the
+            // counts its own profile already returned.
+            level: Self.countField(value, keys: ["level"]) ?? 0,
+            follows: Self.countField(value, keys: [
+                "follows", "follow", "following", "followNum", "followCount"]) ?? 0,
+            followeds: Self.countField(value, keys: [
+                "followeds", "fans", "follower", "followers", "fansNum",
+                "fansCount", "followerCount"]) ?? 0,
+            listenSongs: Self.countField(value, keys: [
+                "listenSongs", "listenCount", "listenNum", "songCount",
+                "playCount"]) ?? 0,
+            playlistBeSubscribedCount: Self.countField(value, keys: [
+                "playlistBeSubscribedCount", "playlistCount"]) ?? 0)
+    }
+
+    /// First integer count among `keys`, searched on the
+    /// payload itself and its nested statistics containers
+    /// (`statistics` / `counts` / `profile` / `data`) —
+    /// plugins nest the account counts differently, and a
+    /// count the plugin returned must not read as absent
+    /// because of the wrapper it chose.
+    static func countField(_ value: JSONValue, keys: [String]) -> Int? {
+        let containers: [JSONValue?] = [
+            value, value["statistics"], value["counts"],
+            value["profile"], value["data"],
+        ]
+        // 键优先序（fix170 复核）：协议键跨容器先行，
+        // 顶层回退键（如 playCount）不抢嵌套协议键；
+        // 数字字符串与数字同等接受。
+        for key in keys {
+            for container in containers {
+                guard let container, let field = container[key] else { continue }
+                if let count = field.int { return count }
+                if let text = field.string,
+                   let count = Int(text.trimmingCharacters(in: .whitespaces)) {
+                    return count
+                }
+            }
+        }
+        return nil
     }
 
     /// Plugin `Lyrics` → raw `PluginLyrics` (no decoding here).

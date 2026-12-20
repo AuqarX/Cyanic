@@ -37,9 +37,13 @@ final class HomeViewModel {
     var newAlbums: [AlbumSummary] = []
     var topArtists: [ArtistSummary] = []
     var dailyFirstCover: String?
-    /// Today's daily-recommend tracks (NetEase), kept so the hero
-    /// card can play the full set without a second request.
+    /// Today's daily-recommend tracks of the active platform
+    /// (fix170: NetEase dailySongs / QQ 每日 30 首), kept so
+    /// the hero card can play the full set without a second
+    /// request. `dailyPlatform` pins the owning platform:
+    /// a platform switch clears the other platform's set.
     var dailyTracks: [Track] = []
+    private(set) var dailyPlatform: LXCatalogPlatform?
     /// "Because you liked X" attribution for liked-similar tracks,
     /// keyed by `Track.playbackKey`. Empty when no seed can be
     /// attributed truthfully.
@@ -67,6 +71,14 @@ final class HomeViewModel {
     var lxHotArtists: [LXCatalogService.LXArtistSummary] = []
     /// LX「根据你喜爱的歌曲为你推荐」：本地红心歌手的同歌手歌曲汇总。
     var lxLikedSimilarTracks: [Track] = []
+    /// 「你的专属推荐歌单」（fix170）：网易云每日推荐
+    /// 歌单 + QQ 个性化推荐歌单合并，条目 source 标
+    /// 平台；与首页模式无关，两平台有会话即供数。
+    var personalPlaylists: [LXPlaylistSummary] = []
+    /// 专属板块是否适用：任一平台插件有登录会话。
+    /// 加载落定前为 false，视图以 homeSettled 区分
+    /// 「未判定」与「不适用」，不闪空态。
+    private(set) var personalApplicable = false
     /// 部分分区加载失败时的页面提示（整页仍有内容时展示）。
     var lxSectionError: String?
     /// 下拉刷新代次：每次手动刷新递增，各分区据此推进官方
@@ -197,6 +209,10 @@ final class HomeViewModel {
     /// 本轮加载起点（首屏可交互耗时打点用）。
     @ObservationIgnored private var loadStartedAt: Date?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
+    /// 本会话已完整跑过补充区的请求（fix170）：TTL
+    /// 完整性判定据此区分「快照缺补充区」与「补充区
+    /// 合法为空」，后者不重复补拉。
+    @ObservationIgnored private var deferredSettledRequest: LoadRequest?
     /// 首屏核心分区上屏后，后台并行补齐下方分区的任务。
     /// 新一轮加载开始时取消，代次守卫兜底防旧数据落地。
     @ObservationIgnored private var deferredExtrasTask: Task<Void, Never>?
@@ -243,7 +259,7 @@ final class HomeViewModel {
             || !lxRecommendPlaylists.isEmpty || !toplists.isEmpty
             || !lxToplists.isEmpty || !newAlbums.isEmpty
             || !topArtists.isEmpty || !lxHotPlaylists.isEmpty
-            || !lxNewSongs.isEmpty
+            || !lxNewSongs.isEmpty || !personalPlaylists.isEmpty
     }
 
     /// 核心分区是否已有一路数据（首屏可交互判据）。
@@ -259,7 +275,7 @@ final class HomeViewModel {
     /// 已落地分区的占位判定。
     enum HomeSection: Hashable {
         case playlists, tracks, toplists, albums, artists
-        case chartPreviews, daily, radar, likedSimilar
+        case chartPreviews, daily, radar, likedSimilar, personal
     }
 
     /// 仍在落地的分区集合（#123 等高占位的分区级判据）：
@@ -276,7 +292,20 @@ final class HomeViewModel {
 
     var deferredPending: Bool {
         !pendingSections.isDisjoint(
-            with: [.chartPreviews, .daily, .radar, .likedSimilar])
+            with: [.chartPreviews, .daily, .radar, .likedSimilar, .personal])
+    }
+
+    /// 整页是否已落定（fix170）：插件与账号 bootstrap
+    /// 均完成、无在跑加载轮次、无未落地分区。落定前
+    /// 视图只显示骨架/等高占位，不落空态文案——冷
+    /// 启动快照上屏与 bootstrap 落定之间的窗口曾闪
+    /// 「暂无推荐内容」空态。
+    var homeSettled: Bool {
+        PluginManager.shared.isBootstrapped
+            && AccountStore.shared.isBootstrapped
+            && loadTask == nil
+            && deferredExtrasTask == nil
+            && pendingSections.isEmpty
     }
 
     func isPending(_ section: HomeSection) -> Bool {
@@ -316,7 +345,9 @@ final class HomeViewModel {
     /// 排队，原判据等它把分区齐拖尾约 600ms。它仍
     /// 按原路落地替换占位，只是不再计入启动完成点。
     private var sectionsSettledForStartup: Bool {
-        pendingSections.subtracting([.likedSimilar]).isEmpty
+        // 专属推荐歌单与喜爱推荐同口径：有等高占位、
+        // 不挡首屏，不计入启动完成点（fix170）。
+        pendingSections.subtracting([.likedSimilar, .personal]).isEmpty
     }
 
     /// 核心集合清空时恢复转圈等待（慢分区已全部落地，
@@ -655,6 +686,8 @@ final class HomeViewModel {
         lxNewSongsFromChart = false
         lxHotArtists = []
         lxLikedSimilarTracks = []
+        personalPlaylists = []
+        personalApplicable = false
         lxSectionError = nil
         // 种子账本随内容一起清（fix167）：换平台/账号后
         // 旧游标与种子顺序不得续用到新红心池。
@@ -676,6 +709,9 @@ final class HomeViewModel {
         newAlbums = Self.dedupedByID(snapshot.newAlbums)
         topArtists = Self.dedupedByID(snapshot.topArtists)
         dailyFirstCover = snapshot.dailyFirstCover
+        // Snapshots are per-platform, so the cover they carry
+        // belongs to the platform just activated (fix170).
+        dailyPlatform = activePlatform
         // Snapshots carry no daily track list or seed attribution;
         // both are refetched by the load that follows.
         dailyTracks = []
@@ -700,6 +736,11 @@ final class HomeViewModel {
         lxNewSongsFromChart = snapshot.lxNewSongsFromChart
         lxHotArtists = Self.dedupedByID(snapshot.lxHotArtists)
         lxLikedSimilarTracks = snapshot.lxLikedSimilarTracks
+        personalPlaylists = Self.deduped(snapshot.personalPlaylists, by: \.compositeKey)
+        // 快照带专属数据即视为适用（fix170）：占位判定
+        // 在首轮加载落定前不收起板块；无数据时等加载
+        // 的会话判定落定再决定。
+        if !personalPlaylists.isEmpty { personalApplicable = true }
         lxSectionError = nil
         state = snapshot.hasContent ? .loaded : .idle
     }
@@ -724,13 +765,90 @@ final class HomeViewModel {
             lxNewSongs: lxNewSongs,
             lxNewSongsFromChart: lxNewSongsFromChart,
             lxHotArtists: lxHotArtists,
-            lxLikedSimilarTracks: lxLikedSimilarTracks
+            lxLikedSimilarTracks: lxLikedSimilarTracks,
+            personalPlaylists: personalPlaylists
         )
     }
 
     private func saveSnapshot(at date: Date = Date()) {
         guard let activeRequest else { return }
-        recommendationCache.save(makeSnapshot(at: date), for: cacheKey(for: activeRequest))
+        var snapshot = makeSnapshot(at: date)
+        // 核心分区先行落盘不得抹掉补充区（fix170）：
+        // 核心齐时补充区（喜爱推荐/雷达/专属等）可能
+        // 尚未落地，内存里为空而旧快照有值时保留旧值，
+        // 否则下一冷启动快照缺喜爱推荐、TTL 命中又跳
+        // 过拉取，只能手动刷新才出数据。补充区已落地
+        // （pending 不含该区）时以内存为准，合法的空
+        // 结果不被旧值复活。
+        if let stored = recommendationCache.snapshot(for: cacheKey(for: activeRequest)) {
+            snapshot = Self.mergingDeferred(snapshot, stored: stored,
+                                            pending: pendingSections)
+        }
+        recommendationCache.save(snapshot, for: cacheKey(for: activeRequest))
+    }
+
+    /// 补充区字段合并（fix170）：内存为空、旧快照非空、
+    /// 且该区在本轮仍 pending 时保留旧值。
+    private static func mergingDeferred(
+        _ snapshot: HomeRecommendationCache.Snapshot,
+        stored: HomeRecommendationCache.Snapshot,
+        pending: Set<HomeSection>
+    ) -> HomeRecommendationCache.Snapshot {
+        HomeRecommendationCache.Snapshot(
+            savedAt: snapshot.savedAt,
+            recommendPlaylists: snapshot.recommendPlaylists,
+            radarPlaylists: snapshot.radarPlaylists.isEmpty && pending.contains(.radar)
+                ? stored.radarPlaylists : snapshot.radarPlaylists,
+            toplists: snapshot.toplists,
+            newAlbums: snapshot.newAlbums,
+            topArtists: snapshot.topArtists,
+            dailyFirstCover: snapshot.dailyFirstCover ?? stored.dailyFirstCover,
+            recommendTracks: snapshot.recommendTracks,
+            lxRecommendPlaylists: snapshot.lxRecommendPlaylists,
+            lxToplists: snapshot.lxToplists,
+            chartPreviews: snapshot.chartPreviews.isEmpty && pending.contains(.chartPreviews)
+                ? stored.chartPreviews : snapshot.chartPreviews,
+            likedSimilarTracks: snapshot.likedSimilarTracks.isEmpty && pending.contains(.likedSimilar)
+                ? stored.likedSimilarTracks : snapshot.likedSimilarTracks,
+            lxChartPreviews: snapshot.lxChartPreviews.isEmpty && pending.contains(.chartPreviews)
+                ? stored.lxChartPreviews : snapshot.lxChartPreviews,
+            lxHotPlaylists: snapshot.lxHotPlaylists,
+            lxNewAlbums: snapshot.lxNewAlbums,
+            lxNewSongs: snapshot.lxNewSongs,
+            lxNewSongsFromChart: snapshot.lxNewSongsFromChart,
+            lxHotArtists: snapshot.lxHotArtists,
+            lxLikedSimilarTracks: snapshot.lxLikedSimilarTracks.isEmpty && pending.contains(.likedSimilar)
+                ? stored.lxLikedSimilarTracks : snapshot.lxLikedSimilarTracks,
+            personalPlaylists: snapshot.personalPlaylists.isEmpty && pending.contains(.personal)
+                ? stored.personalPlaylists : snapshot.personalPlaylists
+        )
+    }
+
+    /// 快照是否缺适用补充区数据（fix170）：喜爱推荐
+    /// （网易登录看 likedSimilarTracks、LX 非网易看
+    /// 本地红心种子与 lxLikedSimilarTracks）与专属
+    /// 歌单（任一平台有会话而快照无数据）。本会话已
+    /// 完整跑过补充区的请求不再判定（合法为空不
+    /// 重复补拉）。
+    private func snapshotNeedsDeferredLoad(
+        _ snapshot: HomeRecommendationCache.Snapshot?,
+        request: LoadRequest
+    ) async -> Bool {
+        guard let snapshot else { return false }
+        if deferredSettledRequest == request { return false }
+        if request.mode == .netease || request.platform == .wy {
+            if request.loggedIn, snapshot.likedSimilarTracks.isEmpty { return true }
+        } else {
+            let hasSeeds = FavoritesStore.shared.tracks.contains {
+                ($0.source ?? "") == request.platform.rawValue
+            }
+            if hasSeeds, snapshot.lxLikedSimilarTracks.isEmpty { return true }
+        }
+        if snapshot.personalPlaylists.isEmpty {
+            if await LXCatalogService.hasPluginSession(platform: .wy) { return true }
+            if await LXCatalogService.hasPluginSession(platform: .tx) { return true }
+        }
+        return false
     }
 
     func load(loggedIn: Bool, mode: HomeRecommendationMode,
@@ -806,9 +924,22 @@ final class HomeViewModel {
         // anyway never reaches the gate (fix166 review S5):
         // revisiting the tab inside the cooldown must not
         // flash the rate-limit banner over fresh content.
-        let ttlHit = !forced && activeRequest == request
+        // 快照完整性（fix170）：核心先行落盘的快照可能
+        // 缺喜爱推荐/专属歌单，TTL 命中跳过拉取会让
+        // 分区整段会话缺席（真机：只能手动刷新才出
+        // 数据）。缺补充区时不算 TTL 命中，落正常加载
+        // 补拉（旧内容保持上屏逐区替换）。
+        let ttlSnapshot = recommendationCache.snapshot(for: requestKey)
+        let deferredIncomplete = await snapshotNeedsDeferredLoad(ttlSnapshot, request: request)
+        if deferredIncomplete {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "推荐加载",
+                message: "快照缺补充区·自动补拉",
+                detail: "mode=\(request.mode.rawValue) platform=\(request.platform.rawValue)", runCategory: .interface)
+        }
+        let ttlHit = !forced && activeRequest == request && !deferredIncomplete
             && lastLoadedAt.map {
-                recommendationCache.snapshot(for: requestKey) != nil
+                ttlSnapshot != nil
                     && Date().timeIntervalSince($0) < recommendationCache.ttl
             } ?? false
         if wyRelevant, !ttlHit, AccountStore.shared.isLibraryRateLimited {
@@ -841,7 +972,8 @@ final class HomeViewModel {
                 // 插件接管/停用时缓存由宿主失效：快照已
                 // 不在缓存中即视为失效，跳过 TTL 直接
                 // 重拉（旧内容保持上屏，逐区替换）。
-                if let lastLoadedAt,
+                // 快照缺补充区（fix170）同样不吃 TTL。
+                if let lastLoadedAt, !deferredIncomplete,
                    recommendationCache.snapshot(for: requestKey) != nil,
                    Date().timeIntervalSince(lastLoadedAt) < recommendationCache.ttl {
                     DiagnosticLogStore.shared.append(
@@ -976,8 +1108,10 @@ final class HomeViewModel {
             scheduleDeferredExtras(
                 generation: generation,
                 sections: platform == .wy
-                    ? [.chartPreviews, .daily, .radar, .likedSimilar, .albums, .artists]
-                    : [.chartPreviews, .radar, .likedSimilar, .albums, .artists]
+                    ? [.chartPreviews, .daily, .radar, .likedSimilar, .albums, .artists, .personal]
+                    : (platform == .tx
+                        ? [.chartPreviews, .daily, .radar, .likedSimilar, .albums, .artists, .personal]
+                        : [.chartPreviews, .radar, .likedSimilar, .albums, .artists, .personal])
             ) { [weak self] in
                 guard let self else { return }
                 if platform == .wy {
@@ -1217,7 +1351,7 @@ final class HomeViewModel {
         // 挡住起点）。
         scheduleDeferredExtras(
             generation: generation,
-            sections: [.chartPreviews, .daily, .radar, .likedSimilar]
+            sections: [.chartPreviews, .daily, .radar, .likedSimilar, .personal]
         ) { [weak self] in
             guard let self else { return }
             await self.loadNetEaseDeferredExtras(loggedIn: loggedIn, variety: variety,
@@ -1389,6 +1523,9 @@ final class HomeViewModel {
         deferredExtrasTask = Task { @MainActor [weak self] in
             await work()
             guard let self, generation == self.loadGeneration else { return }
+            // 补充区本轮已完整跑过（fix170）：TTL 完整性
+            // 判定据此放行合法为空的分区。
+            self.deferredSettledRequest = self.activeRequest
             self.surfacePartialFailureIfNeeded()
             if self.pendingSections.isEmpty {
                 self.saveSnapshot()
@@ -1428,34 +1565,67 @@ final class HomeViewModel {
     private func loadNetEaseDeferredExtras(loggedIn: Bool, variety: Bool, rotation: Int,
                                            generation: Int) async {
         async let previews: Void = staggered(0) { await self.loadChartPreviews(generation: generation) }
-        async let daily: Void = staggered(300) { await self.loadDailyFirstCover(loggedIn: loggedIn, variety: variety, generation: generation) }
+        async let daily: Void = staggered(300) { await self.loadDailyFirstCover(platform: .wy, loggedIn: loggedIn, variety: variety, generation: generation) }
         async let radar: Void = staggered(600) { await self.loadRadarIfLoggedIn(loggedIn: loggedIn, generation: generation) }
         async let liked: Void = staggered(900) { await self.loadLikedSimilarIfLoggedIn(loggedIn: loggedIn, rotation: rotation, generation: generation) }
-        _ = await (previews, daily, radar, liked)
+        async let personal: Void = staggered(1200) { await self.loadPersonalPlaylists(generation: generation) }
+        _ = await (previews, daily, radar, liked, personal)
     }
 
-    /// 每日推荐卡封面：登录时拉每日推荐第一首的封面。
-    /// 刷新时传 afresh，让官方按新一轮口味重算。
-    private func loadDailyFirstCover(loggedIn: Bool, variety: Bool, generation: Int) async {
+    /// 「你的专属推荐歌单」（fix170）：网易云每日推荐
+    /// 歌单 + QQ 个性化推荐歌单，入口内按会话判定
+    /// 平台适用性；无会话平台不供数、板块不出现。
+    private func loadPersonalPlaylists(generation: Int) async {
+        defer { removePending(.personal, generation: generation) }
+        let result = await LXCatalogService.personalRecommendedPlaylists()
+        guard generation == loadGeneration else { return }
+        personalApplicable = result.anySession
+        personalPlaylists = keptIfEmpty(
+            Self.deduped(result.playlists.filter {
+                !NotInterestedStore.shared.isPlaylistFiltered(
+                    platform: $0.source, id: $0.id)
+            }, by: \.compositeKey),
+            personalPlaylists)
+    }
+
+    /// 每日推荐卡封面（fix170 平台绑定）：按当前平台
+    /// 拉该平台官方每日推荐第一首的封面（网易云
+    /// dailySongs / QQ 每日 30 首），刷新时传 afresh
+    /// 让官方按新一轮口味重算。平台切换后旧平台的
+    /// 每日曲目与封面先清掉，绝不串显。
+    private func loadDailyFirstCover(platform: LXCatalogPlatform, loggedIn: Bool,
+                                     variety: Bool, generation: Int) async {
         defer { removePending(.daily, generation: generation) }
+        if dailyPlatform != platform {
+            dailyTracks = []
+            dailyFirstCover = nil
+            dailyPlatform = platform
+        }
         guard loggedIn else { return }
-        guard let daily = try? await LXCatalogService.dailyRecommendSongs(platform: .wy, afresh: variety) else { return }
+        guard let daily = try? await LXCatalogService.dailyRecommendSongs(platform: platform, afresh: variety) else { return }
         guard generation == loadGeneration else { return }
         if !daily.isEmpty {
             dailyFirstCover = daily.first?.album.picUrl
         }
         dailyTracks = keptIfEmpty(daily, dailyTracks)
-        LXCatalogService.logSection(.wy, page: "推荐", section: "每日推荐",
-            endpoint: "/api/v3/discovery/recommend/songs(afresh=\(variety ? 1 : 0))",
+        LXCatalogService.logSection(platform, page: "推荐", section: "每日推荐",
+            endpoint: platform == .tx
+                ? "插件 recommendations@1/getDailySongs（QQ 每日 30 首）"
+                : "/api/v3/discovery/recommend/songs(afresh=\(variety ? 1 : 0))",
             count: daily.count)
     }
 
     /// Full daily-recommend set for hero-card playback: returns the
-    /// already-loaded tracks, fetching once when the snapshot path
-    /// left them empty.
+    /// already-loaded tracks of the active platform, fetching
+    /// once when the snapshot path left them empty.
     func dailyTracksForPlayback() async -> [Track] {
+        if dailyPlatform != activePlatform {
+            dailyTracks = []
+            dailyFirstCover = nil
+            dailyPlatform = activePlatform
+        }
         if !dailyTracks.isEmpty { return dailyTracks }
-        let fetched = (try? await LXCatalogService.dailyRecommendSongs(platform: .wy)) ?? []
+        let fetched = (try? await LXCatalogService.dailyRecommendSongs(platform: activePlatform)) ?? []
         if !fetched.isEmpty {
             dailyTracks = fetched
             dailyFirstCover = fetched.first?.album.picUrl
@@ -1601,9 +1771,10 @@ final class HomeViewModel {
         async let previews: Void = staggered(0) { await self.loadChartPreviews(generation: generation) }
         async let radar: Void = staggered(300) { await self.loadRadarIfLoggedIn(loggedIn: loggedIn, generation: generation) }
         async let liked: Void = staggered(600) { await self.loadLikedSimilarIfLoggedIn(loggedIn: loggedIn, rotation: rotation, generation: generation) }
-        async let daily: Void = staggered(900) { await self.loadDailyFirstCover(loggedIn: loggedIn, variety: variety, generation: generation) }
+        async let daily: Void = staggered(900) { await self.loadDailyFirstCover(platform: .wy, loggedIn: loggedIn, variety: variety, generation: generation) }
         async let albums: Void = staggered(1200) { await self.loadNewAlbumsExtra(variety: variety, rotation: rotation, generation: generation) }
         async let artists: Void = staggered(1500) { await self.loadTopArtistsExtra(variety: variety, rotation: rotation, generation: generation) }
+        async let personal: Void = staggered(1800) { await self.loadPersonalPlaylists(generation: generation) }
         // 推荐歌单与榜单并发、逐区落地，不再等歌单回来才赋榜单。
         enum ExtrasSection {
             case playlists([PlaylistSummary])
@@ -1651,7 +1822,7 @@ final class HomeViewModel {
         // 落地即赋值上屏，不再串行排队。LX 网易分支与
         // 网易模式同口径：每日推荐、新碟上架与热门歌手
         // 一并补齐（发现页三区靠它们供数）。
-        _ = await (previews, radar, liked, daily, albums, artists)
+        _ = await (previews, radar, liked, daily, albums, artists, personal)
     }
 
     private func loadNewAlbumsExtra(variety: Bool, rotation: Int, generation: Int) async {
@@ -1687,8 +1858,19 @@ final class HomeViewModel {
         }
         async let albumsArtists: Void = staggered(600) { await self.loadLXAlbumsAndArtists(platform: platform, rotation: rotation, generation: generation) }
         async let likedSimilar: Void = staggered(900) { await self.loadLXLikedSimilar(platform: platform, rotation: rotation, generation: generation) }
+        // 每日推荐随平台绑定（fix170）：QQ 平台拉 QQ
+        // 官方每日 30 首（登录门为 QQ 会话），其余
+        // LX 平台无官方每日推荐、不进 pending。
+        async let daily: Void = staggered(1050) {
+            if platform == .tx {
+                await self.loadDailyFirstCover(
+                    platform: .tx, loggedIn: QQMusicSessionStore.shared.isLoggedIn,
+                    variety: variety, generation: generation)
+            }
+        }
+        async let personal: Void = staggered(1200) { await self.loadPersonalPlaylists(generation: generation) }
         let failures = await chartFailures + hotFailures
-        _ = await (albumsArtists, likedSimilar)
+        _ = await (albumsArtists, likedSimilar, daily, personal)
         guard generation == loadGeneration else { return }
 
         // 分区失败静默重试（fix166）：有内容上屏时不报
@@ -2258,6 +2440,10 @@ private func recommendShelfItems(radar: [HomeViewModel.RadarPlaylist],
 struct HomeView: View {
     @Environment(AccountStore.self) private var account
     @Environment(SettingsManager.self) private var settings
+    /// 订阅插件注册落定（fix170）：isBootstrapped 翻转
+    /// 须驱动 homeTaskID 重跑与占位/空态判定刷新，
+    /// 直读 shared 单例不产生订阅。
+    @ObservedObject private var pluginManager = PluginManager.shared
     @State private var model = HomeViewModel.shared
     /// 播放状态直读 @Observable 的 PlayerService（#139 批 4，
     /// 计算属性 player 见下）：按读追踪，progress/歌词等
@@ -2335,7 +2521,7 @@ struct HomeView: View {
     private var homeTaskID: String {
         // 插件在场位并入任务键（阶段4）：装/停
         // 插件回来自动重拉，不停在无插件空态。
-        return "music-\(account.isLoggedIn)-\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)-\(LXCatalogPlatform.wy.isPluginAvailable)-\(LXCatalogPlatform.tx.isPluginAvailable)-\(PluginManager.shared.isBootstrapped)"
+        return "music-\(account.isLoggedIn)-\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)-\(LXCatalogPlatform.wy.isPluginAvailable)-\(LXCatalogPlatform.tx.isPluginAvailable)-\(pluginManager.isBootstrapped)"
     }
 
     @ViewBuilder
@@ -2507,6 +2693,17 @@ struct HomeView: View {
                 .padding(.top, Theme.Spacing.xxl)
         }
 
+        // 「你的专属推荐歌单」（fix170）：账号个性化
+        // 歌单，位于喜爱推荐与推荐歌单之间；与下方
+        // 货架重复的歌单在展示层剔除，不双卡。
+        if !personalDisplayPlaylists.isEmpty {
+            personalPlaylistsSection
+                .padding(.top, Theme.Spacing.xxl)
+        } else if personalSectionPending {
+            personalSectionPlaceholder
+                .padding(.top, Theme.Spacing.xxl)
+        }
+
         if hasRecommendPlaylists {
             recommendPlaylistsSection
                 .padding(.top, Theme.Spacing.xxl)
@@ -2523,8 +2720,13 @@ struct HomeView: View {
             platform: model.activePlatform,
             homeLoaded: model.state == .loaded)
 
+        // 整页空态只在全页落定后出现（fix170）：冷启动
+        // bootstrap 与首轮加载窗口内只显示占位，不闪
+        // 「暂无推荐内容」。
         if likedSimilarDisplayTracks.isEmpty, !hasRecommendPlaylists, followedEmptyAndSettled,
-           !likedSectionPending, !playlistsSectionPending {
+           personalDisplayPlaylists.isEmpty,
+           !likedSectionPending, !playlistsSectionPending, !personalSectionPending,
+           model.homeSettled {
             EmptyStateView(icon: "music.note.list", title: "暂无推荐内容，下拉刷新")
                 .frame(minHeight: 260)
         }
@@ -2545,13 +2747,97 @@ struct HomeView: View {
     }
 
     private var likedSectionPending: Bool {
-        likedSectionApplicable && model.isPending(.likedSimilar)
+        // 落定前（bootstrap/首轮加载窗口）同样占位
+        // （fix170）：pending 集合在 load 启动前为空，
+        // 只看 pending 会让板块在窗口内整段缺席。
+        likedSectionApplicable
+            && (model.isPending(.likedSimilar) || !model.homeSettled)
     }
 
     private var playlistsSectionPending: Bool {
         // 货架合并雷达卡：雷达后到会前插横移，占位
         // 判据一并等 .radar（fix165 复核建议 5）。
+        // 落定前窗口同喜爱板块口径（fix170）。
         model.isPending(.playlists) || model.isPending(.radar)
+            || !model.homeSettled
+    }
+
+    /// 专属板块展示数据（fix170）：与推荐歌单货架
+    /// 重复的条目剔除（网易按 id、LX 按 compositeKey），
+    /// 同一歌单不在两板块双卡。
+    private var personalDisplayPlaylists: [LXPlaylistSummary] {
+        let shelfWYIDs = Set(filteredRecommendPlaylists.map { String($0.id) })
+            .union(filteredRadarPlaylists.map { String($0.id) })
+        let shelfLXKeys = Set(lxShelfPlaylists.map(\.compositeKey))
+        return model.personalPlaylists.filter { playlist in
+            !notInterested.isPlaylistFiltered(platform: playlist.source, id: playlist.id)
+                && !shelfLXKeys.contains(playlist.compositeKey)
+                && !(playlist.source == .wy && shelfWYIDs.contains(playlist.id))
+        }
+    }
+
+    private var personalSectionPending: Bool {
+        model.personalApplicable
+            && (model.isPending(.personal) || !model.homeSettled)
+    }
+
+    /// 专属板块标题平台图标：实际供数平台（网易在前）。
+    private var personalSectionPlatforms: [LXCatalogPlatform] {
+        var platforms: [LXCatalogPlatform] = []
+        if personalDisplayPlaylists.contains(where: { $0.source == .wy }) {
+            platforms.append(.wy)
+        }
+        if personalDisplayPlaylists.contains(where: { $0.source == .tx }) {
+            platforms.append(.tx)
+        }
+        return platforms
+    }
+
+    private var personalPlaylistsSection: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            HomeSectionHeader(title: "你的专属推荐歌单",
+                              platforms: personalSectionPlatforms)
+            HorizontalShelfRow(rowHeight: 196) {
+                // Merged NetEase+QQ list: identity must be the
+                // composite key — bare native ids collide across
+                // platforms (Models build131 rule).
+                ForEach(personalDisplayPlaylists, id: \.compositeKey) { playlist in
+                    LXPlaylistCard(playlist: playlist).equatable()
+                }
+            }
+            .onAppear { prefetchPersonalCovers() }
+        }
+    }
+
+    private func prefetchPersonalCovers() {
+        ImageCache.prefetch(
+            urls: personalDisplayPlaylists.compactMap { $0.coverURL?.resizedImageURL(480) },
+            maxPixelSize: 480)
+    }
+
+    private var personalSectionPlaceholder: some View {
+        SkeletonTimelineScope {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            HomeSectionHeader(title: "你的专属推荐歌单",
+                              platforms: personalSectionPlatforms)
+            HStack(spacing: Theme.Spacing.xl) {
+                ForEach(0..<3, id: \.self) { _ in
+                    VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                        SkeletonView()
+                            .frame(width: Theme.Layout.cardSize, height: Theme.Layout.cardSize)
+                        SkeletonView(cornerRadius: Theme.Radius.badge)
+                            .frame(width: 120, height: 16)
+                        SkeletonView(cornerRadius: Theme.Radius.badge)
+                            .frame(width: 80, height: 13)
+                    }
+                }
+            }
+            .frame(height: 196, alignment: .top)
+            .clipped()
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.vertical, Theme.Spacing.xs)
+        }
+        }
     }
 
     private var likedSectionPlaceholder: some View {
@@ -2663,29 +2949,31 @@ struct HomeView: View {
         .padding(.vertical, Theme.Spacing.sm)
     }
 
-    private var dailyEyebrow: String {
+    /// 每日卡左上第二行日期（fix170）：沿现有卡片
+    /// 日期样式「M月D日」。
+    private var dailyDateText: String {
         let calendar = Calendar.current
         let month = calendar.component(.month, from: .now)
         let day = calendar.component(.day, from: .now)
-        return "\(month)月\(day)日 · 每日推荐"
-    }
-
-    private var dailyTitle: String {
-        model.dailyTracks.isEmpty ? "每日推荐" : "今天的 \(model.dailyTracks.count) 首"
+        return "\(month)月\(day)日"
     }
 
     private var showsDailyPlayButton: Bool {
-        isNetEaseHome ? account.isLoggedIn : !model.recommendTracks.isEmpty
+        if isNetEaseHome { return account.isLoggedIn }
+        // QQ 每日 30 首已落地时播放键作用于每日曲目
+        // （fix170）；其余 LX 平台沿用推荐流口径。
+        if model.activePlatform == .tx, !model.dailyTracks.isEmpty { return true }
+        return !model.recommendTracks.isEmpty
     }
 
     private func dailyHeroCard(height: CGFloat) -> some View {
         ZStack(alignment: .bottomTrailing) {
             NavigationLink(value: Destination.daily) {
                 HeroPlayCard(
-                    eyebrow: dailyEyebrow,
-                    title: dailyTitle,
-                    subtitle: isNetEaseHome && !account.isLoggedIn
-                        ? "登录后查看每日推荐" : "根据你的口味生成",
+                    eyebrow: nil,
+                    title: "Daily 30",
+                    subtitle: "今日限定好歌推荐",
+                    topLines: ["Daily 30", dailyDateText],
                     coverURL: model.dailyFirstCover?.resizedImageURL(1024),
                     fallbackGradient: [Color(red: 0.16, green: 0.20, blue: 0.42),
                                        Color(red: 0.36, green: 0.24, blue: 0.62)],
@@ -2715,14 +3003,17 @@ struct HomeView: View {
     }
 
     private func playDaily() {
-        if isNetEaseHome {
+        if isNetEaseHome || model.activePlatform == .tx {
+            // 每日卡播放本平台官方每日曲目（fix170：
+            // 网易云 dailySongs / QQ 每日 30 首）。
             Task {
                 let tracks = await model.dailyTracksForPlayback()
                 guard !tracks.isEmpty else {
                     FeedbackCenter.shared.show(String(localized: "每日推荐暂时不可用"), kind: .failure)
                     return
                 }
-                player.play(tracks: tracks, source: .daily, context: .daily)
+                player.play(tracks: tracks, source: .daily,
+                            context: .daily(platform: model.activePlatform))
             }
         } else if !model.recommendTracks.isEmpty {
             // 播放时现读过滤：标记「减少建议」后即时生效。
@@ -2742,11 +3033,22 @@ struct HomeView: View {
         if isNetEaseHome {
             return account.isLoggedIn ? "你的红心歌曲和相似推荐" : "登录后开启"
         }
+        // QQ 心动走官方沉浸刷歌流（fix170），不需红心
+        // 种子：按 QQ 登录态门控；酷狗/酷我无官方个
+        // 性化流，维持种子口径。
+        if model.activePlatform == .tx {
+            return QQMusicSessionStore.shared.isLoggedIn
+                ? "官方猜你喜欢沉浸刷歌" : "登录后开启"
+        }
         return lxHeartbeatHasSeeds ? "你的红心歌曲和相似推荐" : "先红心几首歌吧"
     }
 
     private var showsHeartbeatPlayGlyph: Bool {
-        isNetEaseHome ? account.isLoggedIn : lxHeartbeatHasSeeds
+        if isNetEaseHome { return account.isLoggedIn }
+        if model.activePlatform == .tx {
+            return QQMusicSessionStore.shared.isLoggedIn
+        }
+        return lxHeartbeatHasSeeds
     }
 
     private func heartbeatHeroCard(height: CGFloat) -> some View {
@@ -2763,6 +3065,7 @@ struct HomeView: View {
                 eyebrow: nil,
                 title: "心动模式",
                 subtitle: heartbeatSubtitle,
+                topLines: ["心动模式"],
                 coverURL: heartbeatCovers.first,
                 fallbackGradient: [Color(red: 0.85, green: 0.19, blue: 0.41),
                                    Color(red: 0.98, green: 0.42, blue: 0.34)],
@@ -2782,6 +3085,7 @@ struct HomeView: View {
                 eyebrow: nil,
                 title: "LX 漫游",
                 subtitle: "按首页平台生成漫游队列",
+                topLines: ["LX 漫游"],
                 coverURL: roamCovers.first,
                 fallbackGradient: [Color(red: 0.16, green: 0.20, blue: 0.42),
                                    Color(red: 0.36, green: 0.24, blue: 0.62)],
@@ -2836,6 +3140,31 @@ struct HomeView: View {
     }
 
     private func startLXHeartbeatMode() {
+        // QQ 心动模式（fix170）：起播队列拉 QQ 官方
+        // 沉浸刷歌流（插件个性化电台/猜你喜欢连续
+        // 流），听完由播放链续拉下一批；不再本地
+        // 拼凑红心+相似队列。酷狗/酷我无官方个性化
+        // 流能力，维持既有本地种子队列。
+        if model.activePlatform == .tx {
+            guard QQMusicSessionStore.shared.isLoggedIn else {
+                FeedbackCenter.shared.show(String(localized: "登录 QQ 后即可使用心动模式"), kind: .failure)
+                return
+            }
+            Task {
+                do {
+                    let tracks = try await LXCatalogService.immersiveStreamTracks(platform: .tx)
+                    guard !tracks.isEmpty else {
+                        FeedbackCenter.shared.show(String(localized: "心动模式暂时不可用"), kind: .failure)
+                        return
+                    }
+                    player.play(tracks: tracks, source: .none, context: .qqHeartbeat)
+                    FeedbackCenter.shared.show(String(localized: "已开启心动模式"), kind: .success)
+                } catch {
+                    FeedbackCenter.shared.show(error.localizedDescription, kind: .failure)
+                }
+            }
+            return
+        }
         let seeds = FavoritesStore.shared.tracks.filter {
             ($0.source ?? "") == model.activePlatform.rawValue
         }
@@ -2974,6 +3303,11 @@ struct HomeView: View {
 
             if likedSectionApplicable {
                 likedSectionPlaceholder
+                    .padding(.top, Theme.Spacing.xxl)
+            }
+
+            if model.personalApplicable {
+                personalSectionPlaceholder
                     .padding(.top, Theme.Spacing.xxl)
             }
 
@@ -3266,6 +3600,12 @@ struct HeroPlayCard: View {
     var eyebrow: String?
     let title: String
     let subtitle: String
+    /// 模式卡版式（fix170）：左上两行文字（每日卡
+    /// 「Daily 30」+ 日期、心动/漫游单行标题），
+    /// 左下只留 subtitle 一行；三卡文字走
+    /// ModeCardFont 规定字体。空数组为原版式
+    /// （发现页热议大卡等沿用）。
+    var topLines: [String] = []
     var coverURL: URL?
     var fallbackGradient: [Color]
     let platform: LXCatalogPlatform
@@ -3295,21 +3635,45 @@ struct HeroPlayCard: View {
             // 渐隐交界：上部透明、底部压暗，文字与封面自然交界。
             LinearGradient(colors: [.clear, .black.opacity(0.78)],
                            startPoint: UnitPoint(x: 0.5, y: 0.35), endPoint: .bottom)
+            if !topLines.isEmpty {
+                // 模式卡顶部压暗（fix170）：左上文字落在
+                // 封面上部，顶部渐隐保证亮色封面下可读。
+                LinearGradient(colors: [.black.opacity(0.42), .clear],
+                               startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.42))
+                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                    ForEach(Array(topLines.enumerated()), id: \.offset) { index, line in
+                        Text(ModeCardFont.attributed(line, size: index == 0 ? 18 : 12))
+                            .foregroundStyle(index == 0 ? .white : .white.opacity(0.85))
+                            .lineLimit(1)
+                    }
+                }
+                .transaction { $0.animation = nil }
+                .padding(.leading, Theme.Spacing.xxl)
+                .padding(.trailing, 58)
+                .padding(.top, Theme.Spacing.xl)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
             VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                if let eyebrow {
-                    Text(verbatim: eyebrow)
-                        .font(AppFont.font(size: 11, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.85))
+                if topLines.isEmpty {
+                    if let eyebrow {
+                        Text(verbatim: eyebrow)
+                            .font(AppFont.font(size: 11, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .lineLimit(1)
+                    }
+                    Text(verbatim: title)
+                        .font(AppFont.font(size: 18, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(verbatim: subtitle)
+                        .font(AppFont.font(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.8))
+                        .lineLimit(1)
+                } else {
+                    Text(ModeCardFont.attributed(subtitle, size: 11.5))
+                        .foregroundStyle(.white.opacity(0.8))
                         .lineLimit(1)
                 }
-                Text(verbatim: title)
-                    .font(AppFont.font(size: 18, weight: .bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Text(verbatim: subtitle)
-                    .font(AppFont.font(size: 11.5))
-                    .foregroundStyle(.white.opacity(0.8))
-                    .lineLimit(1)
             }
             // 卡内文字更新直接替换（#123）：占位文案切到
             // 真实文案时不交叉淡化、不叠影（每日卡标题、

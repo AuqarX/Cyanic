@@ -443,8 +443,55 @@ final class LXHostCoordinator {
             if best == nil || rank > best!.rank { best = (stream, rank) }
             return goal.meets(stream.quality)
         }
+        // Platform song matches resolve once, in parallel
+        // (fix170): every pin of a platform reuses the
+        // same musicInfo instead of re-running the
+        // platform search per pin — the serial ladder
+        // paid that search once per tier. A platform
+        // whose match lookup throws is left unprecomputed
+        // and its pins fall back to the self-contained
+        // askPin path, which reports the failure itself.
+        let ladderPlatforms = Array(Set(pinsByRound.values.flatMap { $0.map(\.pin.platform) }))
+        var infoByPlatform: [String: [String: Any]] = [:]
+        var notFoundPlatforms: Set<String> = []
+        // 预计算受 deadline 约束（fix170 复核）：已过
+        // deadline 直接跳过预计算进轮内守卫；收集
+        // 途中过线取消剩余平台任务，不让最慢平台的
+        // 搜索 gate 住首个 pin ask。
+        if ContinuousClock.now < deadline.instant {
+            await withTaskGroup(of: (String, [String: Any]?, Bool).self) { group in
+                for platform in ladderPlatforms {
+                    group.addTask {
+                        do {
+                            let info = try await Self.musicInfo(platform: platform, query: query)
+                            return (platform, info, info == nil)
+                        } catch {
+                            return (platform, nil, false)
+                        }
+                    }
+                }
+                for await (platform, info, isNotFound) in group {
+                    if let info { infoByPlatform[platform] = info }
+                    else if isNotFound { notFoundPlatforms.insert(platform) }
+                    if ContinuousClock.now >= deadline.instant {
+                        group.cancelAll()
+                    }
+                }
+            }
+        }
+        func askLadderPin(_ pin: CustomSourcePin) async -> PinAskResult {
+            if let info = infoByPlatform[pin.platform] {
+                return await askPinWithInfo(query: query, pin: pin, info: info)
+            }
+            if notFoundPlatforms.contains(pin.platform) {
+                return await askPinWithInfo(query: query, pin: pin, info: nil)
+            }
+            return await askPin(query: query, pin: pin)
+        }
         for round in rounds {
-            for (pin, state) in pinsByRound[round] ?? [] where !state.done {
+            let roundPins = (pinsByRound[round] ?? []).filter { !$0.state.done }
+            var pending: [(pin: CustomSourcePin, state: EntryState)] = []
+            for (pin, state) in roundPins {
                 guard ContinuousClock.now < deadline.instant, !Task.isCancelled else {
                     if let best {
                         logLadder(query: query, stream: best.stream, priority: priority)
@@ -467,18 +514,21 @@ final class LXHostCoordinator {
                         continue
                     }
                 }
-                switch await askPin(query: query, pin: pin) {
-                case .found(let found):
-                    if consider(found.stream, pin: pin) {
-                        logLadder(query: query, stream: best!.stream, priority: priority)
-                        return best!.stream
-                    }
-                case .notFound:
-                    state.noteError(AudioSourceMiss.noStream("未在该平台找到这首歌"))
-                    state.done = true
-                case .failed(let reason, _):
-                    state.noteError(AudioSourceMiss.noStream(reason))
-                case .cancelled:
+                pending.append((pin: pin, state: state))
+            }
+            // Round pins ask concurrently (fix170, capped
+            // at 4 so probe buffers cannot stack up):
+            // JS calls still serialize on the runtime
+            // queue, but platform searches and address
+            // probes overlap instead of queuing tier by
+            // tier. Results are considered in the round's
+            // original pin order, so the locked tier is
+            // the same one the serial ladder would lock;
+            // the round barrier stays — a lower round is
+            // probed only after this one fully resolves.
+            var pendingIndex = 0
+            while pendingIndex < pending.count {
+                guard ContinuousClock.now < deadline.instant, !Task.isCancelled else {
                     if let best {
                         logLadder(query: query, stream: best.stream, priority: priority)
                     } else {
@@ -486,6 +536,44 @@ final class LXHostCoordinator {
                     }
                     return best?.stream
                 }
+                let chunk = Array(pending[pendingIndex..<min(pendingIndex + 4, pending.count)])
+                let chunkResults = await withTaskGroup(
+                    of: (Int, PinAskResult).self, returning: [Int: PinAskResult].self
+                ) { group in
+                    for (chunkIndex, item) in chunk.enumerated() {
+                        group.addTask {
+                            (chunkIndex, await askLadderPin(item.pin))
+                        }
+                    }
+                    var collected: [Int: PinAskResult] = [:]
+                    for await (chunkIndex, result) in group {
+                        collected[chunkIndex] = result
+                    }
+                    return collected
+                }
+                for (chunkIndex, item) in chunk.enumerated() {
+                    guard let result = chunkResults[chunkIndex] else { continue }
+                    switch result {
+                    case .found(let found):
+                        if consider(found.stream, pin: item.pin) {
+                            logLadder(query: query, stream: best!.stream, priority: priority)
+                            return best!.stream
+                        }
+                    case .notFound:
+                        item.state.noteError(AudioSourceMiss.noStream("未在该平台找到这首歌"))
+                        item.state.done = true
+                    case .failed(let reason, _):
+                        item.state.noteError(AudioSourceMiss.noStream(reason))
+                    case .cancelled:
+                        if let best {
+                            logLadder(query: query, stream: best.stream, priority: priority)
+                        } else {
+                            logLadderMiss(query: query, states: states, priority: priority)
+                        }
+                        return best?.stream
+                    }
+                }
+                pendingIndex += chunk.count
             }
             if let best, goal.meets(best.stream.quality) { break }
         }
@@ -862,6 +950,24 @@ final class LXHostCoordinator {
     /// by `ask`. A song the platform does not have is recorded
     /// and stops the platform; anything else stays with the list.
     func askPin(query: AudioSourceQuery, pin: CustomSourcePin) async -> PinAskResult {
+        let info: [String: Any]?
+        do {
+            info = try await Self.musicInfo(platform: pin.platform, query: query)
+        } catch is CancellationError {
+            return .cancelled
+        } catch {
+            return .failed(PlaybackFailure.describe(error), stopsEntry: false)
+        }
+        return await askPinWithInfo(query: query, pin: pin, info: info)
+    }
+
+    /// Pin ask with a precomputed platform musicInfo
+    /// (fix170): the ladder resolves each platform's
+    /// song match once and reuses it across that
+    /// platform's pins instead of re-searching per pin.
+    /// `info == nil` is the platform-has-no-copy answer.
+    func askPinWithInfo(query: AudioSourceQuery, pin: CustomSourcePin,
+                        info: [String: Any]?) async -> PinAskResult {
         let runtime: LXScriptRuntime
         // Same bounded load retry as prepare (fix168): a
         // pin ask must not fail on a transiently unloaded
@@ -871,14 +977,6 @@ final class LXHostCoordinator {
             runtime = loaded
         case .failure(let error):
             if error is CancellationError { return .cancelled }
-            return .failed(PlaybackFailure.describe(error), stopsEntry: false)
-        }
-        let info: [String: Any]?
-        do {
-            info = try await Self.musicInfo(platform: pin.platform, query: query)
-        } catch is CancellationError {
-            return .cancelled
-        } catch {
             return .failed(PlaybackFailure.describe(error), stopsEntry: false)
         }
         guard let info else {

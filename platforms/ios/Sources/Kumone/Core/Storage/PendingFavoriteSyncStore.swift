@@ -87,6 +87,16 @@ final class PendingFavoriteSyncStore {
     private static let maxSyncAttempts = 8
     private static let retryBackoffBase: TimeInterval = 60
     private static let retryBackoffCap: TimeInterval = 30 * 60
+    /// 平台级限流冷却（fix170）：官方回「操作频繁」
+    /// 时整平台暂停同步 60 秒——限流是平台状态而非
+    /// 单条失败，不累加单条 attemptCount（不烧封顶
+    /// 次数）、不逐条刷失败日志；冷却期内自动重试
+    /// 直接跳过，用户手动 syncNow 单条仍可放行。
+    private static let rateLimitCooldown: TimeInterval = 60
+    /// 条目间间隔：冷启动重试风暴的突发请求本身会
+    /// 触发限流，逐条平滑到 120ms 间隔。
+    private static let retryEntryInterval: TimeInterval = 0.12
+    @ObservationIgnored private var rateLimitCooldownUntil: [LXCatalogPlatform: Date] = [:]
     @ObservationIgnored private var pendingBackoffs: [(key: String, liked: Bool, updatedAt: Date,
                                     attemptCount: Int, nextRetryAt: Date)] = []
 
@@ -282,16 +292,19 @@ final class PendingFavoriteSyncStore {
         guard let entry = entries.first(where: {
             $0.kind == kind && $0.source == source && $0.providerID == providerID
         }) else { return (true, nil) }
-        return await performSync(entry)
+        let result = await performSync(entry)
+        return (result.success, result.reason)
     }
 
     /// 执行一条同步：官方镜像已与意图一致时直接清队列；
     /// 成功清队列（意图中途被改则保留新意图待下轮）。
-    private func performSync(_ entry: Entry) async -> (Bool, String?) {
-        guard let platform = LXCatalogPlatform(rawValue: entry.source) else { return (false, nil) }
+    /// rateLimited 表示官方限流：平台进入冷却、本轮
+    /// 剩余条目应立即中止（重试循环据此 break）。
+    private func performSync(_ entry: Entry) async -> (success: Bool, reason: String?, rateLimited: Bool) {
+        guard let platform = LXCatalogPlatform(rawValue: entry.source) else { return (false, nil, false) }
         if await officialStateMatches(entry) {
             clearIfUnchanged(entry)
-            return (true, nil)
+            return (true, nil, false)
         }
         do {
             try await OfficialCollectionsService.syncEntryOfficially(entry)
@@ -300,16 +313,25 @@ final class PendingFavoriteSyncStore {
                 level: .info, category: "收藏同步",
                 message: "官方同步成功",
                 detail: "kind=\(entry.kind) platform=\(entry.source) liked=\(entry.liked) name=\(entry.name)", runCategory: .network)
-            return (true, nil)
+            return (true, nil, false)
         } catch {
-            if error is CancellationError { return (false, nil) }
+            if error is CancellationError { return (false, nil, false) }
+            if Self.isRateLimitError(error) {
+                rateLimitCooldownUntil[platform] = Date().addingTimeInterval(Self.rateLimitCooldown)
+                let reason = "官方限流，已暂停该平台同步 \(Int(Self.rateLimitCooldown)) 秒"
+                DiagnosticLogStore.shared.append(
+                    level: .warning, category: "收藏同步",
+                    message: "官方同步限流，平台冷却",
+                    detail: "platform=\(entry.source) cooldown=\(Int(Self.rateLimitCooldown))s name=\(entry.name) \(error.localizedDescription)", runCategory: .network)
+                return (false, reason, true)
+            }
             if let reason = Self.deterministicFailureReason(error) {
                 markBlocked(entry, reason: reason)
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "收藏同步",
                     message: "官方同步不可重试，已封顶",
                     detail: "kind=\(entry.kind) platform=\(entry.source) liked=\(entry.liked) name=\(entry.name) \(reason)", runCategory: .network)
-                return (false, reason)
+                return (false, reason, false)
             }
             if (entry.attemptCount ?? 0) + 1 >= Self.maxSyncAttempts {
                 let reason = "重试 \(Self.maxSyncAttempts) 次仍未生效，已停止自动重试"
@@ -318,7 +340,7 @@ final class PendingFavoriteSyncStore {
                     level: .warning, category: "收藏同步",
                     message: "官方同步不可重试，已封顶",
                     detail: "kind=\(entry.kind) platform=\(entry.source) liked=\(entry.liked) name=\(entry.name) \(reason)（末次错误：\(error.localizedDescription)）", runCategory: .network)
-                return (false, reason)
+                return (false, reason, false)
             }
             markRetryBackoff(entry)
             persistReconciledFailure(entry)
@@ -326,8 +348,25 @@ final class PendingFavoriteSyncStore {
                 level: .error, category: "收藏同步",
                 message: "官方同步失败，保留队列",
                 detail: "kind=\(entry.kind) platform=\(entry.source) liked=\(entry.liked) name=\(entry.name) \(error.localizedDescription)", runCategory: .network)
-            return (false, error.localizedDescription)
+            return (false, error.localizedDescription, false)
         }
+    }
+
+    /// 官方限流分类（fix170）：网易云「操作频繁，
+    /// 请稍候再试」/「请求频繁」、HTTP 429、网易云
+    /// -460 风控码、英文 rate limit 文案。限流是
+    /// 平台状态，继续逐条打只会延长封锁。
+    private static func isRateLimitError(_ error: Error) -> Bool {
+        let text = error.localizedDescription
+        // 429/-460 按独立数字令牌匹配（fix170 复核）：
+        // 裸子串会误伤含 429 的普通文案/编号。
+        let tokens = text.split(whereSeparator: { !$0.isNumber && $0 != "-" })
+            .map(String.init)
+        if text.contains("频繁") || tokens.contains("429") || tokens.contains("-460") {
+            return true
+        }
+        let lowered = text.lowercased()
+        return lowered.contains("rate limit") || lowered.contains("too many requests")
     }
 
     private func clearIfUnchanged(_ entry: Entry) {
@@ -505,6 +544,16 @@ final class PendingFavoriteSyncStore {
                ignoreBackoff: Bool = false) async {
         guard platform != .aggregate else { return }
         guard OfficialCollectionsService.isLoggedIn(platform) else { return }
+        // 平台限流冷却（fix170）：冷却期内自动重试
+        // 直接跳过，登录触发（ignoreBackoff）也不
+        // 绕限流——限流与登录态无关，硬打只延长封锁。
+        if let cooldownUntil = rateLimitCooldownUntil[platform], cooldownUntil > Date() {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "收藏同步",
+                message: "待同步重试跳过（平台限流冷却中）",
+                detail: "platform=\(platform.rawValue) 剩余冷却 \(Int(cooldownUntil.timeIntervalSinceNow)) 秒", runCategory: .network)
+            return
+        }
         guard !retryingPlatforms.contains(platform) else { return }
         retryingPlatforms.insert(platform)
         defer { retryingPlatforms.remove(platform) }
@@ -559,8 +608,20 @@ final class PendingFavoriteSyncStore {
         // 发布一次 entries 变化，资料库派生缓存不再
         // 被逐条清除触发全量重算。
         batchingClearDepth += 1
-        for entry in batchWork {
-            _ = await performSync(entry)
+        for (index, entry) in batchWork.enumerated() {
+            let result = await performSync(entry)
+            if result.rateLimited {
+                // 限流即中止本轮（fix170）：剩余条目
+                // 不再逐条撞限流，冷却后下轮再试。
+                DiagnosticLogStore.shared.append(
+                    level: .warning, category: "收藏同步",
+                    message: "本轮同步因限流中止（\(platform.rawValue)）",
+                    detail: "已尝试 \(index + 1) 条，剩余 \(batchWork.count - index - 1) 条待冷却后重试", runCategory: .network)
+                break
+            }
+            if index < batchWork.count - 1 {
+                try? await Task.sleep(for: .seconds(Self.retryEntryInterval))
+            }
         }
         batchingClearDepth -= 1
         if batchingClearDepth == 0 {

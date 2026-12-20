@@ -380,23 +380,54 @@ final class NowPlayingManager {
             true
             #endif
         }()
-        // 切歌分片（#138 P8）：前台时动态封面合成延
-        // 后到出声后分片执行（静态封面已先行发布，
-        // 锁屏不空缺），不与切歌帧抢 CPU；后台口径
-        // 不变（#135：合成后台照常，锁屏是唯一消费
-        // 者）。合成内容、缓存与交付口径不变。
+        // 两阶段交付（fix170，替代 #138 P8 的 1200ms
+        // 人工延后）：前台先以缓存口径解析并立即发布
+        // （缓存真变体/合成循环，廉价且不抢切歌帧），
+        // 随后全量解析（utility 优先级），结果更好
+        // 即原子替换。锁屏动态呈现不再等满全量链路
+        // （匹配搜索→VID 查询→下载→导出）才出现。
+        var resolved: DynamicCoverResolver.Resolution
         if appInForeground {
-            try? await Task.sleep(for: .milliseconds(1200))
+            let cached = await DynamicCoverResolver.artworks(
+                for: track,
+                fallbackImage: image,
+                lowResolution: settings.lockScreenAnimatedArtworkLowResolution,
+                cacheOnly: true
+            )
             guard !Task.isCancelled, artworkGeneration == generation,
                   currentTrack?.playbackKey == track.playbackKey,
                   settings.lockScreenAnimatedArtworkAutoPlay else { return }
+            if !cached.artworks.isEmpty {
+                for key in keys { info[key] = cached.artworks[key] }
+                publishNowPlayingInfo()
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "动态封面",
+                    message: "动态封面已交给系统（缓存先行）",
+                    detail: "歌曲：\(track.name)\n真动态封面变体：\(cached.realVariantNames.isEmpty ? "无" : cached.realVariantNames.sorted().joined(separator: "、"))\n阶段耗时：\(cached.timingText)\n全量解析继续，命中真变体即替换", runCategory: .background)
+            }
+            let full = await DynamicCoverResolver.artworks(
+                for: track,
+                fallbackImage: image,
+                lowResolution: settings.lockScreenAnimatedArtworkLowResolution,
+                cacheOnly: false
+            )
+            // 分量支配判定（fix170 复核）：全量结果须在
+            // 真变体数、QQ 真变体数、总变体数三项都不
+            // 低于缓存先行结果才替换，避免 QQ 腿瞬时
+            // 失败时同曲内把已交付的 QQ 形降级。
+            let fullIsBetterOrEqual = !full.artworks.isEmpty
+                && full.realVariantNames.count >= cached.realVariantNames.count
+                && full.qqRealVariantNames.count >= cached.qqRealVariantNames.count
+                && full.artworks.count >= cached.artworks.count
+            resolved = fullIsBetterOrEqual ? full : cached
+        } else {
+            resolved = await DynamicCoverResolver.artworks(
+                for: track,
+                fallbackImage: image,
+                lowResolution: settings.lockScreenAnimatedArtworkLowResolution,
+                cacheOnly: true
+            )
         }
-        var resolved = await DynamicCoverResolver.artworks(
-            for: track,
-            fallbackImage: image,
-            lowResolution: settings.lockScreenAnimatedArtworkLowResolution,
-            cacheOnly: !appInForeground
-        )
         let portraitKey = MPNowPlayingInfoProperty3x4AnimatedArtwork
         let needsRetry = resolved.artworks.isEmpty
             || (keys.contains(portraitKey) && resolved.artworks[portraitKey] == nil)
@@ -529,7 +560,7 @@ final class NowPlayingManager {
             }
             // Keep the prefetch chain alive even when this track
             // could not be delivered: the next track's cover is
-            // warmed during this one's last 30 seconds regardless.
+            // warmed during this one regardless.
             scheduleNextTrackPrefetch()
             return
         }
@@ -790,19 +821,11 @@ final class NowPlayingManager {
         let generation = artworkGeneration
         let lowResolution = SettingsManager.shared.lockScreenAnimatedArtworkLowResolution
         Task { [weak self] in
-            // 后台把下一首预取延后到当前曲目最后 30 秒：
-            // 此前切歌后立即全量生成（下载+双变体导出），
-            // 与 LX 预解析、歌词拉取叠加成突发热源。延后
-            // 后仍在切歌前完成交付，锁屏体验不变。
-            #if os(iOS)
-            if UIApplication.shared.applicationState == .background,
-               let player = self?.player, player.duration > 0 {
-                let remaining = player.duration - player.livePlaybackTime
-                if remaining > 30 {
-                    try? await Task.sleep(for: .seconds(remaining - 30))
-                }
-            }
-            #endif
+            // 下一首预拉切歌后立即开始（fix170）：原
+            // 后台延后到最后 30 秒的口径在短曲/快切时
+            // 来不及备好，切歌后仍现拉。预拉走 utility
+            // 优先级、PrefetchCoordinator 只保留最新
+            // 一首、代次变化即取消，突发面有界。
             guard let self, !Task.isCancelled,
                   self.artworkGeneration == generation else { return }
             var fetched: UIImage?
@@ -811,12 +834,10 @@ final class NowPlayingManager {
             }
             guard !Task.isCancelled,
                   self.artworkGeneration == generation else { return }
-            // F1: the background prefetch already waited for
-            // the current track's last-30-seconds window, so
-            // the real-cover resolve is allowed to run here
-            // (utility priority, generation-cancelled) instead
-            // of deferring every uncached next track to
-            // synthetic fill at the switch.
+            // F1: the prefetch runs the real-cover resolve
+            // here (utility priority, generation-cancelled)
+            // instead of deferring every uncached next
+            // track to synthetic fill at the switch.
             DynamicCoverResolver.prefetch(for: next,
                                           fallbackImage: fetched ?? Self.placeholderArtwork(for: next),
                                           lowResolution: lowResolution,

@@ -46,6 +46,10 @@ final class QQMusicSessionStore {
     private(set) var fans: Int?
     private(set) var follows: Int?
     private(set) var listenSongs: Int?
+    /// 宿主官方读侧的今日有效听歌秒数 / 累计时长秒数
+    /// （fix170，SoundPower）：取不到为 nil，不编数。
+    private(set) var officialTodaySeconds: Int?
+    private(set) var officialTotalSeconds: Int?
     /// Real membership tier label （豪华绿钻 / 绿钻）; nil when not a
     /// member or the tier lookup has not answered yet.
     private(set) var vipLabel: String?
@@ -177,6 +181,51 @@ final class QQMusicSessionStore {
         let cookie = fields.keys.sorted().map { "\($0)=\(fields[$0] ?? "")" }.joined(separator: "; ")
         return cookie.isEmpty ? nil : cookie
     }
+
+    /// Counts landing line (fix170): which source fed the
+    /// account card and what landed, so a device log can
+    /// tell official QQ counts from a plugin capability
+    /// gap without guessing.
+    private func logCountsOutcome(source: String) {
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "QQ 音乐",
+            message: "QQ 账号计数已落地",
+            detail: "来源=\(source) 关注=\(follows.map(String.init) ?? "—") 粉丝=\(fans.map(String.init) ?? "—") 听歌=\(listenSongs.map(String.init) ?? "—") 等级=\(level) 今日有效时长=\(officialTodaySeconds.map { "\($0)秒" } ?? "—") 累计时长=\(officialTotalSeconds.map { "\($0)秒" } ?? "—")",
+            runCategory: .network)
+    }
+
+    /// 本机统计的 QQ 听歌歌曲数（去重曲目数）：官方
+    /// 统计取不到时的兜底显示，口径为本机逐曲事件，
+    /// 不冒充官方累计。无本机事件时 nil（卡面「—」）。
+    var localListenSongCount: Int? {
+        #if os(iOS)
+        // 渲染期每帧可能读两次（生效值+口径标记）：
+        // 按事件账本指纹缓存去重结果，账本变化
+        // （新增/修剪）指纹必变。
+        let events = ListeningStatsStore.shared.events
+        let fingerprint = "\(events.count)|\(events.first?.track.playbackKey ?? "")|\(events.last?.track.playbackKey ?? "")"
+        if localListenCacheFingerprint == fingerprint {
+            return localListenCacheValue
+        }
+        let keys = Set(events
+            .filter { $0.platformKey == "tx" }
+            .map { $0.track.playbackKey })
+        let value = keys.isEmpty ? nil : keys.count
+        localListenCacheFingerprint = fingerprint
+        localListenCacheValue = value
+        return value
+        #else
+        return nil
+        #endif
+    }
+
+    @ObservationIgnored private var localListenCacheFingerprint: String?
+    @ObservationIgnored private var localListenCacheValue: Int?
+
+    /// 账号卡听歌格的生效值：官方数优先，官方缺失
+    /// 时本机统计兜底（`listenSongsIsLocal` 标记口径）。
+    var effectiveListenSongs: Int? { listenSongs ?? localListenSongCount }
+    var listenSongsIsLocal: Bool { listenSongs == nil && localListenSongCount != nil }
 
     private func logPluginFailure(_ operation: String, _ error: Error) {
         // A capability the plugin never registered is not a read
@@ -351,6 +400,8 @@ final class QQMusicSessionStore {
         fans = nil
         follows = nil
         listenSongs = nil
+        officialTodaySeconds = nil
+        officialTotalSeconds = nil
     }
 
     /// Plugin profile refresh: name/avatar from the plugin
@@ -373,22 +424,52 @@ final class QQMusicSessionStore {
         }
         _ = await plugin.refreshSessionProfile()
         let profile = plugin.sessionProfile
+        // 宿主官方读侧优先（fix170）：主页头计数 +
+        // SoundPower 等级/今日/累计时长由宿主直读
+        // 官方接口；QQ 插件无 getProfileStatistics
+        // 且 getProfile 不带计数，官方读侧是四格的
+        // 首要来源。逐字段回退：官方读侧 → 插件
+        // 官方统计 → 插件资料计数 → 听歌本机统计。
+        let official = await QQDurationReporter.shared.readOfficialCounts()
+        var statistics: PluginProfileStatistics?
+        var statisticsFailed = false
         if plugin.hasCapability("coda.stats@1", "getProfileStatistics") {
             do {
-                let statistics = try await plugin.profileStatistics(userID: plugin.activeUserID)
-                profileName = (profile?.nickname.isEmpty == false) ? profile?.nickname : "QQ 音乐用户"
-                if let avatar = profile?.avatarUrl { avatarURL = avatar }
-                applyCounts(level: statistics.level ?? 0,
-                            fans: statistics.followeds,
-                            follows: statistics.follows,
-                            listenSongs: statistics.listenSongs)
+                statistics = try await plugin.profileStatistics(userID: plugin.activeUserID)
             } catch {
                 if error is CancellationError { return }
+                statisticsFailed = true
                 logPluginFailure("profileStatistics", error)
-                guard applySessionProfileCounts(profile, plugin: plugin) else { return }
             }
+        }
+        if profile != nil || official != nil || statistics != nil {
+            profileName = (profile?.nickname.isEmpty == false) ? profile?.nickname : "QQ 音乐用户"
+            if let avatar = profile?.avatarUrl { avatarURL = avatar }
+            applyCounts(level: official?.level ?? statistics?.level ?? profile?.level ?? 0,
+                        fans: official?.fans ?? statistics?.followeds
+                            ?? (profile.flatMap { $0.followeds > 0 ? $0.followeds : nil }),
+                        follows: official?.follows ?? statistics?.follows
+                            ?? (profile.flatMap { $0.follows > 0 ? $0.follows : nil }),
+                        listenSongs: official?.listenSongs ?? statistics?.listenSongs
+                            ?? (profile.flatMap { $0.listenSongs > 0 ? $0.listenSongs : nil }))
+            officialTodaySeconds = official?.todaySeconds
+            officialTotalSeconds = official?.totalDurationSeconds
+            logCountsOutcome(source: official != nil
+                ? "宿主官方读侧"
+                : statistics != nil
+                    ? "插件官方统计"
+                    : statisticsFailed
+                        ? "插件资料兜底（官方统计调用失败）"
+                        : "插件资料（无官方统计能力）")
         } else {
+            // 官方读侧本轮无数：清掉上一轮官方秒数，
+            // 不残留旧值（fix170 复核 S9）。
+            officialTodaySeconds = nil
+            officialTotalSeconds = nil
             guard applySessionProfileCounts(profile, plugin: plugin) else { return }
+            logCountsOutcome(source: statisticsFailed
+                ? "插件资料兜底（官方统计调用失败）"
+                : "插件资料（无官方统计能力）")
         }
         isLoggedIn = true
         sessionRevision &+= 1

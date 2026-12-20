@@ -19,6 +19,9 @@ private final class LXArtistDetailViewModel {
     /// 分（>1 专辑、≤1 EP 与单曲，曲目数未知归专辑）。
     private(set) var albums: [LXCatalogService.LXArtistAlbum] = []
     private(set) var albumsLoaded = false
+    /// 相似歌手（fix170）：插件 getSimilarArtists
+    /// 有结果才呈现，无能力/无结果隐藏板块。
+    private(set) var similarArtists: [LXCatalogService.LXSimilarArtist] = []
     /// 专辑分页已请求的原始行数（build128）：完整专辑
     /// 页以此为续拉偏移；派生兜底时为 0（无官方分页）。
     private(set) var albumsRawLoaded = 0
@@ -84,6 +87,7 @@ private final class LXArtistDetailViewModel {
         albumsDerived = false
         albumsRawLoaded = 0
         albumsLoaded = false
+        similarArtists = []
         pagingSource = nil
         pagingArtistID = nil
         corpusGeneration &+= 1
@@ -114,7 +118,11 @@ private final class LXArtistDetailViewModel {
                 pagingSource = source
                 pagingArtistID = artistID
                 seedCorpusOfficial(page: page, source: source, artistID: artistID)
-                await loadAlbums(source: source, artistName: artistName, artistID: artistID)
+                async let albumsDone: Void = loadAlbums(
+                    source: source, artistName: artistName, artistID: artistID)
+                async let similarDone: Void = loadSimilar(
+                    source: source, artistID: artistID)
+                _ = await (albumsDone, similarDone)
                 return
             }
         }
@@ -173,15 +181,28 @@ private final class LXArtistDetailViewModel {
                     ($0.name.lowercased(), $0.album.name.lowercased())
                 }
             }
-            await loadAlbums(source: source, artistName: artistName, artistID: resolved)
+            async let albumsDone: Void = loadAlbums(
+                source: source, artistName: artistName, artistID: resolved)
+            async let similarDone: Void = loadSimilar(
+                source: source, artistID: resolved)
+            _ = await (albumsDone, similarDone)
         }
     }
 
+    /// 相似歌手加载（fix170）：有官方 ID 才问插件；
+    /// 无结果保持空数组，视图隐藏板块。
+    private func loadSimilar(source: LXCatalogPlatform, artistID: String?) async {
+        guard let artistID, !artistID.isEmpty else { return }
+        similarArtists = await LXCatalogService.similarArtists(
+            source: source, artistID: artistID)
+    }
+
     /// 官方首屏播种搜索语料（build131）：语料即
-    /// 官方第一页，续拉偏移按原始行数推进，原始
-    /// 行数不足页大小即已耗尽。
+    /// 官方第一页，续拉偏移按原始行数推进；耗尽
+    /// 以服务层 hasMore 为准（fix170：插件单批可
+    /// 小于页大小，按原始行数判耗尽会误停）。
     private func seedCorpusOfficial(
-        page: (tracks: [Track], total: Int?, rawCount: Int),
+        page: (tracks: [Track], total: Int?, rawCount: Int, hasMore: Bool),
         source: LXCatalogPlatform, artistID: String
     ) {
         // 代次递增（复核 P2-6）：load 进行中用户
@@ -198,7 +219,7 @@ private final class LXArtistDetailViewModel {
         corpusNextOffset = page.rawCount > 0 ? page.rawCount : page.tracks.count
         corpusTotal = page.total
         corpusIsOfficial = true
-        searchCorpusExhausted = page.tracks.isEmpty || page.rawCount < 50
+        searchCorpusExhausted = page.tracks.isEmpty || !page.hasMore
     }
 
     /// 页内搜索全量补齐（build131）：按官方全部
@@ -326,7 +347,7 @@ private final class LXArtistDetailViewModel {
             let page = await LXCatalogService.artistSongsPage(
                 source: source, artistID: artistID, offset: offset, limit: 50)
             return (page.tracks, page.total, page.rawCount,
-                    page.rawCount < 50, false)
+                    page.tracks.isEmpty || !page.hasMore, false)
         case .wy:
             guard let numericID = Int(artistID) else {
                 return ([], nil, 0, true, false)
@@ -429,8 +450,8 @@ private final class LXArtistDetailViewModel {
 ///收藏歌手 list; sources without an official follow endpoint stay
 /// local-only with honest copy. Album / EP sections load the
 /// platform's official singer-album endpoints (#97), falling back
-/// to albums derived from the loaded tracks; similar artists stay
-/// dropped rather than faked.
+/// to albums derived from the loaded tracks; similar artists
+/// render only when the plugin returns them (fix170).
 struct LXArtistDetailView: View {
     let source: LXCatalogPlatform
     let artistName: String
@@ -628,6 +649,9 @@ struct LXArtistDetailView: View {
                                 songsSection
                             }
                             albumSections
+                            if !isSearching {
+                                similarSection
+                            }
                             if isSearching && model.isLoadingSearchCorpus {
                                 HStack(spacing: Theme.Spacing.md) {
                                     ProgressView()
@@ -895,6 +919,85 @@ struct LXArtistDetailView: View {
                     .padding(.horizontal, Theme.Spacing.page)
             }
         }
+    }
+
+    /// 相似歌手（fix170）：与网易云歌手页同形态
+    /// （圆形头像横滑、进同平台歌手页 zoom）；
+    /// 插件无结果时整段不渲染。
+    @ViewBuilder
+    private var similarSection: some View {
+        if !model.similarArtists.isEmpty {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
+                ArtistSectionTitle(title: "相似歌手")
+                    .padding(.horizontal, Theme.Spacing.page)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: Theme.Spacing.page) {
+                        ForEach(model.similarArtists) { sim in
+                            NavigationLink(value: Destination.lxArtist(
+                                source: source, name: sim.name,
+                                avatarURL: sim.avatarURL, artistID: sim.artistID)) {
+                                VStack(spacing: Theme.Spacing.md) {
+                                    CachedAsyncImage(url: sim.avatarURL?.resizedImageURL(256))
+                                        .frame(width: 88, height: 88)
+                                        .clipShape(Circle())
+                                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.8))
+                                        .libraryZoomSource(Destination.lxArtist(
+                                            source: source, name: sim.name,
+                                            avatarURL: nil, artistID: sim.artistID).zoomSourceID)
+                                    Text(sim.name)
+                                        .font(AppFont.font(size: 13, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                }
+                                .frame(width: 88)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.interactiveCard)
+                            .artistContextMenu(similarArtistMenuModel(sim))
+                        }
+                    }
+                    .padding(.horizontal, Theme.Spacing.page)
+                }
+            }
+        }
+    }
+
+    /// 相似歌手长按菜单（与发现页 LX 歌手卡同口径）：
+    /// 关注走本地优先官方同步，播放走热门曲目。
+    private func similarArtistMenuModel(
+        _ sim: LXCatalogService.LXSimilarArtist
+    ) -> ArtistMenuModel {
+        let artistID = sim.artistID.isEmpty || sim.artistID.hasPrefix("name:")
+            ? nil : sim.artistID
+        let providerID = artistID ?? "name:\(sim.name)"
+        return ArtistMenuModel(
+            name: sim.name,
+            avatarURL: sim.avatarURL?.resizedImageURL(256),
+            destination: .lxArtist(source: source, name: sim.name,
+                                   avatarURL: sim.avatarURL, artistID: sim.artistID),
+            platform: source,
+            artistID: artistID,
+            isFollowed: {
+                OfficialCollectionsService.entityDisplayCollected(
+                    kind: .artist, platform: source, providerID: providerID,
+                    officialState: nil)
+            },
+            toggleFollow: {
+                let target = !OfficialCollectionsService.entityDisplayCollected(
+                    kind: .artist, platform: source, providerID: providerID,
+                    officialState: nil)
+                OfficialCollectionsService.setEntityCollected(
+                    kind: .artist, platform: source, providerID: providerID,
+                    name: sim.name, coverURL: sim.avatarURL,
+                    subtitle: source.displayName, collected: target)
+            },
+            fetchHotTracks: {
+                await ArtistHotTracks.fetch(
+                    platform: source, name: sim.name, artistID: artistID)
+            },
+            shareContent: OfficialShareLinkBuilder.artistContent(
+                platform: source, id: artistID ?? "", name: sim.name,
+                coverURL: sim.avatarURL?.resizedImageURL(512)))
     }
 
     private func filteredAlbums(_ albums: [LXCatalogService.LXArtistAlbum]) -> [LXCatalogService.LXArtistAlbum] {

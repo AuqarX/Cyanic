@@ -536,9 +536,13 @@ struct AppDestinationsView<Content: View>: View {
                         let filtered: [LXCatalogService.LXArtistAlbum] = page.albums.filter {
                             $0.isEPOrSingle == epOnly
                         }
-                        return (filtered, nil,
-                                page.rawCount == 0 || page.rawCount < 100,
-                                page.rawCount)
+                        // fix170: 耗尽按官方总量判定（服务层
+                        // 已填满本页并回送 total），总量未知
+                        // 时回退不足页口径。
+                        let exhausted = page.albums.isEmpty
+                            || (page.total.map { offset + page.rawCount >= $0 }
+                                ?? (page.rawCount < 100))
+                        return (filtered, page.total, exhausted, page.rawCount)
                     }
                 }
             )
@@ -551,15 +555,14 @@ struct AppDestinationsView<Content: View>: View {
                 totalCount: totalCount,
                 pageLoader: artistID.map { id in
                     { offset in
-                        // 耗尽以原始行数判定（build127）：
-                        // 空页或原始行数不足请求页大小；
-                        // 不再以解析条数/总量提前截断
-                        // （QQ 页大小修复前每页只回 30 条
-                        // 会误停，原始行数可多于官方计数）。
+                        // 耗尽以服务层 hasMore 判定
+                        // （fix170：插件单批可小于请求
+                        // 页大小，原始行数不足 50 不再
+                        // 等于耗尽）；空页恒耗尽。
                         let page = await LXCatalogService.artistSongsPage(
                             source: source, artistID: id, offset: offset, limit: 50)
                         return (page.tracks, page.total,
-                                page.tracks.isEmpty || page.rawCount < 50,
+                                page.tracks.isEmpty || !page.hasMore,
                                 page.rawCount)
                     }
                 }

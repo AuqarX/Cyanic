@@ -770,14 +770,18 @@ struct ArtistDetailView: View {
             for _ in 0..<20 {
                 guard let result = try? await LXCatalogService.artistAlbums(
                     artistID: artistID, limit: 100, offset: albumOffset) else { break }
+                var freshCount = 0
                 for album in result.hotAlbums where seenAlbumIDs.insert(album.id).inserted {
                     allAlbums.append(album)
+                    freshCount += 1
                 }
                 albumOffset += result.hotAlbums.count
                 albumsRawLoaded = albumOffset
                 albums = allAlbums.filter { !$0.isEPOrSingle }
                 epsAndSingles = allAlbums.filter { $0.isEPOrSingle }
-                if result.hotAlbums.isEmpty || !(result.more ?? false) { break }
+                // fix170: more 已按官方总量推导；整页
+                // 重复（插件忽略 offset）时停拉，不空转。
+                if result.hotAlbums.isEmpty || freshCount == 0 || !(result.more ?? false) { break }
             }
             albumsLoaded = true
             // 插件简介（阶段4）：入口只回插件

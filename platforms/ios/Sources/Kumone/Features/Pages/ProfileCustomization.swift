@@ -239,20 +239,109 @@ private struct ProfileCardForeground<Style: ShapeStyle>: ViewModifier {
     }
 }
 
-struct ProfileCardMembershipBadge: View {
+/// Official membership badge for the profile card (fix170).
+/// The tier comes from the plugin's official membership data
+/// (membership name first, NetEase `vipType` as the fallback);
+/// `assetName` names the bundled official badge artwork for
+/// that tier. When the official artwork is not in the bundle
+/// the card shows the tier name as plain text — never a
+/// self-drawn crown/gold approximation passed off as the
+/// platform's badge.
+struct OfficialMembershipBadge: Equatable {
     let title: String
+    let assetName: String?
+
+    /// NetEase tiers per the official paid-membership
+    /// agreement （黑胶 SVIP / 黑胶 VIP / 畅听会员 / 听书会员）
+    /// plus the 音乐包 line the App Store listing names.
+    /// A plugin name outside the known tiers keeps its own
+    /// name with no asset slot, so an unrecognised tier is
+    /// never dressed in another tier's badge. With no name,
+    /// an active `vipType` reads as 黑胶 VIP (the tier the
+    /// profile field itself asserts).
+    static func netease(name: String?, vipType: Int, isMember: Bool) -> OfficialMembershipBadge? {
+        guard isMember || vipType > 0 else { return nil }
+        let raw = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let compact = raw.replacingOccurrences(of: " ", with: "")
+        if compact.contains("SVIP") || compact.contains("黑胶SVIP") {
+            return OfficialMembershipBadge(title: "黑胶 SVIP", assetName: "MembershipBadgeWySVIP")
+        }
+        if compact.contains("红胶") {
+            return OfficialMembershipBadge(title: "红胶", assetName: "MembershipBadgeWyRedVinyl")
+        }
+        if compact.contains("豪华音乐包") {
+            return OfficialMembershipBadge(title: "豪华音乐包", assetName: "MembershipBadgeWyLuxuryMusicPack")
+        }
+        if compact.contains("畅听") {
+            return OfficialMembershipBadge(title: "畅听会员", assetName: "MembershipBadgeWyChangTing")
+        }
+        if compact.contains("听书") {
+            return OfficialMembershipBadge(title: "听书会员", assetName: "MembershipBadgeWyTingShu")
+        }
+        if compact.contains("音乐包") {
+            return OfficialMembershipBadge(title: "音乐包", assetName: "MembershipBadgeWyMusicPack")
+        }
+        if compact.contains("黑胶") || compact.uppercased().contains("VIP") {
+            return OfficialMembershipBadge(title: "黑胶 VIP", assetName: "MembershipBadgeWyVIP")
+        }
+        if !raw.isEmpty {
+            return OfficialMembershipBadge(title: raw, assetName: nil)
+        }
+        return OfficialMembershipBadge(title: "黑胶 VIP", assetName: "MembershipBadgeWyVIP")
+    }
+
+    /// QQ tiers from the plugin membership name （豪华绿钻 /
+    /// 绿钻 / 付费音乐包 line / 超级会员）. A known member
+    /// with no tier name reads as 绿钻， the generic QQ
+    /// membership the plugin's `isMember` asserts.
+    static func qq(name: String?, isMember: Bool) -> OfficialMembershipBadge? {
+        guard isMember else { return nil }
+        let raw = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let compact = raw.replacingOccurrences(of: " ", with: "")
+        if compact.contains("超级会员") || compact.uppercased().contains("SVIP") {
+            return OfficialMembershipBadge(title: "超级会员", assetName: "MembershipBadgeQQSuper")
+        }
+        if compact.contains("豪华付费音乐包") {
+            return OfficialMembershipBadge(title: "豪华付费音乐包", assetName: "MembershipBadgeQQLuxuryPaidMusicPack")
+        }
+        if compact.contains("付费音乐包") {
+            return OfficialMembershipBadge(title: "付费音乐包", assetName: "MembershipBadgeQQPaidMusicPack")
+        }
+        if compact.contains("豪华绿钻") || compact.contains("绿钻豪华版") {
+            return OfficialMembershipBadge(title: "豪华绿钻", assetName: "MembershipBadgeQQGreenDiamondLuxury")
+        }
+        if compact.contains("绿钻") {
+            return OfficialMembershipBadge(title: "绿钻", assetName: "MembershipBadgeQQGreenDiamond")
+        }
+        if !raw.isEmpty {
+            return OfficialMembershipBadge(title: raw, assetName: nil)
+        }
+        return OfficialMembershipBadge(title: "绿钻", assetName: "MembershipBadgeQQGreenDiamond")
+    }
+}
+
+struct ProfileCardMembershipBadge: View {
+    let badge: OfficialMembershipBadge
     @Environment(\.profileCardInk) private var ink
 
     var body: some View {
-        if let ink {
-            Label(title, systemImage: "crown.fill")
+        if let assetName = badge.assetName, UIImage(named: assetName) != nil {
+            // Bundled official artwork for this tier.
+            Image(assetName)
+                .resizable()
+                .scaledToFit()
+                .frame(height: 20)
+                .accessibilityLabel(badge.title)
+        } else {
+            // No official artwork bundled for this tier yet:
+            // the tier name as plain text, no drawn badge.
+            Text(badge.title)
                 .font(AppFont.font(size: 10, weight: .heavy))
-                .foregroundStyle(ink)
+                .foregroundStyle(ink ?? Color.primary)
                 .padding(.horizontal, Theme.Spacing.md)
                 .padding(.vertical, Theme.Spacing.xs)
-                .background(ink.opacity(0.12), in: Capsule())
-        } else {
-            PlatformMembershipBadge(title: title)
+                .background((ink ?? Color.primary).opacity(0.12), in: Capsule())
+                .accessibilityLabel(badge.title)
         }
     }
 }

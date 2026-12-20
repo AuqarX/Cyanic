@@ -1337,6 +1337,7 @@ private struct ReportPeriodSnapshot {
         var artistGroups: [String: ReportArtistStat] = [:]
         var artistCoverCounts: [String: [String: Int]] = [:]
         var bucketSeconds: [ReportPlatformBucket: Double] = [:]
+        var bucketEvents: [ReportPlatformBucket: Int] = [:]
         var hourBuckets = Array(repeating: 0.0, count: 24)
         for event in events {
             let key = event.track.playbackKey
@@ -1372,6 +1373,7 @@ private struct ReportPeriodSnapshot {
                 }
             }
             bucketSeconds[ReportPlatformBucket.bucket(for: event.platformKey), default: 0] += event.seconds
+            bucketEvents[ReportPlatformBucket.bucket(for: event.platformKey), default: 0] += 1
             let hour = cal.component(.hour, from: event.startedAt)
             if hourBuckets.indices.contains(hour) {
                 hourBuckets[hour] += event.seconds
@@ -1387,7 +1389,8 @@ private struct ReportPeriodSnapshot {
                 topArtists[index].avatarURL = URL(string: bestCover)
             }
         }
-        let platformShares = makePlatformShares(bucketSeconds: bucketSeconds)
+        let platformShares = makePlatformShares(
+            bucketSeconds: bucketSeconds, bucketEvents: bucketEvents)
 
         // 人格徽章：3 小时滑动窗峰值时段，事件不足不显示。
         var persona: String?
@@ -1478,12 +1481,22 @@ private struct ReportPeriodSnapshot {
         return cells
     }
 
-    private static func makePlatformShares(bucketSeconds: [ReportPlatformBucket: Double]) -> [ReportPlatformShare] {
+    private static func makePlatformShares(
+        bucketSeconds: [ReportPlatformBucket: Double],
+        bucketEvents: [ReportPlatformBucket: Int]
+    ) -> [ReportPlatformShare] {
+        // 有事件的平台恒入列（fix170）：刚起播秒数未
+        // 结算的平台也显示（占比按秒数计，可为 0%），
+        // 不让已落账的播放因秒数未落而整行消失。
         let entries = ReportPlatformBucket.allCases
             .map { (bucket: $0, seconds: bucketSeconds[$0] ?? 0) }
-            .filter { $0.seconds > 0 }
+            .filter { $0.seconds > 0 || (bucketEvents[$0.bucket] ?? 0) > 0 }
         let total = entries.reduce(0) { $0 + $1.seconds }
-        guard total > 0 else { return [] }
+        guard total > 0 else {
+            return entries.map {
+                ReportPlatformShare(bucket: $0.bucket, seconds: $0.seconds, percent: 0)
+            }
+        }
         // 最大余数法分配整数百分比，保证合计 100。
         var percents: [ReportPlatformBucket: Int] = [:]
         var remainders: [(bucket: ReportPlatformBucket, remainder: Double)] = []

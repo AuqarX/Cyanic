@@ -52,6 +52,10 @@ final class HomeRecommendationCache {
         var lxHotArtists: [LXCatalogService.LXArtistSummary] = []
         /// LX 红心相似推荐。
         var lxLikedSimilarTracks: [Track] = []
+        /// 「你的专属推荐歌单」（fix170）：网易云每日推荐
+        /// 歌单 + QQ 个性化推荐歌单的合并快照，按条目
+        /// source 区分平台。
+        var personalPlaylists: [LXPlaylistSummary] = []
 
         var hasContent: Bool {
             !recommendPlaylists.isEmpty || !toplists.isEmpty || !newAlbums.isEmpty
@@ -184,6 +188,9 @@ private struct SnapshotDTO: Codable {
     let lxNewSongsFromChart: Bool
     let lxHotArtists: [LXArtistDTO]
     let lxLikedSimilarTracks: [Track]
+    /// fix170 新字段：可选形态使旧版落盘快照缺键时
+    /// 合成解码走 decodeIfPresent，不整份快照报废。
+    let personalPlaylists: [LXPlaylistDTO]?
 
     init(snapshot: HomeRecommendationCache.Snapshot) {
         savedAt = snapshot.savedAt.timeIntervalSince1970
@@ -206,6 +213,7 @@ private struct SnapshotDTO: Codable {
         lxNewSongsFromChart = snapshot.lxNewSongsFromChart
         lxHotArtists = snapshot.lxHotArtists.map(LXArtistDTO.init)
         lxLikedSimilarTracks = snapshot.lxLikedSimilarTracks
+        personalPlaylists = snapshot.personalPlaylists.map(LXPlaylistDTO.init)
     }
 
     var snapshot: HomeRecommendationCache.Snapshot {
@@ -231,7 +239,8 @@ private struct SnapshotDTO: Codable {
             lxNewSongs: lxNewSongs,
             lxNewSongsFromChart: lxNewSongsFromChart,
             lxHotArtists: lxHotArtists.compactMap(\.model),
-            lxLikedSimilarTracks: lxLikedSimilarTracks
+            lxLikedSimilarTracks: lxLikedSimilarTracks,
+            personalPlaylists: (personalPlaylists ?? []).compactMap(\.model)
         )
     }
 }

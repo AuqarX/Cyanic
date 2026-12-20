@@ -1,0 +1,20 @@
+MiSans font attribution
+
+Font: MiSans Medium (MiSans-Medium), subsetted to the
+glyphs rendered by the recommendation mode cards and
+embedded in ModeCardFont.swift.
+
+Source: Xiaomi's official MiSans package,
+https://hyperos.mi.com/font-download/MiSans.zip
+(file MiSans/ttf/MiSans-Medium.ttf), downloaded
+2026-12-20.
+
+License: MiSans is released by Xiaomi for free
+commercial use worldwide under the MiSans Font
+Intellectual Property License Agreement
+(《MiSans 字体知识产权许可协议》), published at
+https://hyperos.mi.com/font/zh/download/ — the license
+permits use in software and apps shipped to users.
+This attribution file accompanies the embedded subset
+as the license notice; the full agreement text at the
+official URL governs.

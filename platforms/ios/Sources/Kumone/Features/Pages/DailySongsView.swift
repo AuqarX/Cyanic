@@ -20,6 +20,9 @@ struct DailySongsView: View {
     @State private var styleLoaded = false
     @State private var errorDefault: String?
     @State private var errorStyle: String?
+    /// 已加载曲目的归属平台（fix170 复核 S14）：
+    /// 平台切换/登出时清旧平台残留，不串数据。
+    @State private var loadedPlatform: LXCatalogPlatform?
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
     #if os(iOS)
@@ -118,10 +121,26 @@ struct DailySongsView: View {
         }
     }
 
+    /// 每日推荐归属平台（fix170）：跟随推荐页当前
+    /// 平台——网易模式恒网易云，LX 模式取首页平台；
+    /// QQ 平台拉 QQ 每日 30 首，风格推荐（私人
+    /// 雷达）为网易云专属段，QQ 下不出现。
+    private var platform: LXCatalogPlatform {
+        SettingsManager.shared.homeRecommendationMode == .netease
+            ? .wy
+            : SettingsManager.shared.homeRecommendationPlatform
+    }
+
+    private var platformLoggedIn: Bool {
+        platform == .tx ? QQMusicSessionStore.shared.isLoggedIn : account.isLoggedIn
+    }
+
     private var taskID: String {
         // 插件在场位并入任务键（阶段4）：装回
-        // 插件后自动重拉，不停在无插件空态。
-        "daily-\(segment.rawValue)-\(account.isLoggedIn)-\(LXCatalogPlatform.wy.isPluginAvailable)"
+        // 插件后自动重拉，不停在无插件空态。平台
+        // 与平台登录态一并入键（fix170）：切平台
+        // 后每日数据按新平台重拉。
+        "daily-\(segment.rawValue)-\(platform.rawValue)-\(platformLoggedIn)-\(platform.isPluginAvailable)"
     }
 
     /// 系统液态玻璃横胶囊：分段选择器可点选也可滑动切换，
@@ -129,7 +148,9 @@ struct DailySongsView: View {
     /// 背景）。切段即切曲目列表，队列与三功能键随当前段。
     private var segmentBar: some View {
         Picker("每日推荐分类", selection: $segment) {
-            ForEach(DailySegment.allCases) { item in
+            // 风格推荐（私人雷达）为网易云专属段；
+            // QQ 每日页只有默认推荐（每日 30 首）。
+            ForEach(platform == .wy ? DailySegment.allCases : [.default]) { item in
                 Text(item.title).tag(item)
             }
         }
@@ -205,13 +226,13 @@ struct DailySongsView: View {
 
     @ViewBuilder
     private func content(pageWidth: CGFloat) -> some View {
-        if !LXCatalogPlatform.wy.isPluginAvailable {
+        if !platform.isPluginAvailable {
             // 无插件与未登录分开（阶段4）：先判
-            // 插件在场，再判登录。
-            PlatformUnavailableView(platformName: "网易云音乐")
+            // 当前平台插件在场，再判平台登录。
+            PlatformUnavailableView(platformName: platform.displayName)
                 .frame(minHeight: 520)
-        } else if !account.isLoggedIn {
-            // 两段数据均为网易云账号推荐，未登录先引导登录。
+        } else if !platformLoggedIn {
+            // 每日数据为当前平台账号推荐，未登录先引导登录。
             loginState
                 .frame(minHeight: 520)
         } else {
@@ -242,7 +263,7 @@ struct DailySongsView: View {
     private var metadataLine: String {
         switch segment {
         case .default:
-            return "\(dateString) · 网易云音乐 · \(tracks.count) 首"
+            return "\(dateString) · \(platform.displayName) · \(tracks.count) 首"
         case .style:
             return "按你的听歌风格生成 · \(tracks.count) 首"
         }
@@ -251,7 +272,11 @@ struct DailySongsView: View {
     private var segmentDescription: String {
         switch segment {
         case .default:
-            return "根据你的网易云音乐账号生成 · 每天 6:00 更新"
+            // 平台文案随归属平台（fix170 复核 S7）：
+            // QQ 每日页不再写死网易云。
+            return platform == .wy
+                ? "根据你的网易云音乐账号生成 · 每天 6:00 更新"
+                : "根据你的\(platform.displayName)账号生成 · 每日 30 首"
         case .style:
             return "来自你的私人雷达歌单，按你的听歌风格生成"
         }
@@ -288,7 +313,7 @@ struct DailySongsView: View {
                 tracks: tracks,
                 style: .playlist,
                 source: .daily,
-                context: .daily,
+                context: .daily(platform: platform),
                 showsSummary: false,
                 showsBatchDownload: false,
                 progressiveBatchSize: 80
@@ -339,7 +364,7 @@ struct DailySongsView: View {
         }
         // 播放器按当前模式走：随机开则随机顺序、关则顺序
         // 播放，列表循环档位在队列播完时生效。
-        player.play(tracks: tracks, source: .daily, context: .daily)
+        player.play(tracks: tracks, source: .daily, context: .daily(platform: platform))
     }
 
     // MARK: - Download
@@ -385,7 +410,22 @@ struct DailySongsView: View {
     // MARK: - Data
 
     private func loadCurrentSegment(force: Bool = false) async {
-        guard account.isLoggedIn else { return }
+        if platform != .wy, segment == .style { segment = .default }
+        if loadedPlatform != platform {
+            loadedPlatform = platform
+            defaultTracks = []
+            styleTracks = []
+            styleLoaded = false
+            errorDefault = nil
+            errorStyle = nil
+        }
+        guard platformLoggedIn else {
+            defaultTracks = []
+            styleTracks = []
+            isLoadingDefault = false
+            isLoadingStyle = false
+            return
+        }
         switch segment {
         case .default:
             if force || defaultTracks.isEmpty { await loadDefault() }
@@ -401,7 +441,7 @@ struct DailySongsView: View {
         isLoadingDefault = true
         errorDefault = nil
         do {
-            let dailyTracks = try await LXCatalogService.dailyRecommendSongs(platform: .wy)
+            let dailyTracks = try await LXCatalogService.dailyRecommendSongs(platform: platform)
                 .map { $0.normalizedForLXPlayback() }
             guard !Task.isCancelled else { return }
             defaultTracks = dailyTracks

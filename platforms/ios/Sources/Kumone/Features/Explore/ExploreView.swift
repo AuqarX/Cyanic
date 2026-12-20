@@ -1408,6 +1408,10 @@ struct PlazaStickyBarModifier: ViewModifier {
 struct DiscoverView: View {
     @State private var model = DiscoverViewModel.shared
     @State private var home = HomeViewModel.shared
+    /// 订阅插件 bootstrap 翻转（与推荐页同口径）：task id
+    /// 里的 isBootstrapped 读数靠此订阅在落定时重算，
+    /// 冷启动落定后自动重跑加载、不等其他失效顺带。
+    @ObservedObject private var pluginManager = PluginManager.shared
     @Environment(SettingsManager.self) private var settings
     @Environment(AccountStore.self) private var account
     /// 播放状态直读 @Observable 的 PlayerService（#139 批 4，
@@ -1600,7 +1604,7 @@ struct DiscoverView: View {
             await plaza
             await dynamics
         }
-        .task(id: "\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)-\(LXCatalogPlatform.wy.isPluginAvailable)-\(LXCatalogPlatform.tx.isPluginAvailable)-\(PluginManager.shared.isBootstrapped)") {
+        .task(id: "\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)-\(LXCatalogPlatform.wy.isPluginAvailable)-\(LXCatalogPlatform.tx.isPluginAvailable)-\(pluginManager.isBootstrapped)") {
             // 首帧只渲染占位，下一帧挂载重板块（#123）：
             // 切 tab 时旧页即时让位，不等整页构建。
             await Task.yield()
@@ -2813,6 +2817,7 @@ private struct ToplistCard: View {
 }
 
 struct ToplistsView: View {
+    @ObservedObject private var pluginManager = PluginManager.shared
     @State private var toplists: [ToplistItem] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
@@ -2856,7 +2861,7 @@ struct ToplistsView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .task(id: "\(LXCatalogPlatform.wy.isPluginAvailable)-\(PluginManager.shared.isBootstrapped)") {
+        .task(id: "\(LXCatalogPlatform.wy.isPluginAvailable)-\(pluginManager.isBootstrapped)") {
             await loadToplists()
         }
         .refreshable { await loadToplists() }

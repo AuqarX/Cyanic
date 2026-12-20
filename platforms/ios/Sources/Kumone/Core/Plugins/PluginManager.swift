@@ -237,7 +237,13 @@ final class PluginManager: ObservableObject {
     /// object); the minimal registry's registration set.
     private var visiblePlatforms: Set<String> = []
     private var bootstrapTask: Task<Void, Never>?
-    private(set) var isBootstrapped = false
+    /// Published (fix170): views keying work off the
+    /// bootstrap bit (HomeView's task id, ExploreView's
+    /// empty-state gate) must re-run when registration
+    /// lands; a plain stored flag never invalidated them,
+    /// so the cold-start window could settle on the
+    /// pre-bootstrap render.
+    @Published private(set) var isBootstrapped = false
 
     /// Synced plugins waiting for the user's one confirmation: id → digest.
     @Published private(set) var awaitingApproval: [String: String] =

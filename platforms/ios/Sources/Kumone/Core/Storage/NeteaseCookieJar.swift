@@ -191,6 +191,97 @@ final class NeteaseCookieJar: @unchecked Sendable {
         ]
     }
 
+    /// Processed web cookie header for the NetEase web host
+    /// (`music.163.com/api/...`), restored with the dynamic
+    /// cover leg (fix170): mirrors `processCookieObject` /
+    /// `cookieObjToString` from the community web client —
+    /// the web endpoints answer HTTP 200 with an empty body
+    /// when the browser/device cookies are missing, so
+    /// forwarding only MUSIC_U is not sufficient. Jar values
+    /// win; missing device fields fall back to the persisted
+    /// synthetic identity. Cover-only use: this header feeds
+    /// the dynamic-cover lookup, never catalogue supply.
+    func webCookieHeader() -> String {
+        var values = cookieValues
+        let profile = Self.webCookieProfile(for: values["os"])
+
+        values["__remember_me"] = "true"
+        values["ntes_kaola_ad"] = "1"
+        setDefault("_ntes_nuid", value: syntheticNuid, in: &values)
+        setDefault("_ntes_nnid", value: "\(syntheticNuid),\(Self.timestampMilliseconds)", in: &values)
+        setDefault("WNMCID", value: syntheticWNMCID, in: &values)
+        setDefault("WEVNSM", value: "1.0.0", in: &values)
+        setDefault("osver", value: profile.osVersion, in: &values)
+        setDefault("deviceId", value: syntheticDeviceID, in: &values)
+        setDefault("os", value: profile.os, in: &values)
+        setDefault("channel", value: profile.channel, in: &values)
+        setDefault("appver", value: profile.appVersion, in: &values)
+        // NMTID stays fixed for the life of the install (jar
+        // value wins); a fresh fingerprint per request is a
+        // negative device-consistency signal.
+        setDefault("NMTID", value: syntheticNMTID, in: &values)
+
+        return values.keys.sorted().map { key in
+            "\(Self.encodeURIComponent(key))=\(Self.encodeURIComponent(values[key] ?? ""))"
+        }.joined(separator: "; ")
+    }
+
+    private struct WebCookieProfile {
+        let os: String
+        let appVersion: String
+        let osVersion: String
+        let channel: String
+    }
+
+    private static func webCookieProfile(for os: String?) -> WebCookieProfile {
+        switch os {
+        case "linux":
+            WebCookieProfile(
+                os: "linux",
+                appVersion: "1.2.1.0428",
+                osVersion: "Deepin 20.9",
+                channel: "netease"
+            )
+        case "android":
+            WebCookieProfile(
+                os: "android",
+                appVersion: "8.20.20.231215173437",
+                osVersion: "14",
+                channel: "xiaomi"
+            )
+        case "iphone":
+            WebCookieProfile(
+                os: "iPhone OS",
+                appVersion: "9.0.90",
+                osVersion: "16.2",
+                channel: "distribution"
+            )
+        default:
+            WebCookieProfile(
+                os: "pc",
+                appVersion: "3.1.17.204416",
+                osVersion: "Microsoft-Windows-10-Professional-build-19045-64bit",
+                channel: "netease"
+            )
+        }
+    }
+
+    private func setDefault(
+        _ key: String,
+        value: String,
+        in values: inout [String: String]
+    ) {
+        if nonEmpty(values[key]) == nil {
+            values[key] = value
+        }
+    }
+
+    private static func encodeURIComponent(_ value: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-_.!~*'()")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
     /// Read-only session export for the plugin account bridge:
     /// the desktop cookie pairs as a credential map (`MUSIC_U` /
     /// `__csrf` plus the device pairs), or nil when signed out.

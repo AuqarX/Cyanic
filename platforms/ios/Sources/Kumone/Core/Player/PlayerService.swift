@@ -101,6 +101,21 @@ struct PlayContext: Codable, Hashable, Sendable {
     }
 
     static var daily: PlayContext { .init(kind: .daily, id: 0, name: String(localized: "每日推荐")) }
+
+    /// 平台每日推荐上下文（fix170）：QQ 每日 30 首与
+    /// 网易云每日推荐是两个不同入口，最近播放按
+    /// 平台重载、不串数据。
+    static func daily(platform: LXCatalogPlatform) -> PlayContext {
+        .init(kind: .daily, id: 0, name: String(localized: "每日推荐"),
+              platform: platform == .wy ? nil : platform.rawValue)
+    }
+
+    /// QQ 心动上下文（fix170）：重载走 QQ 官方沉浸
+    /// 刷歌流，与网易云心动（种子智能列表）分开。
+    static var qqHeartbeat: PlayContext {
+        .init(kind: .heartbeat, id: 0, name: String(localized: "心动模式"),
+              platform: LXCatalogPlatform.tx.rawValue)
+    }
     static var cloud: PlayContext { .init(kind: .cloud, id: 0, name: String(localized: "音乐云盘")) }
     static var recents: PlayContext { .init(kind: .recents, id: 0, name: String(localized: "最近播放")) }
     static var heartbeat: PlayContext { .init(kind: .heartbeat, id: 0, name: String(localized: "心动模式")) }
@@ -495,6 +510,10 @@ final class PlayerService {
     }
 
     private(set) var isFMMode = false
+    /// 心动模式归属平台（fix170）：QQ 心动队列尾续拉
+    /// 官方沉浸刷歌流；网易云心动维持种子智能列表
+    /// 重载口径。非心动队列为 nil。
+    @ObservationIgnored private var heartbeatPlatform: LXCatalogPlatform?
     private(set) var fmUpcoming: [Track] = []
     /// Where playback was most recently started from, newest first —
     /// surfaced as "Recently Played" in the Dock menu.
@@ -1789,6 +1808,13 @@ final class PlayerService {
             backendGain = chainRestingGain
         }
         isPlaying = true
+        // 全新起播的 isPlaying 同值赋值不触发 didSet，
+        // 在此补触发监听开始（fix170 复核 S1）：流字
+        // 段已由 publishLoadedSource 落定，QQ 上下文
+        // 捕获与 NCBL `_plv` 在此才有真实流信息；
+        // beginListeningStart 自带 startScrobbled 守
+        // 卫防重复。
+        beginListeningStart(track: track)
         isBuffering = autoMixEngine.state == .loading
         if !queuedSeekCompletions.isEmpty {
             let completions = queuedSeekCompletions
@@ -2771,6 +2797,14 @@ final class PlayerService {
     /// (pause/background segments report incrementally; the final settle
     /// only sends the remainder, so a session is never double-counted).
     @ObservationIgnored private var listeningReportedSeconds: Int = 0
+    /// QQ 时长上报段上下文（fix170）：起播时捕获的 QQ
+    /// 歌曲身份与实际播放流 vkey；段结算与 NCBL 并行
+    /// 独立记账（QQ 每日上限在 QQDurationReporter 内）。
+    @ObservationIgnored private var qqListeningSong: QQReportSong?
+    @ObservationIgnored private var qqStreamVKey: String?
+    @ObservationIgnored private var qqServedOfficialQQ = false
+    @ObservationIgnored private var qqStreamIsTrial = false
+    @ObservationIgnored private var qqReportedSeconds: Int = 0
     /// Segments whose NCBL settle failed even after the silent
     /// retry. Each carries its own song payload, so a later flush
     /// can re-send it without touching the then-current session.
@@ -2778,32 +2812,32 @@ final class PlayerService {
     @ObservationIgnored private var pendingScrobbleSegments: [PendingScrobbleSegment] = []
 
     /// One listening segment's settle outcome. `accepted`
-    /// means the plugin took the end event; `failed` keeps the
-    /// segment in the pending queue for the next flush (plugin
-    /// stopped, without the reports capability or without a
-    /// session — stage 4 has no second reporter to fall back
-    /// to, and an unconfirmed segment is never sent elsewhere).
+    /// means the built-in NCBL ingest acknowledged the settle
+    /// file; `failed` keeps the segment in the pending queue
+    /// for the next flush. The built-in NCBL reporter is the
+    /// only reporter (fix170 restore): segment events are
+    /// never dispatched to the plugin.
     private enum ListeningReportOutcome: Sendable {
         case accepted
         case failed
     }
 
     /// Everything one listening segment's settle needs, resolved
-    /// at start: the NetEase track it names (the plugin event's
-    /// song, plus the ids the readback and journals key on) and
-    /// the served tier for the plugin event.
+    /// at start: the NCBL song payload, the NetEase track it
+    /// names (the ids the readback and journals key on) and
+    /// the served tier.
     private struct ListeningSegmentContext: Sendable {
+        let song: NeteaseNCBLSong
         let trackID: Int
         let sourceID: Int
         let track: Track
         let quality: AudioQuality
-        /// Whether the start report reached the plugin. A settle
-        /// whose start never landed re-sends the start first, so
-        /// the plugin's start/settle pairing stays whole.
+        /// Whether the `_plv` start report was accepted.
         var startAccepted: Bool
     }
 
     private struct PendingScrobbleSegment: Sendable {
+        let song: NeteaseNCBLSong
         let trackID: Int
         let sourceID: Int
         let track: Track
@@ -2813,6 +2847,7 @@ final class PlayerService {
         var startAccepted: Bool
 
         init(context: ListeningSegmentContext, seconds: Int, interrupted: Bool) {
+            self.song = context.song
             self.trackID = context.trackID
             self.sourceID = context.sourceID
             self.track = context.track
@@ -3388,7 +3423,20 @@ final class PlayerService {
         // 同步补激活再走解析/起播（fix166 冷启动）。
         activateRuntimeIfNeeded()
         userPlayBeganToken += 1
+        // 用户新点播使进行中的续拉取歌过期（fix170
+        // 复核 S4）：取消任务，fetch 侧另以 token 校验
+        // 防过期批次 append 进新队列并跳过点播曲目。
+        autoPlayFetchTask?.cancel()
+        autoPlayFetchTask = nil
         if let context { recordRecent(context) }
+        // QQ 心动续拉标记（fix170）：心动上下文按平台
+        // 记账，QQ 心动在队列尾续拉官方沉浸刷歌流；
+        // 非心动起播清掉标记。
+        if context?.kind == .heartbeat {
+            heartbeatPlatform = context?.platform.flatMap(LXCatalogPlatform.init(rawValue:)) ?? .wy
+        } else {
+            heartbeatPlatform = nil
+        }
         isFMMode = false
         queue = tracks
         self.source = source
@@ -4056,6 +4104,9 @@ final class PlayerService {
         }
 #endif
         recordRecent(.fm)
+        autoPlayFetchTask?.cancel()
+        autoPlayFetchTask = nil
+        heartbeatPlatform = nil
         isFMMode = true
         shuffleEnabled = false
         repeatMode = .off
@@ -4209,16 +4260,36 @@ final class PlayerService {
         case .off:
             if userInitiated {
                 FeedbackCenter.shared.show(String(localized: "已经是最后一首了"), kind: .info)
+            } else if heartbeatPlatform == .tx {
+                // QQ 心动听完续拉（fix170）：队列尾拉下一
+                // 批官方沉浸刷歌流继续播，不受自动续播
+                // 开关影响；取流失败如实停播。
+                beginHandoffBackgroundTask(reason: "心动续拉取歌")
+                autoPlayFetchTask?.cancel()
+                let token = userPlayBeganToken
+                autoPlayFetchTask = Task { [weak self] in
+                    guard let self else { return }
+                    let appended = await self.fetchAndAppendAutoPlayBatch()
+                    guard !Task.isCancelled, token == self.userPlayBeganToken else { return }
+                    self.autoPlayFetchTask = nil
+                    guard self.isPlaying else { return }
+                    if appended > 0, self.currentIndex + 1 < self.effectiveOrder.count {
+                        self.startEffectivePosition(self.currentIndex + 1, autoAdvance: true)
+                    } else {
+                        self.stopAtQueueEnd()
+                    }
+                }
             } else if autoPlayEnabled, autoPlayAvailable {
                 // AutoPlay: fetch the next similar batch and keep
                 // playing; a failed fetch stops with the real
                 // reason instead of retrying forever.
                 beginHandoffBackgroundTask(reason: "自动续播取歌")
                 autoPlayFetchTask?.cancel()
+                let token = userPlayBeganToken
                 autoPlayFetchTask = Task { [weak self] in
                     guard let self else { return }
                     let appended = await self.fetchAndAppendAutoPlayBatch()
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, token == self.userPlayBeganToken else { return }
                     self.autoPlayFetchTask = nil
                     // The user may have paused while the batch
                     // was fetching: keep the appended songs but
@@ -4268,7 +4339,11 @@ final class PlayerService {
     /// early, so the queue page shows the continuation and the
     /// handoff never waits on the network. One retry max.
     private func prefetchAutoPlayIfNeeded() {
-        guard autoPlayEnabled, autoPlayAvailable, repeatMode == .off,
+        // QQ 心动（fix170）在队尾两首内预拉下一批
+        // 沉浸刷歌流，不等播完才取流。
+        let heartbeatRefill = heartbeatPlatform == .tx
+        guard (autoPlayEnabled && autoPlayAvailable) || heartbeatRefill,
+              repeatMode == .off,
               !isFMMode, currentIndex >= 0,
               effectiveOrder.count - currentIndex <= 2,
               autoPlayFetchTask == nil else { return }
@@ -4286,6 +4361,11 @@ final class PlayerService {
     /// songs first (that catalogue exposes no per-song
     /// similar endpoint in this app).
     private func fetchAndAppendAutoPlayBatch() async -> Int {
+        // 队列代次守卫（fix170 复核 S4）：取歌期间
+        // 用户新点播（userPlayBeganToken 变化）或任务
+        // 被取消时，本批过期——不 append、不弹失败
+        // 提示、不重试。
+        let token = userPlayBeganToken
         guard let seed = autoPlaySeedTrack,
               let platform = Self.autoPlayPlatform(for: seed) else { return 0 }
         let existing = Set(activeQueue.map(\.playbackKey))
@@ -4302,6 +4382,12 @@ final class PlayerService {
                     guard let seedID else { throw AutoPlayFetchError.noSeed }
                     fetched = try await LXCatalogService.similarSongs(platform: .wy, id: seedID, limit: 20)
                 case .tx:
+                    if heartbeatPlatform == .tx {
+                        // QQ 心动续拉（fix170）：下一批官方
+                        // 沉浸刷歌流原样续队，不按种子重排。
+                        fetched = try await LXCatalogService.immersiveStreamTracks(platform: .tx)
+                        break
+                    }
                     let batch = try await LXCatalogService.recommendedTracks(platform: platform, limit: 30)
                     let seedArtists = Set(seed.artists.map(\.name))
                     fetched = batch.sorted { lhs, rhs in
@@ -4328,13 +4414,19 @@ final class PlayerService {
                     try? await Task.sleep(for: .seconds(1))
                 }
             }
+            guard token == userPlayBeganToken, !Task.isCancelled else { return 0 }
         }
+        guard token == userPlayBeganToken, !Task.isCancelled else { return 0 }
         let fresh = fetched
             .map { $0.normalizedForLXPlayback() }
             .filter { !existing.contains($0.playbackKey) }
         let batch = Array(fresh.prefix(15))
         guard !batch.isEmpty else {
-            if let failureReason {
+            if heartbeatPlatform == .tx {
+                FeedbackCenter.shared.show(
+                    failureReason.map { "心动续拉取歌失败：\($0)" } ?? "心动模式暂时没有新的歌曲",
+                    kind: .failure)
+            } else if let failureReason {
                 FeedbackCenter.shared.show("自动续播取歌失败：\(failureReason)", kind: .failure)
             } else {
                 FeedbackCenter.shared.show("自动续播没有找到新的相似歌曲", kind: .failure)
@@ -5571,6 +5663,9 @@ final class PlayerService {
                 "来源：\(resolved.displayName)",
                 "地址主机：\(resolved.url.host ?? "-")",
             ].joined(separator: "\n"), runCategory: .source)
+        // 分阶段内存采样（fix170）：与切歌采样对照，
+        // 归因阶梯预解析对切歌峰值的贡献。
+        DiagnosticLogStore.shared.recordMemorySample(scene: "下一首预备完成")
         // The direct link just landed: warm the following
         // track and let the AutoMix drive react now instead
         // of on the next position tick.
@@ -6179,8 +6274,35 @@ final class PlayerService {
         return await LXCatalogService.matchingTrack(track, on: "wy")
     }
 
-
 #endif
+
+    /// Builds the NCBL song payload from the resolved NetEase
+    /// track: queue source first, album id as the sourceId
+    /// fallback so search / single-song / FM playback never
+    /// reports sourceId 0; bitrate/level describe the stream
+    /// actually served.
+    private func ncblSong(for neteaseTrack: Track, queueSourceID: Int,
+                          tier: AudioQuality) -> NeteaseNCBLSong {
+        NeteaseNCBLSong(
+            trackID: neteaseTrack.id,
+            sourceID: queueSourceID > 0 ? queueSourceID : neteaseTrack.album.id,
+            sourceName: "list",
+            durationSeconds: max(0, neteaseTrack.durationMS / 1_000),
+            bitrateKbps: Self.ncblBitrateKbps(for: tier),
+            level: tier.neteaseLevel,
+            fee: neteaseTrack.fee,
+            vipType: String(AccountStore.shared.vipType))
+    }
+
+    private static func ncblBitrateKbps(for tier: AudioQuality) -> Int {
+        switch tier {
+        case .standard: return 128
+        case .higher: return 192
+        case .exhigh: return 320
+        case .lossless, .atmos, .dolby, .surround: return 999
+        case .hires, .master: return 2_400
+        }
+    }
 
     /// Pause/background settle: report the not-yet-reported segment as an
     /// `interrupt` play event but keep the session open, so resuming
@@ -6198,6 +6320,71 @@ final class PlayerService {
         listeningAnchor = nil
         listeningReportedSeconds = 0
         listeningStartAccepted = false
+        qqListeningSong = nil
+        qqStreamVKey = nil
+        qqServedOfficialQQ = false
+        qqStreamIsTrial = false
+        qqReportedSeconds = 0
+    }
+
+    /// 起播捕获 QQ 上报上下文（fix170）：只对 QQ 平台
+    /// 曲目；实际播放流为 QQ 官方流时提取其 vkey 绑
+    /// 定上报，LX/缓存流留空由上报器补取一次真实
+    /// vkey。捕获失败（无 songmid）不建上下文，上报
+    /// 静默跳过、播放不受影响。
+    private func captureQQListeningContext(track: Track) {
+        let platform = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
+        guard ["tx", "qq", "qqmusic", "qq-music"].contains(platform) else { return }
+        let songMid = track.sourceMetadata["songmid"] ?? ""
+        guard !songMid.isEmpty else { return }
+        let numericID = songMid.allSatisfy(\.isNumber) ? Int(songMid) : nil
+        let durationMS = track.durationMS > 0
+            ? track.durationMS
+            : Int((track.duration * 1_000).rounded())
+        // 仅曲目变化时重置已报账本（fix170 复核 S2）：
+        // 网易云未登录时 beginListeningStart 每次翻转
+        // 重进捕获，同曲只刷新流字段，不清账防双计。
+        if qqListeningSong?.songMid != songMid {
+            qqReportedSeconds = 0
+        }
+        qqListeningSong = QQReportSong(
+            songMid: songMid, numericID: numericID, title: track.name,
+            artistNames: track.artists.map(\.name), durationMS: durationMS)
+#if os(iOS)
+        qqServedOfficialQQ = servingSourceID == .qq
+        qqStreamIsTrial = currentResolvedSource?.isTrial ?? false
+        if qqServedOfficialQQ, let url = currentResolvedURL,
+           let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let vkey = components.queryItems?.first(where: { $0.name == "vkey" })?.value,
+           !vkey.isEmpty {
+            qqStreamVKey = vkey
+        } else {
+            qqStreamVKey = nil
+        }
+#else
+        qqServedOfficialQQ = false
+        qqStreamIsTrial = false
+        qqStreamVKey = nil
+#endif
+    }
+
+    /// 段结算分发 QQ 上报（fix170）：与 NCBL 段会计
+    /// 并行独立——QQ 段只报真实出声秒数、增量发送；
+    /// 上报器内部处理会话/vkey/台账/回读，失败静默
+    /// 降级不阻塞播放链。
+    private func dispatchQQSegment(cappedPlayed: Int, minimumSegment: Int, completed: Bool) {
+        guard let song = qqListeningSong else { return }
+        let qqSegment = cappedPlayed - qqReportedSeconds
+        guard qqSegment >= minimumSegment else { return }
+        let firstForSession = qqReportedSeconds == 0
+        qqReportedSeconds += qqSegment
+        let segment = QQReportSegment(
+            song: song, seconds: qqSegment, interrupted: !completed,
+            firstForSession: firstForSession, streamVKey: qqStreamVKey,
+            servedOfficialQQ: qqServedOfficialQQ, isTrial: qqStreamIsTrial)
+        Task {
+            await QQDurationReporter.shared.reportSegment(segment)
+        }
     }
 
     private func updateListeningTime() {
@@ -6211,6 +6398,9 @@ final class PlayerService {
 
     private func beginListeningStart(track: Track) {
         guard !startScrobbled else { return }
+        // QQ 上报上下文独立于网易云登录门捕获（fix170）：
+        // 只登录 QQ 时 QQ 段照常上报。
+        captureQQListeningContext(track: track)
         guard AccountStore.shared.isLoggedIn else {
             ListeningSyncStore.shared.markSignedOut()
             return
@@ -6235,20 +6425,20 @@ final class PlayerService {
             let neteaseTrack = track
 #endif
             let tier = self.currentServedQuality ?? self.requestedQualityTier ?? .exhigh
-            // Queue source first, album id as the sourceId
-            // fallback so search / single-song / FM playback
-            // never reports sourceId 0.
+            let song = self.ncblSong(for: neteaseTrack, queueSourceID: queueSourceID, tier: tier)
             var context = ListeningSegmentContext(
+                song: song,
                 trackID: neteaseTrack.id,
-                sourceID: queueSourceID > 0 ? queueSourceID : neteaseTrack.album.id,
+                sourceID: song.sourceID,
                 track: neteaseTrack, quality: tier,
                 startAccepted: false)
-            // Stage 4: the segment always settles through the
-            // plugin. A start the plugin cannot take now leaves
-            // `startAccepted` false; the settle re-sends the
-            // start first, or the segment waits in the pending
-            // queue — it is never sent anywhere else.
-            context.startAccepted = await self.dispatchPluginPlaybackStart(context)
+            // Built-in NCBL is the only reporter (fix170
+            // restore): the `_plv` start goes through
+            // NeteaseNCBLReporter regardless of plugin state,
+            // and segment events are never dispatched to the
+            // plugin. A transport failure may follow a
+            // successful server write; do not retry the start.
+            context.startAccepted = await NeteaseNCBLReporter.reportStart(song: song)
             self.listeningStartAccepted = context.startAccepted
             // Carry the resolved payload so a later finish never
             // reads state a track change has already reset.
@@ -6256,31 +6446,8 @@ final class PlayerService {
         }
     }
 
-    /// Sends the plugin `start` event for a segment. False when
-    /// the plugin cannot take it now (stopped, sessionless, or
-    /// no reports capability) — the settle then re-sends the
-    /// start before its end event, or the segment stays queued.
-    private func dispatchPluginPlaybackStart(_ context: ListeningSegmentContext,
-                                             position: TimeInterval = 0) async -> Bool {
-        guard let platform = PluginManager.shared.platform(for: .netease),
-              platform.hasCapability("reports@1", "reportPlayback"),
-              platform.hasSession else { return false }
-        return await platform.reportPlayback(PluginPlaybackEvent(
-            kind: .start,
-            track: context.track,
-            position: position,
-            progress: position,
-            duration: context.track.duration,
-            completed: false,
-            quality: PluginModelBridge.pluginQuality(context.quality)))
-    }
-
     private func syncListeningFinish(seconds: Int, interrupted: Bool, final: Bool) {
         guard startScrobbled, let startTask = listeningStartTask else { return }
-        // Cumulative reported seconds after this segment; a
-        // plugin pause-settle re-arms its start at this position
-        // so the resumed tail settles against a live pairing.
-        let resumePosition = listeningReportedSeconds
 #if os(iOS)
         let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "ListeningFinish", expirationHandler: nil)
 #endif
@@ -6309,8 +6476,8 @@ final class PlayerService {
             // Flush segments left over from earlier failures first;
             // each gets one attempt here and stays queued on failure.
             let pending = self.takePendingScrobbleSegments()
-            for segment in pending {
-                let outcome = await self.reportListeningSegment(segment)
+            for var segment in pending {
+                let outcome = await self.reportListeningSegment(&segment)
                 if outcome != .failed {
                     ListeningSyncStore.shared.record(seconds: segment.seconds)
                     self.addDailyReportedSeconds(segment.seconds)
@@ -6321,13 +6488,13 @@ final class PlayerService {
             var segment = PendingScrobbleSegment(
                 context: context, seconds: seconds, interrupted: interrupted)
             segment.startAccepted = self.listeningStartAccepted
-            var outcome = await self.reportListeningSegment(segment)
+            var outcome = await self.reportListeningSegment(&segment)
             if outcome == .failed {
                 // One silent retry; the diagnostic log carries both
                 // attempts. No user-facing toast for a stats sync.
                 try? await Task.sleep(for: .seconds(3))
                 if AccountStore.shared.isLoggedIn {
-                    outcome = await self.reportListeningSegment(segment)
+                    outcome = await self.reportListeningSegment(&segment)
                 }
             }
             if outcome != .failed {
@@ -6336,13 +6503,11 @@ final class PlayerService {
                 if let uid = AccountStore.shared.profile?.userId {
                     await ListeningSyncStore.shared.refreshRemoteRecords(uid: uid)
                 }
-                // Pause-settle: the end event consumed the
-                // plugin's start pairing, so re-arm a start at
-                // the cumulative position for the resumed tail.
-                if !final {
-                    self.listeningStartAccepted = await self.dispatchPluginPlaybackStart(
-                        context, position: TimeInterval(resumePosition))
-                }
+                // Pause-settle keeps the session open: the
+                // resumed tail settles as its own `_pld`
+                // segment against the same start pairing, so
+                // no start re-arm is needed on the built-in
+                // channel.
             } else {
                 ListeningSyncStore.shared.recordFailure()
                 self.queuePendingScrobbleSegment(segment)
@@ -6354,78 +6519,27 @@ final class PlayerService {
         }
     }
 
-    /// Settles one segment through the plugin (stage 4: the
-    /// only reporter). The host keeps the segment accounting
-    /// (media cap, 24 h ceiling, pending queue); only the wire
-    /// is the plugin's `reportPlayback`. A plugin that is
-    /// stopped, lacks the reports capability or has no session
-    /// cannot take the segment now: it returns `.failed` and
-    /// stays in the pending queue for the next flush — it is
-    /// never sent through any other channel.
-    private func reportListeningSegment(_ segment: PendingScrobbleSegment) async -> ListeningReportOutcome {
-        guard let platform = PluginManager.shared.platform(for: .netease),
-              platform.hasCapability("reports@1", "reportPlayback"),
-              platform.hasSession else {
-            return .failed
-        }
-        let context = ListeningSegmentContext(
-            trackID: segment.trackID, sourceID: segment.sourceID,
-            track: segment.track,
-            quality: segment.quality,
-            startAccepted: segment.startAccepted)
+    /// Settles one segment through the built-in NCBL
+    /// reporter (fix170 restore: the only reporter). The
+    /// host keeps the segment accounting (media cap, 24 h
+    /// ceiling, pending queue); the wire is the `_pld`
+    /// settle record, and the reporter's readback poll logs
+    /// the 已接收/已入账确认 outcome off the settle chain.
+    /// Segments already in the pending queue settle through
+    /// this same built-in channel — one segment, one
+    /// reporter, never both.
+    private func reportListeningSegment(_ segment: inout PendingScrobbleSegment) async -> ListeningReportOutcome {
+        // `_plv` 开始未被接收时 settle 前补发一次
+        // （fix170 复核建议）：重复 `_plv` 无害，避免
+        // 无开始配对的裸 `_pld` 入账口径漂移；补发
+        // 后回写 startAccepted，待补段下轮不重复补发。
         if !segment.startAccepted {
-            guard await dispatchPluginPlaybackStart(context) else { return .failed }
+            segment.startAccepted = await NeteaseNCBLReporter.reportStart(song: segment.song)
         }
-        let accepted = await platform.reportPlayback(PluginPlaybackEvent(
-            kind: .end,
-            track: segment.track,
-            position: TimeInterval(segment.seconds),
-            progress: Double(segment.seconds),
-            duration: segment.track.duration,
-            completed: !segment.interrupted,
-            quality: PluginModelBridge.pluginQuality(segment.quality)))
-        // The plugin refused or errored on the event: the
-        // segment stays queued instead of counting as reported.
-        guard accepted else { return .failed }
-        DiagnosticLogStore.shared.append(
-            level: .info, category: "网易云时长",
-            message: "NCBL 上报已接收（插件通道）",
-            detail: "trackID=\(segment.trackID) seconds=\(segment.seconds) interrupted=\(segment.interrupted) 事件已交插件，入账以回读确认为准",
-            runCategory: .network)
-        // Readback runs off the settle chain, mirroring the
-        // confirmation poll's cadence.
-        Task { await self.confirmPluginReportInRecentPlays(trackID: segment.trackID) }
-        return .accepted
-    }
-
-    /// Plugin-path readback: polls the plugin's recent plays
-    /// for the reported song on the confirmation cadence
-    /// (5/15/40/120 s). A hit — the play landed in 最近播放 —
-    /// logs under the 已入账确认 wording, marked as the plugin
-    /// channel. The cumulative listening total is not read
-    /// here (stage 4: no built-in ledger read; the weekly
-    /// settlement is the account of record).
-    private func confirmPluginReportInRecentPlays(trackID: Int) async {
-        for delay in [5.0, 15.0, 40.0, 120.0] {
-            try? await Task.sleep(for: .seconds(delay))
-            guard AccountStore.shared.isLoggedIn,
-                  let platform = PluginManager.shared.platform(for: .netease)
-            else { return }
-            if let recents = try? await platform.recentSongs(limit: 30),
-               recents.contains(where: { $0.track.id == trackID }) {
-                DiagnosticLogStore.shared.append(
-                    level: .info, category: "网易云时长",
-                    message: "NCBL 上报已入账确认（插件通道）",
-                    detail: "trackID=\(trackID) 最近播放已出现",
-                    runCategory: .network)
-                return
-            }
-        }
-        DiagnosticLogStore.shared.append(
-            level: .info, category: "网易云时长",
-            message: "NCBL 上报已接收，回读未确认（插件通道，延迟入账待结算核对）",
-            detail: "trackID=\(trackID) 最近播放暂未出现（终态：已接收）",
-            runCategory: .network, importance: .normal)
+        let outcome = await NeteaseNCBLReporter.reportFinish(
+            song: segment.song, playedSeconds: segment.seconds,
+            interrupted: segment.interrupted, confirmReadback: true)
+        return outcome == .failed ? .failed : .accepted
     }
 
     private func takePendingScrobbleSegments() -> [PendingScrobbleSegment] {
@@ -6460,8 +6574,12 @@ final class PlayerService {
 
     private func addDailyReportedSeconds(_ seconds: Int) {
         let defaults = UserDefaults.standard
+        // 先读后写（fix170 复核 S3）：日期不符时
+        // dailyReportedSeconds() 返回 0，避免昨日秒
+        // 数结转进今日台账提前误触 24h 上限。
+        let current = dailyReportedSeconds()
         defaults.set(Self.dailyDateKey(), forKey: "netease.ncblDailyDate")
-        defaults.set(dailyReportedSeconds() + seconds, forKey: "netease.ncblDailySeconds")
+        defaults.set(current + seconds, forKey: "netease.ncblDailySeconds")
     }
 
     private static func dailyDateKey() -> String {
@@ -6499,6 +6617,10 @@ final class PlayerService {
             if final { scrobbled = true }
             return
         }
+        // QQ 段分发（fix170）：在 NCBL 每日额度门之前，
+        // QQ 上报不被网易云额度耗尽连带跳过。
+        dispatchQQSegment(cappedPlayed: cappedPlayed,
+                          minimumSegment: minimumSegment, completed: completed)
         // 官方每日收听时长上限 24 小时：本段按今日剩余额度截断，
         // 额度耗尽则整段不报（只记诊断日志，不阻塞播放）。
         let dailyAllowance = Self.dailyReportedSecondsLimit - dailyReportedSeconds()
@@ -6598,6 +6720,15 @@ final class PlayerService {
                 let tracks = try await LXCatalogService.albumTracks(
                     source: platform, albumID: context.providerID,
                     name: context.name, artistName: context.artistName ?? "")
+                return (tracks, .none)
+            case .daily:
+                // 每日推荐按平台重载（fix170）：QQ 上下文
+                // 拉 QQ 每日 30 首，不串网易云数据。
+                let tracks = try await LXCatalogService.dailyRecommendSongs(platform: platform)
+                return (tracks, .daily)
+            case .heartbeat where platform == .tx:
+                // QQ 心动重载拉官方沉浸刷歌流（fix170）。
+                let tracks = try await LXCatalogService.immersiveStreamTracks(platform: .tx)
                 return (tracks, .none)
             default:
                 return nil

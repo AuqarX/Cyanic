@@ -369,10 +369,16 @@ struct MyProfileView: View {
             title: "网易云音乐",
             loggedIn: account.isLoggedIn,
             level: account.profile?.level ?? 0,
-            membershipBadge: account.profile?.hasActiveVIP == true
-                ? (account.vipLabel ?? "黑胶 VIP") : nil,
+            // 会员徽标按官方分级（fix170）：插件会员名
+            // 为主、vipType 兜底；hasActiveVIP 含插件
+            // membership 判定（部分 SVIP 账号 profile
+            // vipType 为 0），无会员不显示徽标。
+            membershipBadge: OfficialMembershipBadge.netease(
+                name: account.pluginMembership?.name,
+                vipType: account.vipType,
+                isMember: account.hasActiveVIP),
             membershipText: account.isLoggedIn
-                ? (account.profile?.hasActiveVIP == true ? nil : (account.vipLabel ?? "非会员"))
+                ? (account.hasActiveVIP ? nil : (account.vipLabel ?? "非会员"))
                 : (PluginLoginRouting.isPluginManaged(.wy)
                     ? "登录后同步歌单和收藏"
                     : "网易云插件未启用 · 点击查看"),
@@ -448,7 +454,7 @@ struct MyProfileView: View {
         title: String,
         loggedIn: Bool,
         level: Int,
-        membershipBadge: String?,
+        membershipBadge: OfficialMembershipBadge?,
         membershipText: String?,
         signature: String? = nil,
         stats: [CardStat],
@@ -502,7 +508,7 @@ struct MyProfileView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     if loggedIn, let membershipBadge {
-                        ProfileCardMembershipBadge(title: membershipBadge)
+                        ProfileCardMembershipBadge(badge: membershipBadge)
                     } else if let membershipText {
                         Text(membershipText)
                             .font(AppFont.font(.caption))
@@ -599,7 +605,11 @@ struct MyProfileView: View {
             title: "QQ 音乐",
             loggedIn: qqMusic.isLoggedIn,
             level: qqMusic.level,
-            membershipBadge: qqMusic.isVIP == true ? (qqMusic.vipLabel ?? "绿钻") : nil,
+            // QQ 会员徽标同理按插件会员名分级（fix170）：
+            // 无会员信息不显示，不编等级。
+            membershipBadge: OfficialMembershipBadge.qq(
+                name: qqMusic.vipLabel,
+                isMember: qqMusic.isVIP == true),
             membershipText: qqMusic.isLoggedIn
                 ? (qqMusic.isVIP == false ? "非会员" : nil)
                 : (PluginLoginRouting.isPluginManaged(.tx)
@@ -612,10 +622,13 @@ struct MyProfileView: View {
                          destination: .providerProfile(.tx)),
                 CardStat(slot: HeaderSlot(label: "粉丝", value: qqMusic.fans),
                          destination: .providerProfile(.tx)),
-                // 听歌格恒读插件统计：无 profileStatistics
-                // 时 listenSongs 为 nil，渲染「—」（阶段4
-                // 定版，不以歌单曲目数回退冒充统计）。
-                CardStat(slot: HeaderSlot(label: "听歌", value: qqMusic.listenSongs),
+                // 听歌格读插件官方统计；官方取不到时
+                // 本机逐曲事件去重数兜底并标注「本机」
+                // 口径（fix170，不冒充官方累计；两者皆
+                // 无时渲染「—」）。
+                CardStat(slot: HeaderSlot(
+                            label: qqMusic.listenSongsIsLocal ? "听歌·本机" : "听歌",
+                            value: qqMusic.effectiveListenSongs),
                          destination: .providerProfile(.tx)),
             ],
             avatarAction: { previewAvatar(urlString: qqMusic.avatarURL, title: qqMusic.profileName ?? "QQ 音乐") },

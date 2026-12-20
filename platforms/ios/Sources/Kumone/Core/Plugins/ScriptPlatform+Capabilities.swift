@@ -283,28 +283,58 @@ extension ScriptPlatform {
 
     func artistAlbums(
         id: Int, limit: Int, offset: Int
-    ) async throws -> (albums: [AlbumSummary], hasMore: Bool) {
+    ) async throws -> (albums: [AlbumSummary], hasMore: Bool, total: Int?) {
         let value = try await call(
             "catalog@1", "getArtistAlbums", bridge.json(artistID: id),
             .number(Double(limit)), .number(Double(offset)))
         let albums = bridge.albumSummaries(value)
-        return (albums, value["hasMore"]?.bool ?? (albums.count >= limit))
+        // fix170: surface the official album total and
+        // derive hasMore from it before the page-size
+        // guess, same as artistTracks — a capped batch
+        // must not read as exhausted under a larger total.
+        // A "total" below offset+returned cannot be a
+        // total (a bare per-page count misread as one):
+        // discard it so the service falls back to the
+        // artist-detail total instead of truncating.
+        let rawTotal = value["total"]?.int ?? value["totalCount"]?.int
+            ?? value["count"]?.int ?? value["albumCount"]?.int
+        let total = rawTotal.flatMap { $0 >= offset + albums.count ? $0 : nil }
+        let hasMore = value["hasMore"]?.bool
+            ?? total.map { offset + albums.count < $0 }
+            ?? (albums.count >= limit)
+        return (albums, hasMore, total)
     }
 
-    /// Without paging, the artist page's songs, all at once.
+    /// Artist songs page (fix170): surfaces the plugin's
+    /// official total when it sends one (total/totalCount/
+    /// count/songCount), and derives hasMore from that
+    /// total before falling back to the page-size guess —
+    /// a plugin that caps its batch below the requested
+    /// limit must not read as exhausted while its own
+    /// total says more songs exist.
     func artistTracks(
         id: Int, limit: Int, offset: Int
-    ) async throws -> (name: String, tracks: [Track], hasMore: Bool) {
+    ) async throws -> (name: String, tracks: [Track], hasMore: Bool, total: Int?) {
         guard has("catalog@1", "getArtistTracks") else {
             let page = try await artistDetail(id: id)
-            return (page.artist.name, offset == 0 ? page.hotSongs : [], false)
+            let total = page.artist.musicSize > 0 ? page.artist.musicSize : nil
+            return (page.artist.name, offset == 0 ? page.hotSongs : [], false, total)
         }
         let value = try await call(
             "catalog@1", "getArtistTracks", bridge.json(artistID: id),
             .number(Double(limit)), .number(Double(offset)))
         let songs = bridge.tracks(value["items"] ?? value)
-        return (value["name"]?.string ?? "", songs,
-                value["hasMore"]?.bool ?? (songs.count >= limit))
+        // Same misread guard as artistAlbums: a "total"
+        // below offset+returned is a per-page count, not
+        // a total — discard it so the service falls back
+        // to the artist-detail songCount.
+        let rawTotal = value["total"]?.int ?? value["totalCount"]?.int
+            ?? value["count"]?.int ?? value["songCount"]?.int
+        let total = rawTotal.flatMap { $0 >= offset + songs.count ? $0 : nil }
+        let hasMore = value["hasMore"]?.bool
+            ?? total.map { offset + songs.count < $0 }
+            ?? (songs.count >= limit)
+        return (value["name"]?.string ?? "", songs, hasMore, total)
     }
 
     func similarArtists(id: Int) async throws -> [ArtistSummary] {
@@ -845,12 +875,24 @@ extension ScriptPlatform {
     func profileStatistics(userID: String) async throws -> PluginProfileStatistics {
         let value = try await call(
             "coda.stats@1", "getProfileStatistics", .string(userID))
+        // Protocol keys first, nested containers and
+        // platform spellings as fallbacks (fix170): a
+        // count the plugin returned under a wrapper or a
+        // QQ-native name must not read as absent.
         return PluginProfileStatistics(
-            level: value["level"]?.int,
-            listenSongs: value["listenSongs"]?.int,
-            follows: value["follows"]?.int,
-            followeds: value["followeds"]?.int,
-            playlistCount: value["playlistCount"]?.int)
+            level: PluginModelBridge.countField(value, keys: ["level", "Level"]),
+            listenSongs: PluginModelBridge.countField(value, keys: [
+                "listenSongs", "listenCount", "listenNum", "songCount",
+                "playCount", "ListenCount", "ListenNum", "SongCount"]),
+            follows: PluginModelBridge.countField(value, keys: [
+                "follows", "follow", "following", "followNum", "followCount",
+                "FollowCount", "FollowNum", "FollowingCount"]),
+            followeds: PluginModelBridge.countField(value, keys: [
+                "followeds", "fans", "follower", "followers", "fansNum",
+                "fansCount", "followerCount", "FansCount", "FansNum",
+                "FollowerCount"]),
+            playlistCount: PluginModelBridge.countField(value, keys: [
+                "playlistCount", "playlistBeSubscribedCount"]))
     }
 
     /// The session profile with statistics merged in (the account
@@ -881,9 +923,10 @@ extension ScriptPlatform {
 extension ScriptPlatform {
     /// Hands one playback event to `reports@1.reportPlayback`.
     /// Fire-and-forget: a reporting failure never breaks playback.
-    /// Stage 3 must keep exactly one reporter live per platform
-    /// (plugin reports replace the built-in NCBL path while the
-    /// plugin serves the platform, never both).
+    /// Retained as the capability surface only — the host no
+    /// longer dispatches listening segments here (fix170: the
+    /// built-in NCBL reporter is the sole reporter, so no
+    /// segment is ever reported twice).
     func reportPlayback(_ event: PluginPlaybackEvent) async -> Bool {
         guard has("reports@1", "reportPlayback"), hasSession else { return false }
         let object: [String: JSONValue] = [
@@ -909,9 +952,11 @@ extension ScriptPlatform {
     }
 }
 
-/// Playback reporter for stage 3's player wiring: `begin` on track
-/// start, `finish` on track end, mirroring Coda's
-/// `ScriptPlayReporter` without its player-protocol coupling.
+/// Playback reporter shell retained for the stage 3 player
+/// wiring shape. Dispatch is disabled (fix170): listening
+/// segments report only through the built-in NCBL reporter,
+/// so `begin`/`finish` never hand events to the plugin —
+/// exactly one reporter is live, and it is not this one.
 @MainActor
 final class PluginPlayReporter {
     private weak var platform: ScriptPlatform?
@@ -920,28 +965,11 @@ final class PluginPlayReporter {
     init(platform: ScriptPlatform) { self.platform = platform }
 
     func begin(track: Track, position: TimeInterval, quality: String?) {
-        guard let platform, platform.has("reports@1", "reportPlayback"),
-              platform.hasSession,
-              (track.source ?? track.sourceMetadata["source"]) == platform.platformCode
-        else {
-            current = nil
-            return
-        }
-        current = track
-        Task {
-            _ = await platform.reportPlayback(PluginPlaybackEvent(
-                kind: .start, track: track, position: position, quality: quality))
-        }
+        current = nil
     }
 
     func finish(position: TimeInterval, progress: Double, duration: TimeInterval, completed: Bool) {
-        guard let track = current, let platform else { return }
         current = nil
-        Task {
-            _ = await platform.reportPlayback(PluginPlaybackEvent(
-                kind: .end, track: track, position: position,
-                progress: progress, duration: duration, completed: completed))
-        }
     }
 
     func flush(position: TimeInterval) {
