@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import Security
 import WidgetKit
 
 /// 桌面播放器小组件状态发布器（fix187）。
@@ -166,14 +167,85 @@ final class HomeWidgetStatePublisher {
     private static let probeRelativePath = "NowPlayingWidget/probe.txt"
     private static let literalGroupID = "group.xiaxia.Auqarx.cyanic"
 
+    /// 签名形态终局（fix191，与扩展侧同口径）：容器全不可用
+    /// 时按 profile 证据分三类，处置各不相同（CodaTweak
+    /// 签名矩阵：Zeus 型不开通共享组、LCSign「移除
+    /// embedded」删描述文件、appex entitlement 不一致）。
+    enum GroupTerminalState: Sendable {
+        case ok
+        case profileMissing
+        case profileNoGroupEntitlement
+        case profileGroupContainerNil
+
+        var logName: String {
+            switch self {
+            case .ok: return "ok"
+            case .profileMissing: return "profileMissing"
+            case .profileNoGroupEntitlement: return "profileNoGroupEntitlement"
+            case .profileGroupContainerNil: return "profileGroupContainerNil"
+            }
+        }
+
+        var guidance: String {
+            switch self {
+            case .ok:
+                return ""
+            case .profileMissing:
+                return "签名描述文件缺失（LCSign「移除 embedded」已删 embedded.mobileprovision），共享组权限不生效。请在 LCSign 关掉「移除 embedded」重新签名安装，或换 SideStore/AltStore 签名；重签后删掉残留小组件再重新添加。"
+            case .profileNoGroupEntitlement:
+                return "签名未开通共享组：描述文件无 application-groups（Zeus 型 ID 签不开通共享组；LCSign 若未注册组也落此终局）。请换 SideStore/AltStore 签名（会据包内预烘焙声明注册 App Group），或证书签名时不要导入任何 entitlements 文件。"
+            case .profileGroupContainerNil:
+                return "appex entitlement 不一致：描述文件声明了共享组但小组件扩展容器不可用。请确认小组件扩展一同签名、签名时不要导入 entitlements 文件；证书签名改 bundle ID 时小组件 ID 须同步改为主包名 + .widget。"
+            }
+        }
+    }
+
+    struct ProfileDiscovery: Sendable {
+        var profilePresent: Bool
+        var groups: [String]
+        var teamID: String?
+    }
+
+    private static let profileDiscovery: ProfileDiscovery = {
+        HomeWidgetStatePublisher.discoverProfile()
+    }()
+
+    static var terminalState: GroupTerminalState {
+        if candidateGroupIDs.contains(where: { containerURL(for: $0) != nil }) {
+            return .ok
+        }
+        if !profileDiscovery.profilePresent {
+            return .profileMissing
+        }
+        if profileDiscovery.groups.isEmpty {
+            return .profileNoGroupEntitlement
+        }
+        return .profileGroupContainerNil
+    }
+
+    /// 设置页「小组件共享组」行数据源（fix191）：终局与处置
+    /// 文案，ok 时只报选用 group。
+    var widgetGroupStatusText: String {
+        let state = Self.terminalState
+        if state == .ok {
+            return "共享组已开通（\(Self.groupID)），小组件可读取播放状态。"
+        }
+        return state.guidance
+    }
+
     /// 候选 group id，与扩展侧 `NowPlayingWidgetStore` 同一算法
-    /// （ALTAppGroups 容错解析 → bundle id 团队后缀 → 字面）。
+    /// （profile 真值 → ALTAppGroups 容错解析 → 团队 id 推导
+    /// → bundle id 团队后缀 → 字面）。fix191：重签只改
+    /// entitlement 时，真实 group id 只在 profile 里可发现。
     private static let candidateGroupIDs: [String] = {
         var result: [String] = []
         func append(_ id: String) {
             if id.hasPrefix("group."), !result.contains(id) {
                 result.append(id)
             }
+        }
+        for id in HomeWidgetStatePublisher.profileDiscovery.groups {
+            append(id)
         }
         for id in HomeWidgetStatePublisher.altAppGroups(in: Bundle.main.infoDictionary) {
             append(id)
@@ -185,12 +257,91 @@ final class HomeWidgetStatePublisher {
             in: NSDictionary(contentsOf: appexPlist) as? [String: Any]) {
             append(id)
         }
+        if let teamID = HomeWidgetStatePublisher.discoveredTeamID() {
+            append(HomeWidgetStatePublisher.literalGroupID + "." + teamID)
+            if let bundleID = Bundle.main.bundleIdentifier {
+                append("group." + bundleID + "." + teamID)
+            }
+        }
         if let suffix = HomeWidgetStatePublisher.bundleTeamSuffix() {
             append(HomeWidgetStatePublisher.literalGroupID + "." + suffix)
         }
         append(HomeWidgetStatePublisher.literalGroupID)
         return result
     }()
+
+    private nonisolated static func discoverProfile() -> ProfileDiscovery {
+        let url = Bundle.main.bundleURL
+            .appendingPathComponent("embedded.mobileprovision")
+        guard let data = try? Data(contentsOf: url),
+              let parsed = parseProfile(data) else {
+            return ProfileDiscovery(profilePresent: false, groups: [], teamID: nil)
+        }
+        return parsed
+    }
+
+    private nonisolated static func parseProfile(_ data: Data) -> ProfileDiscovery? {
+        guard let xmlStart = data.range(of: Data("<?xml".utf8)),
+              let plistEnd = data.range(of: Data("</plist>".utf8)) else {
+            return nil
+        }
+        let xml = data.subdata(in: xmlStart.lowerBound..<plistEnd.upperBound)
+        guard let object = try? PropertyListSerialization.propertyList(
+            from: xml, options: [], format: nil),
+              let root = object as? [String: Any] else {
+            return nil
+        }
+        var groups: [String] = []
+        if let entitlements = root["Entitlements"] as? [String: Any],
+           let raw = entitlements["com.apple.security.application-groups"] {
+            if let list = raw as? [String] {
+                groups = list
+            } else if let single = raw as? String {
+                groups = [single]
+            }
+        }
+        var teamID: String?
+        if let teams = root["TeamIdentifier"] as? [String] {
+            teamID = teams.first
+        }
+        if teamID == nil,
+           let entitlements = root["Entitlements"] as? [String: Any],
+           let appID = entitlements["application-identifier"] as? String,
+           let dot = appID.firstIndex(of: ".") {
+            teamID = String(appID[..<dot])
+        }
+        return ProfileDiscovery(profilePresent: true, groups: groups, teamID: teamID)
+    }
+
+    private nonisolated static func discoveredTeamID() -> String? {
+        if let teamID = profileDiscovery.teamID, !teamID.isEmpty {
+            return teamID
+        }
+        return keychainTeamID()
+    }
+
+    private nonisolated static func keychainTeamID() -> String? {
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: "cyanic.widget.teamprobe",
+            kSecAttrService as String: "cyanic.widget",
+        ]
+        SecItemDelete(baseQuery as CFDictionary)
+        var addQuery = baseQuery
+        addQuery[kSecValueData as String] = Data([0x01])
+        addQuery[kSecReturnAttributes as String] = true
+        var item: CFTypeRef?
+        let status = SecItemAdd(addQuery as CFDictionary, &item)
+        defer { SecItemDelete(baseQuery as CFDictionary) }
+        guard status == errSecSuccess,
+              let attributes = item as? [String: Any],
+              let accessGroup = attributes[kSecAttrAccessGroup as String] as? String,
+              let dot = accessGroup.firstIndex(of: ".") else {
+            return nil
+        }
+        let teamID = String(accessGroup[..<dot])
+        return teamID.isEmpty ? nil : teamID
+    }
 
     private static let groupID: String = {
         for id in HomeWidgetStatePublisher.candidateGroupIDs
@@ -239,10 +390,19 @@ final class HomeWidgetStatePublisher {
         let probeStates = Self.candidateGroupIDs.map { id in
             "\(id)=\(Self.containerURL(for: id) == nil ? "nil" : "可用")"
         }.joined(separator: "，")
+        let profile = Self.profileDiscovery
+        let terminal = Self.terminalState
+        let profileText = profile.profilePresent
+            ? "profile 在，application-groups=\(profile.groups.isEmpty ? "无" : profile.groups.joined(separator: ","))，team=\(profile.teamID ?? "无")"
+            : "profile 不存在（embedded.mobileprovision 缺失或不可解析）"
+        var message = "App Group 解析：选用 \(Self.groupID)，候选容器 \(probeStates)；\(profileText)；终局 \(terminal.logName)"
+        if terminal != .ok {
+            message += "。处置：\(terminal.guidance)"
+        }
         DiagnosticLogStore.shared.append(
-            level: Self.containerURL(for: Self.groupID) == nil ? .warning : .info,
+            level: terminal == .ok ? .info : .warning,
             category: "桌面小组件",
-            message: "App Group 解析：选用 \(Self.groupID)，候选容器 \(probeStates)",
+            message: message,
             runCategory: .playback)
     }
 

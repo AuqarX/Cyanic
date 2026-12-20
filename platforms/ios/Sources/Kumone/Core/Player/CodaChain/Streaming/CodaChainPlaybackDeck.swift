@@ -122,9 +122,29 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
         set {
             if newValue == 0 { pause() }
             else {
-                playbackRate = newValue
-                player?.rate = newValue
-                play()
+                // fix191: dedupe at the source. The AutoMix
+                // envelope writes both decks' rates every
+                // 20ms; each write used to call play(), which
+                // then counted itself redundant (177 log peak
+                // 704 suppressed calls). When the deck and
+                // player are both already playing, play()
+                // would only set wantsPlayback/endedFlag to
+                // the values they already hold and return —
+                // so skip the call, and skip the player.rate
+                // write when the value is unchanged. Any
+                // non-playing state still goes through play()
+                // exactly as before (start, resume, load-then-
+                // play intents unchanged).
+                let alreadyPlaying = playbackState == .playing && player?.state == .playing
+                if playbackRate != newValue {
+                    playbackRate = newValue
+                    player?.rate = newValue
+                } else if !alreadyPlaying {
+                    player?.rate = newValue
+                }
+                if !alreadyPlaying {
+                    play()
+                }
             }
         }
     }

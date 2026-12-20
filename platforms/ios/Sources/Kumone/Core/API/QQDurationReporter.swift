@@ -56,6 +56,10 @@ struct QQOfficialCounts: Sendable {
     var listenSongs: Int?
     var todaySeconds: Int?
     var totalDurationSeconds: Int?
+    /// fix191：累计值是否为「今日下限兜底」（年报腿未取到
+    /// 终身累计时累计被今日秒数托底）。UI 须明示口径，
+    /// 不得把今日下限冒充终身累计。
+    var totalIsTodayFloor = false
     var powerValue: Int?
     /// Weekly listening-rank summary (fix176): the top
     /// track of `ListenReportSvr.GetRank` (type 2) and
@@ -805,6 +809,11 @@ final class QQDurationReporter {
             method: "GetBar",
             param: ["type": 2, "optionType": 1, "token": "", "uin": "", "version": "v2"],
             cred: cred)
+        // fix191：周报载荷自带 availableDates 与 token——年报腿
+        // 的 date 形状与 token 以此为准（此前年报 date="yyyy"
+        // 12 年全 code=1，周报同参却通，差异只在 type/date）。
+        var weekToken = ""
+        var weekAvailableDates: [String] = []
         if let weekBar {
             let listenTime = (weekBar["listenTime"] as? [String: Any]) ?? [:]
             // Same multi-shape seconds read as the year
@@ -813,8 +822,10 @@ final class QQDurationReporter {
             counts.reportWeekSeconds = Self.barListenSeconds(in: weekBar)
             counts.reportWeekCount = Self.intValue(listenTime["listenCnt"])
                 ?? Self.findCount(in: weekBar, keys: ["listenCnt"])
+            weekToken = Self.stringValue(weekBar["token"]) ?? ""
+            weekAvailableDates = Self.availableDateTexts(in: weekBar)
             logRead("GetBar本周 字段命中",
-                    "listenTimeSec=\(counts.reportWeekSeconds.map(String.init) ?? "无") listenCnt=\(counts.reportWeekCount.map(String.init) ?? "无") listenTime键=\(Self.keyNames(listenTime)) 键=\(Self.keyNames(weekBar))")
+                    "listenTimeSec=\(counts.reportWeekSeconds.map(String.init) ?? "无") listenCnt=\(counts.reportWeekCount.map(String.init) ?? "无") listenTime键=\(Self.keyNames(listenTime)) 键=\(Self.keyNames(weekBar)) availableDates=\(weekAvailableDates.prefix(6).joined(separator: ",")) token=\(weekToken.isEmpty ? "无" : "有")")
         }
         if counts.totalDurationSeconds == nil || unitCorrected {
             // Cumulative fallback (fix176): sum the official
@@ -827,7 +838,8 @@ final class QQDurationReporter {
             // unit-corrected figure that may still sit
             // below today's seconds (review fix: take
             // the larger of the two ledgers then).
-            if let reportTotal = await readReportCumulativeSeconds(cred: cred) {
+            if let reportTotal = await readReportCumulativeSeconds(
+                cred: cred, token: weekToken, availableDates: weekAvailableDates) {
                 counts.totalDurationSeconds = max(
                     counts.totalDurationSeconds ?? 0, reportTotal)
             }
@@ -841,7 +853,8 @@ final class QQDurationReporter {
         if let today = counts.todaySeconds, today > 0,
            (counts.totalDurationSeconds ?? 0) < today {
             counts.totalDurationSeconds = today
-            logRead("累计时长今日兜底", "报告账累计低于今日实时，累计按今日 \(today) 秒下限")
+            counts.totalIsTodayFloor = true
+            logRead("累计时长今日兜底", "报告账累计低于今日实时，累计按今日 \(today) 秒下限（非终身累计，UI 明示今日下限）")
         }
         if counts.follows == nil || counts.fans == nil {
             // Relation lists take the encrypted uin as
@@ -920,96 +933,192 @@ final class QQDurationReporter {
     /// cumulative. Years are read sequentially and
     /// capped; any year that fails is skipped and named
     /// in the log, and a zero sum publishes nothing.
-    private func readReportCumulativeSeconds(cred: QQCredentials) async -> Int? {
-        // fix178: the year report is always queried with
-        // an explicit year (the official client never
-        // omits `date`); the dateless probe fix176 used
-        // could return no `availableDates` at all, which
-        // silently emptied this whole fallback.
+    private func readReportCumulativeSeconds(
+        cred: QQCredentials, token: String, availableDates: [String]
+    ) async -> Int? {
+        // fix191: the year leg used to send date="yyyy" with an
+        // empty token and every year answered code=1, while
+        // the week leg (type 2, no date) with the same envelope
+        // succeeded and its payload carries availableDates plus
+        // a token. The year leg now probes date shapes in a
+        // bounded ladder on the current year — the verbatim
+        // availableDates entry first, then yyyy0101, numeric
+        // year, dateless, yyyy-01-01, and the legacy "yyyy"
+        // last — carrying the week payload's token, stops at
+        // the first shape the server answers, and applies that
+        // shape to every year. The winning shape is logged so
+        // a device log proves which wire form the official
+        // service accepts.
         let currentYear = Calendar.current.component(.year, from: Date())
-        let yearBar = await readCall(
-            module: "music.individuation.ListenReportSvr",
-            method: "GetBar",
-            param: ["type": 4, "date": String(currentYear), "optionType": 1,
-                    "token": "", "uin": "", "version": "v2"],
-            cred: cred)
-        var years: [String] = []
-        var defaultYearSeconds: Int?
-        if let yearBar {
-            years = Self.reportYears(in: yearBar)
-            defaultYearSeconds = Self.barListenSeconds(in: yearBar)
-            logRead("GetBar年报 字段命中",
-                    "availableDates=\(years.joined(separator: ",")) 默认年秒=\(defaultYearSeconds.map(String.init) ?? "无") 键=\(Self.keyNames(yearBar))")
-        }
-        // 单年秒数钳制到日历上限（闰年全年秒数），
-        // 服务端异常大值不溢出求和（复核建议）。
         let yearSecondsCap = 366 * 24 * 3_600
-        var total = 0
-        var settledYears: [String] = []
-        var failedYears: [String] = []
-        if years.isEmpty {
-            // No year list came back: probe recent years
-            // directly. A year with no report answers
-            // without seconds and is skipped; probing
-            // stops after three consecutive empty years
-            // past the first hit, so a young account
-            // costs only a few calls.
-            var emptyStreak = 0
-            for offset in 0..<12 {
-                if Task.isCancelled { return nil }
-                let year = String(currentYear - offset)
-                let bar = await readCall(
-                    module: "music.individuation.ListenReportSvr",
-                    method: "GetBar",
-                    param: ["type": 4, "date": year, "optionType": 1,
-                            "token": "", "uin": "", "version": "v2"],
-                    cred: cred)
-                if let bar, let seconds = Self.barListenSeconds(in: bar), seconds > 0 {
-                    let clamped = min(seconds, yearSecondsCap)
-                    total += clamped
-                    settledYears.append("\(year)=\(clamped)")
-                    emptyStreak = 0
-                } else {
-                    failedYears.append(year)
-                    emptyStreak += 1
-                    if !settledYears.isEmpty, emptyStreak >= 3 { break }
-                }
+
+        func yearParam(year: Int, shape: YearDateShape) -> [String: Any] {
+            var param: [String: Any] = ["type": 4, "optionType": 1,
+                                        "token": token, "uin": "", "version": "v2"]
+            switch shape {
+            case .verbatim(let text):
+                param["date"] = text
+            case .compactDay:
+                param["date"] = String(format: "%04d0101", year)
+            case .numericYear:
+                param["date"] = year
+            case .dateless:
+                break
+            case .dashedDay:
+                param["date"] = String(format: "%04d-01-01", year)
+            case .bareYear:
+                param["date"] = String(year)
             }
-            logRead("累计时长报告汇总",
-                    "年份秒数=\(settledYears.joined(separator: ",")) 失败年=\(failedYears.joined(separator: ",")) 合计=\(total)（逐年探测）")
-            return total > 0 ? total : nil
+            return param
         }
-        for year in years {
-            if Task.isCancelled { return nil }
-            if year == String(currentYear), let seconds = defaultYearSeconds {
-                let clamped = min(max(seconds, 0), yearSecondsCap)
-                total += clamped
-                settledYears.append("\(year)=\(clamped)")
-                continue
+
+        func shapeLabel(_ shape: YearDateShape) -> String {
+            switch shape {
+            case .verbatim(let text): return "verbatim(\(text))"
+            case .compactDay: return "yyyy0101"
+            case .numericYear: return "numericYear"
+            case .dateless: return "dateless"
+            case .dashedDay: return "yyyy-01-01"
+            case .bareYear: return "yyyy"
             }
+        }
+
+        var ladder: [YearDateShape] = []
+        if let verbatim = availableDates.first(where: { $0.contains(String(currentYear)) }) {
+            ladder.append(.verbatim(verbatim))
+        }
+        ladder.append(.compactDay)
+        ladder.append(.numericYear)
+        ladder.append(.dateless)
+        ladder.append(.dashedDay)
+        ladder.append(.bareYear)
+
+        var winningShape: YearDateShape?
+        var currentYearBar: [String: Any]?
+        for shape in ladder {
+            if Task.isCancelled { return nil }
             let bar = await readCall(
                 module: "music.individuation.ListenReportSvr",
                 method: "GetBar",
-                param: ["type": 4, "date": year, "optionType": 1,
-                        "token": "", "uin": "", "version": "v2"],
+                param: yearParam(year: currentYear, shape: shape),
                 cred: cred)
-            guard let bar else {
-                failedYears.append(year)
-                continue
+            if let bar {
+                winningShape = shape
+                currentYearBar = bar
+                logRead("GetBar年报形状命中",
+                        "形状=\(shapeLabel(shape)) token=\(token.isEmpty ? "无" : "有") 键=\(Self.keyNames(bar))")
+                break
             }
-            if let seconds = Self.barListenSeconds(in: bar), seconds >= 0 {
+        }
+        guard let shape = winningShape, let firstBar = currentYearBar else {
+            logRead("GetBar年报全形状失败",
+                    "阶梯=\(ladder.map(shapeLabel).joined(separator: ",")) 全部无响应，累计维持今日下限兜底并明示口径")
+            return nil
+        }
+
+        var years = Self.reportYears(in: firstBar)
+        if years.isEmpty {
+            years = Self.reportYears(fromTexts: availableDates)
+        }
+        if years.isEmpty {
+            years = (0..<12).map { String(currentYear - $0) }
+        }
+        var total = 0
+        var settledYears: [String] = []
+        var failedYears: [String] = []
+        var emptyStreak = 0
+        for yearText in years {
+            if Task.isCancelled { return nil }
+            guard let year = Int(yearText) else { continue }
+            let bar: [String: Any]?
+            if year == currentYear {
+                bar = firstBar
+            } else {
+                // Verbatim entries are per-year texts; a
+                // verbatim win for the current year maps to
+                // the same year's entry when listed, else
+                // falls back to the compact-day form.
+                let yearShape: YearDateShape
+                if case .verbatim = shape,
+                   let entry = availableDates.first(where: { $0.contains(yearText) }) {
+                    yearShape = .verbatim(entry)
+                } else if case .verbatim = shape {
+                    yearShape = .compactDay
+                } else {
+                    yearShape = shape
+                }
+                bar = await readCall(
+                    module: "music.individuation.ListenReportSvr",
+                    method: "GetBar",
+                    param: yearParam(year: year, shape: yearShape),
+                    cred: cred)
+            }
+            if let bar, let seconds = Self.barListenSeconds(in: bar), seconds > 0 {
                 let clamped = min(seconds, yearSecondsCap)
                 total += clamped
-                settledYears.append("\(year)=\(clamped)")
+                settledYears.append("\(yearText)=\(clamped)")
+                emptyStreak = 0
             } else {
-                failedYears.append(year)
-                logRead("GetBar年报单年无秒数",
-                        "年份=\(year) 键=\(Self.keyNames(bar))")
+                failedYears.append(yearText)
+                emptyStreak += 1
+                if !settledYears.isEmpty, emptyStreak >= 3 { break }
             }
         }
         logRead("累计时长报告汇总",
-                "年份秒数=\(settledYears.joined(separator: ",")) 失败年=\(failedYears.joined(separator: ",")) 合计=\(total)")
+                "形状=\(shapeLabel(shape)) 年份秒数=\(settledYears.joined(separator: ",")) 失败年=\(failedYears.joined(separator: ",")) 合计=\(total)")
         return total > 0 ? total : nil
+    }
+
+    private enum YearDateShape {
+        case verbatim(String)
+        case compactDay
+        case numericYear
+        case dateless
+        case dashedDay
+        case bareYear
+    }
+
+    /// Verbatim availableDates entry texts (fix191): the
+    /// year leg replays these exact strings as `date`
+    /// before trying synthesized shapes.
+    private static func availableDateTexts(in bar: [String: Any]) -> [String] {
+        let raw = (bar["availableDates"] as? [Any])
+            ?? (bar["availableDate"] as? [Any])
+            ?? (bar["dates"] as? [Any])
+            ?? []
+        var texts: [String] = []
+        for entry in raw {
+            if let dict = entry as? [String: Any] {
+                if let text = stringValue(dict["date"]) ?? stringValue(dict["year"])
+                    ?? stringValue(dict["value"]) ?? stringValue(dict["name"]) {
+                    texts.append(text)
+                }
+            } else if let text = stringValue(entry) {
+                texts.append(text)
+            } else if let number = intValue(entry) {
+                texts.append(String(number))
+            }
+        }
+        return texts
+    }
+
+    private static func reportYears(fromTexts texts: [String]) -> [String] {
+        var years: [String] = []
+        for text in texts {
+            var digits = ""
+            for character in text {
+                if character.isNumber {
+                    digits.append(character)
+                    if digits.count == 4 { break }
+                } else if !digits.isEmpty {
+                    break
+                }
+            }
+            if digits.count == 4, !years.contains(digits) {
+                years.append(digits)
+            }
+        }
+        return years
     }
 
     /// Years a GetBar payload lists as available

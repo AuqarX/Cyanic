@@ -1,5 +1,6 @@
 import Foundation
 import AppIntents
+import Security
 #if !WIDGET_EXTENSION
 import KumoneIOSFeature
 #endif
@@ -56,20 +57,87 @@ enum NowPlayingWidgetStore {
     static let probeRelativePath = "NowPlayingWidget/probe.txt"
     static let literalGroupID = "group.xiaxia.Auqarx.cyanic"
 
-    // MARK: - App Group 候选与解析（fix189 多候选探测）
+    // MARK: - App Group 候选与解析（fix189 多候选探测 + fix191 profile 真值发现）
 
-    /// 候选 group id（去重保序）：ALTAppGroups（自身与宿主 App 两处、
-    /// 数组/字符串两形态）→ bundle id 团队后缀推导 → 字面 id。
-    /// 重签工具形态各异（AltStore 写 ALTAppGroups、证书直签可能只
-    /// 改写 entitlement 不写键），单候选解析会在改写形态下全灭；
-    /// 主 App 发布侧以同一算法生成候选并冗余写入，读取侧逐候选
-    /// 试读，两边不依赖解析结果恰好一致。
+    /// 签名形态终局（fix191）：容器全不可用时按 profile 证据
+    /// 分三类，用户侧处置各不相同（对照 CodaTweak 签名矩阵：
+    /// Zeus 型 ID 签不开通共享组、LCSign「移除 embedded」删
+    /// 描述文件、appex entitlement 不一致）。
+    enum GroupTerminalState: Sendable {
+        /// 至少一个候选容器可用，共享链通。
+        case ok
+        /// embedded.mobileprovision 不存在（被签名工具移除）。
+        case profileMissing
+        /// profile 在但无 application-groups entitlement（未开通共享组）。
+        case profileNoGroupEntitlement
+        /// profile 有 group id 但容器全 nil（appex entitlement 与主 App 不一致）。
+        case profileGroupContainerNil
+
+        var shortGuidance: String {
+            switch self {
+            case .ok:
+                return ""
+            case .profileMissing:
+                return "签名描述文件缺失（LCSign 移除 embedded）：请关掉「移除 embedded」重签，或换 SideStore/AltStore 签名"
+            case .profileNoGroupEntitlement:
+                return "签名未开通共享组：请换 SideStore/AltStore 签名"
+            case .profileGroupContainerNil:
+                return "appex entitlement 不一致：请确认扩展一同签名、不要导入 entitlements 文件，改包名时小组件 ID 同步改为主包名 + .widget"
+            }
+        }
+
+        var logName: String {
+            switch self {
+            case .ok: return "ok"
+            case .profileMissing: return "profileMissing"
+            case .profileNoGroupEntitlement: return "profileNoGroupEntitlement"
+            case .profileGroupContainerNil: return "profileGroupContainerNil"
+            }
+        }
+    }
+
+    /// profile 解析结论（fix191）：宿主 embedded.mobileprovision
+    /// 的 Entitlements 真值。profilePresent=false 表示文件不存在
+    /// 或不可解析；groups 为 application-groups 原文列表。
+    struct ProfileDiscovery: Sendable {
+        var profilePresent: Bool
+        var groups: [String]
+        var teamID: String?
+    }
+
+    static let profileDiscovery: ProfileDiscovery = {
+        NowPlayingWidgetStore.discoverProfile()
+    }()
+
+    static var terminalState: GroupTerminalState {
+        if candidateGroupIDs.contains(where: { containerURL(for: $0) != nil }) {
+            return .ok
+        }
+        if !profileDiscovery.profilePresent {
+            return .profileMissing
+        }
+        if profileDiscovery.groups.isEmpty {
+            return .profileNoGroupEntitlement
+        }
+        return .profileGroupContainerNil
+    }
+
+    /// 候选 group id（去重保序）：profile 真值（fix191 首选，
+    /// 重签改写后的真实 group id 只在 profile 里可发现）→
+    /// ALTAppGroups（自身与宿主 App 两处、数组/字符串两形态）
+    /// → 钥匙串/profile 团队 id 推导 → bundle id 团队后缀
+    /// 推导 → 字面 id。主 App 发布侧以同一算法生成候选并
+    /// 冗余写入，读取侧逐候选试读，两边不依赖解析结果
+    /// 恰好一致。
     static let candidateGroupIDs: [String] = {
         var result: [String] = []
         func append(_ id: String) {
             if id.hasPrefix("group."), !result.contains(id) {
                 result.append(id)
             }
+        }
+        for id in NowPlayingWidgetStore.profileDiscovery.groups {
+            append(id)
         }
         for id in NowPlayingWidgetStore.altAppGroups(in: Bundle.main.infoDictionary) {
             append(id)
@@ -80,12 +148,110 @@ enum NowPlayingWidgetStore {
             append(id)
         }
         #endif
+        if let teamID = NowPlayingWidgetStore.discoveredTeamID() {
+            append(NowPlayingWidgetStore.literalGroupID + "." + teamID)
+            if let bundleID = Bundle.main.bundleIdentifier {
+                let appBundleID = bundleID.hasSuffix(".widget")
+                    ? String(bundleID.dropLast(".widget".count)) : bundleID
+                append("group." + appBundleID + "." + teamID)
+            }
+        }
         if let suffix = NowPlayingWidgetStore.bundleTeamSuffix() {
             append(NowPlayingWidgetStore.literalGroupID + "." + suffix)
         }
         append(NowPlayingWidgetStore.literalGroupID)
         return result
     }()
+
+    /// 解析宿主 embedded.mobileprovision（CMS 包裹的 plist）：
+    /// 截取 XML 段读 Entitlements.application-groups 与
+    /// TeamIdentifier。扩展侧读宿主 App 的同一文件（appex
+    /// 自身无 profile）；App 侧读自身。文件不存在（LCSign
+    /// 「移除 embedded」）时 profilePresent=false。
+    private static func discoverProfile() -> ProfileDiscovery {
+        let urls: [URL]
+        #if WIDGET_EXTENSION
+        let host = Bundle.main.bundleURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("embedded.mobileprovision")
+        urls = [host, Bundle.main.bundleURL.appendingPathComponent("embedded.mobileprovision")]
+        #else
+        urls = [Bundle.main.bundleURL.appendingPathComponent("embedded.mobileprovision")]
+        #endif
+        for url in urls {
+            guard let data = try? Data(contentsOf: url),
+                  let parsed = parseProfile(data) else { continue }
+            return parsed
+        }
+        return ProfileDiscovery(profilePresent: false, groups: [], teamID: nil)
+    }
+
+    private static func parseProfile(_ data: Data) -> ProfileDiscovery? {
+        guard let xmlStart = data.range(of: Data("<?xml".utf8)),
+              let plistEnd = data.range(of: Data("</plist>".utf8)) else {
+            return nil
+        }
+        let xml = data.subdata(in: xmlStart.lowerBound..<plistEnd.upperBound)
+        guard let object = try? PropertyListSerialization.propertyList(
+            from: xml, options: [], format: nil),
+              let root = object as? [String: Any] else {
+            return nil
+        }
+        var groups: [String] = []
+        if let entitlements = root["Entitlements"] as? [String: Any],
+           let raw = entitlements["com.apple.security.application-groups"] {
+            if let list = raw as? [String] {
+                groups = list
+            } else if let single = raw as? String {
+                groups = [single]
+            }
+        }
+        var teamID: String?
+        if let teams = root["TeamIdentifier"] as? [String] {
+            teamID = teams.first
+        }
+        if teamID == nil,
+           let entitlements = root["Entitlements"] as? [String: Any],
+           let appID = entitlements["application-identifier"] as? String,
+           let dot = appID.firstIndex(of: ".") {
+            teamID = String(appID[..<dot])
+        }
+        return ProfileDiscovery(profilePresent: true, groups: groups, teamID: teamID)
+    }
+
+    /// 团队 id 发现：profile 优先；profile 缺失时钥匙串反查
+    /// （默认 access group 形如 <teamid>.<bundleid>）。
+    private static func discoveredTeamID() -> String? {
+        if let teamID = profileDiscovery.teamID, !teamID.isEmpty {
+            return teamID
+        }
+        return keychainTeamID()
+    }
+
+    private static func keychainTeamID() -> String? {
+        let account = "cyanic.widget.teamprobe"
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: account,
+            kSecAttrService as String: "cyanic.widget",
+        ]
+        SecItemDelete(baseQuery as CFDictionary)
+        var addQuery = baseQuery
+        addQuery[kSecValueData as String] = Data([0x01])
+        addQuery[kSecReturnAttributes as String] = true
+        var item: CFTypeRef?
+        let status = SecItemAdd(addQuery as CFDictionary, &item)
+        defer { SecItemDelete(baseQuery as CFDictionary) }
+        guard status == errSecSuccess,
+              let attributes = item as? [String: Any],
+              let accessGroup = attributes[kSecAttrAccessGroup as String] as? String,
+              let dot = accessGroup.firstIndex(of: ".") else {
+            return nil
+        }
+        let teamID = String(accessGroup[..<dot])
+        return teamID.isEmpty ? nil : teamID
+    }
 
     /// 首选 group：第一个容器可用的候选；全不可用时取首候选
     /// （诊断日志会报出每候选的容器可用性）。
@@ -205,7 +371,7 @@ enum NowPlayingWidgetStore {
     /// 主 App 下次发布时读回并写入诊断日志（扩展进程无日志通道）。
     /// 内容未变不重复写。
     static func writeProbe(state: NowPlayingWidgetState?) {
-        let probe = "group=\(groupID) candidates=\(candidateGroupIDs.joined(separator: ",")) title=\(state?.title ?? "nil")"
+        let probe = "group=\(groupID) candidates=\(candidateGroupIDs.joined(separator: ",")) title=\(state?.title ?? "nil") terminal=\(terminalState.logName) profilePresent=\(profileDiscovery.profilePresent) profileGroups=\(profileDiscovery.groups.joined(separator: ","))"
         // 写全部可写候选：扩展与 App 候选集不一致时探针仍可见。
         for id in candidateGroupIDs {
             guard let container = containerURL(for: id) else { continue }

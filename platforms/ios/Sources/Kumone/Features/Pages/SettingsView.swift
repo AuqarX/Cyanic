@@ -1310,6 +1310,18 @@ struct SettingsView: View {
         settingsGroupCard("关于 Cyanic") {
             LabeledContent("版本", value: appVersionWithBuild)
 #if os(iOS)
+            // fix191：小组件共享组签名终局与处置（Zeus 型未
+            // 开通 / embedded 被删 / appex entitlement 不一致），
+            // 与诊断日志「App Group 解析」行同口径。
+            VStack(alignment: .leading, spacing: 4) {
+                Label("桌面小组件共享组", systemImage: "square.grid.2x2")
+                    .font(AppFont.font(.body))
+                Text(verbatim: HomeWidgetStatePublisher.shared.widgetGroupStatusText)
+                    .font(AppFont.font(.caption))
+                    .foregroundStyle(.secondary)
+            }
+#endif
+#if os(iOS)
             NavigationLink {
                 DiagnosticLogView()
             } label: {

@@ -226,7 +226,9 @@ struct QQAccountDetailView: View {
                         withAnimation { proxy.scrollTo("relations", anchor: .top) }
                     }
                     statCell(
-                        label: "听歌时长",
+                        // fix191：今日下限兜底时格标改「今日时长」，
+                        // 不冒充终身累计。
+                        label: qqMusic.officialTotalIsTodayFloor ? "今日时长" : "听歌时长",
                         value: totalStat.value,
                         suffix: totalStat.suffix) {
                         withAnimation { proxy.scrollTo("listening", anchor: .top) }
@@ -295,7 +297,13 @@ struct QQAccountDetailView: View {
                 Divider().padding(.leading, Theme.Spacing.xxl)
                 listeningRow(
                     icon: "hourglass", title: "累计听歌时长",
-                    value: qqMusic.officialTotalSeconds.map { Self.durationText($0) })
+                    value: qqMusic.officialTotalSeconds.map {
+                        // fix191：年报腿未取到终身累计时累计
+                        // 只是今日下限，明示口径不冒充终身。
+                        qqMusic.officialTotalIsTodayFloor
+                            ? Self.durationText($0) + "（今日下限）"
+                            : Self.durationText($0)
+                    })
                 Divider().padding(.leading, Theme.Spacing.xxl)
                 listeningRow(
                     icon: "waveform.path.ecg", title: "音响力等级",

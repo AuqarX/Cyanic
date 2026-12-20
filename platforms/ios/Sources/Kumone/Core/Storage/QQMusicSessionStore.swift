@@ -50,6 +50,10 @@ final class QQMusicSessionStore {
     /// （fix170，SoundPower）：取不到为 nil，不编数。
     private(set) var officialTodaySeconds: Int?
     private(set) var officialTotalSeconds: Int?
+    /// fix191：累计是否为今日下限兜底（年报腿未取到终身
+    /// 累计时累计=今日秒数）。UI 须明示「今日下限」，
+    /// 不冒充终身累计。
+    private(set) var officialTotalIsTodayFloor = false
     /// Official SoundPower level/title (fix176): kept
     /// optional apart from `level` so a real level 0
     /// (S0) renders instead of reading as missing.
@@ -416,6 +420,7 @@ final class QQMusicSessionStore {
         listenSongs = nil
         officialTodaySeconds = nil
         officialTotalSeconds = nil
+        officialTotalIsTodayFloor = false
         officialLevel = nil
         officialLevelName = nil
         officialRankTopTitle = nil
@@ -478,6 +483,7 @@ final class QQMusicSessionStore {
                             ?? (profile.flatMap { $0.listenSongs > 0 ? $0.listenSongs : nil }))
             officialTodaySeconds = official?.todaySeconds
             officialTotalSeconds = official?.totalDurationSeconds
+            officialTotalIsTodayFloor = official?.totalIsTodayFloor ?? false
             officialLevel = official?.level
             officialLevelName = official?.levelName
             officialRankTopTitle = official?.rankTopTitle
@@ -505,6 +511,7 @@ final class QQMusicSessionStore {
             // 不残留旧值（fix170 复核 S9）。
             officialTodaySeconds = nil
             officialTotalSeconds = nil
+            officialTotalIsTodayFloor = false
             officialLevel = nil
             officialLevelName = nil
             officialRankTopTitle = nil

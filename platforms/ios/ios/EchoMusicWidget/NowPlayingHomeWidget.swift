@@ -308,6 +308,16 @@ struct NowPlayingWidgetView: View {
             Text(verbatim: "暂无播放")
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.7))
+            // fix191：共享组终局诊断小字——容器不可用时空态
+            // 自带处置提示，用户截图即可回传证据；真空态
+            // （共享链通、无播放）不显示。
+            if NowPlayingWidgetStore.terminalState != .ok {
+                Text(verbatim: NowPlayingWidgetStore.terminalState.shortGuidance)
+                    .font(.system(size: 9))
+                    .lineLimit(3)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.white.opacity(0.55))
+            }
         }
     }
 

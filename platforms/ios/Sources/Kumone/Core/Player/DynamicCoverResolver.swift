@@ -1108,6 +1108,14 @@ enum DynamicCoverResolver {
                                 cacheOnly: Bool = false) async -> (variants: [PreparedVariant], timingText: String) {
         let specs = variantSpecs(lowResolution: lowResolution)
         let started = Date()
+        // fix191: bounded resolution. The 177 log showed a
+        // 52.9s resolve tail holding decoded buffers until
+        // the delivery memory sample peaked at 991.8MB.
+        // Live resolution now runs against a 20s deadline;
+        // past it, whatever floor/merged variants exist are
+        // delivered and the timing text says 解析超时熔断 so
+        // the device log proves the fuse fired.
+        let resolveDeadline = started.addingTimeInterval(20)
         var identities = coverIdentities(for: track)
         // QQ cross-platform match: a track with no QQ identity
         // (NetEase/Kugou/Kuwo/local without an aggregate
@@ -1257,10 +1265,11 @@ enum DynamicCoverResolver {
                     default:
                         sources = []
                     }
-                    guard !sources.isEmpty, !Task.isCancelled else { return (index, nil) }
+                    guard !sources.isEmpty, !Task.isCancelled, Date() < resolveDeadline else { return (index, nil) }
                     let outcome = await prepareVariants(sources: sources, trackName: track.name,
                                                         fallbackPreview: fallbackPreview,
-                                                        lowResolution: lowResolution)
+                                                        lowResolution: lowResolution,
+                                                        deadline: resolveDeadline)
                     return (index, outcome)
                 }
             }
@@ -1899,7 +1908,8 @@ enum DynamicCoverResolver {
     private static func prepareVariants(sources: [VariantSource],
                                         trackName: String,
                                         fallbackPreview: UIImage,
-                                        lowResolution: Bool) async -> (variants: [PreparedVariant], timingText: String) {
+                                        lowResolution: Bool,
+                                        deadline: Date) async -> (variants: [PreparedVariant], timingText: String) {
         let fm = FileManager.default
         let directory = cacheDirectory
         try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1909,10 +1919,18 @@ enum DynamicCoverResolver {
         var materializeMs = 0
         var cacheHits = 0
 
+        var deadlineTripped = false
         // Two rounds: primary attempts, then fallback attempts for
         // variants still unprepared.
         for round in 0..<2 {
             guard !Task.isCancelled else { break }
+            // fix191: deadline fuse between rounds and phases —
+            // a tripped fuse keeps already-prepared variants
+            // and stops opening new downloads/exports.
+            if Date() >= deadline {
+                deadlineTripped = true
+                break
+            }
             let active = works.indices.filter { works[$0].prepared == nil && !works[$0].exhausted }
             guard !active.isEmpty else { break }
 
@@ -1999,6 +2017,10 @@ enum DynamicCoverResolver {
                 }
             }
             downloadMs += Int(Date().timeIntervalSince(downloadStarted) * 1000)
+            if Date() >= deadline {
+                deadlineTripped = true
+                break
+            }
 
             // Phase 3 — materialize, grouped by downloaded source:
             // one probe and one decode feed every variant built
@@ -2121,7 +2143,10 @@ enum DynamicCoverResolver {
         }
 
         for local in downloads.values { try? fm.removeItem(at: local) }
-        let timingText = "下载 \(downloadMs)ms，导出 \(materializeMs)ms，缓存命中 \(cacheHits)/\(works.count)"
+        var timingText = "下载 \(downloadMs)ms，导出 \(materializeMs)ms，缓存命中 \(cacheHits)/\(works.count)"
+        if deadlineTripped {
+            timingText += "，解析超时熔断（20s 上限，已交付部分结果）"
+        }
         return (results, timingText)
     }
 
@@ -2384,8 +2409,78 @@ enum DynamicCoverResolver {
     /// copy, and the rest export from a single decode fanned out
     /// to one writer per variant. Outcomes come back keyed by
     /// spec name.
+    /// fix191: one export pipeline at a time. Concurrent
+    /// materializeGroup runs (two identities × two shapes,
+    /// plus prefetch overlapping delivery) each held probe
+    /// frames, bar-detection buffers and export readers;
+    /// the 177 delivery sample peaked at 991.8MB. Exports
+    /// now serialize through this gate — downloads stay
+    /// concurrent, only the decode/export stage queues —
+    /// so peak resident buffers are one pipeline's worth.
+    private actor CoverWorkGate {
+        static let shared = CoverWorkGate()
+        private var busy = false
+        private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+        private var cancelledIDs: Set<UUID> = []
+
+        /// Returns true when the gate is held; false when the
+        /// waiting task was cancelled first (the caller then
+        /// skips the export instead of queueing forever —
+        /// a plain continuation wait would hang the parent
+        /// task group on cancellation).
+        func acquire() async -> Bool {
+            if Task.isCancelled { return false }
+            if !busy {
+                busy = true
+                return true
+            }
+            let id = UUID()
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    waiters.append((id, continuation))
+                }
+            } onCancel: {
+                Task { await self.cancelWaiter(id) }
+            }
+        }
+
+        private func cancelWaiter(_ id: UUID) {
+            if let index = waiters.firstIndex(where: { $0.id == id }) {
+                let waiter = waiters.remove(at: index)
+                waiter.continuation.resume(returning: false)
+            } else {
+                cancelledIDs.insert(id)
+            }
+        }
+
+        func release() {
+            while let next = waiters.first {
+                waiters.removeFirst()
+                if cancelledIDs.remove(next.id) != nil {
+                    next.continuation.resume(returning: false)
+                    continue
+                }
+                next.continuation.resume(returning: true)
+                return
+            }
+            busy = false
+        }
+    }
+
     private static func materializeGroup(localSource: URL,
                                          jobs: [(spec: VariantSpec, destination: URL, lowResolution: Bool, extensionFillAllowed: Bool)]) async -> [String: MaterializeOutcome] {
+        guard await CoverWorkGate.shared.acquire() else {
+            return Dictionary(uniqueKeysWithValues: jobs.map {
+                ($0.spec.name, MaterializeOutcome(report: nil, failure: .cancelled))
+            })
+        }
+        let outcomes = await materializeGroupLocked(localSource: localSource, jobs: jobs)
+        await CoverWorkGate.shared.release()
+        return outcomes
+    }
+
+    private static func materializeGroupLocked(localSource: URL,
+                                               jobs: [(spec: VariantSpec, destination: URL, lowResolution: Bool, extensionFillAllowed: Bool)]) async -> [String: MaterializeOutcome] {
         guard let probe = await probe(localSource) else {
             let failure: MaterializeFailure = Task.isCancelled ? .cancelled : .probeFailed
             return Dictionary(uniqueKeysWithValues: jobs.map { ($0.spec.name, MaterializeOutcome(report: nil, failure: failure)) })
@@ -3265,23 +3360,32 @@ enum DynamicCoverResolver {
     private static func previewImage(for fileURL: URL,
                                      spec: VariantSpec,
                                      fallback: UIImage) async -> UIImage? {
+        // fix191: previews render at half spec size. The
+        // preview is a first-frame poster (the delivered
+        // video carries the motion; the static lock-screen
+        // artwork is fed separately at full size), and the
+        // full-size decode + renderer pair per variant was
+        // part of the 991.8MB delivery peak. Half size
+        // quarters each preview buffer.
+        let previewSize = CGSize(width: spec.size.width / 2,
+                                 height: spec.size.height / 2)
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: fileURL))
         generator.appliesPreferredTrackTransform = true
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
-        generator.maximumSize = spec.size
+        generator.maximumSize = previewSize
         if let cgImage = try? await generator.image(at: .zero).image {
-            return aspectFilled(cgImage: cgImage, size: spec.size)
+            return aspectFilled(cgImage: cgImage, size: previewSize)
         }
         // A reused source whose first frame sits slightly after zero
         // can miss the exact-time request; the nearest early frame is
         // still the cover's opening frame.
         generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
         if let cgImage = try? await generator.image(at: .zero).image {
-            return aspectFilled(cgImage: cgImage, size: spec.size)
+            return aspectFilled(cgImage: cgImage, size: previewSize)
         }
         guard let cgImage = fallback.cgImage else { return fallback }
-        return aspectFilled(cgImage: cgImage, size: spec.size)
+        return aspectFilled(cgImage: cgImage, size: previewSize)
     }
 
     private static func aspectFilled(cgImage: CGImage, size: CGSize) -> UIImage {

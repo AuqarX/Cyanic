@@ -659,13 +659,17 @@ struct MyProfileView: View {
             // Sub-hour totals read in minutes, sub-minute
             // in seconds (fix176 + review fix) so a real
             // official total never shows 0.
+            // fix191: a today-floor total is labeled 今日
+            // so the header never passes a one-day floor
+            // off as the lifetime figure.
+            let floor = qqMusic.officialTotalIsTodayFloor
             if total >= 3_600 {
-                return HeaderSlot(label: "听歌时长", value: total / 3_600)
+                return HeaderSlot(label: floor ? "今日时长" : "听歌时长", value: total / 3_600)
             }
             if total >= 60 {
-                return HeaderSlot(label: "听歌分钟", value: total / 60)
+                return HeaderSlot(label: floor ? "今日分钟" : "听歌分钟", value: total / 60)
             }
-            return HeaderSlot(label: "听歌秒数", value: total)
+            return HeaderSlot(label: floor ? "今日秒数" : "听歌秒数", value: total)
         }
         return HeaderSlot(
             label: qqMusic.listenSongsIsLocal ? "听歌·本机" : "听歌",
