@@ -1613,17 +1613,38 @@ enum LXCatalogService {
                 height = Self.tolerantInt(container, .height)
                 weight = Self.tolerantInt(container, .weight)
                 width = Self.tolerantInt(container, .width)
-                needTransition = (try? container.decode(Bool.self, forKey: .needTransition))
-                    ?? (try? container.decode(Int.self, forKey: .needTransition)).map { $0 != 0 }
-                    ?? (try? container.decode(String.self, forKey: .needTransition)).map { $0 == "true" || $0 == "1" }
+                needTransition = Self.tolerantBool(container, .needTransition)
+            }
+
+            private static func tolerantBool(
+                _ container: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys
+            ) -> Bool? {
+                if let bool: Bool = try? container.decode(Bool.self, forKey: key) {
+                    return bool
+                }
+                if let int: Int = try? container.decode(Int.self, forKey: key) {
+                    return int != 0
+                }
+                if let string: String = try? container.decode(String.self, forKey: key) {
+                    return string == "true" || string == "1"
+                }
+                return nil
             }
 
             private static func tolerantInt(
                 _ container: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys
             ) -> Int? {
-                (try? container.decode(Int.self, forKey: key))
-                    ?? (try? container.decode(String.self, forKey: key)).flatMap(Int.init)
-                    ?? (try? container.decode(Double.self, forKey: key)).map { Int($0) }
+                if let int: Int = try? container.decode(Int.self, forKey: key) {
+                    return int
+                }
+                if let string: String = try? container.decode(String.self, forKey: key),
+                   let parsed = Int(string) {
+                    return parsed
+                }
+                if let double: Double = try? container.decode(Double.self, forKey: key) {
+                    return Int(double)
+                }
+                return nil
             }
         }
 
@@ -1642,8 +1663,13 @@ enum LXCatalogService {
             // The business code arrives as a JSON number
             // here, but accept the string form other NetEase
             // routes use.
-            code = (try? container.decode(Int.self, forKey: .code))
-                ?? (try? container.decode(String.self, forKey: .code)).flatMap(Int.init)
+            if let intCode: Int = try? container.decode(Int.self, forKey: .code) {
+                code = intCode
+            } else if let stringCode: String = try? container.decode(String.self, forKey: .code) {
+                code = Int(stringCode)
+            } else {
+                code = nil
+            }
             message = try? container.decode(String.self, forKey: .message)
             msg = try? container.decode(String.self, forKey: .msg)
             data = try? container.decode(Body.self, forKey: .data)
@@ -3892,7 +3918,10 @@ extension LXCatalogService {
             throw LXCatalogError.platformUnavailable
         }
         var lastError: Error?
-        if plugin.hasCapability("recommendations@1", "getPersonalFm") {
+        let canPersonalFM = await MainActor.run {
+            plugin.hasCapability("recommendations@1", "getPersonalFm")
+        }
+        if canPersonalFM {
             do {
                 let tracks = pluginTracks(try await plugin.personalFM(), platform: .tx)
                 if !tracks.isEmpty {
@@ -3952,7 +3981,9 @@ extension LXCatalogService {
             }
         }
         if seeds.isEmpty {
-            let likedIDs = Array(AccountStore.shared.likedTrackIDs.prefix(24))
+            let likedIDs = await MainActor.run {
+                Array(AccountStore.shared.likedTrackIDs.prefix(24))
+            }
             if !likedIDs.isEmpty,
                let details = try? await songDetails(ids: likedIDs) {
                 var seen = Set<String>()
