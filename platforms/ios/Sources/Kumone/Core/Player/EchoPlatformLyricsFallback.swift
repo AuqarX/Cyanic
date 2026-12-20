@@ -1,23 +1,22 @@
 import Foundation
 
-/// Echo platform lyric supply feeding the MeloX engine when MeloX's own
-/// sources (NetEase / AMLL TTML / QQ Music / custom source) find nothing:
-/// the QQ plugin's normalized lyrics (enabled or match-only), LX
-/// custom-source scripts (through the CodaChain hosts), the track's
-/// own platform catalogue lyrics (plugin-supplied through the
-/// `LXCatalogService` funnel) and the NetEase catalogue match for
-/// other platforms' tracks.
-/// All texts are parsed with MeloX's
-/// `LyricParser`; LX verbatim payloads
-/// (`[mm:ss.xxx]<offsetMs,durMs>word`) are first converted to
-/// NetEase YRC so MeloX's syllable parser can read them.
+/// Echo platform lyric supply feeding the lyric engine when the
+/// Cyanic pipeline's five sources find nothing: LX custom-source
+/// scripts (through the CodaChain hosts), the track's own
+/// platform catalogue lyrics (plugin-supplied through the
+/// `LXCatalogService` funnel) and the NetEase catalogue match
+/// for other platforms' tracks. QQ lyrics are no longer a leg
+/// here (fix175): the pipeline carries its own QQ source
+/// (plugin search + lyrics), so this fallback only runs after
+/// that leg already settled empty.
+/// All texts are parsed with the Cyanic `LyricParser`; LX
+/// verbatim payloads (`[mm:ss.xxx]<offsetMs,durMs>word`) are
+/// first converted to NetEase YRC so the syllable parser can
+/// read them.
 nonisolated enum EchoPlatformLyricsFallback {
     static func lines(for track: Track) async -> [LyricLine] {
         let sourceKey = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
         #if os(iOS)
-        if let pluginLines = await pluginQQLines(for: track, sourceKey: sourceKey) {
-            return pluginLines
-        }
         if !sourceKey.isEmpty,
            let lx = await LXHostCoordinator.shared.resolveLyrics(for: track) {
             let lines = parse(
@@ -25,10 +24,10 @@ nonisolated enum EchoPlatformLyricsFallback {
                 lxlyric: lx.lxlyric, yrc: lx.yrc)
             if !lines.isEmpty { return lines }
         }
-        // A QQ track skips this leg: leg 1 already asked the QQ
-        // plugin directly, and the funnel's tx leg is the same
-        // plugin supply — asking again would only repeat the
-        // plugin call (and its failure journal).
+        // A QQ track skips this leg: the pipeline's QQ source
+        // already asked the QQ plugin directly, and the
+        // funnel's tx leg is the same plugin supply — asking
+        // again would only repeat the plugin call.
         if !sourceKey.isEmpty, sourceKey != "tx",
            let native = try? await LXCatalogService.nativeLyrics(for: track) {
             let lines = parse(native: native)
@@ -44,76 +43,6 @@ nonisolated enum EchoPlatformLyricsFallback {
         }
         #endif
         return []
-    }
-
-    /// The QQ plugin's lyrics (stage 3): `PluginManager.lyrics`
-    /// returns the already-normalized `LyricResponse` — QRC word
-    /// timing has become YRC through the host's own decoder chain
-    /// in `PluginModels`, so the lines parse like any YRC supply.
-    /// A QQ track asks directly; another platform's track first
-    /// matches its QQ copy through the catalogue funnel (which
-    /// itself rides the plugin search when the plugin is active).
-    /// Nil when no QQ plugin can answer or it found no text —
-    /// the LX and catalogue legs below then run as before.
-    private static func pluginQQLines(for track: Track, sourceKey: String) async -> [LyricLine]? {
-        let canFetch = await MainActor.run {
-            PluginManager.shared.canFetchLyrics(provider: .qq)
-        }
-        guard canFetch else { return nil }
-        let qqTrack: Track
-        if sourceKey == "tx" {
-            qqTrack = track
-        } else if let matched = await LXCatalogService.matchingTrack(track, on: "tx") {
-            qqTrack = matched
-        } else {
-            return nil
-        }
-        let song = qqProviderSong(from: qqTrack)
-        do {
-            let manager = await MainActor.run { PluginManager.shared }
-            let response = try await manager.lyrics(provider: .qq, song: song)
-            guard let response else { return nil }
-            let lines = parse(
-                lyric: response.lrc?.lyric ?? "",
-                tlyric: response.tlyric?.lyric,
-                rlyric: response.romalrc?.lyric,
-                lxlyric: nil,
-                yrc: response.yrc?.lyric)
-            return lines.isEmpty ? nil : lines
-        } catch {
-            if error is CancellationError || Task.isCancelled { return nil }
-            await MainActor.run {
-                DiagnosticLogStore.shared.append(
-                    level: .warning, category: "插件",
-                    message: "QQ 插件歌词失败，回退后续歌词源",
-                    detail: "歌曲：《\(track.name)》\n插件原因：\(PlaybackFailure.describe(error))",
-                    runCategory: .lyrics)
-            }
-            return nil
-        }
-    }
-
-    /// A QQ track as the plugin's song model: the songmid rides
-    /// the reference (the plugin's lyric call keys off it), the
-    /// numeric id and media handles ride along for its fallbacks.
-    private static func qqProviderSong(from track: Track) -> ProviderSong {
-        let metadata = track.sourceMetadata
-        let mediaMid = [metadata["strMediaMid"], metadata["media_mid"]]
-            .compactMap { $0 }
-            .first { !$0.isEmpty }
-        return ProviderSong(
-            id: track.id,
-            name: track.name,
-            artists: track.artistNames,
-            album: track.album.name,
-            coverURL: track.album.picUrl.flatMap { URL(string: $0) },
-            duration: track.duration,
-            reference: .qq(QQTrackReference(
-                mid: metadata["songmid"],
-                mediaMid: mediaMid,
-                albumMID: metadata["albumMid"],
-                artists: nil)),
-            fee: track.fee)
     }
 
     static func parse(native: LXCatalogService.NativeLyrics) -> [LyricLine] {

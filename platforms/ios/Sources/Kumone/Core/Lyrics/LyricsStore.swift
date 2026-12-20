@@ -129,7 +129,7 @@ final class LyricsStore {
         let settings = AppSettings.shared
         guard settings.melismaFormatsRepairEnabled,
               !lines.isEmpty,
-              !LyricSourceMerger.isPureMusicPlaceholder(lines) else {
+              !CyanicLyricsRanking.isPureMusicPlaceholder(lines) else {
             return lines
         }
         return MelismaFormatsBridge.repairedLines(

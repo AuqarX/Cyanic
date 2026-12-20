@@ -1,0 +1,460 @@
+import Foundation
+
+/// Cache identity for one lyric load (fix175): the song's
+/// identity, the source preference, the automatic-mode
+/// source switches, the plugin supply serving NetEase and
+/// QQ (`<plugin>@<version>`, nil when no plugin answers),
+/// and the pipeline version. Any change produces a
+/// different key, so lyrics cached under another supply
+/// or switch combination are never served.
+nonisolated struct CyanicLyricsCacheKey: Hashable, Sendable {
+    static let pipelineVersion = "cyanic-lyrics-v1"
+
+    let songID: Int
+    let qqSongMid: String?
+    let kugouHash: String?
+    let title: String
+    let artist: String
+    let durationSeconds: Int
+    let preference: LyricSourcePreference
+    let amllEnabled: Bool
+    let qqEnabled: Bool
+    let kugouEnabled: Bool
+    let lrclibEnabled: Bool
+    let neteaseSupply: String?
+    let qqSupply: String?
+    let customSourceID: String?
+
+    init(
+        song: LyricsSongMetadata,
+        preference: LyricSourcePreference,
+        amllEnabled: Bool,
+        qqEnabled: Bool,
+        kugouEnabled: Bool,
+        lrclibEnabled: Bool,
+        neteaseSupply: String?,
+        qqSupply: String?,
+        customSourceID: String? = nil
+    ) {
+        songID = song.id
+        qqSongMid = song.qqSongMid
+        kugouHash = song.kugouHash
+        title = song.title
+        artist = song.artist
+        durationSeconds = song.durationSeconds
+        self.preference = preference
+        self.amllEnabled = amllEnabled
+        self.qqEnabled = qqEnabled
+        self.kugouEnabled = kugouEnabled
+        self.lrclibEnabled = lrclibEnabled
+        self.neteaseSupply = neteaseSupply
+        self.qqSupply = qqSupply
+        self.customSourceID = customSourceID
+    }
+
+    /// Canonical string hashed into the on-disk file name.
+    var canonicalDescription: String {
+        [
+            Self.pipelineVersion,
+            String(songID),
+            qqSongMid ?? "-",
+            kugouHash ?? "-",
+            title,
+            artist,
+            String(durationSeconds),
+            preference.rawValue,
+            amllEnabled ? "amll1" : "amll0",
+            qqEnabled ? "qq1" : "qq0",
+            kugouEnabled ? "kg1" : "kg0",
+            lrclibEnabled ? "lr1" : "lr0",
+            neteaseSupply ?? "-",
+            qqSupply ?? "-",
+            customSourceID ?? "-",
+        ].joined(separator: "|")
+    }
+}
+
+nonisolated enum CyanicLyricsCacheHit: Sendable {
+    case resolved(ResolvedLyrics)
+    /// A confirmed-empty verdict inside its TTL: every
+    /// attempted source answered empty and none failed.
+    case negative
+    case none
+}
+
+/// Two-level lyric cache (fix175): a 48-entry in-memory
+/// LRU in front of JSON files under
+/// `Caches/CyanicLyrics/v1/`. Negative entries (confirmed
+/// empty) expire after 24 hours; pure-music verdicts are
+/// stored as ordinary resolved results. All state is
+/// guarded by one lock; disk reads and writes are small
+/// synchronous JSON operations under the same lock.
+nonisolated final class CyanicLyricsCache: @unchecked Sendable {
+    static let memoryCapacity = 48
+    static let negativeTTL: TimeInterval = 24 * 60 * 60
+    /// Resolved entries expire so a wrong verdict (bad
+    /// version match, a source that later gains TTML)
+    /// cannot be served forever. Pure-music verdicts get
+    /// the shorter fuse.
+    static let resolvedTTL: TimeInterval = 30 * 24 * 60 * 60
+    static let pureMusicTTL: TimeInterval = 7 * 24 * 60 * 60
+
+    private enum Entry {
+        case resolved(ResolvedLyrics, storedAt: Date)
+        case negative(expiresAt: Date)
+    }
+
+    private let lock = NSLock()
+    private var memory: [CyanicLyricsCacheKey: Entry] = [:]
+    private var memoryOrder: [CyanicLyricsCacheKey] = []
+    private let directory: URL
+
+    init(directory: URL? = nil) {
+        if let directory {
+            self.directory = directory
+        } else {
+            let caches = FileManager.default.urls(
+                for: .cachesDirectory, in: .userDomainMask
+            )[0]
+            self.directory = caches
+                .appendingPathComponent("CyanicLyrics", isDirectory: true)
+                .appendingPathComponent("v1", isDirectory: true)
+        }
+    }
+
+    // MARK: - Lookup
+
+    func get(_ key: CyanicLyricsCacheKey) -> CyanicLyricsCacheHit {
+        lock.lock()
+        defer { lock.unlock() }
+        if let entry = memory[key] {
+            switch entry {
+            case .resolved(let resolved, let storedAt):
+                if Self.isFresh(resolved: resolved, storedAt: storedAt) {
+                    touch(key)
+                    return .resolved(resolved)
+                }
+                evict(key)
+                removeFile(for: key)
+            case .negative(let expiresAt):
+                if expiresAt > Date() {
+                    touch(key)
+                    return .negative
+                }
+                evict(key)
+            }
+        }
+        guard let dto = readDTO(for: key) else { return .none }
+        if dto.isNegative {
+            let expiresAt = Date(timeIntervalSince1970: dto.expiresAt ?? 0)
+            guard expiresAt > Date() else {
+                removeFile(for: key)
+                return .none
+            }
+            insert(.negative(expiresAt: expiresAt), for: key)
+            return .negative
+        }
+        guard let resolved = dto.resolvedLyrics else {
+            removeFile(for: key)
+            return .none
+        }
+        let storedAt = Date(timeIntervalSince1970: dto.storedAt)
+        guard Self.isFresh(resolved: resolved, storedAt: storedAt) else {
+            removeFile(for: key)
+            return .none
+        }
+        insert(.resolved(resolved, storedAt: storedAt), for: key)
+        return .resolved(resolved)
+    }
+
+    private static func isFresh(resolved: ResolvedLyrics, storedAt: Date) -> Bool {
+        let ttl = resolved.isPureMusic ? pureMusicTTL : resolvedTTL
+        return Date().timeIntervalSince(storedAt) < ttl
+    }
+
+    // MARK: - Store
+
+    func put(_ resolved: ResolvedLyrics, for key: CyanicLyricsCacheKey) {
+        lock.lock()
+        defer { lock.unlock() }
+        insert(.resolved(resolved, storedAt: Date()), for: key)
+        writeDTO(CacheDTO(resolved: resolved, canonical: key.canonicalDescription), for: key)
+    }
+
+    func putNegative(for key: CyanicLyricsCacheKey) {
+        lock.lock()
+        defer { lock.unlock() }
+        let expiresAt = Date().addingTimeInterval(Self.negativeTTL)
+        insert(.negative(expiresAt: expiresAt), for: key)
+        writeDTO(
+            CacheDTO(negativeExpiresAt: expiresAt, canonical: key.canonicalDescription),
+            for: key
+        )
+    }
+
+    // MARK: - Memory LRU (call with lock held)
+
+    private func touch(_ key: CyanicLyricsCacheKey) {
+        memoryOrder.removeAll { $0 == key }
+        memoryOrder.append(key)
+    }
+
+    private func insert(_ entry: Entry, for key: CyanicLyricsCacheKey) {
+        memory[key] = entry
+        touch(key)
+        while memoryOrder.count > Self.memoryCapacity {
+            let evicted = memoryOrder.removeFirst()
+            memory.removeValue(forKey: evicted)
+        }
+    }
+
+    private func evict(_ key: CyanicLyricsCacheKey) {
+        memory.removeValue(forKey: key)
+        memoryOrder.removeAll { $0 == key }
+    }
+
+    // MARK: - Disk (call with lock held)
+
+    private func fileURL(for key: CyanicLyricsCacheKey) -> URL {
+        directory.appendingPathComponent("\(stableHash(key.canonicalDescription)).json")
+    }
+
+    private func readDTO(for key: CyanicLyricsCacheKey) -> CacheDTO? {
+        let url = fileURL(for: key)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let dto = try? JSONDecoder().decode(CacheDTO.self, from: data),
+              dto.version == CyanicLyricsCacheKey.pipelineVersion,
+              dto.canonical == key.canonicalDescription else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        return dto
+    }
+
+    private func writeDTO(_ dto: CacheDTO, for key: CyanicLyricsCacheKey) {
+        do {
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(dto)
+            try data.write(to: fileURL(for: key), options: [.atomic])
+        } catch {
+            // The cache is best-effort: a failed write only
+            // costs a refetch next time.
+        }
+    }
+
+    private func removeFile(for key: CyanicLyricsCacheKey) {
+        try? FileManager.default.removeItem(at: fileURL(for: key))
+    }
+
+    /// FNV-1a 64-bit, hex-encoded. Stable across launches
+    /// (unlike Hasher), so file names survive restarts.
+    private func stableHash(_ text: String) -> String {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return String(hash, radix: 16)
+    }
+}
+
+// MARK: - On-disk DTO
+
+private nonisolated struct CacheDTO: Codable {
+    var version: String
+    /// The cache key's canonical description, stored so a
+    /// file-name hash collision can never serve another
+    /// song's lyrics.
+    var canonical: String
+    var storedAt: TimeInterval
+    var isNegative: Bool
+    var expiresAt: TimeInterval?
+    var source: String?
+    var quality: Int?
+    var isPureMusic: Bool?
+    var plainText: String?
+    var lines: [LineDTO]?
+
+    init(resolved: ResolvedLyrics, canonical: String) {
+        version = CyanicLyricsCacheKey.pipelineVersion
+        self.canonical = canonical
+        storedAt = Date().timeIntervalSince1970
+        isNegative = false
+        expiresAt = nil
+        source = resolved.source.rawValue
+        quality = resolved.quality.rawValue
+        isPureMusic = resolved.isPureMusic
+        plainText = resolved.plainText
+        lines = resolved.lines.map(LineDTO.init)
+    }
+
+    init(negativeExpiresAt: Date, canonical: String) {
+        version = CyanicLyricsCacheKey.pipelineVersion
+        self.canonical = canonical
+        storedAt = Date().timeIntervalSince1970
+        isNegative = true
+        expiresAt = negativeExpiresAt.timeIntervalSince1970
+        source = nil
+        quality = nil
+        isPureMusic = nil
+        plainText = nil
+        lines = nil
+    }
+
+    var resolvedLyrics: ResolvedLyrics? {
+        guard !isNegative,
+              let sourceRaw = source,
+              let source = LyricSource(rawValue: sourceRaw),
+              let qualityRaw = quality,
+              let quality = LyricQuality(rawValue: qualityRaw),
+              let lineDTOs = lines else {
+            return nil
+        }
+        return ResolvedLyrics(
+            source: source,
+            quality: quality,
+            lines: lineDTOs.map { $0.lyricLine },
+            isPureMusic: isPureMusic ?? false,
+            plainText: plainText
+        )
+    }
+}
+
+private nonisolated struct LineDTO: Codable {
+    var id: String
+    var time: TimeInterval
+    var duration: TimeInterval?
+    var timingKind: String
+    var text: String
+    var syllables: [SyllableDTO]
+    var romanization: String?
+    var romanizationSyllables: [SyllableDTO]
+    var translation: String?
+    var agent: AgentDTO?
+    var backgroundVocal: BackgroundVocalDTO?
+
+    init(_ line: LyricLine) {
+        id = line.id
+        time = line.time
+        duration = line.duration
+        timingKind = line.timingKind == .precise ? "precise" : "lineSynchronized"
+        text = line.text
+        syllables = line.syllables.map(SyllableDTO.init)
+        romanization = line.romanization
+        romanizationSyllables = line.romanizationSyllables.map(SyllableDTO.init)
+        translation = line.translation
+        agent = line.agent.map(AgentDTO.init)
+        backgroundVocal = line.backgroundVocal.map(BackgroundVocalDTO.init)
+    }
+
+    var lyricLine: LyricLine {
+        LyricLine(
+            id: id,
+            time: time,
+            duration: duration,
+            timingKind: timingKind == "precise" ? .precise : .lineSynchronized,
+            text: text,
+            syllables: syllables.map { $0.lyricSyllable },
+            romanization: romanization,
+            romanizationSyllables: romanizationSyllables.map { $0.lyricSyllable },
+            translation: translation,
+            agent: agent?.lyricAgent,
+            backgroundVocal: backgroundVocal?.lyricBackgroundVocal
+        )
+    }
+}
+
+private nonisolated struct SyllableDTO: Codable {
+    var text: String
+    var start: TimeInterval
+    var end: TimeInterval
+    var ruby: [RubyDTO]
+
+    init(_ syllable: LyricSyllable) {
+        text = syllable.text
+        start = syllable.startTime
+        end = syllable.endTime
+        ruby = syllable.ruby.map(RubyDTO.init)
+    }
+
+    var lyricSyllable: LyricSyllable {
+        LyricSyllable(
+            text: text,
+            startTime: start,
+            endTime: end,
+            ruby: ruby.map { $0.lyricRuby }
+        )
+    }
+}
+
+private nonisolated struct RubyDTO: Codable {
+    var text: String
+    var start: TimeInterval
+    var end: TimeInterval
+
+    init(_ ruby: LyricRubySyllable) {
+        text = ruby.text
+        start = ruby.startTime
+        end = ruby.endTime
+    }
+
+    var lyricRuby: LyricRubySyllable {
+        LyricRubySyllable(text: text, startTime: start, endTime: end)
+    }
+}
+
+private nonisolated struct AgentDTO: Codable {
+    var id: String
+    var name: String
+    var kind: String
+    var alignment: String
+
+    init(_ agent: LyricAgent) {
+        id = agent.identifier
+        name = agent.displayName
+        kind = agent.kind == .person ? "person" : "group"
+        alignment = agent.alignment == .normal ? "normal" : "flipped"
+    }
+
+    var lyricAgent: LyricAgent {
+        LyricAgent(
+            identifier: id,
+            displayName: name,
+            kind: kind == "person" ? .person : .group,
+            alignment: alignment == "normal" ? .normal : .flipped
+        )
+    }
+}
+
+private nonisolated struct BackgroundVocalDTO: Codable {
+    var time: TimeInterval
+    var duration: TimeInterval?
+    var text: String
+    var syllables: [SyllableDTO]
+    var translation: String?
+    var position: String
+
+    init(_ vocal: LyricBackgroundVocal) {
+        time = vocal.time
+        duration = vocal.duration
+        text = vocal.text
+        syllables = vocal.syllables.map(SyllableDTO.init)
+        translation = vocal.translation
+        position = vocal.position == .beforePrimary ? "beforePrimary" : "afterPrimary"
+    }
+
+    var lyricBackgroundVocal: LyricBackgroundVocal {
+        LyricBackgroundVocal(
+            time: time,
+            duration: duration,
+            text: text,
+            syllables: syllables.map { $0.lyricSyllable },
+            translation: translation,
+            position: position == "beforePrimary" ? .beforePrimary : .afterPrimary
+        )
+    }
+}

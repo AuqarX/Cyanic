@@ -56,12 +56,11 @@ nonisolated struct Song: Codable, Hashable, Identifiable, Sendable {
     /// the QQ lyric source can fetch by ID (build130). Not part
     /// of MeloX's original Song shape.
     var qqSongID: Int64? = nil
-    /// Platform lyric identifiers for the built-in aggregate
-    /// lyric sources (build131): QQ songmid (AMLL qq-lyrics
-    /// index), Kugou file hash (KRC), Kuwo rid (line lyrics).
+    /// Platform lyric identifiers for the Cyanic lyric
+    /// pipeline sources: QQ songmid (QQ leg + AMLL qq-lyrics
+    /// index), Kugou file hash (KRC).
     var qqSongMid: String? = nil
     var kugouHash: String? = nil
-    var kuwoRID: String? = nil
 
     var artistText: String {
         L10n.joined(
@@ -119,9 +118,6 @@ nonisolated struct Song: Codable, Hashable, Identifiable, Sendable {
         qqSongID = (source == "tx" && track.id > 0) ? Int64(track.id) : nil
         qqSongMid = source == "tx" ? track.sourceMetadata["songmid"] : nil
         kugouHash = source == "kg" ? track.sourceMetadata["hash"] : nil
-        kuwoRID = source == "kw"
-            ? (track.sourceMetadata["copyrightId"] ?? track.sourceMetadata["songmid"])
-            : nil
     }
 }
 

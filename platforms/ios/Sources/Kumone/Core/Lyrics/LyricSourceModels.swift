@@ -7,12 +7,11 @@ nonisolated enum LyricSource: String, Hashable, Sendable {
     case custom
     case local
     /// Echo seam: lyrics supplied by Echo's platform layer (LX
-    /// scripts/catalogues) when MeloX's own sources
-    /// find nothing. Not a MeloX case.
+    /// scripts/catalogues) when the Cyanic pipeline's own
+    /// sources find nothing.
     case echoPlatform
-    /// Built-in aggregate sources (build131).
+    /// Cyanic pipeline aggregate sources (fix175).
     case kugou
-    case kuwo
     case lrclib
 
     var title: String {
@@ -24,7 +23,6 @@ nonisolated enum LyricSource: String, Hashable, Sendable {
         case .custom: L10n.string("ui.lyrics.source.custom")
         case .echoPlatform: "平台歌词"
         case .kugou: "酷狗音乐"
-        case .kuwo: "酷我音乐"
         case .lrclib: "LRCLIB"
         }
     }
@@ -71,7 +69,7 @@ nonisolated struct ResolvedLyrics: Hashable, Sendable {
 nonisolated enum LyricQuality: Int, Hashable, Sendable {
     case fallback = 0
     case lrclibLineSynchronized = 1
-    case kuwoLineSynchronized = 2
+    case kugouLineSynchronized = 2
     case qqMusicLineSynchronized = 3
     case neteaseLineSynchronized = 4
     case kugouVerbatim = 5
@@ -93,10 +91,9 @@ nonisolated struct LyricsSongMetadata: Hashable, Sendable {
     /// by metadata (build130: search misses were a false
     /// pure-music path for QQ songs NetEase does not carry).
     let qqSongID: Int64?
-    /// Build131 aggregate lyric identifiers (see Song).
+    /// Cyanic pipeline lyric identifiers (see Song).
     let qqSongMid: String?
     let kugouHash: String?
-    let kuwoRID: String?
 
     init(song: Song) {
         id = song.id
@@ -107,7 +104,6 @@ nonisolated struct LyricsSongMetadata: Hashable, Sendable {
         qqSongID = song.qqSongID
         qqSongMid = song.qqSongMid
         kugouHash = song.kugouHash
-        kuwoRID = song.kuwoRID
     }
 }
 

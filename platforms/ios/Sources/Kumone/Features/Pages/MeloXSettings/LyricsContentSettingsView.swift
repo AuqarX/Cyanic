@@ -147,7 +147,7 @@ struct LyricsContentSettingsView: View {
                     "ui.settings.lyrics.content.default_source",
                     selection: $settings.lyricsSourcePreference
                 ) {
-                    ForEach(LyricSourcePreference.allCases.filter { $0 != .qqMusic }) { preference in
+                    ForEach(LyricSourcePreference.allCases) { preference in
                         Text(preference.title).tag(preference)
                     }
                 }
@@ -162,6 +162,37 @@ struct LyricsContentSettingsView: View {
                 .settingFeedback(
                     of: settings.lyricsAMLLSourceEnabled,
                     name: L10n.string("ui.settings.lyrics.content.amll_source")
+                )
+
+                // Cyanic pipeline source toggles (fix175):
+                // which of the five sources join the
+                // automatic race (NetEase always attempts
+                // when an ID resolves).
+                Toggle(
+                    "QQ 音乐歌词源",
+                    isOn: $settings.lyricsQQMusicSourceEnabled
+                )
+                .settingFeedback(
+                    of: settings.lyricsQQMusicSourceEnabled,
+                    name: "QQ 音乐歌词源"
+                )
+
+                Toggle(
+                    "酷狗歌词源",
+                    isOn: $settings.lyricsKugouSourceEnabled
+                )
+                .settingFeedback(
+                    of: settings.lyricsKugouSourceEnabled,
+                    name: "酷狗歌词源"
+                )
+
+                Toggle(
+                    "LRCLIB 歌词源",
+                    isOn: $settings.lyricsLRCLIBSourceEnabled
+                )
+                .settingFeedback(
+                    of: settings.lyricsLRCLIBSourceEnabled,
+                    name: "LRCLIB 歌词源"
                 )
 
             }

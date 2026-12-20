@@ -232,6 +232,8 @@ final class AppSettings {
         static let lyricsLongToneExpansionAmount =
             "lyricsLongToneExpansionAmount"
         static let lyricsPseudoWordByWord = "lyricsPseudoWordByWord"
+        static let lyricsKugouSourceEnabled = "lyricsKugouSourceEnabled"
+        static let lyricsLRCLIBSourceEnabled = "lyricsLRCLIBSourceEnabled"
         static let lyricsQQMusicSourceEnabled = "lyricsQQMusicSourceEnabled"
         static let lyricsRefreshRate = "lyricsRefreshRate"
         static let lyricsRomanizationDisplayMode =
@@ -642,6 +644,28 @@ final class AppSettings {
             defaults.set(
                 lyricsQQMusicSourceEnabled,
                 forKey: Key.lyricsQQMusicSourceEnabled
+            )
+        }
+    }
+
+    /// Cyanic lyric pipeline source toggles (fix175):
+    /// whether the Kugou / LRCLIB legs join the automatic
+    /// five-source race. Explicit single-source preferences
+    /// ignore these switches.
+    var lyricsKugouSourceEnabled: Bool {
+        didSet {
+            defaults.set(
+                lyricsKugouSourceEnabled,
+                forKey: Key.lyricsKugouSourceEnabled
+            )
+        }
+    }
+
+    var lyricsLRCLIBSourceEnabled: Bool {
+        didSet {
+            defaults.set(
+                lyricsLRCLIBSourceEnabled,
+                forKey: Key.lyricsLRCLIBSourceEnabled
             )
         }
     }
@@ -1257,28 +1281,24 @@ final class AppSettings {
         lyricsQQMusicSourceEnabled = defaults.object(
             forKey: Key.lyricsQQMusicSourceEnabled
         ) as? Bool ?? true
+        lyricsKugouSourceEnabled = defaults.object(
+            forKey: Key.lyricsKugouSourceEnabled
+        ) as? Bool ?? true
+        lyricsLRCLIBSourceEnabled = defaults.object(
+            forKey: Key.lyricsLRCLIBSourceEnabled
+        ) as? Bool ?? true
         customLyrics = defaults.data(forKey: Key.customLyrics).flatMap {
             try? JSONDecoder().decode(CustomLyricsCatalog.self, from: $0)
         } ?? CustomLyricsCatalog()
-        // Stage 4: the QQ lyric preference no longer exists as a
-        // supply (QQ lyrics come from the host plugin leg). The
-        // enum case stays for persistence compatibility; a
-        // stored `.qqMusic` migrates to `.automatic` on load
-        // and the stored value is rewritten so the migration
-        // runs once.
-        let storedLyricsSourcePreference = LyricSourcePreference(
+        // fix175: the QQ lyric preference is a real supply
+        // again — the Cyanic pipeline carries its own QQ leg
+        // (plugin search + lyrics), so a stored `.qqMusic`
+        // preference stands as chosen.
+        lyricsSourcePreference = LyricSourcePreference(
             rawValue: defaults.string(
                 forKey: Key.lyricsSourcePreference
             ) ?? ""
         ) ?? Self.defaultLyricsSourcePreference
-        lyricsSourcePreference = storedLyricsSourcePreference == .qqMusic
-            ? .automatic
-            : storedLyricsSourcePreference
-        if storedLyricsSourcePreference == .qqMusic {
-            defaults.set(
-                LyricSourcePreference.automatic.rawValue,
-                forKey: Key.lyricsSourcePreference)
-        }
         lyricsLiftMode = LyricsLiftMode(
             rawValue: defaults.string(forKey: Key.lyricsLiftMode) ?? ""
         ) ?? Self.defaultLyricsLiftMode
@@ -1644,6 +1664,8 @@ final class AppSettings {
         lyricsDuetLayoutEnabled = true
         lyricsAMLLSourceEnabled = true
         lyricsQQMusicSourceEnabled = true
+        lyricsKugouSourceEnabled = true
+        lyricsLRCLIBSourceEnabled = true
         customLyrics = CustomLyricsCatalog()
         lyricsSourcePreference = Self.defaultLyricsSourcePreference
         lyricsLiftMode = Self.defaultLyricsLiftMode
