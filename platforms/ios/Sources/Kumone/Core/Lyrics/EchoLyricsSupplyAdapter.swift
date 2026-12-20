@@ -1,10 +1,13 @@
-// Echo integration glue: adapts Echo's NeteaseAPI lyric response to
-// MeloX's NeteaseLyricPayload for injection into LyricsService.
-// Stage 3: when the NetEase plugin is active (enabled or
-// match-only), its normalized lyrics answer first through this
-// seam; any plugin miss or failure falls back to the built-in
-// `NeteaseAPI.lyric` in the same call. MeloX internals are not
-// touched — only which supply fills the payload changes.
+// Echo integration glue: adapts the NetEase plugin's normalized
+// lyric response to MeloX's NeteaseLyricPayload for injection
+// into LyricsService. Stage 4: the plugin is the only supply
+// behind this seam — when no plugin can answer, the seam
+// returns an empty payload (`neteaseNoLyrics: true`,
+// `isPureMusic: false`) instead of throwing, so the merger
+// reads "the NetEase source has no supply" and the pure-music
+// verdict gate stays open for the other sources. MeloX
+// internals are not touched — only which supply fills the
+// payload changes.
 import Foundation
 
 enum EchoLyricsSupplyAdapter {
@@ -12,16 +15,19 @@ enum EchoLyricsSupplyAdapter {
         if let pluginPayload = await pluginLyrics(id: id) {
             return pluginPayload
         }
-        let response = try await NeteaseAPI.lyric(id: id)
-        return payload(from: response)
+        return NeteaseLyricPayload(
+            yrc: nil, lrc: nil,
+            translatedYRC: nil, translatedLRC: nil,
+            romanizedYRC: nil, romanizedLRC: nil,
+            isPureMusic: false, neteaseNoLyrics: true)
     }
 
     /// The NetEase plugin's lyrics for the song, adapted to the
     /// payload. Nil when no plugin can answer, the plugin found
     /// no lyric text, or the plugin call failed — the caller then
-    /// asks the built-in supply. The plugin's `LyricResponse` is
-    /// already normalized by `PluginModels` (YRC word timing
-    /// intact), so the field mapping is the built-in one.
+    /// returns the empty payload. The plugin's `LyricResponse`
+    /// is already normalized by `PluginModels` (YRC word timing
+    /// intact), so the field mapping is a plain field copy.
     private static func pluginLyrics(id: Int) async -> NeteaseLyricPayload? {
         let song = ProviderSong(
             id: id, name: "", artists: "", album: "",
@@ -39,7 +45,7 @@ enum EchoLyricsSupplyAdapter {
             return payload(from: response)
         } catch {
             if error is CancellationError || Task.isCancelled { return nil }
-            await journalFallback(id: id, error: error)
+            await journalPluginFailure(id: id, error: error)
             return nil
         }
     }
@@ -58,12 +64,14 @@ enum EchoLyricsSupplyAdapter {
         )
     }
 
-    /// Read-path fallback journal (stage 3 switching semantics).
-    private static func journalFallback(id: Int, error: Error) async {
+    /// Plugin failure journal: the NetEase lyric source has no
+    /// supply for this song; the merger proceeds with the other
+    /// sources.
+    private static func journalPluginFailure(id: Int, error: Error) async {
         await MainActor.run {
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "插件",
-                message: "网易云插件歌词失败，回退内置歌词",
+                message: "网易云插件歌词失败，网易云歌词源无供给",
                 detail: "歌曲 id：\(id)\n插件原因：\(PlaybackFailure.describe(error))",
                 runCategory: .lyrics)
         }

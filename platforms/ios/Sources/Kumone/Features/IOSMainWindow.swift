@@ -80,6 +80,14 @@ public struct IOSMainWindow: View {
     @State private var settingsPath = NavigationPath()
     /// 设置改走底部浮出 sheet（MeloX 形态），不再切到设置 tab 页。
     @State private var showSettingsSheet = false
+    /// 插件管理直达 sheet（阶段4）：无插件空态的
+    /// 「去插件管理」经 openPluginManager 环境动作
+    /// 打开此 sheet。设置页的 SettingsPage 为文件
+    /// 私有类型、SettingsSheetView 导航栈无 path
+    /// 绑定，主窗口无法以 path 预推插件页，故以同
+    /// 形态 sheet 直接承载设置二级页同款
+    /// PluginManagerView（设置「插件」页即此视图）。
+    @State private var showPluginManagerSheet = false
     /// 冷启动预热只跑一次（承接原启动协调器的 didStart 守卫）。
     @State private var didWarmUp = false
     /// 悬浮歌词 PiP 源层延后到首帧后挂载（fix166 冷
@@ -130,6 +138,9 @@ public struct IOSMainWindow: View {
                 padPlayerActive = false
                 selectedTab = .profile
                 profilePath = NavigationPath()
+            })
+            .environment(\.openPluginManager, {
+                showPluginManagerSheet = true
             })
             .task {
                 // 冷启动错峰（#137 P6 + fix166）：.task 在
@@ -212,6 +223,26 @@ public struct IOSMainWindow: View {
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsSheetView()
             }
+            .sheet(isPresented: $showPluginManagerSheet) {
+                NavigationStack {
+                    PluginManagerView()
+                        .appDestinations()
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button {
+                                    showPluginManagerSheet = false
+                                } label: {
+                                    Image(systemName: "xmark")
+                                }
+                                .accessibilityLabel("关闭插件管理")
+                            }
+                        }
+                }
+                .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+                .presentationDetents([.large])
+                .presentationCornerRadius(32)
+                .presentationDragIndicator(.hidden)
+            }
             // 灵动岛播放进度环（#123）：挂主界面根层、四 tab
             // 之上；播放页全屏呈现时隐藏（播放页有自己的进度
             // 条），设置 sheet 与搜索全屏等模态由系统呈现层盖
@@ -244,9 +275,8 @@ public struct IOSMainWindow: View {
     /// - 2 档（空闲延后）：会话刷新 800ms、云端
     ///   收藏同步 1000ms、LX 音源检查与自动备份
     ///   1200ms（备份内部仍先等本地库解码再判
-    ///   恢复，顺序不变）、搜索默认词预热与
-    ///   MetricKit 订阅 1800ms（预热与诊断交付
-    ///   均不依赖启动瞬间）。
+    ///   恢复，顺序不变）、MetricKit 订阅
+    ///   1800ms（诊断交付不依赖启动瞬间）。
     /// 各任务彼此独立、失败互不影响，与原预加载
     /// 任务一一对应。原协调器的在线探活只服务于
     /// 闪屏文案，随闪屏一并删除。
@@ -330,11 +360,6 @@ public struct IOSMainWindow: View {
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(1200))
             AppDataBackupManager.shared.startAutomaticBackup()
-        }
-
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(1800))
-            _ = try? await NeteaseAPI.searchDefaultKeyword()
         }
 
         Task { @MainActor in
@@ -1246,8 +1271,8 @@ private struct PadSidebarView: View {
     private func loadPadPlatformPlaylists() async {
         switch padHomePlatform {
         case .tx:
-            guard qqMusic.isLoggedIn, let cookie = qqMusic.cookie,
-                  let lists = try? await QQMusicAPI.shared.userPlaylists(cookie: cookie) else {
+            guard qqMusic.isLoggedIn,
+                  let lists = try? await OfficialCollectionsService.accountPlaylists(platform: .tx) else {
                 guard !Task.isCancelled else { return }
                 padPlatformPlaylists = []
                 return

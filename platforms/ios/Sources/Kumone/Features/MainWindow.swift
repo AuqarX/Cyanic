@@ -54,6 +54,12 @@ struct MainWindow: View {
         #endif
         .playerChrome(detailWidth: detailWidth)
         .environment(\.openLogin, { showLogin = true })
+        // 无插件空态「去插件管理」（阶段4）：macOS 推入
+        // 详情栈的插件管理路由（iOS 由主窗口注入
+        // sheet 形态）。
+        .environment(\.openPluginManager, {
+            path.append(Destination.pluginManager)
+        })
         .task {
 #if os(macOS)
             // Keep this action in the app delegate: when the user closes the
@@ -62,6 +68,11 @@ struct MainWindow: View {
             AppDelegate.shared?.openMainWindow = { openWindow(id: "main") }
 #endif
             DesktopLyricsController.shared.sync(with: settings.showDesktopLyrics)
+            // 阶段4 插件先行序（与 iOS 同序）：先装账号桥
+            // 并 bootstrap 插件，平台到达时桥恢复会话，
+            // 再 bootstrap 账号门面。
+            PluginAccountBridge.shared.install()
+            await PluginManager.shared.bootstrap()
             await account.bootstrap()
         }
         .onChange(of: settings.showDesktopLyrics) { _ in
@@ -80,7 +91,19 @@ struct MainWindow: View {
             }
         }
         .sheet(isPresented: $showLogin) {
-            LoginSheet()
+            // 阶段4 插件单路登录 sheet：网易云插件在场
+            // 直达插件登录；不在场落账号页双平台未启用
+            // 态，行内可进插件管理（本 sheet 栈注册
+            // destinations 承接）。
+            if let target = PluginLoginRouting.target(for: .netease) {
+                PluginLoginRouting.sheetContent(for: target)
+            } else {
+                NavigationStack {
+                    AccountSyncView()
+                        .appDestinations()
+                }
+                .environment(QQMusicSessionStore.shared)
+            }
         }
         .overlay {
             if player.showNowPlaying {

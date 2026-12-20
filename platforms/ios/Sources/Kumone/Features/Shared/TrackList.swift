@@ -1211,7 +1211,6 @@ struct TrackListView: View {
     /// `tracks` itself, as before.
     var queueTracks: [Track]? = nil
     var style: TrackRowStyle = .full
-    var privileges: [Int: TrackPrivilege] = [:]
     var source: PlaySource = .none
     /// The place this list belongs to, for the Dock menu's recents.
     var context: PlayContext?
@@ -1295,7 +1294,6 @@ struct TrackListView: View {
         var visibleMix: Int
         var queueMix: Int
         var probeHash: Int
-        var privilegesHash: Int
         var lxSelected: Bool
         var modeUsesCustom: Bool
         var isLoggedIn: Bool
@@ -1402,23 +1400,15 @@ struct TrackListView: View {
                 probeHasher.combine(track.embeddedPrivilege)
                 probeHasher.combine(track.trackNo)
                 probeHasher.combine(track.disc)
-                probeHasher.combine(privileges[track.id])
             }
         }
         let queueContext = queueTracks ?? tracks
         probes(visibleTracks)
         probes(queueContext)
-        var privilegesHasher = Hasher()
-        privilegesHasher.combine(privileges.count)
-        for (id, privilege) in privileges {
-            privilegesHasher.combine(id)
-            privilegesHasher.combine(privilege)
-        }
         return DerivedVersionKey(
             visibleMix: mix(visibleTracks),
             queueMix: mix(queueContext),
             probeHash: probeHasher.finalize(),
-            privilegesHash: privilegesHasher.finalize(),
             lxSelected: flags.lxSelected,
             modeUsesCustom: flags.modeUsesCustom,
             isLoggedIn: flags.isLoggedIn,
@@ -1542,7 +1532,6 @@ struct TrackListView: View {
         tracks: [Track],
         queueTracks: [Track]? = nil,
         style: TrackRowStyle = .full,
-        privileges: [Int: TrackPrivilege] = [:],
         source: PlaySource = .none,
         context: PlayContext? = nil,
         removableFromPlaylistID: Int? = nil,
@@ -1562,7 +1551,6 @@ struct TrackListView: View {
         self.tracks = tracks
         self.queueTracks = queueTracks
         self.style = style
-        self.privileges = privileges
         self.source = source
         self.context = context
         self.removableFromPlaylistID = removableFromPlaylistID
@@ -1907,7 +1895,6 @@ struct TrackListView: View {
         // sources (Coda's mode-aware playability).
         if flags.lxSelected, flags.modeUsesCustom { return .playable }
         return track.playability(
-            privilege: privileges[track.id],
             isLoggedIn: flags.isLoggedIn,
             vipType: flags.vipType
         )

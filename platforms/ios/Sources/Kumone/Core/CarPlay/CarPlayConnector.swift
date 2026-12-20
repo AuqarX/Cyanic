@@ -365,6 +365,18 @@ public final class CarPlayConnector: NSObject {
         interfaceController?.pushTemplate(template, animated: true, completion: nil)
     }
 
+    /// Stage 4: every CarPlay catalogue read is plugin-supplied
+    /// through the funnel. Without an enabled NetEase plugin the
+    /// sections are empty and the empty-state wording names the
+    /// plugin instead of a generic "no content".
+    private var neteasePluginAbsent: Bool {
+        PluginManager.shared.platform(for: .netease) == nil
+    }
+
+    private var pluginAbsentEmptyTitles: [String] {
+        [String(localized: "网易云插件未启用")]
+    }
+
     /// Opens the current track's album, falling back to its first artist when the track carries no
     /// album (cloud-disk uploads and some FM tracks decode with `album.id == 0`).
     private func showAlbumOrArtistOfCurrentTrack() {
@@ -373,14 +385,19 @@ public final class CarPlayConnector: NSObject {
         if track.album.id > 0 {
             pushTracks(
                 title: track.album.name,
-                load: { try? await NeteaseAPI.album(id: track.album.id).songs },
+                load: {
+                    try? await LXCatalogService.albumTracks(
+                        source: .wy, albumID: String(track.album.id),
+                        name: track.album.name,
+                        artistName: track.artists.first?.name ?? "")
+                },
                 context: .album(id: track.album.id, name: track.album.name),
                 source: .album(track.album.id)
             )
         } else if let artist = track.artists.first, artist.id > 0 {
             pushTracks(
                 title: artist.name,
-                load: { try? await NeteaseAPI.artist(id: artist.id).hotSongs },
+                load: { try? await LXCatalogService.artistTracks(source: .wy, id: String(artist.id)) },
                 context: .artist(id: artist.id, name: artist.name),
                 source: .artist(artist.id)
             )
@@ -460,13 +477,17 @@ public final class CarPlayConnector: NSObject {
             ))
         }
 
-        // 2. Recommended playlists
-        sections.append(contentsOf: CarPlayTemplateFactory.playlistSections(
-            content.recommendPlaylists,
-            onPlaylistTap: { [weak self] playlist in
-                self?.pushPlaylistDetail(playlist)
-            }
-        ))
+        // 2. Recommended playlists (skipped when empty so a
+        // plugin-absent load reaches the tab's empty state
+        // instead of rendering a blank section)
+        if !content.recommendPlaylists.isEmpty {
+            sections.append(contentsOf: CarPlayTemplateFactory.playlistSections(
+                content.recommendPlaylists,
+                onPlaylistTap: { [weak self] playlist in
+                    self?.pushPlaylistDetail(playlist)
+                }
+            ))
+        }
 
         // 3. Radar playlists — login-only
         if loggedIn, !content.radarPlaylists.isEmpty {
@@ -512,7 +533,9 @@ public final class CarPlayConnector: NSObject {
 
         recommendTab.updateSections(sections)
         if sections.isEmpty {
-            recommendTab.emptyViewTitleVariants = ["暂无推荐歌单"]
+            recommendTab.emptyViewTitleVariants = neteasePluginAbsent
+                ? pluginAbsentEmptyTitles
+                : ["暂无推荐歌单"]
         }
     }
 
@@ -546,7 +569,7 @@ public final class CarPlayConnector: NSObject {
                 return
             }
             do {
-                let tracks = try await NeteaseAPI.intelligenceList(songID: seed, playlistID: likedList.id)
+                let tracks = try await LXCatalogService.intelligenceList(platform: .wy, songID: seed, playlistID: likedList.id)
                 guard !tracks.isEmpty else {
                     FeedbackCenter.shared.show(String(localized: "心动模式暂时不可用"), kind: .failure)
                     return
@@ -567,12 +590,15 @@ public final class CarPlayConnector: NSObject {
     /// Mirrors the category chips in App ExploreView (All / Featured / Toplists / Official / Chinese).
     private func updateCuratedTab() {
         guard let curatedTab else { return }
-        var sections = CarPlayTemplateFactory.playlistSections(
-            content.highQualityPlaylists,
-            onPlaylistTap: { [weak self] playlist in
-                self?.pushPlaylistDetail(playlist)
-            }
-        )
+        var sections: [CPListSection] = []
+        if !content.highQualityPlaylists.isEmpty {
+            sections.append(contentsOf: CarPlayTemplateFactory.playlistSections(
+                content.highQualityPlaylists,
+                onPlaylistTap: { [weak self] playlist in
+                    self?.pushPlaylistDetail(playlist)
+                }
+            ))
+        }
         if !content.hotPlaylists.isEmpty {
             let hotItems = content.hotPlaylists.map { playlist -> CPListItem in
                 let item = CPListItem(text: playlist.name, detailText: nil)
@@ -619,7 +645,9 @@ public final class CarPlayConnector: NSObject {
         curatedTab.updateSections(sections)
         if content.highQualityPlaylists.isEmpty, content.hotPlaylists.isEmpty, content.toplists.isEmpty,
            content.officialPlaylists.isEmpty, content.chinesePlaylists.isEmpty {
-            curatedTab.emptyViewTitleVariants = ["暂无精选歌单"]
+            curatedTab.emptyViewTitleVariants = neteasePluginAbsent
+                ? pluginAbsentEmptyTitles
+                : ["暂无精选歌单"]
         }
     }
 
@@ -632,7 +660,9 @@ public final class CarPlayConnector: NSObject {
         let loggedIn = AccountStore.shared.isLoggedIn
         if !loggedIn {
             fmTab.updateSections([])
-            fmTab.emptyViewTitleVariants = [String(localized: "请先登录网易云音乐")]
+            fmTab.emptyViewTitleVariants = neteasePluginAbsent
+                ? pluginAbsentEmptyTitles
+                : [String(localized: "请先登录网易云音乐")]
             return
         }
         let player = PlayerService.shared
@@ -677,7 +707,9 @@ public final class CarPlayConnector: NSObject {
         let account = AccountStore.shared
         guard account.isLoggedIn else {
             libraryTab.updateSections([])
-            libraryTab.emptyViewTitleVariants = [String(localized: "请先登录网易云音乐")]
+            libraryTab.emptyViewTitleVariants = neteasePluginAbsent
+                ? pluginAbsentEmptyTitles
+                : [String(localized: "请先登录网易云音乐")]
             return
         }
         let model = CarPlayLibraryModel(
@@ -809,7 +841,9 @@ public final class CarPlayConnector: NSObject {
         pushTracks(
             title: album.name,
             load: {
-                try? await NeteaseAPI.album(id: album.id).songs
+                try? await LXCatalogService.albumTracks(
+                    source: .wy, albumID: String(album.id),
+                    name: album.name, artistName: album.artistName)
             },
             context: .album(id: album.id, name: album.name),
             source: .album(album.id)
@@ -821,7 +855,7 @@ public final class CarPlayConnector: NSObject {
         pushTracks(
             title: artist.name,
             load: {
-                try? await NeteaseAPI.artist(id: artist.id).hotSongs
+                try? await LXCatalogService.artistTracks(source: .wy, id: String(artist.id))
             },
             context: .artist(id: artist.id, name: artist.name),
             source: .artist(artist.id)

@@ -10,6 +10,9 @@ struct AlbumDetailView: View {
     @State private var otherAlbums: [AlbumSummary] = []
     @State private var isSubscribed = false
     @State private var isLoading = true
+    /// 阶段4：网易云插件未启用空态，与加载
+    /// 失败分开呈现。
+    @State private var isPluginUnavailable = false
     @State private var errorMessage: String?
     @State private var filter = ""
     @State private var searchExpanded = false
@@ -22,7 +25,6 @@ struct AlbumDetailView: View {
     @State private var favorites = FavoritesStore.shared
 
     private var player: PlayerService { PlayerService.shared }
-    @Environment(AccountStore.self) private var account
     @Environment(\.dismiss) private var dismiss
 
     private var filteredTracks: [Track] {
@@ -65,6 +67,9 @@ struct AlbumDetailView: View {
                         if let album {
                             content(album, pageWidth: geometry.size.width,
                                     topInset: geometry.safeAreaInsets.top)
+                        } else if isPluginUnavailable {
+                            PlatformUnavailableView(platformName: "网易云音乐")
+                                .frame(minHeight: 520)
                         } else if isLoading {
                             DetailLoadingState(text: "正在载入专辑")
                         } else if let errorMessage {
@@ -104,7 +109,7 @@ struct AlbumDetailView: View {
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .publishDetailBackdrop(isLight: immersiveIsLight)
         .artistNavigationChromeHidden()
-        .task(id: albumID) {
+        .task(id: "\(albumID)-\(LXCatalogPlatform.wy.isPluginAvailable)") {
             await load()
         }
         #if os(iOS)
@@ -304,6 +309,18 @@ struct AlbumDetailView: View {
     // MARK: - Actions (unchanged logic)
 
     private func load() async {
+        // 可用性门（阶段4）：无插件落空态，不发
+        // 请求；已上屏旧专辑一并清除。
+        guard LXCatalogPlatform.wy.isPluginAvailable else {
+            isPluginUnavailable = true
+            isLoading = false
+            album = nil
+            tracks = []
+            otherAlbums = []
+            errorMessage = nil
+            return
+        }
+        isPluginUnavailable = false
         isLoading = true
         errorMessage = nil
         do {
@@ -311,21 +328,27 @@ struct AlbumDetailView: View {
             album = response.album
             tracks = response.songs
             isLoading = false
-            // 插件无 albumDynamic（入口回 nil）：动态信息
-            // 不展示，订阅态改走收藏门面回读（D 插件分支）。
-            if let dynamic = await LXCatalogService.albumDynamic(albumID: albumID) {
-                isSubscribed = dynamic.isSub ?? false
-            } else if PluginManager.shared.platform(for: .netease) != nil {
-                isSubscribed = await OfficialCollectionsService.albumCollectedState(
-                    platform: .wy, albumID: String(albumID)) ?? false
-            }
+            // 订阅态恒走收藏门面回读（阶段4）：
+            // albumDynamic 入口已删，门面内部判插件
+            // 会话回读订阅态。
+            isSubscribed = await OfficialCollectionsService.albumCollectedState(
+                platform: .wy, albumID: String(albumID)) ?? false
             if let artistID = response.album.artist?.id,
                let albums = try? await LXCatalogService.artistAlbums(artistID: artistID, limit: 12) {
                 otherAlbums = albums.hotAlbums.filter { $0.id != albumID }
             }
         } catch {
             isLoading = false
-            errorMessage = error.localizedDescription
+            if let catalogError = error as? LXCatalogError,
+               catalogError == .platformUnavailable {
+                isPluginUnavailable = true
+                album = nil
+                tracks = []
+                otherAlbums = []
+                errorMessage = nil
+            } else {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 

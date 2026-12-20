@@ -614,19 +614,6 @@ final class AppSettings {
         }
     }
 
-    /// Stage 3 host gate (not a MeloX setting): true while the QQ
-    /// plugin is enabled and supplies QQ lyrics through the host
-    /// fallback leg (`EchoPlatformLyricsFallback`). The lyric
-    /// pipeline's built-in QQ leg stands down then, so one QQ
-    /// supply answers instead of two. Read fresh from the plugin
-    /// registry on every access — enabling, disabling or stopping
-    /// the plugin applies to the next lyric load. Match-only does
-    /// not gate: the built-in QQ leg stays, and the plugin adds
-    /// its supply in the fallback leg.
-    var qqMusicLyricsSuppliedByPlugin: Bool {
-        PluginManager.shared.platform(for: .qq) != nil
-    }
-
     var customLyrics: CustomLyricsCatalog {
         didSet { defaults.set(try? JSONEncoder().encode(customLyrics), forKey: Key.customLyrics) }
     }
@@ -1235,11 +1222,25 @@ final class AppSettings {
         customLyrics = defaults.data(forKey: Key.customLyrics).flatMap {
             try? JSONDecoder().decode(CustomLyricsCatalog.self, from: $0)
         } ?? CustomLyricsCatalog()
-        lyricsSourcePreference = LyricSourcePreference(
+        // Stage 4: the QQ lyric preference no longer exists as a
+        // supply (QQ lyrics come from the host plugin leg). The
+        // enum case stays for persistence compatibility; a
+        // stored `.qqMusic` migrates to `.automatic` on load
+        // and the stored value is rewritten so the migration
+        // runs once.
+        let storedLyricsSourcePreference = LyricSourcePreference(
             rawValue: defaults.string(
                 forKey: Key.lyricsSourcePreference
             ) ?? ""
         ) ?? Self.defaultLyricsSourcePreference
+        lyricsSourcePreference = storedLyricsSourcePreference == .qqMusic
+            ? .automatic
+            : storedLyricsSourcePreference
+        if storedLyricsSourcePreference == .qqMusic {
+            defaults.set(
+                LyricSourcePreference.automatic.rawValue,
+                forKey: Key.lyricsSourcePreference)
+        }
         lyricsLiftMode = LyricsLiftMode(
             rawValue: defaults.string(forKey: Key.lyricsLiftMode) ?? ""
         ) ?? Self.defaultLyricsLiftMode

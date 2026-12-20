@@ -1,9 +1,11 @@
 import SwiftUI
 
-/// Song comments route through `LXCatalogService` (stage 3 E2): a track
-/// whose own platform has an active plugin reads that plugin's comments;
-/// otherwise comments come from NetEase (a non-NetEase track is matched
-/// to its NetEase record first), exactly as before.
+/// Song comments route through `LXCatalogService` (stage 4, plugin
+/// only): a track whose own platform has an active plugin reads that
+/// plugin's comments; otherwise the NetEase plugin's comments are used
+/// (a non-NetEase track is matched to its NetEase record first). With
+/// no NetEase plugin the sheet shows the plugin-unavailable state
+/// instead of matching against a missing search leg.
 struct SongCommentsSheet: View {
     private enum Sort: String, CaseIterable, Identifiable {
         case hot
@@ -28,7 +30,6 @@ struct SongCommentsSheet: View {
     @State private var error: String?
     @State private var retryToken = 0
     @State private var metadataNotice: String?
-    @State private var neteaseSongID: Int?
     @State private var draft = ""
     /// 评论路由状态（加载时现查 PluginManager 定路由）：
     /// 发表可用性、生效平台、是否插件路由、点赞/删除
@@ -41,7 +42,6 @@ struct SongCommentsSheet: View {
     }
     @State private var postingState: PostingState = .loginRequired
     @State private var commentPlatform: LXCatalogPlatform = .wy
-    @State private var usesPluginComments = false
     @State private var canLikeComments = false
     @State private var canDeleteComments = false
     /// 评论实际作用的曲目：自身平台插件路由时为原曲，
@@ -53,8 +53,9 @@ struct SongCommentsSheet: View {
     @State private var isPosting = false
     @State private var postStatusIsError = false
     @State private var backdropImage: PlatformImage?
-    @State private var showWebComment = false
-    @State private var needsWebComment = false
+    /// 错误态是否属插件未启用（决定是否给「去插件
+    /// 管理」按钮；普通网络错误只给重新加载）。
+    @State private var pluginUnavailable = false
 
     /// 当前选中段的评论（#137 F4-11）：选中段为空
     /// 就如实为空，不再静默回退另一段数据造成
@@ -93,8 +94,14 @@ struct SongCommentsSheet: View {
                         emptyState(title: "评论加载失败",
                                    detail: ErrorStateView.friendlyPresentation(for: error).text,
                                    icon: "wifi.exclamationmark")
-                        Button("重新加载") { retryToken += 1 }
+                        if pluginUnavailable {
+                            NavigationLink(value: Destination.pluginManager) {
+                                Text("去插件管理")
+                            }
                             .buttonStyle(.borderedProminent)
+                        }
+                        Button("重新加载") { retryToken += 1 }
+                            .buttonStyle(.bordered)
                     }
                 } else {
                     VStack(spacing: Theme.Spacing.none) {
@@ -190,6 +197,7 @@ struct SongCommentsSheet: View {
                     }
                 }
             }
+            .appDestinations()
             .navigationTitle("评论")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -247,24 +255,6 @@ struct SongCommentsSheet: View {
             EmptyView()
         } else {
         VStack(spacing: Theme.Spacing.sm) {
-            if postStatusIsError {
-                if needsWebComment, let songID = neteaseSongID {
-                    Button {
-                        showWebComment = true
-                    } label: {
-                        Label("用网易云网页版发表", systemImage: "safari.fill")
-                            .font(AppFont.font(.subheadline, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity, minHeight: 40)
-                            .background(Theme.accent, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .sheet(isPresented: $showWebComment) {
-                        NeteaseWebCommentSheet(songID: songID)
-                    }
-                }
-            }
-
             if canPost {
                 HStack(alignment: .bottom, spacing: Theme.Spacing.md) {
                     TextField(commentPlatform == .tx ? "发表评论（QQ 音乐）" : "发表评论（网易云）",
@@ -295,10 +285,12 @@ struct SongCommentsSheet: View {
                 }
             } else {
                 Button {
-                    if commentPlatform == .tx,
-                       let target = PluginLoginRouting.target(for: .tx) {
+                    if let target = PluginLoginRouting.target(for: commentPlatform) {
                         pluginLoginTarget = target
                     } else {
+                        // 无插件：先关 sheet 再落账号页未启用
+                        // 态，避免 sheet 盖住账号页。
+                        dismiss()
                         openLogin()
                     }
                 } label: {
@@ -336,18 +328,19 @@ struct SongCommentsSheet: View {
         latestLoadFailed = false
         metadataNotice = nil
         postStatusIsError = false
-        needsWebComment = false
+        pluginUnavailable = false
 
         do {
             let source = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
             let sourceIsNetease = source.isEmpty || source == "wy" || source == "netease" || source == "163"
             let trackIsQQ = source == "tx" || source == "qq" || source == "qqmusic"
 
-            // 评论路由现查（阶段3 E2）：曲目自身平台插件
-            // 活跃时走该插件评论（C 入口内分发）；QQ 无
-            // 插件或非账号平台曲目走现行网易云匹配路
-            // （匹配到的网易云曲目再经 C 入口，网易云
-            // 插件活跃时自动走插件评论）。
+            // 评论路由现查（阶段4 插件单路）：曲目自身
+            // 平台插件活跃时走该插件评论；其余走网易云
+            // 插件评论（非网易云曲目先匹配网易云记录）。
+            // 网易云插件缺失时短路落未启用态，不进
+            // 匹配（匹配的网易云搜索腿同为插件单路，
+            // 必失败且错误文案误导）。
             var resolvedTrack = track
             var routePlatform: LXCatalogPlatform = .wy
             if trackIsQQ, PluginManager.shared.platform(for: .qq) != nil {
@@ -355,15 +348,23 @@ struct SongCommentsSheet: View {
             } else if sourceIsNetease {
                 routePlatform = .wy
             } else {
+                guard PluginManager.shared.platform(for: .netease) != nil else {
+                    throw SongCommentsError.pluginUnavailable
+                }
                 resolvedTrack = try await matchedNeteaseTrack()
                 routePlatform = .wy
+            }
+            if routePlatform == .wy,
+               PluginManager.shared.platform(for: .netease) == nil {
+                throw SongCommentsError.pluginUnavailable
             }
 
             do {
                 try await loadSegments(for: resolvedTrack, routePlatform: routePlatform)
             } catch {
-                // QQ 插件评论失败（无评论能力或抛错）：按读
-                // 路径回退现行网易云匹配路一次，不整页报错。
+                // QQ 插件评论失败（无评论能力或抛错）：跨
+                // 平台回退网易云插件匹配路一次（插件→插件
+                // 回退，非内置回退），不整页报错。
                 guard routePlatform == .tx else { throw error }
                 resolvedTrack = try await matchedNeteaseTrack()
                 routePlatform = .wy
@@ -372,7 +373,6 @@ struct SongCommentsSheet: View {
 
             commentTrack = resolvedTrack
             commentPlatform = routePlatform
-            neteaseSongID = routePlatform == .wy ? resolvedTrack.id : nil
             applyPostingState(routePlatform: routePlatform)
 
             if (routePlatform == .wy && !sourceIsNetease)
@@ -384,6 +384,8 @@ struct SongCommentsSheet: View {
         } catch is CancellationError {
             return
         } catch {
+            pluginUnavailable = (error as? SongCommentsError) == .pluginUnavailable
+                || (error as? LXCatalogError) == .platformUnavailable
             self.error = error.localizedDescription
         }
         isLoading = false
@@ -427,13 +429,13 @@ struct SongCommentsSheet: View {
         latestLoadFailed = latestError != nil
     }
 
-    /// 依生效路由定发表/点赞/删除状态：插件路由看
+    /// 依生效路由定发表/点赞/删除状态：看插件
     /// descriptor 能力与会话（无 commentChanges 即
-    /// 只读隐藏发表入口）；内置网易云路看账号门面。
+    /// 只读隐藏发表入口）。无插件时评论已在加载段
+    /// 落未启用态，防御性置只读。
     private func applyPostingState(routePlatform: LXCatalogPlatform) {
         let provider: MusicProvider = routePlatform == .wy ? .netease : .qq
         if let plugin = PluginManager.shared.platform(for: provider) {
-            usesPluginComments = true
             canLikeComments = plugin.hasCapability("coda.comments@1", "likeComment")
             canDeleteComments = plugin.hasCapability("coda.comments@1", "deleteComment")
             if !plugin.descriptor.has(.commentChanges) {
@@ -444,16 +446,14 @@ struct SongCommentsSheet: View {
                 postingState = .available
             }
         } else {
-            usesPluginComments = false
             canLikeComments = false
             canDeleteComments = false
-            postingState = AccountStore.shared.isLoggedIn ? .available : .loginRequired
+            postingState = .readOnly
         }
     }
 
-    /// 非网易云曲目匹配网易云曲目（现行评论路）：经
-    /// 目录入口的匹配搜索（网易云插件活跃时自动走
-    /// 插件搜索），匹配不到抛原有错误文案。
+    /// 非网易云曲目匹配网易云曲目：经目录入口的
+    /// 插件匹配搜索，匹配不到抛原有错误文案。
     private func matchedNeteaseTrack() async throws -> Track {
         guard let match = await LXCatalogService.matchingTrack(track, on: "wy") else {
             throw SongCommentsError.noMatchingSong
@@ -479,24 +479,16 @@ struct SongCommentsSheet: View {
             draft = ""
             await loadComments()
             postStatusIsError = false
-            needsWebComment = false
             FeedbackCenter.shared.show("评论已发送", kind: .success)
         } catch is CancellationError {
             return
         } catch {
-            let message = error.localizedDescription
+            // 写路径插件单路：失败直接报错，不回退
+            // 网页版发表（阶段4 取舍，插件风控拦截
+            // 时无网页兜底）。
             postStatusIsError = true
-            if usesPluginComments {
-                // 写路径不回退内置/网页版（阶段3 切换语义）。
-                needsWebComment = false
-                FeedbackCenter.shared.show("发表失败：\(message)", kind: .failure)
-            } else {
-                let rejected = message.contains("更换设备") || message.contains("安全验证")
-                needsWebComment = rejected
-                FeedbackCenter.shared.show(
-                    rejected ? "网易云拦截了第三方发表评论，请用下方网页版发表" : "发表失败：\(message)",
-                    kind: .failure)
-            }
+            FeedbackCenter.shared.show(
+                "发表失败：\(error.localizedDescription)", kind: .failure)
             applyPostingState(routePlatform: commentPlatform)
         }
     }
@@ -577,17 +569,6 @@ struct SongCommentsSheet: View {
     }
 }
 
-/// Comment value carried over from the retired LX comments client; kept
-/// because DisplayComment still maps from it.
-struct LXComment: Identifiable, Hashable {
-    let id: String
-    let content: String
-    let author: String?
-    let avatarURL: String?
-    let likedCount: Int
-    let date: Date?
-}
-
 private struct DisplayComment: Identifiable, Hashable {
     let id: String
     let content: String
@@ -596,14 +577,6 @@ private struct DisplayComment: Identifiable, Hashable {
     var liked: Bool = false
     var isOwn: Bool = false
     let date: Date?
-
-    init(_ comment: LXComment) {
-        id = comment.id
-        content = comment.content
-        author = comment.author
-        likedCount = comment.likedCount
-        date = comment.date
-    }
 
     init(_ comment: PluginComment, ownUserID: String) {
         id = comment.id
@@ -616,10 +589,16 @@ private struct DisplayComment: Identifiable, Hashable {
     }
 }
 
-private enum SongCommentsError: LocalizedError {
+private enum SongCommentsError: LocalizedError, Equatable {
     case noMatchingSong
+    case pluginUnavailable
 
     var errorDescription: String? {
-        "暂未找到对应的网易云歌曲，无法读取或发表评论。"
+        switch self {
+        case .noMatchingSong:
+            return "暂未找到对应的网易云歌曲，无法读取或发表评论。"
+        case .pluginUnavailable:
+            return "网易云插件未启用，评论不可用。"
+        }
     }
 }

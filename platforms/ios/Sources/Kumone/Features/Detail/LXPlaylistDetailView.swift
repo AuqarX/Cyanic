@@ -124,9 +124,11 @@ final class LXPlaylistDetailViewModel {
         defer {
             if generation == loadGeneration { isCompletingTracks = false }
         }
-        let response: NeteaseAPI.PlaylistDetailResponse
+        let response: PlaylistDetailResponse
         do {
-            response = try await NeteaseAPI.playlistDetail(id: numericID)
+            // 阶段4 插件单路：经 LX 入口取插件歌单详情
+            // （回送 trackIds 供补齐对齐）。
+            response = try await LXCatalogService.playlistDetail(playlistID: numericID)
         } catch {
             guard generation == loadGeneration else { return }
             trackCompletionFailed = true
@@ -188,7 +190,7 @@ final class LXPlaylistDetailViewModel {
     /// 分片拉取：抛错回 nil（失败），成功回曲目
     /// （可为空数组，分片 id 全部不可解析时）。
     private static func fetchWyChunk(_ chunk: [Int]) async -> [Track]? {
-        guard let response = try? await NeteaseAPI.songDetails(ids: chunk) else {
+        guard let response = try? await LXCatalogService.songDetailsResponse(ids: chunk) else {
             return nil
         }
         return response.songs.map { $0.withSource("wy") }
@@ -649,8 +651,9 @@ struct LXPlaylistDetailView: View {
         #if os(iOS)
         switch source {
         case .tx:
-            guard let cookie = qqMusic.cookie,
-                  let lists = try? await QQMusicAPI.shared.userPlaylists(cookie: cookie) else { return }
+            // 阶段4 插件单路：账号歌单经收藏门面取
+            // （与 LikedSongsView 同口径识别喜欢歌单）。
+            guard let lists = try? await OfficialCollectionsService.accountPlaylists(platform: .tx) else { return }
             isLikedPlaylist = lists.first(where: { $0.name.contains("我喜欢") })?.id == playlistID
         default:
             break

@@ -465,8 +465,12 @@ enum TrackPlayability: Hashable {
 extension Track {
     /// Mirrors YesPlayMusic's `isTrackPlayable` decision chain,
     /// with the VIP check widened to cover 黑胶 SVIP (vipType 110 etc).
-    func playability(privilege: TrackPrivilege?, isLoggedIn: Bool, vipType: Int) -> TrackPlayability {
-        let privilege = privilege ?? embeddedPrivilege
+    /// Stage 4: the parallel `privileges` arrays are gone with
+    /// the built-in NetEase supply, so the chain reads the
+    /// track's own embedded privilege (cloudsearch / FM shapes
+    /// still embed one) and the track's fee.
+    func playability(isLoggedIn: Bool, vipType: Int) -> TrackPlayability {
+        let privilege = embeddedPrivilege
         if let pl = privilege?.pl, pl > 0 { return .playable }
         if isLoggedIn, privilege?.cs == true { return .playable }
         let effectiveFee = privilege?.fee ?? fee

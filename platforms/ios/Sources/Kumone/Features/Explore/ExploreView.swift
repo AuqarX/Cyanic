@@ -209,6 +209,26 @@ final class DiscoverViewModel {
         case loading
         case loaded
         case failed(String)
+        /// 阶段4：当前平台无启用插件的广场空态，
+        /// 与加载失败分开（不进重试环、不读缓存）。
+        case pluginUnavailable
+    }
+
+    /// 落无插件空态（阶段4）：清展示内容与分页，
+    /// 缓存不读不写；切到有插件平台或插件装回后
+    /// 由 load 正常重拉。
+    private func enterPluginUnavailable() {
+        // Stage 4 review H2: pre-bootstrap unavailability is
+        // "still loading"; the task-id bootstrap bit re-runs
+        // the load once registration lands.
+        guard PluginManager.shared.isBootstrapped else { return }
+        items = []
+        loadedBaseItems = []
+        tracks = []
+        pagination = PaginationState()
+        publishPagination()
+        loadedKey = nil
+        phase = .pluginUnavailable
     }
 
     var platform: LXCatalogPlatform = .wy
@@ -349,6 +369,10 @@ final class DiscoverViewModel {
         requestGeneration += 1
         loadTask?.cancel()
         resetPaginationUI()
+        if !platform.isPluginAvailable {
+            enterPluginUnavailable()
+            return
+        }
         // 同步进入加载态（MeloX selectCategory 的做法）：先置
         // isLoading=false 再等 Task 置 true 会闪一帧「暂无歌单」。
         if let cached = cache[cacheKey(category)] {
@@ -374,8 +398,16 @@ final class DiscoverViewModel {
         guard newCategory != category else { return }
         category = newCategory
         // build130：记住上次分类，下次进发现页停在该
-        // 分类（冷启动恢复见 init）。
+        // 分类（冷启动恢复见 init）。无插件时同样
+        // 持久化，插件装回后停在所选分类。
         UserDefaults.standard.set(newCategory, forKey: Self.categoryStorageKey)
+        if !platform.isPluginAvailable {
+            requestGeneration += 1
+            loadTask?.cancel()
+            resetPaginationUI()
+            enterPluginUnavailable()
+            return
+        }
         requestGeneration += 1
         loadTask?.cancel()
         resetPaginationUI()
@@ -409,6 +441,13 @@ final class DiscoverViewModel {
         guard newSort != sort else { return }
         sort = newSort
         UserDefaults.standard.set(newSort.rawValue, forKey: Self.sortStorageKey)
+        if !platform.isPluginAvailable {
+            requestGeneration += 1
+            loadTask?.cancel()
+            resetPaginationUI()
+            enterPluginUnavailable()
+            return
+        }
         if usesClientSort(category) {
             if loadedKey == cacheKey(category) {
                 withAnimation(Theme.Animation.smooth) {
@@ -437,6 +476,13 @@ final class DiscoverViewModel {
     }
 
     func refresh() async {
+        if !platform.isPluginAvailable {
+            requestGeneration += 1
+            loadTask?.cancel()
+            resetPaginationUI()
+            enterPluginUnavailable()
+            return
+        }
         cache[cacheKey(category)] = nil
         trackCache[cacheKey(category)] = nil
         paginationByKey[cacheKey(category)] = nil
@@ -456,11 +502,21 @@ final class DiscoverViewModel {
         requestGeneration += 1
         loadTask?.cancel()
         resetPaginationUI()
+        if !platform.isPluginAvailable {
+            enterPluginUnavailable()
+            return
+        }
         phase = .loading
         loadTask = Task { await load(category: category, force: true, rotating: true) }
     }
 
     func load(category requested: String, force: Bool = false, rotating: Bool = false) async {
+        // 可用性门（阶段4）：缓存短路之前判定——
+        // 无插件不读缓存、不进三轮重试环。
+        if !platform.isPluginAvailable {
+            enterPluginUnavailable()
+            return
+        }
         let key = cacheKey(requested)
         if !force {
             // 已在展示这一分类的结果时直接返回（MeloX 的
@@ -658,6 +714,13 @@ final class DiscoverViewModel {
             } catch {
                 if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
                 guard generation == requestGeneration, category == requested else { return }
+                // 插件中途停用/崩溃（阶段4）：不进
+                // 重试环、不保留旧内容，落无插件空态。
+                if let catalogError = error as? LXCatalogError,
+                   catalogError == .platformUnavailable {
+                    enterPluginUnavailable()
+                    return
+                }
                 lastError = error
                 // A 405 means the server asked for a pause: retrying
                 // inside the window only extends it. Stop here and
@@ -668,6 +731,13 @@ final class DiscoverViewModel {
         }
 
         guard generation == requestGeneration, category == requested else { return }
+        // 非抛错入口在无插件时回空（阶段4）：整轮
+        // 空结果且平台已不可用时落空态，不报
+        // 「暂无歌单」或保留旧内容。
+        if !platform.isPluginAvailable {
+            enterPluginUnavailable()
+            return
+        }
         // 已有内容时刷新失败不打断展示（与 MeloX 一致：phase
         // 虽失败但列表非空仍显示列表）；无内容才显示失败+重试。
         // 有旧内容时必须提示，不再静默装作「刷了但没变」。
@@ -718,24 +788,30 @@ final class DiscoverViewModel {
     }
 
     /// 失败文案带服务端 code/message，不再只报笼统描述。
+    /// 阶段4插件单路：映射目录错误与插件错误，
+    /// 内置 NeteaseAPIError 分支随内置删除。
     private static func failureMessage(for error: Error?) -> String {
         guard let error else { return "加载失败，请稍后重试" }
-        if let apiError = error as? NeteaseAPIError {
-            switch apiError {
-            case .business(let code, let message):
-                if let message, !message.isEmpty {
-                    return "加载失败（\(code)）：\(message)"
-                }
-                return "加载失败（接口错误 \(code)）"
-            case .http(let status):
-                return "加载失败（网络错误 \(status)）"
-            case .needLogin:
-                return "需要登录后查看"
-            case .emptyResponse(let status):
-                return "加载失败（服务器返回空数据 \(status)），请重试"
-            case .decoding:
+        if let catalogError = error as? LXCatalogError {
+            if catalogError == .platformUnavailable {
+                return "该平台插件未启用"
+            }
+            if catalogError == .rateLimited {
+                return "加载失败（操作频繁），请稍后再试"
+            }
+            if catalogError == .invalidResponse {
                 return "加载失败（数据解析失败），请重试"
             }
+            if catalogError == .unsupported {
+                return "当前平台暂不支持此功能"
+            }
+            return "加载失败（服务暂时不可用），请重试"
+        }
+        if let pluginError = error as? PluginError {
+            if pluginError.code == "405" {
+                return "加载失败（操作频繁），请稍后再试"
+            }
+            return "加载失败（\(pluginError.code)）：\(pluginError.message)"
         }
         if let urlError = error as? URLError {
             return "加载失败（\(urlError.code.rawValue)）：\(urlError.localizedDescription)"
@@ -1524,7 +1600,7 @@ struct DiscoverView: View {
             await plaza
             await dynamics
         }
-        .task(id: "\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)") {
+        .task(id: "\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)-\(LXCatalogPlatform.wy.isPluginAvailable)-\(LXCatalogPlatform.tx.isPluginAvailable)-\(PluginManager.shared.isBootstrapped)") {
             // 首帧只渲染占位，下一帧挂载重板块（#123）：
             // 切 tab 时旧页即时让位，不等整页构建。
             await Task.yield()
@@ -1538,7 +1614,10 @@ struct DiscoverView: View {
             await plaza
             refreshChartCaches()
             refreshFavoriteSnapshots()
-            await loadDynamics()
+            // 插件装回后动态为空时强制重拉（阶段4）：
+            // 非 force 路径在 dynamicsLoaded 后直接
+            // 返回，装回插件不会自动补动态。
+            await loadDynamics(force: dynamics.isEmpty)
         }
         .onChange(of: home.toplists) { _, _ in refreshChartCaches() }
         .onChange(of: home.chartPreviews) { _, _ in refreshChartCaches() }
@@ -1638,7 +1717,9 @@ struct DiscoverView: View {
                 .padding(.leading, Theme.Layout.contentInset)
                 .padding(.vertical, Theme.Spacing.xs)
             } else if filteredDynamics.isEmpty {
-                Text("暂时没有获取到各平台的新歌与新专辑动态")
+                Text(!LXCatalogPlatform.wy.isPluginAvailable && !LXCatalogPlatform.tx.isPluginAvailable
+                    ? "启用网易云/QQ 插件后显示官方动态"
+                    : "暂时没有获取到各平台的新歌与新专辑动态")
                     .font(AppFont.font(size: 13))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1826,9 +1907,11 @@ struct DiscoverView: View {
         // 失败（无动态的平台旧条目为空，保留逻辑自然
         // 不出现）。
         let wyAnySourceFailed = netEaseAlbumsResult == nil || netEaseSongsResult == nil
-        let wySucceeded = !wyAnySourceFailed
-            || !netEaseAlbums.isEmpty || !netEaseSongs.isEmpty
-        let txSucceeded = !qqAlbums.isEmpty || !qqSongs.isEmpty
+        let wySucceeded = LXCatalogPlatform.wy.isPluginAvailable
+            && (!wyAnySourceFailed
+                || !netEaseAlbums.isEmpty || !netEaseSongs.isEmpty)
+        let txSucceeded = LXCatalogPlatform.tx.isPluginAvailable
+            && (!qqAlbums.isEmpty || !qqSongs.isEmpty)
 
         var wyItems: [MusicDynamicItem] = []
         for index in 0..<max(netEaseAlbums.count, netEaseSongs.count) {
@@ -1880,6 +1963,9 @@ struct DiscoverView: View {
         var retainedPlatforms: [LXCatalogPlatform] = []
         func resolved(_ fresh: [MusicDynamicItem], platform: LXCatalogPlatform,
                       succeeded: Bool) -> [MusicDynamicItem] {
+            // 无插件平台不保留旧条目（阶段4），也不
+            // 计入「部分平台刷新失败」提示。
+            guard platform.isPluginAvailable else { return [] }
             if succeeded { return fresh }
             let kept = dynamics.filter { $0.platform == platform }
             if !kept.isEmpty { retainedPlatforms.append(platform) }
@@ -1904,6 +1990,14 @@ struct DiscoverView: View {
         guard generation == dynamicsGeneration else { return }
         let hadDynamics = !dynamics.isEmpty
         if merged.isEmpty, hadDynamics {
+            // 两平台皆无插件（阶段4）：旧动态不保留
+            // 冒充可用，落空态文案、不报刷新失败。
+            guard LXCatalogPlatform.wy.isPluginAvailable
+                || LXCatalogPlatform.tx.isPluginAvailable else {
+                dynamics = []
+                dynamicsLoaded = true
+                return
+            }
             // 全平台本轮无数据：保留旧动态，不闪空态。
             dynamicsLoaded = true
             if force {
@@ -2434,6 +2528,9 @@ struct DiscoverView: View {
             case .loading:
                 ProgressView()
                     .frame(maxWidth: .infinity, minHeight: 200)
+            case .pluginUnavailable:
+                PlatformUnavailableView(platformName: model.platform.displayName)
+                    .frame(minHeight: 200)
             case .failed(let message):
                 ErrorStateView(message: message) {
                     model.retry()
@@ -2720,6 +2817,7 @@ struct ToplistsView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var hasLoaded = false
+    @State private var pluginUnavailable = false
 
     var body: some View {
         ScrollView {
@@ -2737,6 +2835,9 @@ struct ToplistsView: View {
                             .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, minHeight: 300)
+                } else if pluginUnavailable {
+                    PlatformUnavailableView(platformName: "网易云音乐")
+                        .frame(minHeight: 300)
                 } else if let errorMessage {
                     ErrorStateView(message: errorMessage) {
                         Task { await loadToplists() }
@@ -2755,16 +2856,27 @@ struct ToplistsView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .task {
-            if !hasLoaded {
-                await loadToplists()
-            }
+        .task(id: "\(LXCatalogPlatform.wy.isPluginAvailable)-\(PluginManager.shared.isBootstrapped)") {
+            await loadToplists()
         }
         .refreshable { await loadToplists() }
     }
 
     @MainActor
     private func loadToplists() async {
+        // 无插件空态（阶段4）：不发请求、不报
+        // 「暂无排行榜」；插件在场但榜单真空时
+        // 保留「暂无排行榜」。
+        guard PluginManager.shared.isBootstrapped else { return }
+        guard LXCatalogPlatform.wy.isPluginAvailable else {
+            pluginUnavailable = true
+            toplists = []
+            errorMessage = nil
+            hasLoaded = true
+            isLoading = false
+            return
+        }
+        pluginUnavailable = false
         isLoading = true
         errorMessage = nil
         do {
@@ -2777,7 +2889,14 @@ struct ToplistsView: View {
                 isLoading = false
                 return
             }
-            errorMessage = error.localizedDescription
+            if let catalogError = error as? LXCatalogError,
+               catalogError == .platformUnavailable,
+               PluginManager.shared.isBootstrapped {
+                pluginUnavailable = true
+                toplists = []
+            } else {
+                errorMessage = error.localizedDescription
+            }
         }
         hasLoaded = true
         isLoading = false

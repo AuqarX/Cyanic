@@ -84,8 +84,9 @@ extension NowPlayingView {
         var urlString = track.album.picUrl
         if urlString == nil {
             let query = [track.name, track.artistNames].filter { !$0.isEmpty }.joined(separator: " ")
-            if let result = try? await NeteaseAPI.search(query, type: .songs, limit: 6),
-               let match = result.songs?.first(where: { $0.name == track.name }) ?? result.songs?.first {
+            if let results = try? await LXCatalogService.search(
+                    query, platform: .wy, page: 1, limit: 6),
+               let match = results.first(where: { $0.name == track.name }) ?? results.first {
                 urlString = match.album.picUrl
             }
         }

@@ -97,6 +97,10 @@ struct CloudView: View {
     @State private var items: [CloudSongItem] = []
     @State private var sizeInfo: String?
     @State private var isLoading = true
+    /// 加载失败文案（阶段4）：失败与真空分开呈现，
+    /// 无插件时 LX 入口抛 platformUnavailable，
+    /// 不再误报「云盘还没有歌曲」。
+    @State private var loadError: String?
 
     private var player: PlayerService { PlayerService.shared }
 
@@ -129,6 +133,14 @@ struct CloudView: View {
                 if isLoading {
                     ProgressView()
                         .frame(maxWidth: .infinity, minHeight: 300)
+                } else if let loadError {
+                    VStack(spacing: Theme.Spacing.xxl) {
+                        EmptyStateView(icon: "icloud.slash", title: "云盘暂时不可用",
+                                       subtitle: loadError)
+                        Button("重新加载") { Task { await load() } }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    .frame(minHeight: 300)
                 } else if items.isEmpty {
                     EmptyStateView(icon: "icloud", title: "云盘还没有歌曲",
                                    subtitle: "在网易云音乐客户端上传的歌曲会出现在这里")
@@ -155,12 +167,23 @@ struct CloudView: View {
 
     private func load() async {
         isLoading = items.isEmpty
-        if let response = try? await NeteaseAPI.cloudSongs() {
+        loadError = nil
+        do {
+            // 阶段4 插件单路：经 LX 入口走插件云盘能力，
+            // 无插件抛 platformUnavailable 落失败态。
+            let response = try await LXCatalogService.cloudSongs(limit: 1000, offset: 0)
             items = response.data ?? []
             if let size = response.size, let max = response.maxSize, max > 0 {
                 let used = String(format: "%.1f", Double(size) / 1_073_741_824)
                 let total = String(format: "%.0f", Double(max) / 1_073_741_824)
                 sizeInfo = String(localized: "已使用 \(used) GB / \(total) GB")
+            }
+        } catch is CancellationError {
+            // 取消不落失败态，保留现行呈现。
+        } catch {
+            if items.isEmpty {
+                loadError = ErrorStateView.friendlyPresentation(
+                    for: error.localizedDescription).text
             }
         }
         isLoading = false

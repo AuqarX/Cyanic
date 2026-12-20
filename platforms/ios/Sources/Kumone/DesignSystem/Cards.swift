@@ -305,6 +305,39 @@ struct ErrorStateView: View {
     }
 }
 
+/// 无插件空态（阶段4）：网易云/QQ 内容只由插件供数，
+/// 插件未启用时各页统一呈现此态——说明原因并给
+/// 「去插件管理」入口，不报网络错误、不拿缓存冒充
+/// 可用。按钮经 openPluginManager 环境动作打开
+/// 插件管理（IOSMainWindow 注入）。
+struct PlatformUnavailableView: View {
+    let platformName: String
+    @Environment(\.openPluginManager) private var openPluginManager
+
+    var body: some View {
+        VStack(spacing: Theme.Spacing.xl) {
+            Image(systemName: "puzzlepiece.extension")
+                .font(.system(size: 40))
+                .foregroundStyle(.tertiary)
+            Text("\(platformName)插件未启用")
+                .font(AppFont.font(.headline))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("\(platformName)的内容由插件提供，启用插件后这里会显示推荐与资料。")
+                .font(AppFont.font(.subheadline))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("去插件管理") { openPluginManager() }
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.accent)
+                .frame(minHeight: 44)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.horizontal, Theme.Spacing.wide)
+    }
+}
+
 struct EmptyStateView: View {
     let icon: String
     let title: LocalizedStringKey

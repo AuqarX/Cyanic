@@ -2,10 +2,11 @@ import Foundation
 
 /// Echo platform lyric supply feeding the MeloX engine when MeloX's own
 /// sources (NetEase / AMLL TTML / QQ Music / custom source) find nothing:
-/// the QQ plugin's normalized lyrics (stage 3, enabled or
-/// match-only), LX custom-source scripts (through the CodaChain
-/// hosts), LX catalogues (QQ / NetEase) and cross-platform
-/// catalogue matches.
+/// the QQ plugin's normalized lyrics (enabled or match-only), LX
+/// custom-source scripts (through the CodaChain hosts), the track's
+/// own platform catalogue lyrics (plugin-supplied through the
+/// `LXCatalogService` funnel) and the NetEase catalogue match for
+/// other platforms' tracks.
 /// All texts are parsed with MeloX's
 /// `LyricParser`; LX verbatim payloads
 /// (`[mm:ss.xxx]<offsetMs,durMs>word`) are first converted to
@@ -24,12 +25,16 @@ nonisolated enum EchoPlatformLyricsFallback {
                 lxlyric: lx.lxlyric, yrc: lx.yrc)
             if !lines.isEmpty { return lines }
         }
-        if !sourceKey.isEmpty,
+        // A QQ track skips this leg: leg 1 already asked the QQ
+        // plugin directly, and the funnel's tx leg is the same
+        // plugin supply — asking again would only repeat the
+        // plugin call (and its failure journal).
+        if !sourceKey.isEmpty, sourceKey != "tx",
            let native = try? await LXCatalogService.nativeLyrics(for: track) {
             let lines = parse(native: native)
             if !lines.isEmpty { return lines }
         }
-        for platform in ["tx", "wy"] where platform != sourceKey {
+        for platform in ["wy"] where platform != sourceKey {
             guard let matched = await LXCatalogService.matchingTrack(track, on: platform),
                   let native = try? await LXCatalogService.nativeLyrics(for: matched) else {
                 continue

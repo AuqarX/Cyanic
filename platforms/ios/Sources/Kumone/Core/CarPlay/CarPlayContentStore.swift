@@ -5,9 +5,11 @@
 import Foundation
 
 /// Backs the CarPlay templates with playlist / toplist / track data.
-/// 数据全部经 LXCatalogService 网易云入口（阶段3 E2）：
-/// 插件活跃时入口内走插件分支，插件缺能力分区为空，
-/// 插件抛错按读路径回退内置一次（入口内语义）。
+/// 数据全部经 LXCatalogService 网易云入口（阶段4 插件单路）：
+/// 网易云插件供给全部分区；插件未启用/停用时入口抛
+/// `platformUnavailable`，各 fetcher 以 `try?` 落空数组，
+/// 分区呈空态（Connector 侧以 emptyViewTitleVariants 明示
+/// 「网易云插件未启用」），不回退任何内置供给。
 /// Each fetcher has a built-in ~5-minute TTL so we don't pound the API on every tab switch.
 @MainActor
 final class CarPlayContentStore {
@@ -142,9 +144,9 @@ final class CarPlayContentStore {
     func fetchCloudTracks(loggedIn: Bool, force: Bool = false) async {
         guard loggedIn else { cloudTracks = []; return }
         if !force, Date().timeIntervalSince(cloudFetchedAt) < ttl, !cloudTracks.isEmpty { return }
-        // C 尚无云盘入口：按 BATCH-REPORT 期望签名补
-        // cloudSongs(limit:offset:)（插件 cloudTracks 映射
-        // CloudResponse、缺能力回空、抛错回退内置）。
+        // 云盘经漏斗 cloudSongs(limit:offset:)（插件
+        // cloudTracks 映射 CloudResponse；无插件/缺能力时
+        // 入口抛错，此处落空态）。
         cloudTracks = (try? await LXCatalogService.cloudSongs(limit: 300, offset: 0))?
             .data?.compactMap(\.simpleSong) ?? []
         cloudFetchedAt = Date()
@@ -158,8 +160,8 @@ final class CarPlayContentStore {
     func fetchRadarPlaylists(loggedIn: Bool, force: Bool = false) async {
         guard loggedIn else { radarPlaylists = []; return }
         if !force, Date().timeIntervalSince(radarFetchedAt) < ttl, !radarPlaylists.isEmpty { return }
-        // 雷达经入口（插件 radarPlaylists() / 内置固定 id
-        // 表 + playlistBrief，入口内归一为 PluginRadarPlaylist）。
+        // 雷达经入口（插件 radarPlaylists()，入口内归一为
+        // PluginRadarPlaylist；无插件时入口抛错落空态）。
         let radars = (try? await LXCatalogService.radarPlaylists(fallbackIDs: CarPlayRadarPlaylist.ids)) ?? []
         radarPlaylists = radars.map { radar in
             let parts = radar.summary.name.components(separatedBy: "|")

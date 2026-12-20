@@ -39,14 +39,14 @@ extension CollectionMenuModel {
     /// 账号歌单长按菜单模型（统一轮）：自己的账号歌单
     /// 无收藏/减少建议语义，曲目走各平台账号歌单接口
     /// （与详情页同源）。列表行与红心页卡片共用。
-    static func qqAccountPlaylist(_ list: QQMusicAPI.AccountPlaylist) -> CollectionMenuModel {
+    static func qqAccountPlaylist(_ list: CachedPlaylistSummary) -> CollectionMenuModel {
         CollectionMenuModel(
             title: list.name,
-            detail: "\(list.count) 首",
+            detail: "\(list.trackCount) 首",
             coverURL: list.coverURL?.resizedImageURL(256),
             destination: .accountPlaylist(AccountPlaylistRoute(
                 platform: .tx, id: list.id, name: list.name,
-                coverURL: list.coverURL, trackCount: list.count)),
+                coverURL: list.coverURL, trackCount: list.trackCount)),
             shareContent: OfficialShareLinkBuilder.playlistContent(
                 platform: .tx, id: list.id, title: list.name,
                 coverURL: list.coverURL?.resizedImageURL(512)),
@@ -62,7 +62,7 @@ extension CollectionMenuModel {
 /// Playlists of the signed-in QQ Music account.
 struct AccountPlaylistsView: View {
     @Environment(QQMusicSessionStore.self) private var qqMusic
-    @State private var qqLists: [QQMusicAPI.AccountPlaylist] = []
+    @State private var qqLists: [CachedPlaylistSummary] = []
     @State private var isLoading = false
     @State private var qqError: String?
 
@@ -77,11 +77,11 @@ struct AccountPlaylistsView: View {
                     if let qqError, qqLists.isEmpty {
                         Text(qqError).font(AppFont.font(.footnote)).foregroundStyle(.secondary)
                     }
-                    ForEach(qqLists) { list in
+                    ForEach(qqLists, id: \.id) { list in
                         NavigationLink(value: Destination.accountPlaylist(AccountPlaylistRoute(
                             platform: .tx, id: list.id, name: list.name,
-                            coverURL: list.coverURL, trackCount: list.count))) {
-                            row(name: list.name, count: list.count, cover: list.coverURL,
+                            coverURL: list.coverURL, trackCount: list.trackCount))) {
+                            row(name: list.name, count: list.trackCount, cover: list.coverURL,
                                 zoomSourceID: "playlist|tx|\(list.id)")
                         }
                         .collectionContextMenu(.qqAccountPlaylist(list))
@@ -121,49 +121,22 @@ struct AccountPlaylistsView: View {
         }
     }
 
-    /// Loads through the shared list cache: cached lists paint
-    /// instantly, and the 「我的」 sections share the same
+    /// Loads through the shared playlist funnel: cached lists
+    /// paint instantly, and the 「我的」 sections share the same
     /// in-flight requests instead of duplicating them.
     @MainActor
     private func load() async {
-        let started = Date()
-        let cache = PlatformPlaylistListCache.shared
-        let qqAccount = PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie)
-
-        if qqMusic.isLoggedIn, let entry = cache.entry(platform: .tx, account: qqAccount) {
-            qqLists = entry.summaries.map {
-                QQMusicAPI.AccountPlaylist(id: $0.id, name: $0.name, count: $0.trackCount, coverURL: $0.coverURL)
-            }
+        if let cached = PlatformPlaylistLoader.cachedSummaries(platform: .tx) {
+            qqLists = cached
         }
         isLoading = qqLists.isEmpty
         defer { isLoading = false }
-
-        await loadQQ(cache: cache, account: qqAccount, started: started)
-    }
-
-    @MainActor
-    private func loadQQ(cache: PlatformPlaylistListCache, account: String, started: Date) async {
         guard qqMusic.isLoggedIn else { return }
-        if let entry = cache.entry(platform: .tx, account: account), cache.isFresh(entry) {
-            PlaylistLoadTiming.log(
-                category: "我的页分区", message: "QQ 歌单列表缓存命中",
-                detail: "歌单数：\(entry.summaries.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms · 新鲜，跳过网络")
-            return
-        }
-        guard let cookie = qqMusic.cookie else { return }
         do {
             let networkStarted = Date()
-            let summaries = try await cache.load(platform: .tx, account: account) {
-                let lists = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
-                var seen = Set<String>()
-                return lists.filter { seen.insert($0.id).inserted }.map {
-                    CachedPlaylistSummary(id: $0.id, name: $0.name,
-                                          coverURL: $0.coverURL, trackCount: $0.count)
-                }
-            }
-            qqLists = summaries.map {
-                QQMusicAPI.AccountPlaylist(id: $0.id, name: $0.name, count: $0.trackCount, coverURL: $0.coverURL)
-            }
+            let summaries = try await PlatformPlaylistLoader.loadSummaries(platform: .tx)
+            guard !Task.isCancelled else { return }
+            qqLists = summaries
             qqError = qqLists.isEmpty ? "没有读取到歌单，详情见 设置 → 诊断日志" : nil
             PlaylistLoadTiming.log(
                 category: "我的页分区", message: "QQ 歌单列表已加载",
@@ -524,7 +497,7 @@ struct PlatformAccountPlaylists: View {
     let platform: LXCatalogPlatform
 
     @Environment(QQMusicSessionStore.self) private var qqMusic
-    @State private var qqLists: [QQMusicAPI.AccountPlaylist] = []
+    @State private var qqLists: [CachedPlaylistSummary] = []
 
     private var isLoggedIn: Bool { platform == .tx && qqMusic.isLoggedIn }
 
@@ -536,7 +509,7 @@ struct PlatformAccountPlaylists: View {
 
     private var cloudItems: [CloudPlaylistItem] {
         qqLists.map { list in
-            CloudPlaylistItem(id: list.id, name: list.name, coverURL: list.coverURL, count: list.count) {
+            CloudPlaylistItem(id: list.id, name: list.name, coverURL: list.coverURL, count: list.trackCount) {
                 try await LXCatalogService.playlistDetail(source: .tx, id: list.id).tracks
             }
         }
@@ -554,7 +527,7 @@ struct PlatformAccountPlaylists: View {
                         .padding(.horizontal, Theme.Spacing.xxl)
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: Theme.Spacing.page) {
-                            ForEach(qqLists) { list in QQAccountPlaylistCard(list: list) }
+                            ForEach(qqLists, id: \.id) { list in QQAccountPlaylistCard(list: list) }
                         }
                         .frame(height: Theme.Layout.coverShelfHeight)
                         .padding(.horizontal, Theme.Spacing.xxl)
@@ -573,35 +546,28 @@ struct PlatformAccountPlaylists: View {
         }
     }
 
-    /// Shelf load through the shared list cache: paint instantly
-    /// from cache, revalidate behind it, and share the request with
-    /// the 「我的」 sections and header counts.
+    /// Shelf load through the shared playlist funnel: paint
+    /// instantly from cache, revalidate behind it, and share the
+    /// request with the 「我的」 sections and header counts.
     @MainActor
     private func loadShelf() async {
         let started = Date()
-        let cache = PlatformPlaylistListCache.shared
-        let account = platform == .tx
-            ? PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie)
-            : "\(platform.rawValue):anon"
         guard isLoggedIn else {
             // 退出登录后不能留着旧账号的歌单：点进去只会提示「登录已失效」。
             qqLists = []
             return
         }
-        if let entry = cache.entry(platform: platform, account: account) {
-            applySummaries(entry.summaries)
+        if let cached = PlatformPlaylistLoader.cachedSummaries(platform: platform) {
+            qqLists = cached
             PlaylistLoadTiming.log(
                 category: "我的页分区", message: "\(platformTitle)歌单货架缓存命中",
-                detail: "歌单数：\(entry.summaries.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms · \(cache.isFresh(entry) ? "新鲜，跳过网络" : "已过期，后台刷新")")
-            if cache.isFresh(entry) { return }
+                detail: "歌单数：\(cached.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
         }
         do {
             let networkStarted = Date()
-            let summaries = try await cache.load(platform: platform, account: account) {
-                try await fetchShelfSummaries()
-            }
+            let summaries = try await PlatformPlaylistLoader.loadSummaries(platform: platform)
             guard !Task.isCancelled else { return }
-            applySummaries(summaries)
+            qqLists = summaries
             PlaylistLoadTiming.log(
                 category: "我的页分区", message: "\(platformTitle)歌单货架已加载",
                 detail: "歌单数：\(summaries.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: networkStarted))ms · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
@@ -614,44 +580,20 @@ struct PlatformAccountPlaylists: View {
         }
     }
 
-    @MainActor
-    private func fetchShelfSummaries() async throws -> [CachedPlaylistSummary] {
-        guard platform == .tx, let cookie = qqMusic.cookie else { return [] }
-        let lists = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
-        return Self.unique(lists, by: \.id).map {
-            CachedPlaylistSummary(id: $0.id, name: $0.name,
-                                  coverURL: $0.coverURL, trackCount: $0.count)
-        }
-    }
-
-    @MainActor
-    private func applySummaries(_ summaries: [CachedPlaylistSummary]) {
-        guard platform == .tx else { return }
-        qqLists = summaries.map {
-            QQMusicAPI.AccountPlaylist(id: $0.id, name: $0.name, count: $0.trackCount, coverURL: $0.coverURL)
-        }
-    }
-
-    /// Duplicate ids make lazy SwiftUI containers misbehave; keep the first of each.
-    private static func unique<T>(_ items: [T], by key: KeyPath<T, String>) -> [T] {
-        var seen = Set<String>()
-        return items.filter { seen.insert($0[keyPath: key]).inserted }
-    }
-
 }
 
 /// 账号歌单卡片（货架与全量页共用）：value 导航进
 /// Destination.accountPlaylist，目标页构造集中在
 /// AccountPlaylistDestinationView（#123 栈序统一）。
 struct QQAccountPlaylistCard: View {
-    let list: QQMusicAPI.AccountPlaylist
+    let list: CachedPlaylistSummary
 
     var body: some View {
         NavigationLink(value: Destination.accountPlaylist(AccountPlaylistRoute(
             platform: .tx, id: list.id, name: list.name,
-            coverURL: list.coverURL, trackCount: list.count))) {
+            coverURL: list.coverURL, trackCount: list.trackCount))) {
             CoverCardBody(coverURL: list.coverURL?.resizedImageURL(384),
-                          title: list.name, subtitle: "\(list.count) 首",
+                          title: list.name, subtitle: "\(list.trackCount) 首",
                           zoomSourceID: "playlist|tx|\(list.id)")
         }
         .buttonStyle(.plain)
@@ -688,8 +630,7 @@ struct PlatformAccountPlaylistsAllView: View {
                     .padding(.top, Theme.Spacing.md)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: Theme.Spacing.page, alignment: .top)], spacing: Theme.Spacing.page) {
                     ForEach(summaries, id: \.id) { summary in
-                        QQAccountPlaylistCard(list: QQMusicAPI.AccountPlaylist(
-                            id: summary.id, name: summary.name, count: summary.trackCount, coverURL: summary.coverURL))
+                        QQAccountPlaylistCard(list: summary)
                     }
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)

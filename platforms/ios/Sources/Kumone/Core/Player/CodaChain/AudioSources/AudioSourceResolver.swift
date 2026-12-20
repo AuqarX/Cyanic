@@ -48,33 +48,35 @@ enum AudioSourceResolver {
     private static let log = Logger(subsystem: "cyanic.audio-source", category: "resolver")
 
     /// Every platform's own stream source, in preference order.
-    /// Stage 3: an enabled plugin platform replaces the built-in
-    /// source of the same id with its descriptor stream source
-    /// (`ScriptAudioSource` in `.platform` mode, or `.foreign` for a
-    /// `foreignSongs` plugin), shadowed by the built-in source it
-    /// replaced. The registry is read fresh on every call — plugin
-    /// state changes apply at once, nothing is cached.
+    /// Stage 4: NetEase / QQ are plugin-only — an enabled plugin
+    /// platform contributes its descriptor stream source
+    /// (`ScriptAudioSource` in `.platform` mode, or `.foreign` for
+    /// a `foreignSongs` plugin) under the platform's own id, and
+    /// a platform without an enabled plugin simply has no source
+    /// here (its tracks race the other platforms, LX and local).
+    /// Kugou / Kuwo keep their anonymous host sources. The
+    /// registry is read fresh on every call — plugin state
+    /// changes apply at once, nothing is cached.
     @MainActor
     private static var platformSources: [any AudioSource] {
-        let builtins: [any AudioSource] = [
-            NeteaseAudioSource(), QQAudioSource(),
-            KugouAudioSource(), KuwoAudioSource(),
-        ]
-        return builtins.map { builtin -> any AudioSource in
-            guard let provider = MusicProvider(rawValue: builtin.id.rawValue),
-                  let platform = PluginManager.shared.platform(for: provider),
-                  let pluginSource = platform.descriptor.audioSource
-                      ?? platform.descriptor.foreignAudioSource
-            else { return builtin }
-            return PluginShadowSource(plugin: pluginSource, builtin: builtin)
+        var sources: [any AudioSource] = []
+        for provider in [MusicProvider.netease, .qq] {
+            if let platform = PluginManager.shared.platform(for: provider),
+               let source = platform.descriptor.audioSource
+                   ?? platform.descriptor.foreignAudioSource {
+                sources.append(PluginPlatformSource(plugin: source))
+            }
         }
+        sources.append(KugouAudioSource())
+        sources.append(KuwoAudioSource())
+        return sources
     }
 
     /// Match-only and source-only plugin sources, wrapped so a
-    /// plugin sharing a built-in platform's id races under its own
-    /// id (`<id>-match`): the failure memory, the timeout and the
+    /// plugin sharing a platform's id races under its own id
+    /// (`<id>-match`): the failure memory, the timeout and the
     /// stream-failed exclusion stay per supply path, never shared
-    /// with the built-in source of the same platform.
+    /// with the platform source of the same platform.
     @MainActor
     private static var matchSources: [PluginMatchSource] {
         PluginManager.shared.foreignAudioSources.compactMap { source in
@@ -84,7 +86,7 @@ enum AudioSourceResolver {
     }
 
     /// Whether `id` is answered by a plugin script (an enabled
-    /// platform's shadow source, a match source, or a source-only
+    /// platform's plugin source, a match source, or a source-only
     /// plugin), which earns the imported-script timeout: a script
     /// loads, searches and calls its own servers in turn.
     @MainActor
@@ -110,10 +112,11 @@ enum AudioSourceResolver {
     /// track's own platform (asked as the official answer) or the
     /// custom sources. Kugou / Kuwo answer anonymously, so they are
     /// candidates even signed out; NetEase / QQ need their account.
-    /// Stage 3: match-only and source-only plugin sources join as
+    /// Match-only and source-only plugin sources join as
     /// candidates for other platforms' tracks — a match source
-    /// never answers its own platform's tracks (the built-in or
-    /// enabled-plugin source is that platform's official answer).
+    /// never answers its own platform's tracks (the enabled
+    /// plugin's platform source is that platform's official
+    /// answer).
     @MainActor
     static func platformCandidates(_ query: AudioSourceQuery,
                                    excluding excluded: Set<AudioSourceID>,
@@ -255,9 +258,9 @@ enum AudioSourceResolver {
         // Imported scripts can be edited, replaced or recover at any time.
         // Plugin match sources are scripts too: their misses are
         // never remembered against them (or the platform id they
-        // shadow). A shadow source's combined miss — plugin and
-        // built-in both without a stream — is remembered under the
-        // platform id, as the built-in's miss always was.
+        // match for). A plugin platform source's miss is
+        // remembered under the platform id, like any platform
+        // source's miss.
         let remembers = !source.id.isImported && !(source is PluginMatchSource)
         if remembers, let failure = await AudioSourceFailureMemory.shared.failure(source.id, query) {
             return .failed(failure)
@@ -351,38 +354,47 @@ enum AudioSourceResolver {
     }
 }
 
-/// An enabled plugin platform's stream source, shadowed by the
-/// built-in source of the same platform (stage 3). The plugin
-/// answers first; when it has no stream for the song — no copy,
-/// no full stream, a refused address, or a script failure — the
-/// built-in source is tried in the same round, so a plugin gap
-/// never costs the song. A permission refusal is the plugin
-/// account's own verdict and is never shadowed: falling back
-/// would play past the account state the plugin reported.
-struct PluginShadowSource: AudioSource, Sendable {
+/// An enabled plugin platform's stream source (stage 4: the
+/// platform's only supply). The host mechanisms around the
+/// script stay: `PluginAskGate` coalesces concurrent identical
+/// asks, `PluginMissMemory` remembers a miss for its window so
+/// the race records the failure without re-asking the script on
+/// every resolve, probe and retry, and a caller cancellation
+/// the gate could not observe is re-checked before the outcome
+/// is acted on. A permission refusal is the plugin account's
+/// own verdict and is rethrown untouched (never remembered).
+struct PluginPlatformSource: AudioSource, Sendable {
     let plugin: ScriptAudioSource
-    let builtin: any AudioSource
 
-    var id: AudioSourceID { builtin.id }
+    var id: AudioSourceID { plugin.id }
 
     func isAvailable() async -> Bool {
-        if await plugin.isAvailable() { return true }
-        return await builtin.isAvailable()
+        await plugin.isAvailable()
     }
 
     func isSignedIn() async -> Bool {
         await plugin.isSignedIn()
     }
 
+    /// Miss-memory session dimension (stage 4 review H1):
+    /// the plugin's current session fingerprint, read once
+    /// per ask. A re-login or credential renewal changes
+    /// it, so misses remembered under the old session stop
+    /// benching the song immediately.
+    private func sessionKey() async -> String {
+        await MainActor.run { plugin.sessionFingerprint ?? "" }
+    }
+
     func resolve(_ query: AudioSourceQuery, quality: AudioQuality) async throws -> AudioSourceStream? {
-        // A remembered plugin miss (fix166): the same song at the
-        // same tier goes straight to the built-in source for the
-        // memory's lifetime, so a plugin gap costs one plugin ask
-        // per window instead of one per resolve, probe and retry.
+        // A remembered plugin miss: the same song at the same
+        // tier fails at once for the memory's lifetime — the
+        // race records this source's failure and moves on to
+        // the remaining sources, and the fresh miss already
+        // left its 插件 journal line for this window.
+        let session = await sessionKey()
         if let remembered = await PluginMissMemory.shared.miss(
-            source: plugin.sourceID, query: query, quality: quality) {
-            return try await builtinStream(
-                query, quality: quality, pluginError: remembered, journal: false)
+            source: plugin.sourceID, session: session, query: query, quality: quality) {
+            throw remembered
         }
         let outcome = await PluginAskGate.shared.ask(
             source: plugin.sourceID, query: query, quality: quality
@@ -395,103 +407,86 @@ struct PluginShadowSource: AudioSource, Sendable {
         }
         // The gate does not answer caller cancellation
         // (fix166 review S2): a resolve the race already
-        // abandoned must not go on to ask the built-in
-        // source. Miss bookkeeping below is kept — the
-        // memory serves the next ask either way.
+        // abandoned must not go on to act on the outcome.
+        // Miss bookkeeping below is kept — the memory serves
+        // the next ask either way.
         if Task.isCancelled { throw CancellationError() }
         if let stream = outcome.stream {
             await PluginMissMemory.shared.clear(
-                source: plugin.sourceID, query: query, quality: quality)
+                source: plugin.sourceID, session: session, query: query, quality: quality)
             return stream
         }
         if let error = outcome.error {
             if let miss = error as? AudioSourceMiss {
                 if case .noPermission = miss { throw miss }
                 await PluginMissMemory.shared.remember(
-                    miss, source: plugin.sourceID, query: query, quality: quality)
-                return try await builtinStream(query, quality: quality, pluginError: miss, journal: true)
+                    miss, source: plugin.sourceID, session: session, query: query, quality: quality)
+                await Self.journalPluginFailure(id: id, query: query, pluginError: miss)
+                throw miss
             }
             if error is CancellationError || Task.isCancelled { throw error }
             await PluginMissMemory.shared.rememberTransient(
-                source: plugin.sourceID, query: query, quality: quality)
-            return try await builtinStream(query, quality: quality, pluginError: error, journal: true)
+                source: plugin.sourceID, session: session, query: query, quality: quality)
+            await Self.journalPluginFailure(id: id, query: query, pluginError: error)
+            throw error
         }
         // The plugin answered with no stream and no refusal
         // (kept for source shapes that still return nil): a
         // definite miss, remembered like a `noStream` refusal.
         let miss = AudioSourceMiss.noStream("插件未返回播放地址（期望档 \(String(describing: quality))，无拒绝原因）")
         await PluginMissMemory.shared.remember(
-            miss, source: plugin.sourceID, query: query, quality: quality)
-        return try await builtinStream(query, quality: quality, pluginError: miss, journal: true)
-    }
-
-    /// The built-in source's answer after the plugin could not
-    /// serve the song. The built-in's own error is the last word
-    /// on the account; a built-in miss rethrows the plugin's
-    /// refusal, which names the song the plugin actually found.
-    /// `journal` is false on a remembered miss: the fresh miss
-    /// already left its 插件 line for this window.
-    private func builtinStream(_ query: AudioSourceQuery, quality: AudioQuality,
-                               pluginError: Error?, journal: Bool) async throws -> AudioSourceStream? {
-        if journal {
-            await Self.journalFallback(id: id, query: query, pluginError: pluginError)
-        }
-        if let stream = try await builtin.resolve(query, quality: quality) {
-            return stream
-        }
-        if let pluginError { throw pluginError }
-        return nil
+            miss, source: plugin.sourceID, session: session, query: query, quality: quality)
+        await Self.journalPluginFailure(id: id, query: query, pluginError: miss)
+        throw miss
     }
 
     func qualityOptions(_ query: AudioSourceQuery) async throws -> [SourceQualityOption] {
         // The panel asks per tier, so the memory is read across
         // tiers here — but only a no-copy miss skips the plugin:
         // a no-stream miss at one tier says nothing about the
-        // tiers the plugin could list.
+        // tiers the plugin could list. An empty answer maps to
+        // the section's "没有找到这首歌或暂无可播放音质" wording
+        // in `PlaybackSourceResolver.sectionResult`.
         if await PluginMissMemory.shared.hasNoMatchMiss(
-            source: plugin.sourceID, query: query) {
-            return try await builtin.qualityOptions(query)
+            source: plugin.sourceID, session: await sessionKey(), query: query) {
+            return []
         }
         do {
-            let options = try await plugin.qualityOptions(query)
-            if !options.isEmpty { return options }
-            return try await builtinOptions(query, pluginError: nil)
+            return try await plugin.qualityOptions(query)
         } catch let miss as AudioSourceMiss {
             if case .noPermission(let reason) = miss {
                 throw CodaChainResolveError.noPermission(source: id, reason: reason)
             }
-            return try await builtinOptions(query, pluginError: miss)
+            await Self.journalPluginFailure(id: id, query: query, pluginError: miss)
+            return []
         } catch {
             if error is CancellationError || Task.isCancelled { throw error }
-            return try await builtinOptions(query, pluginError: error)
+            await Self.journalPluginFailure(id: id, query: query, pluginError: error)
+            return []
         }
     }
 
-    private func builtinOptions(_ query: AudioSourceQuery,
-                                pluginError: Error?) async throws -> [SourceQualityOption] {
-        await Self.journalFallback(id: id, query: query, pluginError: pluginError)
-        return try await builtin.qualityOptions(query)
-    }
-
-    /// Read-path fallback journal (stage 3 switching semantics):
-    /// every plugin-to-built-in shadow retry leaves one 插件 line.
-    private static func journalFallback(id: AudioSourceID, query: AudioSourceQuery,
-                                        pluginError: Error?) async {
+    /// Plugin failure journal: one 插件 line per fresh miss
+    /// naming the plugin's own reason. A remembered miss does
+    /// not journal again — the fresh miss already left its line
+    /// for this window.
+    private static func journalPluginFailure(id: AudioSourceID, query: AudioSourceQuery,
+                                             pluginError: Error?) async {
         let reason = pluginError.map { PlaybackFailure.describe($0) } ?? "插件无此曲"
         await MainActor.run {
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "插件",
-                message: "插件音源未供流，回退内置\(id.displayName)",
+                message: "插件音源未供流（\(id.displayName)）",
                 detail: "歌曲：《\(query.title)》\n插件原因：\(reason)",
                 runCategory: .source)
         }
     }
 }
 
-/// A match-only or source-only plugin source as a race candidate
-/// (stage 3). It races under its own id — `<platform>-match` when
-/// it shares a built-in platform's id — so its failures, timeout
-/// and exclusions never bench the built-in source beside it.
+/// A match-only or source-only plugin source as a race candidate.
+/// It races under its own id — `<platform>-match` when it shares
+/// a platform's id — so its failures, timeout and exclusions
+/// never bench the platform source beside it.
 struct PluginMatchSource: AudioSource, Sendable {
     static let idSuffix = "-match"
 
@@ -596,16 +591,15 @@ actor PluginAskGate {
 }
 
 /// Remembers, for a while, that a plugin could not serve a
-/// song at a tier, so the shadow source goes straight to the
-/// built-in source instead of re-asking the script on every
-/// resolve (fix166). Definite misses (no copy, no stream)
-/// hold for ten minutes — the same window the match cache
-/// and the failure memory give a platform's no-match answer;
-/// transient failures (timeout, script error) hold for a
-/// minute. A permission refusal is never remembered here:
-/// the shadow source rethrows it untouched. A plugin success
-/// clears the entry, so a plugin that recovers serves the
-/// next ask at once.
+/// song at a tier, so the plugin platform source fails at once
+/// instead of re-asking the script on every resolve (fix166).
+/// Definite misses (no copy, no stream) hold for ten minutes —
+/// the same window the match cache and the failure memory give
+/// a platform's no-match answer; transient failures (timeout,
+/// script error) hold for a minute. A permission refusal is
+/// never remembered here: the platform source rethrows it
+/// untouched. A plugin success clears the entry, so a plugin
+/// that recovers serves the next ask at once.
 actor PluginMissMemory {
     static let shared = PluginMissMemory()
 
@@ -614,15 +608,20 @@ actor PluginMissMemory {
 
     private struct Key: Hashable {
         let source: String
+        /// Plugin session fingerprint at ask time (stage 4
+        /// review H1): a miss remembered under an expired or
+        /// replaced session must not bench the same song
+        /// after re-login — the new session asks fresh.
+        let session: String
         let playbackKey: String
         let quality: String
     }
 
     private var misses: [Key: (miss: AudioSourceMiss, expiry: Date, definite: Bool)] = [:]
 
-    func miss(source: String, query: AudioSourceQuery,
+    func miss(source: String, session: String, query: AudioSourceQuery,
               quality: AudioQuality) -> AudioSourceMiss? {
-        let key = Key(source: source, playbackKey: query.playbackKey, quality: quality.rawValue)
+        let key = Key(source: source, session: session, playbackKey: query.playbackKey, quality: quality.rawValue)
         guard let entry = misses[key] else { return nil }
         if entry.expiry > Date() { return entry.miss }
         misses[key] = nil
@@ -631,17 +630,17 @@ actor PluginMissMemory {
 
     /// Whether any tier holds a no-copy miss for the song
     /// (the quality panel's cross-tier read).
-    func hasNoMatchMiss(source: String, query: AudioSourceQuery) -> Bool {
+    func hasNoMatchMiss(source: String, session: String, query: AudioSourceQuery) -> Bool {
         let now = Date()
         return misses.contains { key, entry in
-            guard key.source == source, key.playbackKey == query.playbackKey,
+            guard key.source == source, key.session == session, key.playbackKey == query.playbackKey,
                   entry.expiry > now else { return false }
             if case .noMatch = entry.miss { return true }
             return false
         }
     }
 
-    func remember(_ miss: AudioSourceMiss, source: String,
+    func remember(_ miss: AudioSourceMiss, source: String, session: String,
                   query: AudioSourceQuery, quality: AudioQuality) {
         let definite: Bool
         switch miss {
@@ -652,26 +651,30 @@ actor PluginMissMemory {
         case .noPermission, .signatureExpired:
             return
         }
-        store(miss, definite: definite, source: source, query: query, quality: quality)
+        store(miss, definite: definite, source: source, session: session, query: query, quality: quality)
     }
 
-    func rememberTransient(source: String, query: AudioSourceQuery,
+    func rememberTransient(source: String, session: String, query: AudioSourceQuery,
                            quality: AudioQuality) {
         store(.timedOut("插件暂时没有响应"), definite: false,
-              source: source, query: query, quality: quality)
+              source: source, session: session, query: query, quality: quality)
     }
 
-    func clear(source: String, query: AudioSourceQuery, quality: AudioQuality) {
-        misses[Key(source: source, playbackKey: query.playbackKey,
+    func clear(source: String, session: String, query: AudioSourceQuery, quality: AudioQuality) {
+        misses[Key(source: source, session: session, playbackKey: query.playbackKey,
                    quality: quality.rawValue)] = nil
     }
 
-    private func store(_ miss: AudioSourceMiss, definite: Bool, source: String,
+    func removeAll() {
+        misses.removeAll()
+    }
+
+    private func store(_ miss: AudioSourceMiss, definite: Bool, source: String, session: String,
                        query: AudioSourceQuery, quality: AudioQuality) {
         let now = Date()
         if misses.count > 500 { misses = misses.filter { $0.value.expiry > now } }
         let lifetime = definite ? Self.definiteLifetime : Self.transientLifetime
-        misses[Key(source: source, playbackKey: query.playbackKey,
+        misses[Key(source: source, session: session, playbackKey: query.playbackKey,
                    quality: quality.rawValue)] = (miss, now.addingTimeInterval(lifetime), definite)
     }
 }

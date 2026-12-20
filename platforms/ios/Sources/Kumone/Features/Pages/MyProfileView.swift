@@ -14,11 +14,14 @@ struct MyProfileView: View {
     @Environment(SettingsManager.self) private var settings
     @Environment(QQMusicSessionStore.self) private var qqMusic
     @State private var showSettings = false
-    @State private var showQQMusicLogin = false
-    /// 插件登录路由目标（批次 F PluginLoginRouting）：
-    /// 插件活跃时登录触发置此值弹插件登录页，
-    /// 无插件走既有内置登录入口。
+    /// 插件登录路由目标（PluginLoginRouting，阶段4
+    /// 插件单路）：插件活跃时登录触发置此值弹插件
+    /// 登录页；无插件时经 openLogin 落账号页未启用
+    /// 态并引导去插件管理。
     @State private var pluginLoginTarget: PluginLoginTarget?
+    /// 观察插件启停：账号卡文案与登录分发随插件
+    /// 在场翻转即时更新（未登录态无门面变化兜底）。
+    @ObservedObject private var pluginManager = PluginManager.shared
     @State private var previewImage: PreviewImage?
     @Environment(\.colorScheme) private var colorScheme
     private var appearance = ProfileAppearanceStore.shared
@@ -27,7 +30,6 @@ struct MyProfileView: View {
     /// the header 歌单 number matches the account's real playlists.
     /// Missing = not loaded / failed.
     @State private var headerPlaylistCounts: [LXCatalogPlatform: Int] = [:]
-    @State private var headerLikedCounts: [LXCatalogPlatform: Int] = [:]
     private enum SignedInTarget: String, Identifiable { case qq; var id: String { rawValue } }
 
     // MARK: - #123 A 个人主页式新增状态
@@ -169,11 +171,6 @@ struct MyProfileView: View {
             SettingsSheetView()
                 .environment(\.colorScheme, colorScheme)
         }
-        .sheet(isPresented: $showQQMusicLogin) {
-            QQMusicLoginSheet()
-                .environment(qqMusic)
-                .environment(\.colorScheme, colorScheme)
-        }
         .sheet(item: $pluginLoginTarget) { target in
             PluginLoginRouting.sheetContent(for: target)
                 .environment(\.colorScheme, colorScheme)
@@ -291,13 +288,14 @@ struct MyProfileView: View {
         }
     }
 
-    /// 未登录平台的现行登录流程：网易云走全局 openLogin，
-    /// QQ 走登录 sheet。
+    /// 未登录平台的登录流程（阶段4 插件单路）：插件
+    /// 在场直弹插件登录页；不在场经 openLogin 落
+    /// 账号页未启用态，引导去插件管理。
     private func presentLogin(_ platform: LXCatalogPlatform) {
-        switch platform {
-        case .wy: openLogin()
-        case .tx: showQQMusicLogin = true
-        default: break
+        if let target = PluginLoginRouting.target(for: platform) {
+            pluginLoginTarget = target
+        } else {
+            openLogin()
         }
     }
 
@@ -363,15 +361,6 @@ struct MyProfileView: View {
         artistsRail
     }
 
-    /// 网易云社交页目标：仅已登录且 uid 真实就绪时
-    /// 给出，未就绪返回 nil 使四格不跳转（#137 A20）。
-    private func neteaseSocialDestination(kind: NeteaseAPI.SocialKind) -> Destination? {
-        guard account.isLoggedIn, let uid = account.profile?.userId, uid > 0 else {
-            return nil
-        }
-        return .neteaseSocial(uid: uid, kind: kind)
-    }
-
     private var neteaseProfile: some View {
         accountCard(
             name: account.profile?.nickname,
@@ -384,22 +373,25 @@ struct MyProfileView: View {
                 ? (account.vipLabel ?? "黑胶 VIP") : nil,
             membershipText: account.isLoggedIn
                 ? (account.profile?.hasActiveVIP == true ? nil : (account.vipLabel ?? "非会员"))
-                : "登录后同步歌单和收藏",
+                : (PluginLoginRouting.isPluginManaged(.wy)
+                    ? "登录后同步歌单和收藏"
+                    : "网易云插件未启用 · 点击查看"),
             signature: account.profile?.signature,
             stats: [
-                // 四格入口门控（#137 A20）：未登录或 uid
-                // 未就绪时不给跳转目标，尤其不跳 uid=0
-                // 的社交页；点按改走登录引导（见
+                // 四格入口门控（#137 A20）：未登录时不给
+                // 跳转目标，点按改走登录引导（见
                 // cardStatCell）。歌单格计数未落地时
                 // 显示「—」，不拿空数组的 0 冒充。
+                // 关注/粉丝只展示插件统计数值，不再跳转
+                // 社交页（阶段4 社交整删，插件无社交能力）。
                 CardStat(slot: HeaderSlot(label: "关注", value: account.profile?.follows),
-                         destination: neteaseSocialDestination(kind: .follows)),
+                         destination: nil),
                 CardStat(slot: HeaderSlot(label: "歌单",
                                           value: account.isLoggedIn && neteasePlaylistsSettled
                                             ? account.userPlaylists.count : nil),
                          destination: account.isLoggedIn ? .neteaseAccountPlaylists : nil),
                 CardStat(slot: HeaderSlot(label: "粉丝", value: account.profile?.followeds),
-                         destination: neteaseSocialDestination(kind: .fans)),
+                         destination: nil),
                 CardStat(slot: HeaderSlot(label: "听歌", value: account.profile?.listenSongs),
                          destination: account.isLoggedIn ? .listeningRank(.wy) : nil),
             ],
@@ -610,7 +602,9 @@ struct MyProfileView: View {
             membershipBadge: qqMusic.isVIP == true ? (qqMusic.vipLabel ?? "绿钻") : nil,
             membershipText: qqMusic.isLoggedIn
                 ? (qqMusic.isVIP == false ? "非会员" : nil)
-                : "登录后同步这个平台的歌单",
+                : (PluginLoginRouting.isPluginManaged(.tx)
+                    ? "登录后同步这个平台的歌单"
+                    : "QQ 音乐插件未启用 · 点击查看"),
             stats: [
                 CardStat(slot: HeaderSlot(label: "关注", value: qqMusic.follows),
                          destination: .providerProfile(.tx)),
@@ -618,19 +612,14 @@ struct MyProfileView: View {
                          destination: .providerProfile(.tx)),
                 CardStat(slot: HeaderSlot(label: "粉丝", value: qqMusic.fans),
                          destination: .providerProfile(.tx)),
-                CardStat(slot: qqMusic.listenSongs != nil
-                            ? HeaderSlot(label: "听歌", value: qqMusic.listenSongs)
-                            : HeaderSlot(label: "喜欢", value: headerLikedCounts[.tx]),
+                // 听歌格恒读插件统计：无 profileStatistics
+                // 时 listenSongs 为 nil，渲染「—」（阶段4
+                // 定版，不以歌单曲目数回退冒充统计）。
+                CardStat(slot: HeaderSlot(label: "听歌", value: qqMusic.listenSongs),
                          destination: .providerProfile(.tx)),
             ],
             avatarAction: { previewAvatar(urlString: qqMusic.avatarURL, title: qqMusic.profileName ?? "QQ 音乐") },
-            login: {
-                if let target = PluginLoginRouting.target(for: .tx) {
-                    pluginLoginTarget = target
-                } else {
-                    showQQMusicLogin = true
-                }
-            }
+            login: { presentLogin(.tx) }
         )
         .task(id: headerLoadKey(.tx)) { await loadHeaderCounts(.tx) }
     }
@@ -648,7 +637,7 @@ struct MyProfileView: View {
         }
     }
 
-    /// Loads the header's 歌单 / 喜欢 counts from the cached
+    /// Loads the header's 歌单 count from the cached
     /// playlist summaries, so the numbers agree with the account's
     /// real playlists without a second network request: cached counts
     /// paint instantly, the profile refresh and the list load run
@@ -661,13 +650,12 @@ struct MyProfileView: View {
         switch platform {
         case .tx:
             guard qqMusic.isLoggedIn else { return }
-            let account = PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie)
+            let account = PlatformPlaylistLoader.accountFingerprint(.tx)
             applyHeaderCounts(platform: .tx, cache: cache, account: account, started: started)
             async let profileRefresh: Void = qqMusic.refreshProfile()
             async let summaries = loadHeaderSummaries(cache: cache, account: account) {
-                // 自建歌单走收藏门面（D 插件分支：插件
-                // userPlaylists / 内置 QQMusicAPI.userPlaylists，
-                // 同口径回 PlaylistItem）。
+                // 自建歌单走收藏门面（阶段4 插件单路：
+                // 插件 userPlaylists 同口径回 PlaylistItem）。
                 let lists = try await OfficialCollectionsService.accountPlaylists(platform: .tx)
                 var seen = Set<String>()
                 return lists.filter { seen.insert($0.id).inserted }.map {
@@ -677,10 +665,9 @@ struct MyProfileView: View {
             }
             _ = await profileRefresh
             if let summaries = await summaries,
-               PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie) == account {
+               PlatformPlaylistLoader.accountFingerprint(.tx) == account {
                 cloudSummaries[.tx] = summaries
                 headerPlaylistCounts[.tx] = summaries.count
-                headerLikedCounts[.tx] = summaries.first { $0.name.contains("我喜欢") }?.trackCount
                 PlaylistLoadTiming.log(
                     category: "我的页分区", message: "QQ 头部计数已加载",
                     detail: "歌单数：\(summaries.count) · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
@@ -698,8 +685,6 @@ struct MyProfileView: View {
         guard let entry = cache.entry(platform: platform, account: account) else { return }
         cloudSummaries[platform] = entry.summaries
         headerPlaylistCounts[platform] = entry.summaries.count
-        headerLikedCounts[platform] =
-            entry.summaries.first { $0.name.contains("我喜欢") }?.trackCount
         PlaylistLoadTiming.log(
             category: "我的页分区", message: "\(platform.displayName)头部计数缓存命中",
             detail: "歌单数：\(entry.summaries.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")

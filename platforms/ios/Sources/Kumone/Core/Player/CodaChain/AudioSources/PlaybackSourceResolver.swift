@@ -77,29 +77,6 @@ struct PlaybackFailure: Equatable, Sendable {
     }
 }
 
-/// NetEase answers a refused song with a fee type (Cyanic's
-/// `SongURLData` carries no business code, so the refusal is read
-/// from fee / payed / playability).
-enum NeteaseRefusal {
-    static func describe(fee: Int, payed: Bool?) -> String {
-        switch fee {
-        case 1: return "VIP 专属，当前账号没有播放权限"
-        case 4: return payed == true ? "没有返回播放地址" : "付费专辑，需要购买"
-        default: return "没有返回播放地址"
-        }
-    }
-
-    @MainActor
-    static func describe(track: Track, fee: Int?, payed: Bool?) -> String {
-        if let reason = track.playability(
-            privilege: nil, isLoggedIn: AccountStore.shared.isLoggedIn,
-            vipType: AccountStore.shared.vipType).reason {
-            return reason
-        }
-        return describe(fee: fee ?? track.fee, payed: payed)
-    }
-}
-
 /// The one way every platform's track turns into something playable.
 /// `PlaybackSourceMode` decides who is asked: the platforms (the
 /// track's own among them), the LX custom sources, or all of them
@@ -907,12 +884,27 @@ enum PlaybackSourceResolver {
     }
 
     /// The track's own platform's official tiers (per-song).
+    /// A missing own source names the plugin state (stage 4):
+    /// the platform plugin is not enabled, or it is enabled but
+    /// declares no stream source.
     static func officialQualities(track: Track) async -> SectionResult {
         let query = AudioSourceQuery(track: track)
         guard let own = AudioSourceResolver.ownPlatformSource(query) else {
-            return SectionResult(failure: "没有官方音源")
+            return SectionResult(failure: missingOwnSourceReason(query.origin))
         }
         return await sectionResult(source: own, query: query)
+    }
+
+    /// Why a track's own platform has no stream source to ask.
+    @MainActor
+    private static func missingOwnSourceReason(_ origin: AudioSourceID) -> String {
+        guard let provider = MusicProvider(rawValue: origin.rawValue) else {
+            return "没有官方音源"
+        }
+        if PluginManager.shared.platform(for: provider) == nil {
+            return "\(origin.displayName)插件未启用"
+        }
+        return "\(origin.displayName)插件未提供音源"
     }
 
     /// One other account platform's tiers.

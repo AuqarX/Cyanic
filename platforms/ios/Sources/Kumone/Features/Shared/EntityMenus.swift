@@ -199,13 +199,17 @@ enum TrackRadio {
         var fetched: [Track] = []
         switch platform {
         case .wy:
-            var seedID: Int? = seed.id > 0 ? seed.id : nil
-            if seedID == nil {
-                seedID = try? await NeteaseAPI.matchingSong(
-                    for: seed, requireDuration: false)?.id
+            // 阶段4 插件单路：种子 id 缺失时经目录匹配
+            // 入口找网易云记录，相似歌曲走 LX 入口。
+            var seedTrack = seed
+            if seedTrack.id <= 0 {
+                guard let matched = await LXCatalogService.matchingTrack(seed, on: "wy") else {
+                    return []
+                }
+                seedTrack = matched
             }
-            guard let seedID else { return [] }
-            fetched = (try? await NeteaseAPI.similarSongs(id: seedID, limit: 30)) ?? []
+            fetched = (try? await LXCatalogService.similarSongs(
+                track: seedTrack, limit: 30)) ?? []
         case .tx:
             let batch = (try? await LXCatalogService.recommendedTracks(
                 platform: platform, limit: 30)) ?? []
@@ -977,7 +981,7 @@ enum ArtistHotTracks {
     static func fetch(platform: LXCatalogPlatform, name: String,
                       artistID: String?) async -> [Track] {
         if platform == .wy, let id = artistID.flatMap(Int.init) {
-            return (try? await NeteaseAPI.artist(id: id))?.hotSongs ?? []
+            return (try? await LXCatalogService.artistDetail(artistID: id))?.hotSongs ?? []
         }
         let results = (try? await LXCatalogService.search(
             name, platform: platform, limit: 100)) ?? []
@@ -1172,7 +1176,7 @@ struct ArtistBriefSheet: View {
 
     private func loadBrief() async -> String? {
         if model.platform == .wy, let id = model.artistID.flatMap(Int.init) {
-            return (try? await NeteaseAPI.artist(id: id))?.artist.briefDesc
+            return await LXCatalogService.artistIntroduction(artistID: id)
         }
         let text = await LXCatalogService.artistBrief(
             source: model.platform, name: model.name,

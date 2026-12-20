@@ -4,9 +4,8 @@ import SwiftUI
 // MARK: - 登录路由（阶段 3 批次 F）
 //
 // 插件 enabled 全接管时，账号面的登录/登出改走插件 auth 流；
-// 否则回退内置 LoginSheet / QQMusicLoginSheet。判定每次现查
-// PluginManager（enabled 才非 nil），不缓存平台实例：插件停用、
-// 崩溃跳过或卸载后判定自动回退内置。
+// 阶段 4 起登录只有插件一路，无插件时账号面呈不可用态。判定
+// 每次现查 PluginManager（enabled 才非 nil），不缓存平台实例。
 
 /// 插件登录的呈现目标：`.sheet(item:)` 的 item。
 struct PluginLoginTarget: Identifiable, Hashable {

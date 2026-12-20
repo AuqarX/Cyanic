@@ -73,6 +73,9 @@ private struct SearchSectionError: LocalizedError, Sendable {
     let message: String
     let rateLimited: Bool
     let cancelled: Bool
+    /// 阶段4：单平台无插件失败（与真失败分开，
+    /// 整页落无插件空态、不进 405 重试）。
+    let platformUnavailable: Bool
     var errorDescription: String? { message }
 }
 
@@ -140,6 +143,51 @@ final class SearchViewModel {
     var isLoading = false
     private(set) var hasAttemptedSearch = false
     private(set) var errorMessage: String?
+    /// 阶段4：当前单平台（wy/tx）无启用插件的
+    /// 整页空态；聚合/kg/kw 恒为 false（聚合靠
+    /// 其余腿供数，腿失败文案另行区分）。
+    private(set) var platformUnavailable = false
+
+    /// 落无插件空态（阶段4）：清结果与重试链，
+    /// 不进骨架、不进 405 预算；插件装回后由
+    /// 视图任务键的在场位触发重拉。
+    private func enterPlatformUnavailable() {
+        platformUnavailable = true
+        hasAttemptedSearch = true
+        isLoading = false
+        errorMessage = nil
+        playlistsError = nil
+        retryNotice = nil
+        rateLimitRetryTask?.cancel()
+        rateLimitRetryTask = nil
+        rateLimitBackoffPending = false
+        songs = []
+        artists = []
+        albums = []
+        playlists = []
+        searchedArtists = []
+        searchedAlbums = []
+        loadedTabs = []
+        loadedSongLimit = 0
+        loadedPlaylistLimit = 0
+        songTotal = nil
+        albumTotal = nil
+        playlistTotal = nil
+        isLoadingMoreSongs = false
+        isLoadingMorePlaylists = false
+    }
+
+    /// nonisolated：综合页任务组子任务（非隔离
+    /// 上下文）也要判定，只读错误值本身。
+    nonisolated private static func isPlatformUnavailableError(_ error: Error) -> Bool {
+        if let catalogError = error as? LXCatalogError {
+            return catalogError == .platformUnavailable
+        }
+        if let sectionError = error as? SearchSectionError {
+            return sectionError.platformUnavailable
+        }
+        return false
+    }
     /// 综合页歌单分区的独立失败信息：歌单拉取失败只在该
     /// 分区显示小重试条，不拖垮整页。
     private(set) var playlistsError: String?
@@ -334,6 +382,14 @@ final class SearchViewModel {
     /// 60 秒冷却约束，手动重试不受冷却限制）。
     func setHotPlatform(_ newPlatform: LXCatalogPlatform) {
         hotPlatform = newPlatform
+        // 无插件（阶段4）：不恢复旧热搜缓存，
+        // 热搜区落不可用提示，不进冷却重试环。
+        guard newPlatform.isPluginAvailable else {
+            hotKeywords = []
+            hotKeywordsLoading = false
+            hotKeywordsFailed = true
+            return
+        }
         if let cached = hotKeywordsCache[newPlatform] {
             hotKeywords = cached
             hotKeywordsLoading = false
@@ -361,6 +417,14 @@ final class SearchViewModel {
     }
 
     func loadHotKeywords(platform target: LXCatalogPlatform, force: Bool = false) async {
+        guard target.isPluginAvailable else {
+            if hotPlatform == target {
+                hotKeywords = []
+                hotKeywordsLoading = false
+                hotKeywordsFailed = true
+            }
+            return
+        }
         if let cached = hotKeywordsCache[target] {
             if hotPlatform == target {
                 hotKeywords = cached
@@ -502,7 +566,11 @@ final class SearchViewModel {
         isLoading = false
         errorMessage = nil
         playlistsError = nil
-        if let snapshot = freshSnapshot(platform: platform, query: query) {
+        // 无插件平台不恢复旧快照（阶段4）：快照
+        // 是插件期结果，无插件时不得冒充可用。
+        platformUnavailable = !platform.isPluginAvailable
+        if !platformUnavailable,
+           let snapshot = freshSnapshot(platform: platform, query: query) {
             applySnapshot(snapshot)
         } else {
             loadedTabs.removeAll()
@@ -532,6 +600,13 @@ final class SearchViewModel {
     func load(tab: Tab, force: Bool = false, isRateLimitRetry: Bool = false) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        // 可用性门（阶段4）：单平台无插件直接落
+        // 空态，不进骨架/缓存/405 预算链。
+        guard platform.isPluginAvailable else {
+            enterPlatformUnavailable()
+            return
+        }
+        platformUnavailable = false
         if force, !isRateLimitRetry {
             // A manual reload starts a fresh 405-retry budget
             // and cancels any pending backoff, so a phantom
@@ -774,14 +849,15 @@ final class SearchViewModel {
                             try await self.loadSongs(trimmed: trimmed, limit: 20, force: force)
                             return nil
                         } catch is CancellationError {
-                            return SearchSectionError(message: "", rateLimited: false, cancelled: true)
+                            return SearchSectionError(message: "", rateLimited: false, cancelled: true, platformUnavailable: false)
                         } catch let error as URLError where error.code == .cancelled {
-                            return SearchSectionError(message: "", rateLimited: false, cancelled: true)
+                            return SearchSectionError(message: "", rateLimited: false, cancelled: true, platformUnavailable: false)
                         } catch {
                             return SearchSectionError(
                                 message: error.localizedDescription,
                                 rateLimited: await self.isRateLimitError(error),
-                                cancelled: false)
+                                cancelled: false,
+                                platformUnavailable: Self.isPlatformUnavailableError(error))
                         }
                     }
                     group.addTask { [weak self] in
@@ -826,11 +902,10 @@ final class SearchViewModel {
             case .artists:
                 // 歌手真搜索（#97 全面性）：平台歌手搜索
                 // 结果排前，单曲派生补齐覆盖面。网易云
-                // 同走目录入口的歌手搜索腿（插件接管时
-                // 走插件搜索，无插件走官方 type=100），
-                // 单平台网易云结果带回数字 ID 走原生
-                // 歌手页（与直连路同口径）；聚合结果
-                // 保持 LX 歌手页路由不变。
+                // 同走目录入口的歌手搜索腿（阶段4插件
+                // 单路：插件搜索回原生数字 ID），单平台
+                // 网易云结果带回数字 ID 走原生歌手页；
+                // 聚合结果保持 LX 歌手页路由不变。
                 try await loadSongs(trimmed: trimmed, limit: 50, force: force)
                 guard isCurrentRequest() else { return }
                 let searched = await LXCatalogService.searchArtists(trimmed, platform: platform, limit: 50)
@@ -855,10 +930,10 @@ final class SearchViewModel {
             case .albums:
                 // 专辑真搜索（#97 全面性）：平台专辑搜索
                 // 结果排前，单曲派生补齐。网易云同走
-                // 目录入口的专辑搜索腿（插件接管时走
-                // 插件搜索，无插件走官方 type=10）；
-                // 单平台网易云结果带回数字 ID 走原生
-                // 专辑页，聚合结果保持 LX 专辑页路由。
+                // 目录入口的专辑搜索腿（阶段4插件单路：
+                // 插件搜索回原生数字 ID）；单平台网易云
+                // 结果带回数字 ID 走原生专辑页，聚合
+                // 结果保持 LX 专辑页路由。
                 try await loadSongs(trimmed: trimmed, limit: 50, force: force)
                 guard isCurrentRequest() else { return }
                 let searchedPage = await LXCatalogService.searchAlbumsWithTotal(trimmed, platform: platform, limit: 50)
@@ -915,6 +990,10 @@ final class SearchViewModel {
         guard isCurrentRequest() else { return }
         if didLoad {
             if let pendingSongsFailure {
+                if pendingSongsFailure.platformUnavailable {
+                    enterPlatformUnavailable()
+                    return
+                }
                 // The combined page landed without its songs
                 // section: do not mark the tab loaded (the
                 // snapshot would cache the gap), and let a 405
@@ -955,6 +1034,10 @@ final class SearchViewModel {
             return
         }
         guard let lastError else { return }
+        if Self.isPlatformUnavailableError(lastError) {
+            enterPlatformUnavailable()
+            return
+        }
         // Surface the server's code/message (e.g. 接口错误 (-460))
         // instead of a generic failure, so a rejected request is
         // never mistaken for a genuine "no results". When results
@@ -972,7 +1055,17 @@ final class SearchViewModel {
             // chain landing late must not write its error
             // onto the tab the user is now viewing.
             if self.tab == tab {
-                errorMessage = "搜索失败：" + lastError.localizedDescription
+                // 聚合腿失败与无插件空态区分（阶段4）：
+                // 聚合全腿无结果且网易云/QQ 腿因无
+                // 插件缺席时，明示插件缺席，不冒充
+                // 已搜过两平台。
+                if platform == .aggregate,
+                   !LXCatalogPlatform.wy.isPluginAvailable
+                    || !LXCatalogPlatform.tx.isPluginAvailable {
+                    errorMessage = "搜索失败：暂时没有可用结果（网易云/QQ 插件未启用）"
+                } else {
+                    errorMessage = "搜索失败：" + lastError.localizedDescription
+                }
             }
         }
     }
@@ -1042,7 +1135,13 @@ final class SearchViewModel {
             return
         } catch {
             guard generation == requestGeneration else { return }
-            playlistsError = "歌单加载失败：" + error.localizedDescription
+            if Self.isPlatformUnavailableError(error) {
+                playlistsError = platform == .aggregate
+                    ? "歌单加载失败：聚合源暂时不可用"
+                    : "歌单加载失败：\(platform.displayName)插件未启用"
+            } else {
+                playlistsError = "歌单加载失败：" + error.localizedDescription
+            }
         }
     }
 
@@ -1211,7 +1310,7 @@ final class SearchViewModel {
     func loadMoreSongs() async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !songsExhausted, !isLoadingMoreSongs,
-              !songs.isEmpty else { return }
+              !platformUnavailable, !songs.isEmpty else { return }
         isLoadingMoreSongs = true
         defer { isLoadingMoreSongs = false }
         let generation = requestGeneration
@@ -1314,7 +1413,7 @@ final class SearchViewModel {
     func loadMorePlaylists() async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !playlistsExhausted, !isLoadingMorePlaylists,
-              !playlists.isEmpty else { return }
+              !platformUnavailable, !playlists.isEmpty else { return }
         isLoadingMorePlaylists = true
         defer { isLoadingMorePlaylists = false }
         let generation = requestGeneration
@@ -1503,6 +1602,7 @@ struct SearchView: View {
     private var player: PlayerService { PlayerService.shared }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dismissSearchAction) private var dismissSearchAction
+    @Environment(\.openPluginManager) private var openPluginManager
     /// 查询的唯一事实源：系统搜索条直接绑它，模型只接收
     /// 同步后的值做数据层工作，不再有第二份查询状态。
     @State private var searchText: String = ""
@@ -1567,7 +1667,7 @@ struct SearchView: View {
                 // 不走这条通知，查询与结果原样保留。
                 searchText = ""
             }
-            .task(id: "\(model.tab.rawValue)-\(model.platform.rawValue)-\(trimmedQuery)") {
+            .task(id: "\(model.tab.rawValue)-\(model.platform.rawValue)-\(trimmedQuery)-\(model.platform.isPluginAvailable)-\(model.hotPlatform.isPluginAvailable)") {
                 if trimmedQuery.isEmpty {
                     await model.loadHotKeywords(platform: model.hotPlatform)
                 } else {
@@ -2020,12 +2120,34 @@ struct SearchView: View {
 
     /// 热搜失败态（#137 B5）：保留标题行与平台
     /// 切换，失败说明 + 重试入口，不静默消失。
+    /// 无插件时改不可用提示（阶段4）：不报网络
+    /// 错误，给去插件管理入口。
     private var hotFailedSection: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
             hotSectionHeader
                 .padding(.horizontal, Theme.Layout.contentInset)
-            sectionRetryBar(message: "热搜词加载失败，请检查网络后重试") {
-                model.retryHotKeywords()
+            if !model.hotPlatform.isPluginAvailable {
+                HStack(spacing: Theme.Spacing.lg) {
+                    Image(systemName: "puzzlepiece.extension")
+                        .foregroundStyle(.secondary)
+                    Text("\(model.hotPlatform.displayName)插件未启用，启用后显示热搜词")
+                        .font(AppFont.font(.footnote))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer(minLength: Theme.Spacing.md)
+                    Button("去插件管理") { openPluginManager() }
+                        .font(AppFont.font(.footnote, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                }
+                .padding(.horizontal, Theme.Spacing.xxl)
+                .padding(.vertical, Theme.Spacing.xl)
+                .background(.quaternary.opacity(0.4),
+                            in: RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
+                .padding(.horizontal, Theme.Layout.contentInset)
+            } else {
+                sectionRetryBar(message: "热搜词加载失败，请检查网络后重试") {
+                    model.retryHotKeywords()
+                }
             }
         }
     }
@@ -2036,7 +2158,10 @@ struct SearchView: View {
     private var resultsContent: some View {
         categoryRow
 
-        if !model.hasAttemptedSearch || (model.isLoading && currentEmpty) {
+        if model.platformUnavailable {
+            PlatformUnavailableView(platformName: model.platform.displayName)
+                .frame(minHeight: 300)
+        } else if !model.hasAttemptedSearch || (model.isLoading && currentEmpty) {
             SearchSkeletonView(tab: model.tab, caption: model.retryNoticeForCurrentTab)
         } else if let errorMessage = model.errorMessage, currentEmpty {
             searchErrorState(errorMessage)

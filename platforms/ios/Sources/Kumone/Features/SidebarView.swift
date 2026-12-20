@@ -82,7 +82,12 @@ struct SidebarView: View {
                 guard !name.isEmpty else { return }
                 Task {
                     do {
-                        try await NeteaseAPI.createPlaylist(name: name, isPrivate: false)
+                        // 阶段4 插件单路：经网易云插件建歌单，
+                        // 无插件明确报错不静默。
+                        guard let plugin = PluginManager.shared.platform(for: .netease) else {
+                            throw SidebarPlaylistError.pluginUnavailable
+                        }
+                        _ = try await plugin.createPlaylist(name: name, isPrivate: false)
                         await account.refreshLibrary()
                         FeedbackCenter.shared.show(String(localized: "歌单已创建"), kind: .success)
                     } catch {
@@ -128,7 +133,10 @@ struct SidebarView: View {
                 Button("删除歌单", role: .destructive) {
                     Task {
                         do {
-                            try await NeteaseAPI.deletePlaylist(id: playlist.id)
+                            guard let plugin = PluginManager.shared.platform(for: .netease) else {
+                                throw SidebarPlaylistError.pluginUnavailable
+                            }
+                            try await plugin.deletePlaylist(id: playlist.id)
                             await account.refreshLibrary()
                             FeedbackCenter.shared.show("已删除歌单", kind: .success)
                         } catch {
@@ -348,4 +356,10 @@ private struct SidebarPlaylistRow: View {
         }
     }
 }
+private enum SidebarPlaylistError: LocalizedError {
+    case pluginUnavailable
+
+    var errorDescription: String? { "网易云插件未启用，无法操作歌单" }
+}
+
 #endif

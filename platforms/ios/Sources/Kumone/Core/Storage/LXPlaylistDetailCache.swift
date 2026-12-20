@@ -272,7 +272,6 @@ final class NeteasePlaylistDetailCache {
     struct Entry {
         let detail: PlaylistDetail
         let tracks: [Track]
-        let privileges: [Int: TrackPrivilege]
         let savedAt: Date
     }
 
@@ -286,10 +285,9 @@ final class NeteasePlaylistDetailCache {
         entries[key(playlistID: playlistID, account: account)]
     }
 
-    func save(detail: PlaylistDetail, tracks: [Track],
-              privileges: [Int: TrackPrivilege], account: String) {
+    func save(detail: PlaylistDetail, tracks: [Track], account: String) {
         entries[key(playlistID: detail.id, account: account)] = Entry(
-            detail: detail, tracks: tracks, privileges: privileges, savedAt: Date())
+            detail: detail, tracks: tracks, savedAt: Date())
         prune()
     }
 

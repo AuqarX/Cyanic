@@ -451,6 +451,14 @@ final class PluginManager: ObservableObject {
                        Self.platformChangeKindKey: change.kind.rawValue,
                        Self.platformStateKey: change.state.rawValue])
         onPlatformsDidChange?(change)
+        // Stage 4 review H1: a platform arriving, departing
+        // or changing state invalidates remembered source
+        // misses — the plugin-only chain has no built-in
+        // source left to mask a stale negative cache.
+        Task {
+            await AudioSourceFailureMemory.shared.removeAll()
+            await PluginMissMemory.shared.removeAll()
+        }
     }
 
     // MARK: - Running

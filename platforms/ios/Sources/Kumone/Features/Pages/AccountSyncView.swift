@@ -32,9 +32,11 @@ struct AccountSyncView: View {
     @Environment(QQMusicSessionStore.self) private var qqMusic
     @State private var syncStore = ListeningSyncStore.shared
 
-    @State private var showLogin = false
-    @State private var showQQMusicLogin = false
-    /// 插件接管平台的登录呈现（非 nil 时走 PluginLoginSheet）。
+    /// 观察插件启停：平台行三态（已登录/未登录/
+    /// 未启用）随插件在场即时翻转。
+    @ObservedObject private var pluginManager = PluginManager.shared
+    /// 插件登录呈现（非 nil 时走 PluginLoginSheet，
+    /// 阶段4 唯一登录呈现）。
     @State private var pluginLoginTarget: PluginLoginTarget?
     /// 本页发起登录后武装：登录态翻转时才弹成功反馈，
     /// 冷启动 bootstrap 的翻转不误报。
@@ -125,20 +127,6 @@ struct AccountSyncView: View {
                 FeedbackCenter.shared.show("QQ 音乐登录成功", kind: .success)
             }
         }
-        .sheet(isPresented: $showLogin) {
-            NavigationStack {
-                LoginSheet()
-                    .navigationTitle("登录账号")
-                    #if os(iOS)
-                    .navigationBarTitleDisplayMode(.inline)
-                    #endif
-            }
-            .presentationDetents([.large])
-        }
-        .sheet(isPresented: $showQQMusicLogin) {
-            QQMusicLoginSheet()
-                .environment(qqMusic)
-        }
         .sheet(item: $pluginLoginTarget) { target in
             PluginLoginRouting.sheetContent(for: target)
         }
@@ -187,7 +175,7 @@ struct AccountSyncView: View {
         VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             Label("云端歌单", systemImage: "music.note.list")
                 .font(AppFont.font(.headline))
-            Text("登录网易云或 QQ 音乐后，这里会按平台列出各自的云端歌单，可选择加入本地歌单并自动保持更新。")
+            Text("启用网易云或 QQ 音乐插件并登录后，这里会按平台列出各自的云端歌单，可选择加入本地歌单并自动保持更新。")
                 .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -234,7 +222,9 @@ struct AccountSyncView: View {
                 avatarURL: account.profile?.avatarUrl,
                 platform: .wy,
                 loggedInDetail: "已登录 · 账号资料已同步",
-                loggedOutDetail: "未登录 · 扫码 / 手机号 / 网页",
+                loggedOutDetail: PluginLoginRouting.isPluginManaged(.netease)
+                    ? "未登录 · 点击登录" : "未启用 · 去插件管理安装",
+                pluginAvailable: PluginLoginRouting.isPluginManaged(.netease),
                 isLoggedIn: account.isLoggedIn,
                 login: { neteaseLoginArmed = true; presentLogin(for: .netease) },
                 logoutTarget: .netease
@@ -246,7 +236,9 @@ struct AccountSyncView: View {
                 avatarURL: qqMusic.avatarURL,
                 platform: .tx,
                 loggedInDetail: "已登录 · 同步账号资料",
-                loggedOutDetail: "未登录 · 扫码 / 手机号 / 网页",
+                loggedOutDetail: PluginLoginRouting.isPluginManaged(.qq)
+                    ? "未登录 · 点击登录" : "未启用 · 去插件管理安装",
+                pluginAvailable: PluginLoginRouting.isPluginManaged(.qq),
                 isLoggedIn: qqMusic.isLoggedIn,
                 login: { qqLoginArmed = true; presentLogin(for: .qq) },
                 logoutTarget: .qq
@@ -300,11 +292,13 @@ struct AccountSyncView: View {
         }
     }
 
-    /// 「平台账号」分区的单平台行：已登录显示账号头像与昵称，
-    /// 行尾 ••• 菜单内有重新登录与退出登录（退出走二次确认）；
-    /// 未登录显示平台图标与登录方式，点按打开登录。
-    /// 函数体先建行内容再按登录态二选一返回，必须带
-    /// @ViewBuilder，否则不透明返回类型无从推断（#63 编译失败）。
+    /// 「平台账号」分区的单平台行（三态）：已登录显示
+    /// 账号头像与昵称，行尾 ••• 菜单内有重新登录与
+    /// 退出登录（退出走二次确认）；插件在场未登录
+    /// 显示平台图标，点按打开插件登录；插件未启用
+    /// 整行进插件管理。函数体先建行内容再按状态
+    /// 返回，必须带 @ViewBuilder，否则不透明返回
+    /// 类型无从推断（#63 编译失败）。
     @ViewBuilder
     private func platformAccountRow(
         platformName: String,
@@ -313,6 +307,7 @@ struct AccountSyncView: View {
         platform: LXCatalogPlatform,
         loggedInDetail: String,
         loggedOutDetail: String,
+        pluginAvailable: Bool,
         isLoggedIn: Bool,
         login: @escaping () -> Void,
         logoutTarget target: LogoutTarget
@@ -361,62 +356,48 @@ struct AccountSyncView: View {
         .contentShape(Rectangle())
         .padding(.vertical, Theme.Spacing.xl)
 
-        // 未登录整行是登录按钮；已登录行不设整行点按，
-        // 操作只走行尾 ••• 菜单（重新登录 / 退出登录）。
+        // 未登录+插件在场整行是登录按钮；未启用整行
+        // 进插件管理；已登录行不设整行点按，操作只
+        // 走行尾 ••• 菜单（重新登录 / 退出登录）。
         if isLoggedIn {
             rowContent
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("\(platformName)，已登录，\(displayName)")
-        } else {
+        } else if pluginAvailable {
             Button(action: login) { rowContent }
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(platformName)，未登录")
                 .accessibilityHint("打开\(platformName)登录")
+        } else {
+            NavigationLink(value: Destination.pluginManager) { rowContent }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(platformName)，插件未启用")
+                .accessibilityHint("打开插件管理")
         }
     }
 
-    /// 登录入口分发：插件接管时走插件登录页，否则内置登录页。
+    /// 登录入口分发（阶段4 插件单路）：插件在场弹
+    /// 插件登录页；未启用行不调用本函数（改走
+    /// 插件管理链接），无死路。
     private func presentLogin(for provider: MusicProvider) {
         if let target = PluginLoginRouting.target(for: provider) {
             pluginLoginTarget = target
-            return
-        }
-        switch provider {
-        case .netease:
-            showLogin = true
-        case .qq:
-            showQQMusicLogin = true
-        default:
-            break
         }
     }
 
-    /// 退出登录（已过二次确认）：各平台清本机登录状态，
-    /// 「我的」页与云端歌单分区随登录态自动刷新。插件接管
-    /// 时经 PluginAccountBridge 登出（插件 revoke/clear +
-    /// 同步清内置存储），否则走内置登出原路。
+    /// 退出登录（已过二次确认）：恒经 PluginAccountBridge
+    /// 登出（插件 revoke/clear + 同步清凭证存储），
+    /// 「我的」页与云端歌单分区随登录态自动刷新。
     private func performLogout() {
         switch logoutTarget {
         case .netease:
-            if PluginLoginRouting.isPluginManaged(.netease) {
-                Task {
-                    await PluginLoginRouting.signOut(provider: .netease)
-                    FeedbackCenter.shared.show("已退出网易云音乐登录", kind: .success)
-                }
-            } else {
-                Task {
-                    await account.logout()
-                    FeedbackCenter.shared.show("已退出网易云音乐登录", kind: .success)
-                }
+            Task {
+                await PluginLoginRouting.signOut(provider: .netease)
+                FeedbackCenter.shared.show("已退出网易云音乐登录", kind: .success)
             }
         case .qq:
-            if PluginLoginRouting.isPluginManaged(.qq) {
-                Task {
-                    await PluginLoginRouting.signOut(provider: .qq)
-                    FeedbackCenter.shared.show("已退出 QQ 音乐登录", kind: .success)
-                }
-            } else {
-                qqMusic.signOut()
+            Task {
+                await PluginLoginRouting.signOut(provider: .qq)
                 FeedbackCenter.shared.show("已退出 QQ 音乐登录", kind: .success)
             }
         case nil:
@@ -943,7 +924,7 @@ private struct AccountCloudPlatformSection: View {
 
     private var accountFingerprint: String {
         switch kind {
-        case .qq: return PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie)
+        case .qq: return PlatformPlaylistLoader.accountFingerprint(.tx)
         }
     }
 
@@ -1031,13 +1012,13 @@ private struct AccountCloudPlatformSection: View {
     private func fetchSummaries() async throws -> [CachedPlaylistSummary] {
         switch kind {
         case .qq:
-            guard let cookie = qqMusic.cookie else {
-                throw SectionLoadError.missingCredential
-            }
-            let lists = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
+            // 阶段4 插件单路：经收藏门面的插件账号
+            // 歌单（与歌单漏斗 tx 腿同映射）；无会话
+            // 门面抛错落现行失败态。
+            let lists = try await OfficialCollectionsService.accountPlaylists(platform: .tx)
             return Self.unique(lists, by: \.id).map {
                 CachedPlaylistSummary(id: $0.id, name: $0.name,
-                                      coverURL: $0.coverURL, trackCount: $0.count)
+                                      coverURL: $0.coverURL, trackCount: $0.trackCount)
             }
         }
     }
@@ -1050,12 +1031,6 @@ private struct AccountCloudPlatformSection: View {
                 try await LXCatalogService.playlistDetail(source: .tx, id: summary.id).tracks
             }
         }
-    }
-
-    private enum SectionLoadError: LocalizedError {
-        case missingCredential
-
-        var errorDescription: String? { "登录凭证缺失" }
     }
 
     private static func unique<T>(_ items: [T], by key: KeyPath<T, String>) -> [T] {

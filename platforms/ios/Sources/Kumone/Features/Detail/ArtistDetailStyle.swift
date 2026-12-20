@@ -901,7 +901,7 @@ struct ArtistLatestReleaseCard: View {
         .collectionContextMenu(.netEaseAlbum(album, artistDestination: artistDestination))
         .task(id: album.id) {
             guard album.size <= 0 else { return }
-            resolvedCount = await NeteaseAPI.albumSongCount(id: album.id)
+            resolvedCount = await LXCatalogService.albumSongCount(source: .wy, albumID: String(album.id))
         }
     }
 }
@@ -959,7 +959,7 @@ struct ArtistAlbumShelfCard: View {
         .collectionContextMenu(.netEaseAlbum(album, artistDestination: artistDestination))
         .task(id: album.id) {
             guard album.size <= 0 else { return }
-            resolvedCount = await NeteaseAPI.albumSongCount(id: album.id)
+            resolvedCount = await LXCatalogService.albumSongCount(source: .wy, albumID: String(album.id))
         }
     }
 }

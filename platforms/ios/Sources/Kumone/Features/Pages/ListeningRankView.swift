@@ -3,13 +3,11 @@ import SwiftUI
 
 /// 听歌排行（独立页）：按播放次数排名的歌曲列表。
 ///
-/// 数据来源逐平台核实（2026-12-15）：
-/// - 网易云：经目录入口取播放排行（插件接管时走
-///   插件 playRanking，无插件走官方
-///   `/api/v1/play/record`，type=1 最近一周 /
-///   type=0 全部），真实账号播放次数。
-/// - QQ：内置没有可核实的逐曲播放次数排行接口；
-///   QQ 插件接管且声明排行周期时经目录入口取
+/// 数据来源逐平台核实（2026-12-15，阶段4插件单路）：
+/// - 网易云：经目录入口取播放排行（插件
+///   playRanking，最近一周 / 全部），真实账号
+///   播放次数；无插件落无插件空态。
+/// - QQ：插件声明排行周期时经目录入口取
 ///   listeningRank 填列表，否则显示诚实空态，
 ///   不用本地记录冒充官方排行。
 ///
@@ -82,7 +80,7 @@ struct ListeningRankView: View {
         .detailSoftTopScrollEdge()
         .navigationTitle("听歌排行")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: "\(platform.rawValue)-\(week)-\(txPeriod ?? -1)-\(account.profile?.userId ?? 0)-\(loadGeneration)") {
+        .task(id: "\(platform.rawValue)-\(week)-\(txPeriod ?? -1)-\(account.profile?.userId ?? 0)-\(loadGeneration)-\(LXCatalogPlatform.wy.isPluginAvailable)-\(LXCatalogPlatform.tx.isPluginAvailable)") {
             await loadCurrentRank()
         }
         .refreshable {
@@ -161,7 +159,7 @@ struct ListeningRankView: View {
                 }
             }
 
-            if platform == .wy {
+            if platform == .wy, platform.isPluginAvailable {
                 Picker("排行范围", selection: $week) {
                     Text("最近一周").tag(true)
                     Text("全部").tag(false)
@@ -183,7 +181,21 @@ struct ListeningRankView: View {
 
     @ViewBuilder
     private var content: some View {
-        if !OfficialCollectionsService.isLoggedIn(platform) {
+        if (platform == .wy || platform == .tx), !platform.isPluginAvailable {
+            // 无插件与未登录分开（阶段4）：先判
+            // 插件在场，再判登录。
+            PlatformUnavailableView(platformName: platform.displayName)
+                .frame(minHeight: 260)
+                .padding(.horizontal, Theme.Layout.contentInset)
+        } else if platform != .wy, platform != .tx {
+            VStack(spacing: Theme.Spacing.page) {
+                EmptyStateView(icon: "chart.bar",
+                               title: "该平台暂无听歌排行数据",
+                               subtitle: "\(platform.displayName)没有账号听歌排行数据，网易云/QQ 插件登录后可查看")
+                    .frame(maxWidth: .infinity, minHeight: 220)
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+        } else if !OfficialCollectionsService.isLoggedIn(platform) {
             VStack(spacing: Theme.Spacing.page) {
                 EmptyStateView(icon: "chart.bar",
                                title: "登录\(platform.displayName)查看听歌排行",
@@ -193,11 +205,11 @@ struct ListeningRankView: View {
                     .buttonStyle(.borderedProminent)
             }
             .padding(.horizontal, Theme.Layout.contentInset)
-        } else if platform != .wy, !txRankAvailable, !isLoading {
+        } else if platform == .tx, !txRankAvailable, !isLoading {
             VStack(spacing: Theme.Spacing.page) {
                 EmptyStateView(icon: "chart.bar",
                                title: "该平台暂无听歌排行数据",
-                               subtitle: "\(platform.displayName)暂未开放逐曲播放次数的排行接口，有数据后这里会直接展示")
+                               subtitle: "当前插件未提供听歌排行，有数据后这里会直接展示")
                     .frame(maxWidth: .infinity, minHeight: 220)
                 Button("重试") { loadGeneration += 1 }
                     .buttonStyle(.bordered)
@@ -257,6 +269,22 @@ struct ListeningRankView: View {
     /// 无周期（无插件/插件未声明）不发排行请求，
     /// 空态由 content 呈现（与改造前同一文案）。
     @MainActor private func loadCurrentRank() async {
+        // 无插件（阶段4）：清该平台旧排行与周期，
+        // 空态由 content 呈现，不发请求。
+        if !platform.isPluginAvailable {
+            if platform == .wy {
+                weekRecords = []
+                allRecords = []
+                allLoaded = false
+            } else if platform == .tx {
+                txPeriods = []
+                txPeriod = nil
+                txRecordsByPeriod = [:]
+            }
+            errorMessage = nil
+            isLoading = false
+            return
+        }
         let uid = account.profile?.userId ?? 0
         if uid != loadedUID {
             loadedUID = uid
@@ -267,7 +295,10 @@ struct ListeningRankView: View {
             errorMessage = nil
         }
         if platform == .wy {
-            guard account.isLoggedIn, uid != 0 else { return }
+            // 插件在场已登录但 profile 未落地时
+            // uid 可为 0（阶段4）：只判登录，门面
+            // 以插件账号为准取排行。
+            guard account.isLoggedIn else { return }
             if week {
                 await loadRank(uid: uid, week: true)
             } else if !allLoaded {
@@ -303,6 +334,16 @@ struct ListeningRankView: View {
                 platform: .tx, period: period)
         } catch {
             if error is CancellationError { return }
+            // 插件中途停用（阶段4）：清周期落无
+            // 插件空态，不报「暂时无法读取」。
+            if let catalogError = error as? LXCatalogError,
+               catalogError == .platformUnavailable {
+                txPeriods = []
+                txPeriod = nil
+                txRecordsByPeriod = [:]
+                errorMessage = nil
+                return
+            }
             errorMessage = "排行暂时无法读取，请稍后重试"
         }
     }
@@ -321,6 +362,14 @@ struct ListeningRankView: View {
             }
         } catch {
             if error is CancellationError { return }
+            if let catalogError = error as? LXCatalogError,
+               catalogError == .platformUnavailable {
+                weekRecords = []
+                allRecords = []
+                allLoaded = false
+                errorMessage = nil
+                return
+            }
             errorMessage = "排行暂时无法读取，请稍后重试"
         }
     }

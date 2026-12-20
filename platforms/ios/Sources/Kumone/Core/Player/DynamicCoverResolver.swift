@@ -8,17 +8,18 @@ import UIKit
 
 /// The lock screen's dynamic cover, end to end: a track's real
 /// (provider-published) dynamic cover when one exists — QQ
-/// Music's official iOS lock-screen dynamic cover first for
-/// every platform (2026-12-18 ruling), then NetEase — and a
+/// Music's official iOS lock-screen dynamic cover for every
+/// platform (2026-12-18 ruling; stage 4 removed the NetEase
+/// real-cover leg with the built-in NetEase supply) — and a
 /// synthetic loop rendered from the static cover when it does
 /// not. Lock screen only — in-app artwork never reads this.
 ///
 /// Real-cover flow per track: QQ identity resolution (own QQ
 /// track, aggregate alternate, or a strict cross-platform text
-/// match against the QQ catalogue) → QQ VID lookup → NetEase
-/// lookup as the fallback → per-variant cache check → download
-/// → probe → reuse-or-export to the variant size → first-frame
-/// preview → lease and publish. Definitive "no cover" answers are
+/// match against the QQ catalogue) → QQ VID lookup →
+/// per-variant cache check → download → probe →
+/// reuse-or-export to the variant size → first-frame preview →
+/// lease and publish. Definitive "no cover" answers are
 /// negative-cached for 7 days in UserDefaults; transport failures
 /// are not, so they retry on the next play.
 ///
@@ -62,18 +63,17 @@ enum DynamicCoverResolver {
     /// unchecked). These guard one-request endpoints against
     /// duplicate fires inside a single resolve burst, so 15 s
     /// is enough — and it expires before the bounded upgrade's
-    /// first attempt (~25 s), which is what replaces a NetEase
-    /// shape with the QQ shape on the lock screen. The old
-    /// 10-minute value defeated both same-play retries (F3 at
-    /// 5 s, upgrade at 25 s) after a single transient failure.
+    /// first attempt (~25 s), which is what lands the QQ shape
+    /// on the lock screen. The old 10-minute value defeated both
+    /// same-play retries (F3 at 5 s, upgrade at 25 s) after a
+    /// single transient failure.
     private static let qqLookupRetryCooldown: TimeInterval = 15
-    /// How long a resolved real-cover source descriptor (NetEase
-    /// path hash, QQ VIDs) is trusted for the zero-network cache
-    /// fast path. Matches the negative-cache horizon: providers
-    /// rarely reissue a song's cover inside a week, and a stale
+    /// How long a resolved real-cover source descriptor (QQ
+    /// VIDs) is trusted for the zero-network cache fast path.
+    /// Matches the negative-cache horizon: providers rarely
+    /// reissue a song's cover inside a week, and a stale
     /// descriptor only costs one re-resolve when its files are gone.
     private static let sourceCacheTTL: TimeInterval = 7 * 24 * 60 * 60
-    private static let neteaseMaxBytes: Int64 = 50 * 1024 * 1024
     private static let qqMaxBytes: Int64 = 20 * 1024 * 1024
     /// On-disk budgets for cover videos. Real provider covers and
     /// synthetic loops get separate file-count quotas so a run of
@@ -131,10 +131,10 @@ enum DynamicCoverResolver {
         let fileURL: URL
         let artworkID: String
         let preview: UIImage
-        /// Platform the variant's real cover came from
-        /// ("tx" QQ / "wy" NetEase), so QQ-first priority and
-        /// the background upgrade's QQ-replacement adoption
-        /// can tell a QQ shape from a NetEase shape.
+        /// Platform the variant's real cover came from ("tx"
+        /// QQ — the only real-cover supply since stage 4), so
+        /// the background upgrade can tell a QQ shape from a
+        /// synthetic one.
         let sourceKey: String
     }
 
@@ -146,9 +146,9 @@ enum DynamicCoverResolver {
         let artworks: [String: MPMediaItemAnimatedArtwork]
         let realVariantNames: Set<String>
         /// Subset of `realVariantNames` supplied by QQ's real
-        /// cover. QQ outranks NetEase per shape, so a delivery
-        /// whose shapes are real but NetEase-sourced still owes
-        /// a QQ upgrade attempt in the background.
+        /// cover (every real shape since stage 4; kept distinct
+        /// so a delivery still owing a QQ upgrade attempt is
+        /// recognizable).
         let qqRealVariantNames: Set<String>
         let timingText: String
 
@@ -322,51 +322,42 @@ enum DynamicCoverResolver {
 
     private struct VariantSource: Sendable {
         enum Remote: Sendable {
-            /// NetEase signed URL plus its song id, so an expired
-            /// signature (HTTP 403 on download) can be re-resolved
-            /// once instead of failing the variant.
-            case netease(songID: Int, url: URL)
             case qqVID(String)
         }
         let spec: VariantSpec
         let cacheKey: String
         let maxBytes: Int64
         let remote: Remote
-        /// Human-readable origin for diagnostics ("QQ 竖版VID",
-        /// "网易云视频", …).
+        /// Human-readable origin for diagnostics ("QQ 竖版VID", …).
         let sourceLabel: String
         /// Whether framing may fall back to blurred-extension fill
         /// when aspect-fill would crop away too much of the
         /// subject. QQ sources allow it (their portrait video is
         /// commonly a square cover padded with baked bars, so the
         /// real content is square and a 3:4 crop would cut the
-        /// subject's sides); NetEase keeps its legacy center-crop
-        /// unless baked bars were detected in its source.
+        /// subject's sides).
         let extensionFillAllowed: Bool
         /// Second-chance QQ VID for this variant (the other shape)
         /// with its own cache key, tried when the primary VID
         /// cannot be resolved, downloaded or materialized, so one
         /// bad VID never leaves the lock screen without its 3:4
-        /// variant. Nil for NetEase (one URL serves both variants).
+        /// variant.
         let fallbackVID: String?
         let fallbackCacheKey: String?
         let fallbackLabel: String?
     }
 
     /// One platform identity a real cover can be resolved under.
-    /// QQ identities always rank first (2026-12-18 ruling: every
-    /// song with a real dynamic cover uses QQ Music's official
-    /// iOS lock-screen dynamic cover, whatever platform the track
-    /// came from): the track's own QQ identity, then the
-    /// aggregate QQ alternate (`aggregate.txMid`), then a
-    /// persisted cross-platform text match against the QQ
-    /// catalogue. NetEase identities (own, then aggregate
-    /// alternate) follow as the fallback. Per-shape merging
-    /// honours this order, so a QQ shape always displaces a
-    /// NetEase shape.
+    /// QQ is the only real-cover supply (2026-12-18 ruling:
+    /// every song with a real dynamic cover uses QQ Music's
+    /// official iOS lock-screen dynamic cover, whatever platform
+    /// the track came from; stage 4 removed the NetEase leg):
+    /// the track's own QQ identity, then the aggregate QQ
+    /// alternate (`aggregate.txMid`), then a persisted
+    /// cross-platform text match against the QQ catalogue.
+    /// Per-shape merging honours this order.
     private struct CoverIdentity {
         let sourceKey: String
-        let wySongID: Int?
         let txSongMid: String?
         let txAlbumMid: String?
         /// The QQ numeric song id belonging to `txSongMid`,
@@ -382,42 +373,32 @@ enum DynamicCoverResolver {
         /// Match basis recorded at match time (diagnostics).
         let matchNote: String?
 
-        /// Lower wins per shape: QQ before NetEase.
+        /// Lower wins per shape. Every identity is QQ since
+        /// stage 4, so this is uniformly 0; the merge keeps the
+        /// comparison so identity order stays the only tiebreak.
         var priority: Int { sourceKey == "tx" ? 0 : 1 }
     }
 
     private static func coverIdentities(for track: Track) -> [CoverIdentity] {
         // Mirror Track.playbackKey's source resolution: a missing source
-        // marker means the native NetEase catalogue.
+        // marker means the native NetEase catalogue (which has no
+        // real-cover leg of its own — QQ identities only).
         let sourceKey = track.source?.lowercased()
             ?? track.sourceMetadata["source"]?.lowercased() ?? "wy"
         var txIdentities: [CoverIdentity] = []
-        var wyIdentities: [CoverIdentity] = []
-        switch sourceKey {
-        case "wy":
-            let songID = Int(track.sourceMetadata["songmid"] ?? "") ?? track.id
-            if songID > 0 {
-                wyIdentities.append(CoverIdentity(sourceKey: "wy", wySongID: songID,
-                                                  txSongMid: nil, txAlbumMid: nil,
-                                                  txSongID: nil,
-                                                  isAlternate: false,
-                                                  isTextMatched: false, matchNote: nil))
-            }
-        case "tx":
+        if sourceKey == "tx" {
             let songMid = track.sourceMetadata["songmid"]?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !songMid.isEmpty {
                 let albumMid = track.sourceMetadata["albumMid"]?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                txIdentities.append(CoverIdentity(sourceKey: "tx", wySongID: nil,
+                txIdentities.append(CoverIdentity(sourceKey: "tx",
                                                   txSongMid: songMid,
                                                   txAlbumMid: (albumMid?.isEmpty == false) ? albumMid : nil,
                                                   txSongID: track.id,
                                                   isAlternate: false,
                                                   isTextMatched: false, matchNote: nil))
             }
-        default:
-            break
         }
         // Aggregate alternates outrank text matching: they are
         // catalogue-verified same-recording IDs from the merge.
@@ -426,7 +407,7 @@ enum DynamicCoverResolver {
            !txIdentities.contains(where: { $0.txSongMid == txMid }) {
             let albumMid = track.sourceMetadata["aggregate.txAlbumMid"]?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            txIdentities.append(CoverIdentity(sourceKey: "tx", wySongID: nil,
+            txIdentities.append(CoverIdentity(sourceKey: "tx",
                                               txSongMid: txMid,
                                               txAlbumMid: (albumMid?.isEmpty == false) ? albumMid : nil,
                                               txSongID: nil,
@@ -434,7 +415,7 @@ enum DynamicCoverResolver {
                                               isTextMatched: false, matchNote: nil))
         }
         if txIdentities.isEmpty, let match = cachedQQTextMatch(for: track) {
-            txIdentities.append(CoverIdentity(sourceKey: "tx", wySongID: nil,
+            txIdentities.append(CoverIdentity(sourceKey: "tx",
                                               txSongMid: match.songMid,
                                               txAlbumMid: match.albumMid,
                                               txSongID: match.songID,
@@ -442,15 +423,7 @@ enum DynamicCoverResolver {
                                               isTextMatched: true,
                                               matchNote: match.basis))
         }
-        if let wyID = Int(track.sourceMetadata["aggregate.wyId"] ?? ""), wyID > 0,
-           !wyIdentities.contains(where: { $0.wySongID == wyID }) {
-            wyIdentities.append(CoverIdentity(sourceKey: "wy", wySongID: wyID,
-                                              txSongMid: nil, txAlbumMid: nil,
-                                              txSongID: nil,
-                                              isAlternate: true,
-                                              isTextMatched: false, matchNote: nil))
-        }
-        return txIdentities + wyIdentities
+        return txIdentities
     }
 
     /// Whether any real-cover identity exists for this track
@@ -491,21 +464,13 @@ enum DynamicCoverResolver {
         return !qqTextMatchPossible(for: track)
     }
 
-    /// Whether every identity is negative-cache confirmed to
-    /// have no real cover, so background/foreground retries can
-    /// skip work that cannot succeed (F6 visibility). The QQ
-    /// side must be settled too: a NetEase-confirmed absence
-    /// does not settle a track whose QQ text match has not
-    /// been attempted yet.
+    /// Whether the QQ side is negative-cache confirmed to have
+    /// no real cover, so background/foreground retries can skip
+    /// work that cannot succeed (F6 visibility). QQ is the only
+    /// real-cover supply, so its settled absence settles the
+    /// track (a QQ text match not yet attempted does not).
     static func realCoverConfirmedAbsent(for track: Track) -> Bool {
-        guard hasRealCoverIdentity(for: track) else { return false }
-        guard qqRealCoverConfirmedAbsent(for: track) else { return false }
-        return coverIdentities(for: track)
-            .filter { $0.sourceKey == "wy" }
-            .allSatisfy { identity in
-                guard let songID = identity.wySongID else { return false }
-                return isNegativeCached("dynamicCover.negative.netease.v2.\(songID)")
-            }
+        hasRealCoverIdentity(for: track) && qqRealCoverConfirmedAbsent(for: track)
     }
 
     private static func qqSlotMissKey(_ songMid: String) -> String {
@@ -662,7 +627,7 @@ enum DynamicCoverResolver {
                 return nil
             }
             setTimestampCache(qqMatchNegativeKey(for: track))
-            logDiag("QQ 跨平台匹配未命中", detail: "歌曲：\(track.name)\nQQ 候选 \(candidates.count) 首全部未通过严格匹配（\(tally)）\n已记 24 小时负缓存，锁屏走回退链路（网易云真封面→合成）")
+            logDiag("QQ 跨平台匹配未命中", detail: "歌曲：\(track.name)\nQQ 候选 \(candidates.count) 首全部未通过严格匹配（\(tally)）\n已记 24 小时负缓存，锁屏改用合成动态封面")
             return nil
         }
         passing.sort {
@@ -1017,17 +982,16 @@ enum DynamicCoverResolver {
         let specs = variantSpecs(lowResolution: lowResolution)
         let started = Date()
         var identities = coverIdentities(for: track)
-        // QQ-first cross-platform match: a track with no QQ
-        // identity (NetEase/Kugou/Kuwo/local without an
-        // aggregate alternate) is matched against the QQ
-        // catalogue by song information before any NetEase
-        // lookup. Network work, so cache-only background
+        // QQ cross-platform match: a track with no QQ identity
+        // (NetEase/Kugou/Kuwo/local without an aggregate
+        // alternate) is matched against the QQ catalogue by song
+        // information. Network work, so cache-only background
         // deliveries skip it — the bounded background upgrade
         // and the next-track prefetch both re-enter here with
         // cacheOnly false and pick the match up (F1).
         if !cacheOnly, !identities.contains(where: { $0.sourceKey == "tx" }),
            let match = await resolveQQTextMatch(for: track), !Task.isCancelled {
-            identities.insert(CoverIdentity(sourceKey: "tx", wySongID: nil,
+            identities.insert(CoverIdentity(sourceKey: "tx",
                                             txSongMid: match.songMid,
                                             txAlbumMid: match.albumMid,
                                             txSongID: match.songID,
@@ -1070,24 +1034,14 @@ enum DynamicCoverResolver {
             if floorByName.count == specs.count { break }
         }
         let cachedFloor = specs.compactMap { floorByName[$0.name] }
-        // QQ-first short-circuit: a full floor only skips live
-        // resolution when every shape already came from QQ, or
-        // no QQ identity exists. A full NetEase floor with a
-        // QQ identity still owes the QQ live lookup — QQ may
-        // publish a cover NetEase's cache predates.
-        let hasQQIdentity = identities.contains { $0.sourceKey == "tx" }
+        // Cache-floor short-circuit: every floor shape is
+        // QQ-sourced (the only real-cover supply), so a full
+        // floor skips live resolution outright.
         let floorAllQQ = specs.allSatisfy { floorSourceByName[$0.name] == "tx" }
-        if cachedFloor.count == specs.count, floorAllQQ || !hasQQIdentity {
+        if cachedFloor.count == specs.count {
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             let note = floorNotes.isEmpty ? "" : "，\(floorNotes.joined(separator: "；"))"
-            // A full NetEase floor with no QQ identity yet is
-            // only settled when the QQ text match is ruled
-            // out; while a match is still possible the QQ
-            // shape is owed by the bounded upgrade, and the
-            // timing text says so instead of reading as a
-            // final cache hit.
-            let qqOwed = !floorAllQQ && qqRealCoverPossible(for: track)
-            return (cachedFloor, "解析缓存命中（跳过网络查询）\(note)\(qqOwed ? "，QQ 真封面待补跑替换" : "")，缓存交付 \(ms)ms")
+            return (cachedFloor, "解析缓存命中（跳过网络查询）\(note)，缓存交付 \(ms)ms")
         }
         // Background cache-only mode stops here: live resolution
         // (provider queries + downloads + exports) is deferred
@@ -1123,21 +1077,13 @@ enum DynamicCoverResolver {
         for identity in identities {
             guard !Task.isCancelled else { break }
             // Skip an identity that cannot improve any shape:
-            // every shape is already held by this identity's
-            // priority or a better one (QQ shapes are never
-            // displaced by NetEase; NetEase shapes yield to a
-            // live QQ result).
-            let canImprove = specs.contains { spec in
-                guard let held = mergedSourceByName[spec.name] else { return true }
-                return (held == "tx" ? 0 : 1) > identity.priority
-            }
+            // every shape is already held (all identities are
+            // QQ, so a held shape is never displaced — the first
+            // identity to produce a shape keeps it).
+            let canImprove = mergedByName.count < specs.count
             guard canImprove else { continue }
             let sources: [VariantSource]
             switch identity.sourceKey {
-            case "wy":
-                sources = await neteaseSources(for: track, specs: specs,
-                                               lowResolution: lowResolution,
-                                               songIDOverride: identity.wySongID)
             case "tx":
                 sources = await qqSources(for: track, specs: specs,
                                           lowResolution: lowResolution,
@@ -1153,18 +1099,10 @@ enum DynamicCoverResolver {
                                                 lowResolution: lowResolution)
             lastOutcomeText = outcome.timingText
             var addedNames: [String] = []
-            var replacedNames: [String] = []
-            for variant in outcome.variants {
-                if mergedByName[variant.specName] == nil {
-                    mergedByName[variant.specName] = variant
-                    mergedSourceByName[variant.specName] = variant.sourceKey
-                    addedNames.append(variant.specName)
-                } else if variant.sourceKey == "tx",
-                          mergedSourceByName[variant.specName] != "tx" {
-                    mergedByName[variant.specName] = variant
-                    mergedSourceByName[variant.specName] = variant.sourceKey
-                    replacedNames.append(variant.specName)
-                }
+            for variant in outcome.variants where mergedByName[variant.specName] == nil {
+                mergedByName[variant.specName] = variant
+                mergedSourceByName[variant.specName] = variant.sourceKey
+                addedNames.append(variant.specName)
             }
             if !outcome.variants.isEmpty {
                 liveProduced = true
@@ -1176,9 +1114,6 @@ enum DynamicCoverResolver {
                     logDiag("动态封面聚合跨查命中", detail: "歌曲：\(track.name)\n备选 \(identity.sourceKey) 供给真变体 \(outcome.variants.map(\.specName).sorted().joined(separator: "、"))")
                 } else if !addedNames.isEmpty, mergedByName.count < specs.count, identities.count > 1 {
                     notes.append("\(identity.sourceKey) 仅出 \(addedNames.sorted().joined(separator: "、"))，继续备选补形")
-                }
-                if !replacedNames.isEmpty {
-                    notes.append("QQ 真封面替换网易云变体 \(replacedNames.sorted().joined(separator: "、"))（QQ 优先）")
                 }
             } else {
                 notes.append("\(identity.sourceKey) 解析无真变体")
@@ -1207,13 +1142,6 @@ enum DynamicCoverResolver {
                                            lowResolution: Bool) -> [(spec: VariantSpec, cacheKey: String, label: String, sourceKey: String)]? {
         let suffix = lowResolution ? "lo" : "hi"
         switch identity.sourceKey {
-        case "wy":
-            guard let songID = identity.wySongID, songID > 0,
-                  let descriptor = sourceDescriptor("dynamicCover.source.netease.v1.\(songID)"),
-                  let pathHash = descriptor["pathHash"] as? String else { return nil }
-            return specs.map { spec in
-                (spec, "netease-dynamic-v3-\(songID)-\(pathHash)-\(spec.name)-\(suffix)", "网易云官方动态封面", "wy")
-            }
         case "tx":
             guard let songMid = identity.txSongMid, !songMid.isEmpty,
                   let descriptor = sourceDescriptor("dynamicCover.source.qq.v1.\(songMid)") else { return nil }
@@ -1490,67 +1418,6 @@ enum DynamicCoverResolver {
         return results
     }
 
-    private static func neteaseSources(for track: Track,
-                                       specs: [VariantSpec],
-                                       lowResolution: Bool,
-                                       songIDOverride: Int? = nil) async -> [VariantSource] {
-        let songID = songIDOverride ?? Int(track.sourceMetadata["songmid"] ?? "") ?? track.id
-        guard songID > 0 else {
-            logDiag("网易云真动态封面无法查询", detail: "歌曲：\(track.name)\n无法确定网易云歌曲 id（songmid=\(track.sourceMetadata["songmid"] ?? "无")，track.id=\(track.id)），锁屏用合成动态封面", warning: true)
-            return []
-        }
-        // v2 negative key: the v1 chain collapsed "officially no
-        // cover" and "response unparseable" into one nil, so v1
-        // entries include false verdicts recorded from schema
-        // drift; fresh keys re-resolve every NetEase track once
-        // under the tri-state lookup.
-        let negativeKey = "dynamicCover.negative.netease.v2.\(songID)"
-        if isNegativeCached(negativeKey) {
-            logger.info("NetEase dynamic cover negative-cached song=\(songID)")
-            logDiag("网易云真动态封面负缓存命中", detail: "歌曲：\(track.name)（id \(songID)）\n此前已确认无真动态封面（7 天内不重复查询），锁屏用合成动态封面")
-            return []
-        }
-        let url: URL?
-        do {
-            url = try await NeteaseAPI.songDynamicCover(id: songID)
-        } catch {
-            logger.info("NetEase dynamic cover lookup failed song=\(songID) error=\(String(describing: error), privacy: .public)")
-            logDiag("真动态封面查询失败（网易云）", detail: "歌曲：\(track.name)\n\(error.localizedDescription)\n未记负缓存，下次播放重试", warning: true)
-            return []
-        }
-        guard let url else {
-            setNegativeCache(negativeKey)
-            clearSourceDescriptor("dynamicCover.source.netease.v1.\(songID)")
-            logDiag("网易云无真动态封面", detail: "歌曲：\(track.name)（id \(songID)）\n官方确认无动态封面，已记 7 天负缓存，锁屏改用合成动态封面")
-            return []
-        }
-        clearNegativeCache(negativeKey)
-        // The signed query changes per request; the cache key hashes the
-        // stable URL (scheme + host + path) so a re-issued signature for
-        // the same cover still hits the cache.
-        let pathHash = sha256Hex(Data(stableURLString(url).utf8))
-        storeSourceDescriptor("dynamicCover.source.netease.v1.\(songID)",
-                              fields: ["pathHash": pathHash])
-        logDiag("网易云真动态封面已定位", detail: "歌曲：\(track.name)（id \(songID)）\n视频主机：\(url.host ?? "未知")，内容标识：\(String(pathHash.prefix(8)))")
-        // v3 keys: v2 cropped baked bars before framing; v3
-        // additionally feather-blends the blurred-extension
-        // fill boundary, so v2 exports of a barred source would
-        // keep their visible seam line; fresh keys re-export
-        // every NetEase cover once under the fixed framing.
-        return specs.map { spec in
-            VariantSource(
-                spec: spec,
-                cacheKey: "netease-dynamic-v3-\(songID)-\(pathHash)-\(spec.name)-\(lowResolution ? "lo" : "hi")",
-                maxBytes: neteaseMaxBytes,
-                remote: .netease(songID: songID, url: url),
-                sourceLabel: "网易云官方动态封面",
-                extensionFillAllowed: false,
-                fallbackVID: nil,
-                fallbackCacheKey: nil,
-                fallbackLabel: nil)
-        }
-    }
-
     private static func qqSources(for track: Track,
                                   specs: [VariantSpec],
                                   lowResolution: Bool,
@@ -1719,8 +1586,7 @@ enum DynamicCoverResolver {
 
     /// One concrete way to produce a variant: a cache key plus the
     /// remote it is produced from. A QQ variant has two attempts
-    /// (its own shape's VID, then the other shape's); NetEase has
-    /// one.
+    /// (its own shape's VID, then the other shape's).
     private struct VariantAttempt: Sendable {
         let cacheKey: String
         let remote: VariantSource.Remote
@@ -1827,8 +1693,8 @@ enum DynamicCoverResolver {
 
             // Phase 2 — remote candidates + downloads. Distinct
             // remotes download concurrently; variants sharing one
-            // remote (both NetEase shapes, a QQ shape serving both)
-            // share the single download.
+            // remote (a QQ shape serving both) share the single
+            // download.
             let downloadStarted = Date()
             var remoteByWork: [Int: String] = [:]
             var candidatesByRemote: [String: (candidates: [URL], remote: VariantSource.Remote, maxBytes: Int64)] = [:]
@@ -1997,7 +1863,6 @@ enum DynamicCoverResolver {
     /// Platform key a variant source's real cover belongs to.
     private static func sourceKey(for remote: VariantSource.Remote) -> String {
         switch remote {
-        case .netease: return "wy"
         case .qqVID: return "tx"
         }
     }
@@ -2005,7 +1870,6 @@ enum DynamicCoverResolver {
     /// Stable identity of a remote for download deduplication.
     private static func remoteIdentity(_ remote: VariantSource.Remote) -> String {
         switch remote {
-        case .netease(_, let url): return "netease:\(stableURLString(url))"
         case .qqVID(let vid): return "qq:\(vid)"
         }
     }
@@ -2015,8 +1879,6 @@ enum DynamicCoverResolver {
     /// cache hits cost no extra request.
     private static func remoteCandidates(for remote: VariantSource.Remote, maxBytes: Int64) async -> [URL] {
         switch remote {
-        case .netease(_, let url):
-            return [url]
         case .qqVID(let vid):
             do {
                 return try await LXCatalogService.qqDynamicCoverURLs(vid: vid, maxBytes: maxBytes)
@@ -2027,10 +1889,9 @@ enum DynamicCoverResolver {
         }
     }
 
-    /// Downloads the first candidate that succeeds. A NetEase 403
-    /// means the signed URL expired between resolution and
-    /// download: re-resolve it once and try again. QQ candidates
-    /// already carry alternate tiers and addresses.
+    /// Downloads the first candidate that succeeds. QQ
+    /// candidates already carry alternate tiers and addresses,
+    /// so a refused candidate just moves to the next one.
     private static func downloadFirstAvailable(candidates: [URL],
                                                remote: VariantSource.Remote,
                                                maxBytes: Int64) async -> URL? {
@@ -2038,14 +1899,6 @@ enum DynamicCoverResolver {
             guard !Task.isCancelled else { return nil }
             let outcome = await download(candidate, maxBytes: maxBytes)
             if let local = outcome.url { return local }
-            if outcome.statusCode == 403, case .netease(let songID, _) = remote {
-                if let refreshed = try? await NeteaseAPI.songDynamicCover(id: songID),
-                   refreshed != candidate {
-                    logger.info("NetEase dynamic cover URL refreshed after 403 song=\(songID)")
-                    let retry = await download(refreshed, maxBytes: maxBytes)
-                    if let local = retry.url { return local }
-                }
-            }
         }
         return nil
     }
@@ -3437,15 +3290,6 @@ enum DynamicCoverResolver {
         } else {
             try fm.moveItem(at: temporary, to: destination)
         }
-    }
-
-    private static func stableURLString(_ url: URL) -> String {
-        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return url.absoluteString
-        }
-        components.query = nil
-        components.fragment = nil
-        return components.string ?? url.absoluteString
     }
 
     private static func sha256Hex(_ data: Data) -> String {

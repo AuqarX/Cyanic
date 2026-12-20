@@ -15,13 +15,17 @@ struct ArtistDetailView: View {
     /// 专辑分页已请求的原始条数（build128）：完整专辑页
     /// 以此为续拉偏移，不重复请求已拉页。
     @State private var albumsRawLoaded = 0
-    /// 官方完整简介（build128）：/artist/introduction 全文，
-    /// 未到时简介 sheet 先用 briefDesc。
+    /// 插件简介（阶段4）：插件只回 briefDesc，
+    /// 无全文简介能力；简介 sheet 以此为准、
+    /// 缺失时回退 artist.briefDesc，不编造全文。
     @State private var fullBrief: String?
     @State private var similar: [ArtistSummary] = []
     @State private var isFollowed = false
     @State private var isUpdatingFollow = false
     @State private var isLoading = true
+    /// 阶段4：网易云插件未启用空态（种子 Hero
+    /// 不呈现、不发请求），与加载失败分开。
+    @State private var isPluginUnavailable = false
     @State private var errorMessage: String?
     @State private var previewImage: PreviewImage?
     @State private var pageWidth: CGFloat = 0
@@ -143,6 +147,9 @@ struct ArtistDetailView: View {
                     LazyVStack(alignment: .leading, spacing: Theme.Spacing.wide) {
                         if let artist {
                             content(artist, pageWidth: geometry.size.width)
+                        } else if isPluginUnavailable {
+                            PlatformUnavailableView(platformName: "网易云音乐")
+                                .frame(minHeight: 520)
                         } else if isLoading, let seedName, !seedName.isEmpty {
                             seedContent(name: seedName, pageWidth: geometry.size.width)
                         } else if isLoading {
@@ -188,7 +195,7 @@ struct ArtistDetailView: View {
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .publishDetailBackdrop(isLight: immersiveIsLight)
         .artistNavigationChromeHidden()
-        .task(id: artistID) {
+        .task(id: "\(artistID)-\(LXCatalogPlatform.wy.isPluginAvailable)") {
             await load()
         }
         .onChange(of: searchExpanded) { _, expanded in
@@ -666,7 +673,7 @@ struct ArtistDetailView: View {
         // 首，正常歌手远在上限内以官方耗尽停）。
         for _ in 0..<200 {
             if Task.isCancelled || generation != allSongsLoadGeneration { return }
-            let page: NeteaseAPI.ArtistSongsResponse
+            let page: ArtistSongsResponse
             do {
                 page = try await LXCatalogService.artistSongs(
                     artistID: artistID, limit: 50, offset: allSongsNextOffset)
@@ -699,6 +706,23 @@ struct ArtistDetailView: View {
     }
 
     private func load() async {
+        // 可用性门（阶段4）：无插件落空态，种子
+        // Hero 不呈现「正在载入歌手」永驻；已上屏
+        // 旧歌手数据一并清除，不冒充可用。
+        guard LXCatalogPlatform.wy.isPluginAvailable else {
+            isPluginUnavailable = true
+            isLoading = false
+            artist = nil
+            hotSongs = []
+            albums = []
+            epsAndSingles = []
+            similar = []
+            fullBrief = nil
+            albumsLoaded = true
+            errorMessage = nil
+            return
+        }
+        isPluginUnavailable = false
         isLoading = true
         errorMessage = nil
         // 全量搜索状态随歌手重置（build131）：同一
@@ -756,10 +780,9 @@ struct ArtistDetailView: View {
                 if result.hotAlbums.isEmpty || !(result.more ?? false) { break }
             }
             albumsLoaded = true
-            // 官方完整简介（build128）：introduction 全文
-            // 分节拼合，取不到时 sheet 回退 briefDesc。
-            // 插件时入口只回插件 briefDesc（无全文能力，
-            // 不编造；缺失为 nil，sheet 显示空简介）。
+            // 插件简介（阶段4）：入口只回插件
+            // briefDesc（无全文能力，不编造；缺失
+            // 为 nil，sheet 回退 artist.briefDesc）。
             fullBrief = await LXCatalogService.artistIntroduction(artistID: artistID)
             if account.isLoggedIn {
                 similar = (try? await LXCatalogService.similarArtists(artistID: artistID)) ?? []
@@ -771,6 +794,22 @@ struct ArtistDetailView: View {
             }
         } catch {
             isLoading = false
+            // 插件中途停用（阶段4）：落无插件空态，
+            // 旧歌手数据不保留冒充可用，也不重启
+            // 搜索补齐。
+            if let catalogError = error as? LXCatalogError,
+               catalogError == .platformUnavailable {
+                isPluginUnavailable = true
+                artist = nil
+                hotSongs = []
+                albums = []
+                epsAndSingles = []
+                similar = []
+                fullBrief = nil
+                albumsLoaded = true
+                errorMessage = nil
+                return
+            }
             // 加载失败时专辑全量无从补齐：搜索空态
             // 按已加载部分下结论，不无限转圈。
             albumsLoaded = true

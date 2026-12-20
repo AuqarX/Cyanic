@@ -69,23 +69,29 @@ enum PlatformPlaylistLoader {
     private static func fetchSummaries(platform: LXCatalogPlatform) async throws -> [CachedPlaylistSummary] {
         switch platform {
         case .wy:
-            let account = AccountStore.shared
-            guard let uid = account.profile?.userId else {
-                throw LoadError.missingCredential
-            }
+            // 阶段4 插件单路：插件 userPlaylists 回全量
+            // （含订阅歌单与 subscribed 标记）；回写
+            // AccountStore.userPlaylists 保持新鲜度
+            // （「我的」歌单格计数与收藏判定依赖）。
             // One request for the list itself; AccountStore's full
             // refresh (liked ids, mirror sync) does not gate it.
-            let lists = try await NeteaseAPI.userPlaylists(uid: uid)
-            account.userPlaylists = lists
-            return lists.map(summary(from:))
-        case .tx:
-            guard let cookie = QQMusicSessionStore.shared.cookie else {
+            guard let plugin = PluginManager.shared.platform(for: .netease),
+                  plugin.hasSession else {
                 throw LoadError.missingCredential
             }
-            let lists = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
+            let lists = try await plugin.userPlaylists()
+            AccountStore.shared.userPlaylists = lists
+            // Same id de-duplication as the tx leg: a plugin
+            // repeating an id must not duplicate ForEach rows.
+            return unique(lists.map(summary(from:)), by: \.id)
+        case .tx:
+            // 经收藏门面的插件账号歌单（自建歌单口径，
+            // bridge id 已映射回原生 id）；无会话由
+            // 门面抛错上抛，落调用方失败态。
+            let lists = try await OfficialCollectionsService.accountPlaylists(platform: .tx)
             return unique(lists, by: \.id).map {
                 CachedPlaylistSummary(id: $0.id, name: $0.name,
-                                      coverURL: $0.coverURL, trackCount: $0.count)
+                                      coverURL: $0.coverURL, trackCount: $0.trackCount)
             }
         default:
             return []
@@ -106,7 +112,7 @@ enum PlatformPlaylistLoader {
     private enum LoadError: LocalizedError {
         case missingCredential
 
-        var errorDescription: String? { "登录凭证缺失" }
+        var errorDescription: String? { "账号插件未启用或登录已失效" }
     }
 
 }

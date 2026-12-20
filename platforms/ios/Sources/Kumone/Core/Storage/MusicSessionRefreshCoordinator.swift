@@ -22,9 +22,21 @@ public final class MusicSessionRefreshCoordinator {
 
         isRefreshing = true
         defer { isRefreshing = false }
+        // Stage 4: session renewal belongs to the plugins'
+        // `auth@1.refreshSession`. The coordinator only makes
+        // sure each plugin's maintenance loop is running again
+        // (it ends when the plugin stops answering a next-check
+        // delay) and triggers one immediate renewal check, then
+        // refreshes the account facades.
+        await PluginAccountBridge.shared.maintainSessionsIfNeeded()
         // The store's refresh is single-flight, so a launch
         // restore already in progress is shared, not duplicated.
         await QQMusicSessionStore.shared.refreshProfile()
+        // NetEase profile refresh already runs on scene-active
+        // (`refreshForOpen`); only the membership read is
+        // topped up here so the two paths do not pull the
+        // library twice.
+        await AccountStore.shared.ensureVIPInfo()
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastRefreshKey)
     }
 }

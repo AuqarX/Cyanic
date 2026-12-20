@@ -175,7 +175,12 @@ struct MeloXLyricsSourceMenu: View {
 
     var body: some View {
         Menu {
-            ForEach(LyricSourcePreference.allCases) { preference in
+            // Stage 4: `.qqMusic` stays in the enum for stored
+            // -preference compatibility but is no longer offered
+            // (QQ lyrics are supplied by the host plugin leg);
+            // a stored `.qqMusic` migrates to `.automatic` at
+            // settings load.
+            ForEach(LyricSourcePreference.allCases.filter { $0 != .qqMusic }) { preference in
                 Button {
                     AppSettings.shared.lyricsSourcePreference = preference
                     player.reloadLyrics()

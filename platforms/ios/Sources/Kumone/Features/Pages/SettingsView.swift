@@ -44,6 +44,15 @@ struct SettingsSheetView: View {
 #endif
 
 struct SettingsView: View {
+    /// 打开时直达的二级页（阶段4 插件管理定位：
+    /// openPluginManager 宿主以 .pluginManager 构造，
+    /// 页面出现即推入该页）；nil 为常规设置主页。
+    let initialPage: SettingsPage?
+
+    init(initialPage: SettingsPage? = nil) {
+        self.initialPage = initialPage
+    }
+
     @Environment(SettingsManager.self) private var settings
     /// 播放器外观设置（背景/常亮/暂停缩小，#131）走 MeloX AppSettings，
     /// 与歌词设置同源；根（iOS IOSMainWindow / 设置 sheet，macOS App 根）
@@ -76,6 +85,9 @@ struct SettingsView: View {
     @AppStorage("moumusic.fadeEnabled") private var fadeEnabled = true
 #endif
     @State private var backupStore = AppDataBackupManager.shared
+    /// initialPage 的推入开关：出现时置真触发
+    /// navigationDestination(isPresented:) 推入。
+    @State private var showInitialPage = false
     @State private var isExportingBackup = false
     @State private var isImportingBackup = false
     @State private var exportDocument: MoumusicBackupFileDocument?
@@ -104,6 +116,14 @@ struct SettingsView: View {
         settingsHome
             .navigationDestination(for: SettingsPage.self) { page in
                 settingsDetailPage(page)
+            }
+            .navigationDestination(isPresented: $showInitialPage) {
+                if let initialPage {
+                    settingsDetailPage(initialPage)
+                }
+            }
+            .onAppear {
+                if initialPage != nil { showInitialPage = true }
             }
 #else
         settingsMacContent
@@ -256,7 +276,9 @@ struct SettingsView: View {
                 nickname: account.profile?.nickname ?? "未登录",
                 subtitle: account.isLoggedIn
                     ? "网易云账号 · 账号与平台"
-                    : "点击登录网易云，同步歌单与播放记录",
+                    : (pluginManager.platform(for: .netease) != nil
+                        ? "点击登录网易云，同步歌单与播放记录"
+                        : "网易云插件未启用 · 点击查看"),
                 avatarURL: account.profile?.avatarUrl,
                 platform: .wy)
         case .tx:
@@ -264,7 +286,9 @@ struct SettingsView: View {
                 nickname: qqMusic.isLoggedIn ? (qqMusic.profileName ?? "QQ 音乐") : "未登录",
                 subtitle: qqMusic.isLoggedIn
                     ? "QQ 音乐账号 · 账号与平台"
-                    : "点击登录 QQ 音乐，同步歌单与收藏",
+                    : (pluginManager.platform(for: .qq) != nil
+                        ? "点击登录 QQ 音乐，同步歌单与收藏"
+                        : "QQ 音乐插件未启用 · 点击查看"),
                 avatarURL: qqMusic.isLoggedIn ? qqMusic.avatarURL : nil,
                 platform: .tx)
         default:
@@ -1438,7 +1462,7 @@ struct SettingsView: View {
         SettingsSection(title: "关于与开发", pages: [.about])
     ]
 
-    private enum SettingsPage: String, CaseIterable, Identifiable, Hashable {
+    enum SettingsPage: String, CaseIterable, Identifiable, Hashable {
         case playbackAudio
         case autoMix
         case playerInterface

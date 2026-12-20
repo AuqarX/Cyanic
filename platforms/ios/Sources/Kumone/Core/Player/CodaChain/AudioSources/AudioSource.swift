@@ -227,7 +227,7 @@ struct AudioSourceQuery: Sendable, Hashable {
     /// (Coda `qishuiID`).
     var qishuiID: String? = nil
     /// The track itself, for matchers and platform clients that take
-    /// a `Track` (`LXCatalogService.matchingTrack`, NeteaseAPI).
+    /// a `Track` (`LXCatalogService.matchingTrack`).
     let track: Track
 
     var origin: AudioSourceID? { AudioSourceID(platformCode: originCode) }

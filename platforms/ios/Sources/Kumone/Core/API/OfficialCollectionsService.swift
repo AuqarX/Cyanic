@@ -3,20 +3,17 @@ import Foundation
 /// Unified official-collections layer for the two account platforms
 /// （网易云 / QQ）.
 ///
-/// Reads and writes go through each provider's official endpoints with the
-/// signed-in session. Every write is verified by reading the official state
-/// back; only then is the local `FavoritesStore` mirror updated, so the
+/// Stage 4: official reads and writes go through the platform
+/// plugin only (`PluginManager.platform(for:)`, enabled only,
+/// looked up fresh on every call so enable / disable /
+/// crash-skip takes effect immediately). There is no built-in
+/// fallback. Without a plugin the platform reads as logged
+/// out: state reads return nil, collection reads throw
+/// 「请先登录X」, and writes throw the same retryable message
+/// into the `PendingFavoriteSyncStore` queue. Every plugin
+/// write is verified by reading the official state back; only
+/// then is the local `FavoritesStore` mirror updated, so the
 /// local state never pretends an official change succeeded.
-///
-/// Plugin stage 3: when a platform plugin is enabled it takes over the
-/// official reads and writes for that platform. The plugin is looked up
-/// fresh on every call (`PluginManager.platform(for:)`, enabled only) so
-/// enable / matchOnly / disable / crash-skip all fall back to the built-in
-/// implementation without caching a platform instance. Reads that throw
-/// in the plugin retry the built-in path once and journal the fallback;
-/// writes never fall back — a failed plugin write throws and lands in
-/// the `PendingFavoriteSyncStore` queue exactly like a failed built-in
-/// write, so a write is never applied twice through two channels.
 @MainActor
 enum OfficialCollectionsService {
 
@@ -93,14 +90,7 @@ enum OfficialCollectionsService {
     }
 
     static func isLoggedIn(_ platform: LXCatalogPlatform) -> Bool {
-        if let plugin = pluginPlatform(platform) {
-            return plugin.hasSession
-        }
-        switch platform {
-        case .wy: return AccountStore.shared.isLoggedIn
-        case .tx: return QQMusicSessionStore.shared.isLoggedIn
-        case .kg, .kw, .aggregate: return false
-        }
+        pluginPlatform(platform)?.hasSession ?? false
     }
 
     // MARK: - Plugin routing
@@ -134,23 +124,25 @@ enum OfficialCollectionsService {
         plugin.bridge.albumIntID(forNativeID: providerID)
     }
 
-    /// Read-path fallback journal: one plugin-category line per
-    /// fallback so the diagnostics page shows which read degraded.
-    private static func logPluginFallback(_ platform: LXCatalogPlatform, operation: String, error: Error) {
+    /// Plugin failure journal: one plugin-category line per
+    /// failed plugin read/write so the diagnostics page shows
+    /// which operation degraded.
+    private static func logPluginFailure(_ platform: LXCatalogPlatform, operation: String, error: Error) {
         // An unregistered capability is not a read failure:
-        // the built-in path serves by design (info line only).
+        // the plugin simply does not declare this surface
+        // (info line only).
         if let platformError = error as? PluginPlatformError,
            case .unsupported = platformError {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "插件",
-                message: "\(platform.displayName)插件未声明该能力，已用内置供数",
+                message: "\(platform.displayName)插件未声明该能力",
                 detail: "operation=\(operation) error=\(error.localizedDescription)",
                 runCategory: .source)
             return
         }
         DiagnosticLogStore.shared.append(
             level: .warning, category: "插件",
-            message: "\(platform.displayName)插件读取失败，已回退内置",
+            message: "\(platform.displayName)插件读取失败",
             detail: "operation=\(operation) error=\(error.localizedDescription)",
             runCategory: .source)
     }
@@ -161,25 +153,15 @@ enum OfficialCollectionsService {
         return Task.isCancelled
     }
 
-    /// 限流判定（复核 S-c）：网易云「操作频繁」与 QQ
-    /// 「过于频繁/请求频繁」等文案同口径。
-    private static func isRateLimitError(_ error: Error) -> Bool {
-        let text = error.localizedDescription.lowercased()
-        return text.contains("操作频繁") || text.contains("过于频繁")
-            || text.contains("请求频繁") || text.contains("too many requests")
-            || text.contains("rate limit") || text.contains("frequency")
-            || text.contains("429")
-    }
-
     // MARK: - Reads
 
     static func loadCollections(platform: LXCatalogPlatform) async throws -> Collections {
         switch platform {
         case .wy, .tx:
-            if let plugin = pluginPlatform(platform) {
-                return try await loadCollectionsPlugin(plugin, platform: platform)
+            guard let plugin = pluginPlatform(platform) else {
+                throw ServiceError.message("请先登录\(platform.displayName)")
             }
-            return try await loadCollectionsBuiltin(platform: platform)
+            return try await loadCollectionsPlugin(plugin, platform: platform)
         case .kg, .kw, .aggregate:
             return Collections()
         }
@@ -187,52 +169,35 @@ enum OfficialCollectionsService {
 
     /// The account's own playlists (created, not subscribed),
     /// including the liked-songs playlist the profile header
-    /// counts from. Plugin-supplied when a plugin serves the
-    /// platform; a plugin read failure retries the built-in
-    /// read once, journaled like the other collection reads.
+    /// counts from. Plugin-supplied; without a plugin (or a
+    /// plugin session) this throws 「请先登录X」.
     static func accountPlaylists(platform: LXCatalogPlatform) async throws -> [PlaylistItem] {
-        if let plugin = pluginPlatform(platform) {
-            do {
-                guard plugin.hasSession else {
-                    throw ServiceError.message("请先登录\(platform.displayName)")
-                }
-                return try await plugin.userPlaylists().filter { !$0.subscribed }.map {
-                    PlaylistItem(id: plugin.bridge.playlistNativeID($0.id), name: $0.name,
-                                 coverURL: $0.coverURL, trackCount: $0.trackCount, source: platform)
-                }
-            } catch {
-                if !isCancellation(error) {
-                    logPluginFallback(platform, operation: "accountPlaylists", error: error)
-                }
-                if isCancellation(error) { throw error }
-            }
-        }
         switch platform {
-        case .wy:
-            let account = AccountStore.shared
-            await account.refreshLibrary()
-            return account.userPlaylists.filter { !$0.subscribed }.map {
-                PlaylistItem(id: String($0.id), name: $0.name, coverURL: $0.coverURL,
-                             trackCount: $0.trackCount, source: .wy)
-            }
-        case .tx:
-            guard let cookie = await QQMusicSessionStore.shared.freshCookie() else {
-                throw ServiceError.message("请先登录 QQ 音乐")
-            }
-            return try await QQMusicAPI.shared.userPlaylists(cookie: cookie).map {
-                PlaylistItem(id: $0.id, name: $0.name, coverURL: $0.coverURL,
-                             trackCount: $0.count, source: .tx)
-            }
         case .kg, .kw, .aggregate:
             return []
+        case .wy, .tx:
+            break
+        }
+        guard let plugin = pluginPlatform(platform), plugin.hasSession else {
+            throw ServiceError.message("请先登录\(platform.displayName)")
+        }
+        do {
+            return try await plugin.userPlaylists().filter { !$0.subscribed }.map {
+                PlaylistItem(id: plugin.bridge.playlistNativeID($0.id), name: $0.name,
+                             coverURL: $0.coverURL, trackCount: $0.trackCount, source: platform)
+            }
+        } catch {
+            if !isCancellation(error) {
+                logPluginFailure(platform, operation: "accountPlaylists", error: error)
+            }
+            throw error
         }
     }
 
-    /// Plugin collections: the same three sections assembled from
-    /// the plugin library reads. A section that throws in the
-    /// plugin retries the built-in section once (journaled); only
-    /// when the built-in section also fails does the section carry
-    /// an error, mirroring the built-in per-section semantics.
+    /// Plugin collections: three sections assembled from the
+    /// plugin library reads. Sections fail independently — a
+    /// section that throws carries its error while the other
+    /// two still load.
     private static func loadCollectionsPlugin(_ plugin: ScriptPlatform,
                                               platform: LXCatalogPlatform) async throws -> Collections {
         guard plugin.hasSession else {
@@ -241,21 +206,9 @@ enum OfficialCollectionsService {
         async let albumsAttempt = attempt { try await pluginAlbumItems(plugin, platform: platform) }
         async let artistsAttempt = attempt { try await pluginArtistItems(plugin, platform: platform) }
         async let playlistsAttempt = attempt { try await pluginPlaylistItems(plugin, platform: platform) }
-        var (albums, albumError) = try await albumsAttempt
-        var (artists, artistError) = try await artistsAttempt
-        var (playlists, playlistError) = try await playlistsAttempt
-        if albumError != nil {
-            let fallback = try await attempt { try await builtinAlbumItems(platform) }
-            if let value = fallback.0 { albums = value; albumError = nil }
-        }
-        if artistError != nil {
-            let fallback = try await attempt { try await builtinArtistItems(platform) }
-            if let value = fallback.0 { artists = value; artistError = nil }
-        }
-        if playlistError != nil {
-            let fallback = try await attempt { try await builtinPlaylistItems(platform) }
-            if let value = fallback.0 { playlists = value; playlistError = nil }
-        }
+        let (albums, albumError) = try await albumsAttempt
+        let (artists, artistError) = try await artistsAttempt
+        let (playlists, playlistError) = try await playlistsAttempt
         let result = Collections(
             albums: albums ?? [], artists: artists ?? [], playlists: playlists ?? [],
             albumError: albumError, artistError: artistError, playlistError: playlistError)
@@ -272,7 +225,7 @@ enum OfficialCollectionsService {
                           year: albumYear(fromPublishTimeMS: $0.publishTime))
             }
         } catch {
-            if !isCancellation(error) { logPluginFallback(platform, operation: "savedAlbums", error: error) }
+            if !isCancellation(error) { logPluginFailure(platform, operation: "savedAlbums", error: error) }
             throw error
         }
     }
@@ -284,7 +237,7 @@ enum OfficialCollectionsService {
                 ArtistItem(id: plugin.bridge.artistNativeID($0.id), name: $0.name, avatarURL: $0.picUrl, source: platform)
             }
         } catch {
-            if !isCancellation(error) { logPluginFallback(platform, operation: "followedArtists", error: error) }
+            if !isCancellation(error) { logPluginFailure(platform, operation: "followedArtists", error: error) }
             throw error
         }
     }
@@ -297,108 +250,8 @@ enum OfficialCollectionsService {
                              trackCount: $0.trackCount, source: platform)
             }
         } catch {
-            if !isCancellation(error) { logPluginFallback(platform, operation: "userPlaylists", error: error) }
+            if !isCancellation(error) { logPluginFailure(platform, operation: "userPlaylists", error: error) }
             throw error
-        }
-    }
-
-    private static func loadCollectionsBuiltin(platform: LXCatalogPlatform) async throws -> Collections {
-        switch platform {
-        case .wy:
-            async let albums = builtinAlbumItems(platform)
-            async let artists = builtinArtistItems(platform)
-            async let playlists = builtinPlaylistItems(platform)
-            return Collections(
-                albums: try await albums,
-                artists: try await artists,
-                playlists: try await playlists)
-        case .tx:
-            guard let cookie = await QQMusicSessionStore.shared.freshCookie() else {
-                throw ServiceError.message("请先登录 QQ 音乐")
-            }
-            logCollections("QQ 收藏读取开始", detail: "sections=专辑/歌手/歌单 \(QQMusicAPI.credentialCompleteness(cookie: cookie).logDetail)")
-            async let albumsAttempt = attempt { try await builtinAlbumItems(platform) }
-            async let singersAttempt = attempt { try await builtinArtistItems(platform) }
-            async let playlistsAttempt = attempt { try await builtinPlaylistItems(platform) }
-            let (albums, albumError) = try await albumsAttempt
-            let (singers, artistError) = try await singersAttempt
-            let (playlists, playlistError) = try await playlistsAttempt
-            let result = Collections(
-                albums: albums ?? [], artists: singers ?? [], playlists: playlists ?? [],
-                albumError: albumError, artistError: artistError, playlistError: playlistError)
-            logCollections("QQ 收藏读取完成", detail: "albums=\(result.albums.count) artists=\(result.artists.count) playlists=\(result.playlists.count) errors=\(result.failedSectionNames.joined(separator: "/"))", failed: result.hasAnySectionError)
-            return result
-        case .kg, .kw, .aggregate:
-            return Collections()
-        }
-    }
-
-    /// Built-in album section. The NetEase leg reads through
-    /// `AccountStore` (itself plugin-facaded, with its own
-    /// built-in fallback), so a plugin-section fallback that
-    /// lands here still terminates on the built-in read.
-    private static func builtinAlbumItems(_ platform: LXCatalogPlatform) async throws -> [AlbumItem] {
-        switch platform {
-        case .wy:
-            let account = AccountStore.shared
-            await account.refreshSublists()
-            return account.likedAlbums.map {
-                AlbumItem(id: String($0.id), name: $0.name, coverURL: $0.picUrl,
-                          artistName: $0.artistName, source: .wy,
-                          year: albumYear(fromPublishTimeMS: $0.publishTime))
-            }
-        case .tx:
-            guard let cookie = await QQMusicSessionStore.shared.freshCookie() else {
-                throw ServiceError.message("请先登录 QQ 音乐")
-            }
-            return try await QQMusicAPI.shared.collectedAlbums(cookie: cookie).map {
-                AlbumItem(id: $0.mid, name: $0.name, coverURL: $0.coverURL,
-                          artistName: $0.artistName, source: .tx)
-            }
-        case .kg, .kw, .aggregate:
-            return []
-        }
-    }
-
-    private static func builtinArtistItems(_ platform: LXCatalogPlatform) async throws -> [ArtistItem] {
-        switch platform {
-        case .wy:
-            let account = AccountStore.shared
-            await account.refreshSublists()
-            return account.likedArtists.map {
-                ArtistItem(id: String($0.id), name: $0.name, avatarURL: $0.picUrl, source: .wy)
-            }
-        case .tx:
-            guard let cookie = await QQMusicSessionStore.shared.freshCookie() else {
-                throw ServiceError.message("请先登录 QQ 音乐")
-            }
-            return try await QQMusicAPI.shared.followedSingers(cookie: cookie).map {
-                ArtistItem(id: $0.mid, name: $0.name, avatarURL: $0.avatarURL, source: .tx)
-            }
-        case .kg, .kw, .aggregate:
-            return []
-        }
-    }
-
-    private static func builtinPlaylistItems(_ platform: LXCatalogPlatform) async throws -> [PlaylistItem] {
-        switch platform {
-        case .wy:
-            let account = AccountStore.shared
-            await account.refreshLibrary()
-            return account.userPlaylists.filter(\.subscribed).map {
-                PlaylistItem(id: String($0.id), name: $0.name, coverURL: $0.coverURL,
-                             trackCount: $0.trackCount, source: .wy)
-            }
-        case .tx:
-            guard let cookie = await QQMusicSessionStore.shared.freshCookie() else {
-                throw ServiceError.message("请先登录 QQ 音乐")
-            }
-            return try await QQMusicAPI.shared.collectedPlaylists(cookie: cookie).map {
-                PlaylistItem(id: $0.id, name: $0.name, coverURL: $0.coverURL,
-                             trackCount: $0.count, source: .tx)
-            }
-        case .kg, .kw, .aggregate:
-            return []
         }
     }
 
@@ -409,28 +262,12 @@ enum OfficialCollectionsService {
     static func artistFollowState(platform: LXCatalogPlatform, artistID: String,
                                   name: String) async -> Bool? {
         guard hasOfficialAccount(platform), isLoggedIn(platform), !artistID.isEmpty else { return nil }
-        if let plugin = pluginPlatform(platform) {
-            do {
-                return try await plugin.isArtistFollowed(id: pluginArtistID(plugin, artistID))
-            } catch {
-                if isCancellation(error) { return nil }
-                logPluginFallback(platform, operation: "isArtistFollowed", error: error)
-            }
-        }
+        guard let plugin = pluginPlatform(platform) else { return nil }
         do {
-            switch platform {
-            case .wy:
-                guard let id = Int(artistID) else { return nil }
-                await AccountStore.shared.refreshSublists()
-                return AccountStore.shared.likedArtists.contains { $0.id == id }
-            case .tx:
-                guard let cookie = await QQMusicSessionStore.shared.freshCookie() else { return nil }
-                let singers = try await QQMusicAPI.shared.followedSingers(cookie: cookie)
-                return singers.contains { $0.mid == artistID }
-            case .kg, .kw, .aggregate:
-                return nil
-            }
+            return try await plugin.isArtistFollowed(id: pluginArtistID(plugin, artistID))
         } catch {
+            if isCancellation(error) { return nil }
+            logPluginFailure(platform, operation: "isArtistFollowed", error: error)
             return nil
         }
     }
@@ -440,86 +277,42 @@ enum OfficialCollectionsService {
     static func syncArtistFollowedOfficially(platform: LXCatalogPlatform, artistID: String,
                                   name: String, avatarURL: String?,
                                   followed: Bool) async throws {
+        guard hasOfficialAccount(platform) else {
+            throw ServiceError.message("\(platform.displayName)暂无官方关注接口")
+        }
         guard !artistID.isEmpty else {
             throw ServiceError.message("未能识别该歌手在\(platform.displayName)的账号")
         }
-        if let plugin = pluginPlatform(platform) {
-            // Write path: no built-in fallback. A failed plugin
-            // write throws into the pending-sync queue.
-            guard plugin.hasSession else {
-                throw ServiceError.message("请先登录\(platform.displayName)")
-            }
-            let entityID = pluginArtistID(plugin, artistID)
-            try await plugin.setArtistFollowed(id: entityID, followed: followed)
-            // Read-back can lag the write (sublist eventual
-            // consistency): verify with a short retry window
-            // before declaring the write ineffective. A
-            // plugin without the read-back member cannot
-            // verify; its accepted write stands.
-            var verified = false
-            for attempt in 0..<3 {
-                if Task.isCancelled { throw CancellationError() }
-                if attempt > 0 { try? await Task.sleep(for: .milliseconds(500)) }
-                do {
-                    if try await plugin.isArtistFollowed(id: entityID) == followed {
-                        verified = true
-                        break
-                    }
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch let platformError as PluginPlatformError {
-                    if case .unsupported = platformError { verified = true }
-                    break
-                } catch {
-                    break
-                }
-            }
-            guard verified else {
-                throw ServiceError.message(followed ? "\(platform.displayName)关注歌手未生效，请稍后重试" : "\(platform.displayName)取消关注未生效，请稍后重试")
-            }
-            return
+        guard let plugin = pluginPlatform(platform), plugin.hasSession else {
+            throw ServiceError.message("请先登录\(platform.displayName)")
         }
-        switch platform {
-        case .wy:
-            guard let id = Int(artistID) else {
-                throw ServiceError.message("未能识别该歌手在网易云音乐的账号")
-            }
-            try await NeteaseAPI.subscribeArtist(id: id, subscribe: followed)
-            // /api/artist/sublist can lag the subscribe write;
-            // verify over a short retry window instead of one
-            // immediate read (the single read produced the
-            // repeating 未生效 queue entries).
-            var verified = false
-            for attempt in 0..<3 {
-                if attempt > 0 { try? await Task.sleep(for: .milliseconds(500)) }
-                await AccountStore.shared.refreshSublists()
-                if AccountStore.shared.likedArtists.contains(where: { $0.id == id }) == followed {
+        let entityID = pluginArtistID(plugin, artistID)
+        try await plugin.setArtistFollowed(id: entityID, followed: followed)
+        // Read-back can lag the write (sublist eventual
+        // consistency): verify with a short retry window
+        // before declaring the write ineffective. A
+        // plugin without the read-back member cannot
+        // verify; its accepted write stands.
+        var verified = false
+        for attempt in 0..<3 {
+            if Task.isCancelled { throw CancellationError() }
+            if attempt > 0 { try? await Task.sleep(for: .milliseconds(500)) }
+            do {
+                if try await plugin.isArtistFollowed(id: entityID) == followed {
                     verified = true
                     break
                 }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let platformError as PluginPlatformError {
+                if case .unsupported = platformError { verified = true }
+                break
+            } catch {
+                break
             }
-            guard verified else {
-                throw ServiceError.message(followed ? "网易云关注歌手未生效，请稍后重试" : "网易云取消关注未生效，请稍后重试")
-            }
-        case .tx:
-            guard let cookie = await QQMusicSessionStore.shared.freshCookie() else {
-                throw ServiceError.message("请先登录 QQ 音乐")
-            }
-            try await QQMusicAPI.shared.setSingerFollowed(mid: artistID, followed: followed, cookie: cookie)
-            var verified = false
-            for attempt in 0..<3 {
-                if attempt > 0 { try? await Task.sleep(for: .milliseconds(500)) }
-                let singers = try await QQMusicAPI.shared.followedSingers(cookie: cookie)
-                if singers.contains(where: { $0.mid == artistID }) == followed {
-                    verified = true
-                    break
-                }
-            }
-            guard verified else {
-                throw ServiceError.message(followed ? "QQ 关注歌手未生效，请稍后重试" : "QQ 取消关注未生效，请稍后重试")
-            }
-        case .kg, .kw, .aggregate:
-            throw ServiceError.message("\(platform.displayName)暂无官方关注接口")
+        }
+        guard verified else {
+            throw ServiceError.message(followed ? "\(platform.displayName)关注歌手未生效，请稍后重试" : "\(platform.displayName)取消关注未生效，请稍后重试")
         }
     }
 
@@ -542,35 +335,20 @@ enum OfficialCollectionsService {
     /// (official订阅 is meaningless for own lists). Nil when unknown.
     static func playlistOwnership(platform: LXCatalogPlatform, playlistID: String) async -> Bool? {
         guard hasOfficialAccount(platform), isLoggedIn(platform) else { return nil }
-        if let plugin = pluginPlatform(platform) {
-            do {
-                let entityID = pluginPlaylistID(plugin, playlistID)
-                let lists = try await plugin.userPlaylists()
-                guard let summary = lists.first(where: { $0.id == entityID }) else { return false }
-                if let owned = plugin.bridge.flags(forPlaylist: entityID).isOwned { return owned }
-                if let creator = summary.creator, creator.userId != 0,
-                   let uid = plugin.sessionProfile?.userId {
-                    return creator.userId == uid
-                }
-                return nil
-            } catch {
-                if isCancellation(error) { return nil }
-                logPluginFallback(platform, operation: "playlistOwnership", error: error)
-            }
-        }
+        guard let plugin = pluginPlatform(platform) else { return nil }
         do {
-            switch platform {
-            case .wy:
-                guard let id = Int(playlistID), let uid = AccountStore.shared.profile?.userId else { return nil }
-                return AccountStore.shared.userPlaylists.first { $0.id == id }?.creator?.userId == uid
-            case .tx:
-                guard let cookie = await QQMusicSessionStore.shared.freshCookie() else { return nil }
-                let own = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
-                return own.contains { $0.id == playlistID }
-            case .kg, .kw, .aggregate:
-                return nil
+            let entityID = pluginPlaylistID(plugin, playlistID)
+            let lists = try await plugin.userPlaylists()
+            guard let summary = lists.first(where: { $0.id == entityID }) else { return false }
+            if let owned = plugin.bridge.flags(forPlaylist: entityID).isOwned { return owned }
+            if let creator = summary.creator, creator.userId != 0,
+               let uid = plugin.sessionProfile?.userId {
+                return creator.userId == uid
             }
+            return nil
         } catch {
+            if isCancellation(error) { return nil }
+            logPluginFailure(platform, operation: "playlistOwnership", error: error)
             return nil
         }
     }
@@ -578,30 +356,14 @@ enum OfficialCollectionsService {
     /// Official collected state, or nil when it cannot be determined.
     static func playlistCollectedState(platform: LXCatalogPlatform, playlistID: String) async -> Bool? {
         guard hasOfficialAccount(platform), isLoggedIn(platform) else { return nil }
-        if let plugin = pluginPlatform(platform) {
-            do {
-                let entityID = pluginPlaylistID(plugin, playlistID)
-                let lists = try await plugin.userPlaylists()
-                return lists.first(where: { $0.id == entityID })?.subscribed ?? false
-            } catch {
-                if isCancellation(error) { return nil }
-                logPluginFallback(platform, operation: "playlistCollectedState", error: error)
-            }
-        }
+        guard let plugin = pluginPlatform(platform) else { return nil }
         do {
-            switch platform {
-            case .wy:
-                guard let id = Int(playlistID) else { return nil }
-                await AccountStore.shared.refreshLibrary(force: true)
-                return AccountStore.shared.userPlaylists.first { $0.id == id }?.subscribed
-            case .tx:
-                guard let cookie = await QQMusicSessionStore.shared.freshCookie() else { return nil }
-                let lists = try await QQMusicAPI.shared.collectedPlaylists(cookie: cookie)
-                return lists.contains { $0.id == playlistID }
-            case .kg, .kw, .aggregate:
-                return nil
-            }
+            let entityID = pluginPlaylistID(plugin, playlistID)
+            let lists = try await plugin.userPlaylists()
+            return lists.first(where: { $0.id == entityID })?.subscribed ?? false
         } catch {
+            if isCancellation(error) { return nil }
+            logPluginFailure(platform, operation: "playlistCollectedState", error: error)
             return nil
         }
     }
@@ -617,40 +379,18 @@ enum OfficialCollectionsService {
         if await playlistOwnership(platform: platform, playlistID: playlistID) == true {
             return
         }
-        if let plugin = pluginPlatform(platform) {
-            guard plugin.hasSession else {
-                throw ServiceError.message("请先登录\(platform.displayName)")
-            }
-            let entityID = pluginPlaylistID(plugin, playlistID)
-            try await plugin.setPlaylistSubscribed(id: entityID, subscribed: collected)
-            let lists = try await plugin.userPlaylists()
-            let state = lists.first(where: { $0.id == entityID })?.subscribed ?? false
-            guard state == collected else {
-                throw ServiceError.message(collected ? "\(platform.displayName)收藏歌单未生效，请稍后重试" : "\(platform.displayName)取消收藏未生效，请稍后重试")
-            }
-            return
-        }
-        switch platform {
-        case .wy:
-            guard let id = Int(playlistID) else {
-                throw ServiceError.message("未能识别这张网易云歌单")
-            }
-            try await NeteaseAPI.subscribePlaylist(id: id, subscribe: collected)
-            await AccountStore.shared.refreshLibrary(force: true)
-            guard AccountStore.shared.userPlaylists.first(where: { $0.id == id })?.subscribed == collected else {
-                throw ServiceError.message(collected ? "网易云收藏歌单未生效，请稍后重试" : "网易云取消收藏未生效，请稍后重试")
-            }
-        case .tx:
-            guard let cookie = await QQMusicSessionStore.shared.freshCookie() else {
-                throw ServiceError.message("请先登录 QQ 音乐")
-            }
-            try await QQMusicAPI.shared.setPlaylistCollected(id: playlistID, collected: collected, cookie: cookie)
-            let lists = try await QQMusicAPI.shared.collectedPlaylists(cookie: cookie)
-            guard lists.contains(where: { $0.id == playlistID }) == collected else {
-                throw ServiceError.message(collected ? "QQ 收藏歌单未生效，请稍后重试" : "QQ 取消收藏未生效，请稍后重试")
-            }
-        case .kg, .kw, .aggregate:
+        guard hasOfficialAccount(platform) else {
             throw ServiceError.message("\(platform.displayName)暂无官方收藏接口")
+        }
+        guard let plugin = pluginPlatform(platform), plugin.hasSession else {
+            throw ServiceError.message("请先登录\(platform.displayName)")
+        }
+        let entityID = pluginPlaylistID(plugin, playlistID)
+        try await plugin.setPlaylistSubscribed(id: entityID, subscribed: collected)
+        let lists = try await plugin.userPlaylists()
+        let state = lists.first(where: { $0.id == entityID })?.subscribed ?? false
+        guard state == collected else {
+            throw ServiceError.message(collected ? "\(platform.displayName)收藏歌单未生效，请稍后重试" : "\(platform.displayName)取消收藏未生效，请稍后重试")
         }
     }
 
@@ -672,26 +412,12 @@ enum OfficialCollectionsService {
     /// be determined (not logged in, read failed).
     static func albumCollectedState(platform: LXCatalogPlatform, albumID: String) async -> Bool? {
         guard hasOfficialAccount(platform), isLoggedIn(platform), !albumID.isEmpty else { return nil }
-        if let plugin = pluginPlatform(platform) {
-            do {
-                return try await pluginAlbumSavedState(plugin, albumID: albumID)
-            } catch {
-                if isCancellation(error) { return nil }
-                logPluginFallback(platform, operation: "isAlbumSaved", error: error)
-            }
-        }
+        guard let plugin = pluginPlatform(platform) else { return nil }
         do {
-            switch platform {
-            case .tx:
-                guard let cookie = await QQMusicSessionStore.shared.freshCookie() else { return nil }
-                return try await QQMusicAPI.shared.albumCollectedState(mid: albumID, cookie: cookie)
-            case .wy:
-                guard let id = Int(albumID) else { return nil }
-                return try await NeteaseAPI.albumDynamic(id: id).isSub
-            case .kg, .kw, .aggregate:
-                return nil
-            }
+            return try await pluginAlbumSavedState(plugin, albumID: albumID)
         } catch {
+            if isCancellation(error) { return nil }
+            logPluginFailure(platform, operation: "isAlbumSaved", error: error)
             return nil
         }
     }
@@ -700,42 +426,19 @@ enum OfficialCollectionsService {
     static func syncAlbumCollectedOfficially(platform: LXCatalogPlatform, albumID: String,
                                   name: String, coverURL: String?, artistName: String,
                                   collected: Bool) async throws {
+        guard hasOfficialAccount(platform) else {
+            throw ServiceError.message("\(platform.displayName)暂无官方收藏专辑接口")
+        }
         guard !albumID.isEmpty else {
             throw ServiceError.message("未能识别这张\(platform.displayName)专辑")
         }
-        if let plugin = pluginPlatform(platform) {
-            guard plugin.hasSession else {
-                throw ServiceError.message("请先登录\(platform.displayName)")
-            }
-            let entityID = pluginAlbumID(plugin, albumID)
-            try await plugin.setAlbumSaved(id: entityID, saved: collected)
-            guard try await pluginAlbumSavedState(plugin, albumID: albumID) == collected else {
-                throw ServiceError.message(collected ? "\(platform.displayName)收藏专辑未生效，请稍后重试" : "\(platform.displayName)取消收藏专辑未生效，请稍后重试")
-            }
-            return
+        guard let plugin = pluginPlatform(platform), plugin.hasSession else {
+            throw ServiceError.message("请先登录\(platform.displayName)")
         }
-        switch platform {
-        case .tx:
-            guard let cookie = await QQMusicSessionStore.shared.freshCookie() else {
-                throw ServiceError.message("请先登录 QQ 音乐")
-            }
-            try await QQMusicAPI.shared.setAlbumCollected(mid: albumID, collected: collected, cookie: cookie)
-            let state = try await QQMusicAPI.shared.albumCollectedState(mid: albumID, cookie: cookie)
-            guard state == collected else {
-                throw ServiceError.message(collected ? "QQ 收藏专辑未生效，请稍后重试" : "QQ 取消收藏专辑未生效，请稍后重试")
-            }
-        case .wy:
-            guard let id = Int(albumID) else {
-                throw ServiceError.message("未能识别这张网易云专辑")
-            }
-            try await NeteaseAPI.subscribeAlbum(id: id, subscribe: collected)
-            let dynamic = try await NeteaseAPI.albumDynamic(id: id)
-            let state = dynamic.isSub ?? false
-            guard state == collected else {
-                throw ServiceError.message(collected ? "网易云收藏专辑未生效，请稍后重试" : "网易云取消收藏专辑未生效，请稍后重试")
-            }
-        case .kg, .kw, .aggregate:
-            throw ServiceError.message("\(platform.displayName)暂无官方收藏专辑接口")
+        let entityID = pluginAlbumID(plugin, albumID)
+        try await plugin.setAlbumSaved(id: entityID, saved: collected)
+        guard try await pluginAlbumSavedState(plugin, albumID: albumID) == collected else {
+            throw ServiceError.message(collected ? "\(platform.displayName)收藏专辑未生效，请稍后重试" : "\(platform.displayName)取消收藏专辑未生效，请稍后重试")
         }
     }
 
@@ -861,9 +564,8 @@ enum OfficialCollectionsService {
     }
 
     /// Whether this track's platform has an official track-like
-    /// endpoint wired in this app: NetEase `/api/radio/like` and
-    /// QQ PlaylistDetailWrite（dirId 201）— each verified by
-    /// reading the official liked list back.
+    /// write wired in this app (the plugin's liked-songs write,
+    /// verified by reading the official liked list back).
     static func hasOfficialTrackLike(_ track: Track) -> Bool {
         trackPlatform(track) != nil
     }
@@ -872,16 +574,13 @@ enum OfficialCollectionsService {
     /// be determined (no official endpoint, not logged in, or
     /// the platform's liked index has not been read back yet).
     /// Reads the official liked index, never the local mirror.
-    /// Both indexes are plugin-fed when a plugin serves the
-    /// platform (`AccountStore` facade / `officialLikedKeys`),
-    /// so this synchronous read needs no plugin branch.
+    /// `CloudFavoriteStore` is the single official liked index
+    /// for both platforms (fed by `officialLikedKeys`), so
+    /// this synchronous read needs no plugin branch.
     static func trackLikedState(_ track: Track) -> Bool? {
         guard let platform = trackPlatform(track), isLoggedIn(platform) else { return nil }
         switch platform {
-        case .wy:
-            guard track.id > 0 else { return nil }
-            return AccountStore.shared.isLiked(track.id)
-        case .tx:
+        case .wy, .tx:
             guard CloudFavoriteStore.shared.hasLoaded(platform) else { return nil }
             return CloudFavoriteStore.shared.contains(track)
         case .kg, .kw, .aggregate:
@@ -900,94 +599,57 @@ enum OfficialCollectionsService {
         guard isLoggedIn(platform) else {
             throw ServiceError.message("请先登录\(platform.displayName)")
         }
+        guard let plugin = pluginPlatform(platform), plugin.hasSession else {
+            throw ServiceError.message("请先登录\(platform.displayName)")
+        }
         let normalized = track.normalizedForLXPlayback()
-        if let plugin = pluginPlatform(platform) {
-            // Write path: no built-in fallback. The plugin write
-            // is verified by reading the plugin's liked list back;
-            // only then does the local official index move.
-            guard plugin.hasSession else {
-                throw ServiceError.message("请先登录\(platform.displayName)")
-            }
-            try await plugin.setLiked(normalized, liked: liked)
-            let likedTracks = try await plugin.likedSongs()
-            let targetKey = CloudFavoriteStore.key(for: track)
-            let verified = likedTracks.contains { candidate in
-                CloudFavoriteStore.key(for: candidate) == targetKey
-                    || (platform == .wy && candidate.id == track.id)
-                    || (!normalized.sourceMetadata["songmid", default: ""].isEmpty
-                        && candidate.sourceMetadata["songmid"] == normalized.sourceMetadata["songmid"])
-            }
-            guard verified == liked else {
-                throw ServiceError.message(liked ? "\(platform.displayName)收藏歌曲未生效，请稍后重试" : "\(platform.displayName)取消收藏未生效，请稍后重试")
-            }
-            // Officially verified: sync the local official index
-            // shard so hearts and stars follow immediately.
-            CloudFavoriteStore.shared.applyTrack(track, liked: liked)
-            if platform == .wy {
-                await AccountStore.shared.refreshLibrary(force: true)
-            } else {
-                try? await CloudFavoriteStore.shared.refreshPlatform(.tx)
-            }
-            return
+        // Write path: plugin only. The plugin write is
+        // verified by reading the plugin's liked list back;
+        // only then does the local official index move.
+        try await plugin.setLiked(normalized, liked: liked)
+        let likedTracks = try await plugin.likedSongs()
+        let targetKey = CloudFavoriteStore.key(for: track)
+        let verified = likedTracks.contains { candidate in
+            CloudFavoriteStore.key(for: candidate) == targetKey
+                || (platform == .wy && candidate.id == track.id)
+                || (!normalized.sourceMetadata["songmid", default: ""].isEmpty
+                    && candidate.sourceMetadata["songmid"] == normalized.sourceMetadata["songmid"])
         }
-        switch platform {
-        case .wy:
-            guard track.id > 0 else {
-                throw ServiceError.message("未能识别这首网易云歌曲")
-            }
-            try await NeteaseAPI.likeTrack(id: track.id, like: liked)
-            await AccountStore.shared.refreshLibrary(force: true)
-            guard AccountStore.shared.isLiked(track.id) == liked else {
-                throw ServiceError.message(liked ? "网易云收藏歌曲未生效，请稍后重试" : "网易云取消收藏未生效，请稍后重试")
-            }
-            // 官方已验证：同步更新云端索引分片，避免红心回弹。
-            CloudFavoriteStore.shared.applyTrack(track, liked: liked)
-        case .tx:
-            guard let cookie = await QQMusicSessionStore.shared.freshCookie() else {
-                throw ServiceError.message("请先登录 QQ 音乐")
-            }
-            let songID = Int(normalized.sourceMetadata["id"] ?? "") ?? track.id
-            guard songID > 0 else {
-                throw ServiceError.message("未能识别这首 QQ 歌曲")
-            }
-            let songType = Int(normalized.sourceMetadata["songType"] ?? "") ?? 1
-            try await QQMusicAPI.shared.setTrackLiked(
-                songID: songID, songType: songType, liked: liked, cookie: cookie)
-            try await CloudFavoriteStore.shared.refreshPlatform(.tx)
-            guard CloudFavoriteStore.shared.contains(track) == liked else {
-                throw ServiceError.message(liked ? "QQ 收藏歌曲未生效，请稍后重试" : "QQ 取消收藏歌曲未生效，请稍后重试")
-            }
-        case .kg, .kw, .aggregate:
-            throw ServiceError.message("该歌曲暂无官方收藏接口")
+        guard verified == liked else {
+            throw ServiceError.message(liked ? "\(platform.displayName)收藏歌曲未生效，请稍后重试" : "\(platform.displayName)取消收藏未生效，请稍后重试")
         }
+        // Officially verified: sync the local official index
+        // shard so hearts and stars follow immediately, then
+        // re-read the platform shard in full (a failed
+        // re-read keeps the verified shard and does not
+        // undo the write).
+        CloudFavoriteStore.shared.applyTrack(track, liked: liked)
+        try? await CloudFavoriteStore.shared.refreshPlatform(platform)
     }
 
     // MARK: - Official liked index
 
     /// The official 「我喜欢」 index for one platform as
     /// `CloudFavoriteStore` keys. This is the single entry the
-    /// cloud-favorite index reads through: plugin platforms read
-    /// `likedSongs`, built-in platforms read their official liked
-    /// list. A read, so a plugin failure retries the built-in
-    /// read once and journals the fallback. Throws when the
-    /// official list could not be read back at all; callers keep
-    /// their previous shard in that case.
+    /// cloud-favorite index reads through: the plugin's
+    /// `likedSongs`. Throws when the official list could not
+    /// be read back at all (including no plugin / no
+    /// session — never an empty set, which would clear the
+    /// caller's shard); callers keep their previous shard
+    /// in that case.
     static func officialLikedKeys(platform: LXCatalogPlatform) async throws -> Set<String> {
         switch platform {
         case .wy, .tx:
-            if let plugin = pluginPlatform(platform) {
-                do {
-                    return try await pluginLikedKeys(plugin, platform: platform)
-                } catch {
-                    if isCancellation(error) { throw CancellationError() }
-                    // 限流不回退内置同账号读取（复核 S-c）：回退
-                    // 会被资料库冷却挡下后以旧数据「成功」返回，
-                    // 掩盖限流；直接上抛让调用方开冷却。
-                    if Self.isRateLimitError(error) { throw error }
-                    logPluginFallback(platform, operation: "likedSongs", error: error)
-                }
+            guard let plugin = pluginPlatform(platform), plugin.hasSession else {
+                throw ServiceError.message("请先登录\(platform.displayName)")
             }
-            return try await builtinLikedKeys(platform)
+            do {
+                return try await pluginLikedKeys(plugin, platform: platform)
+            } catch {
+                if isCancellation(error) { throw CancellationError() }
+                logPluginFailure(platform, operation: "likedSongs", error: error)
+                throw error
+            }
         case .kg, .kw, .aggregate:
             return []
         }
@@ -1001,54 +663,15 @@ enum OfficialCollectionsService {
         var keys = Set<String>()
         for track in try await plugin.likedSongs() {
             keys.insert(CloudFavoriteStore.key(for: track))
-            // Numeric-id fallback key, matching the built-in QQ
-            // read route that only answers a numeric songId.
+            // Numeric-id fallback key: QQ rows may only
+            // carry a numeric songId, so keep the numeric
+            // key alongside the bridge key.
             if platform == .tx,
                let numeric = track.sourceMetadata["id"], !numeric.isEmpty {
                 keys.insert("tx|id:\(numeric)")
             }
         }
         return keys
-    }
-
-    private static func builtinLikedKeys(_ platform: LXCatalogPlatform) async throws -> Set<String> {
-        switch platform {
-        case .wy:
-            await AccountStore.shared.refreshLibrary(force: true)
-            if AccountStore.shared.isLibraryRateLimited {
-                throw ServiceError.message("操作频繁，请稍候再试")
-            }
-            guard AccountStore.shared.isLoggedIn, AccountStore.shared.likedIDsLoaded else {
-                throw ServiceError.message("网易云收藏状态回读失败，请稍后重试")
-            }
-            return Set(AccountStore.shared.likedTrackIDs.map { "wy|\($0)" })
-        case .tx:
-            // freshCookie also covers the plugin-fallback case:
-            // it returns the plugin session cookie recomposed
-            // from the plugin credentials.
-            guard let cookie = await QQMusicSessionStore.shared.freshCookie() else {
-                throw ServiceError.message("请先登录 QQ 音乐")
-            }
-            // Throwing read route: carries QQ's real code (e.g.
-            // the 80105 credential hint) instead of a generic
-            // read-back failure.
-            let rows = try await QQMusicAPI.shared.likedSongRows(cookie: cookie)
-            var keys = Set<String>()
-            for row in rows {
-                if let track = LXCatalogService.parseTrack(row, source: .tx) {
-                    keys.insert(CloudFavoriteStore.key(for: track))
-                }
-                let numeric = (row["songId"] as? Int) ?? (row["songid"] as? Int)
-                    ?? (row["id"] as? Int)
-                    ?? Int((row["songId"] as? String) ?? "")
-                if let numeric, numeric > 0 {
-                    keys.insert("tx|id:\(numeric)")
-                }
-            }
-            return keys
-        case .kg, .kw, .aggregate:
-            return []
-        }
     }
 
     // MARK: - Helpers

@@ -147,7 +147,7 @@ struct LyricsContentSettingsView: View {
                     "ui.settings.lyrics.content.default_source",
                     selection: $settings.lyricsSourcePreference
                 ) {
-                    ForEach(LyricSourcePreference.allCases) { preference in
+                    ForEach(LyricSourcePreference.allCases.filter { $0 != .qqMusic }) { preference in
                         Text(preference.title).tag(preference)
                     }
                 }
@@ -164,14 +164,6 @@ struct LyricsContentSettingsView: View {
                     name: L10n.string("ui.settings.lyrics.content.amll_source")
                 )
 
-                Toggle(
-                    "ui.settings.lyrics.content.qq_source",
-                    isOn: $settings.lyricsQQMusicSourceEnabled
-                )
-                .settingFeedback(
-                    of: settings.lyricsQQMusicSourceEnabled,
-                    name: L10n.string("ui.settings.lyrics.content.qq_source")
-                )
             }
 
             CustomLyricsSettingsSection(settings: settings)

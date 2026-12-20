@@ -77,9 +77,9 @@ states[source] = state
 /// Aggregate (multi-platform) search: parallel legs with
 /// per-source timeout and circuit breaking, cross-source
 /// deduplication, and original-artist-first ranking
-/// (build131). NetEase keeps a longer leg budget because
-/// its 405 gate may legitimately wait inside the call
-/// (build126 governance); the other legs time out at 4s.
+/// (build131). NetEase keeps a longer leg budget: the
+/// plugin search leg may legitimately wait out a 405
+/// backoff inside the call; the other legs time out at 4s.
 enum AggregateSearchService {
 struct SongOutcome: Sendable {
 var tracks: [Track] = []
@@ -100,11 +100,17 @@ var attempted = 0
 var hasMoreLegs = false
 }
 
-/// Legs participating in this round (build132): the
-/// four aggregate sources run unconditionally; the
-/// per-source circuit breaker still gates each leg.
+/// Legs participating in this round (stage 4): wy/tx
+/// join only when their plugin is enabled — a leg
+/// without a plugin would hard-fail every round and
+/// poison the empty-result contract (failures > 0 on a
+/// genuine no-match). kg/kw are built-in search
+/// sources and always join. The per-source circuit
+/// breaker still gates each leg.
 private static func activeLegs() async -> [LXCatalogPlatform] {
-LXCatalogPlatform.aggregateLegs
+await MainActor.run {
+LXCatalogPlatform.aggregateLegs.filter { $0.isPluginAvailable }
+}
 }
 
 // MARK: - Songs
@@ -136,8 +142,7 @@ return (leg, nil, false)
 await AggregateSourceGate.shared.releaseProbe(leg)
 return (leg, nil, false)
 } catch {
-let limited = NeteaseAPI.isRateLimited(error)
-|| (error as? LXCatalogError)?.isRateLimited == true
+let limited = LXCatalogService.isRateLimited(error)
 await AggregateSourceGate.shared.recordFailure(leg, rateLimited: limited)
 return (leg, nil, limited)
 }
@@ -471,8 +476,7 @@ return (nil, false)
 await AggregateSourceGate.shared.releaseProbe(leg)
 return (nil, false)
 } catch {
-let limited = NeteaseAPI.isRateLimited(error)
-|| (error as? LXCatalogError)?.isRateLimited == true
+let limited = LXCatalogService.isRateLimited(error)
 await AggregateSourceGate.shared.recordFailure(leg, rateLimited: limited)
 return (nil, limited)
 }

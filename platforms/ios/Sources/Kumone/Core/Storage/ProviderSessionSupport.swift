@@ -2,6 +2,10 @@ import Foundation
 import Security
 
 enum ProviderSessionSupport {
+    /// QQ session keychain service (single source of truth for
+    /// `QQMusicSessionStore` and `PluginAccountBridge`).
+    static let qqKeychainService = "com.moumusic.qqmusic.session"
+
     static func normalizedCookie(_ rawCookie: String) -> String {
         var value = rawCookie.trimmingCharacters(in: .whitespacesAndNewlines)
         if let range = value.range(of: "cookie:", options: [.caseInsensitive, .anchored]) {
@@ -68,5 +72,45 @@ enum ProviderSessionSupport {
     enum SessionError: LocalizedError {
         case storageFailed
         var errorDescription: String? { "无法安全保存登录状态，请稍后重试" }
+    }
+
+    // MARK: - QQ credential completeness (stage 4: moved from the deleted QQ API client)
+
+    /// Credential completeness snapshot for logs. Presence only —
+    /// values are never logged or returned. Pure cookie parsing;
+    /// renewal decisions live in the QQ plugin's
+    /// `auth@1.refreshSession`, this only feeds the login journal.
+    struct CredentialCompleteness: Sendable {
+        let hasMusicKey: Bool
+        let hasSKey: Bool
+        let hasPSKey: Bool
+        let hasRefreshMaterial: Bool
+        let missingWebKeys: [String]
+
+        var logDetail: String {
+            "hasMusicKey=\(hasMusicKey ? "1" : "0") hasSkey=\(hasSKey ? "1" : "0") hasPSkey=\(hasPSKey ? "1" : "0") hasRefresh=\(hasRefreshMaterial ? "1" : "0") missingWebKeys=\(missingWebKeys.joined(separator: ","))"
+        }
+    }
+
+    static func qqCredentialCompleteness(cookie: String) -> CredentialCompleteness {
+        let fields = qqCookieFields(cookie)
+        func present(_ keys: [String]) -> Bool {
+            keys.contains { !(fields[$0] ?? "").isEmpty }
+        }
+        let webKeys = ["uin", "p_uin", "p_skey", "skey", "pt4_token", "qm_keyst", "qqmusic_key", "musickey", "tmeLoginType"]
+        return CredentialCompleteness(
+            hasMusicKey: present(["musickey", "qqmusic_key", "qm_keyst", "music_key", "wxskey", "wx_skey"]),
+            hasSKey: present(["skey"]),
+            hasPSKey: present(["p_skey"]),
+            hasRefreshMaterial: present(["refresh_token", "refresh_key", "psrf_qqrefresh_token", "wxrefresh_token"]),
+            missingWebKeys: webKeys.filter { (fields[$0] ?? "").isEmpty })
+    }
+
+    private static func qqCookieFields(_ cookie: String) -> [String: String] {
+        cookie.split(separator: ";").reduce(into: [String: String]()) { result, item in
+            let pair = item.split(separator: "=", maxSplits: 1).map(String.init)
+            guard pair.count == 2 else { return }
+            result[pair[0].trimmingCharacters(in: .whitespaces)] = pair[1]
+        }
     }
 }

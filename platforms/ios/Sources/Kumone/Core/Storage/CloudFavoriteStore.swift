@@ -6,12 +6,12 @@ import Combine
 /// 以及已经同步到本地的平台歌单汇总成一组歌曲 key，供歌曲列表显示红心。
 /// 只用于界面标记，不参与播放。
 ///
-/// Plugin stage 3: the official liked list is read exclusively
+/// Plugin stage 4: the official liked list is read exclusively
 /// through `OfficialCollectionsService.officialLikedKeys`, which
-/// routes to the platform plugin when one is enabled. A plugin
-/// platform change (arrive / stop / state switch) rebuilds the
-/// index so hearts never keep showing the previous supplier's
-/// shard.
+/// is served by the platform plugin. A plugin platform change
+/// (arrive / stop / state switch) rebuilds the index, and a
+/// platform that is no longer signed in has its shard stripped
+/// so hearts never keep showing a departed account's likes.
 @MainActor
 @Observable
 final class CloudFavoriteStore {
@@ -107,7 +107,26 @@ final class CloudFavoriteStore {
     private func currentPluginFingerprint() -> String {
         let wy = OfficialCollectionsService.pluginPlatform(.wy)
         let tx = OfficialCollectionsService.pluginPlatform(.tx)
-        return "wy:\(wy?.sessionFingerprint ?? "builtin")|tx:\(tx?.sessionFingerprint ?? "builtin")"
+        return "wy:\(wy?.sessionFingerprint ?? "none")|tx:\(tx?.sessionFingerprint ?? "none")"
+    }
+
+    /// Strips the official-mirror shard of every platform that
+    /// is no longer signed in (logout / plugin departure):
+    /// keeping it would leave hearts lit for an account that
+    /// is gone. Local favorites (`FavoritesStore`) are a
+    /// separate store and stay untouched.
+    private func stripSignedOutShards() {
+        let signedOut = [LXCatalogPlatform.wy, .tx].filter {
+            !OfficialCollectionsService.isLoggedIn($0)
+        }
+        guard !signedOut.isEmpty else { return }
+        for platform in signedOut { loadedPlatforms.remove(platform) }
+        let stripped = keys.filter { key in
+            !signedOut.contains { key.hasPrefix("\($0.rawValue)|") }
+        }
+        guard stripped.count != keys.count else { return }
+        keys = stripped
+        persistKeys()
     }
 
     func handlePluginPlatformChange() async {
@@ -116,6 +135,7 @@ final class CloudFavoriteStore {
         lastPluginFingerprint = fingerprint
         loadedPlatforms.remove(.wy)
         loadedPlatforms.remove(.tx)
+        stripSignedOutShards()
         await refreshIfNeeded(force: true)
     }
 
@@ -193,10 +213,10 @@ final class CloudFavoriteStore {
         let collected: Set<String>
         switch platform {
         case .wy, .tx:
-            // Single official entry: plugin `likedSongs` when a
-            // plugin serves the platform, built-in read otherwise.
-            // Throws with the real failure (e.g. QQ's 80105
-            // credential hint) instead of a generic read failure.
+            // Single official entry: the platform plugin's
+            // `likedSongs`. Throws with the real failure (e.g.
+            // QQ's 80105 credential hint) instead of a generic
+            // read failure.
             collected = try await OfficialCollectionsService.officialLikedKeys(platform: platform)
         case .kg, .kw, .aggregate:
             return
@@ -252,6 +272,9 @@ final class CloudFavoriteStore {
         // 并发调用须被 isRefreshing 挡住，不重入。
         isRefreshing = true
         defer { isRefreshing = false }
+        // 登出/插件离开的平台先清分片（阶段4）：清分片是
+        // 本地动作，不受下面的刷新间隔与限流冷却影响。
+        stripSignedOutShards()
         // 与资料库刷新串行化（fix166）：强制重建（登录/
         // 平台到达）先等网易云资料库刷新落地再读喜欢
         // 列表，两路 likedSongs 不再同秒并发；资料库

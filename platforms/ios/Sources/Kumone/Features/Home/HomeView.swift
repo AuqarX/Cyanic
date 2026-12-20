@@ -10,11 +10,14 @@ final class HomeViewModel {
     enum State: Equatable {
         case idle, loading, loaded
         case error(String)
+        /// 阶段4：当前平台无启用插件的整页空态，
+        /// 与网络错误分开（不排静默重试、不显快照）。
+        case pluginUnavailable
     }
 
     /// 私人雷达族列表经 LXCatalogService.radarPlaylists
-    /// 入口取得（插件接管时走插件 radarPlaylists，
-    /// 无插件时入口内保留官方雷达 id 表回退）；
+    /// 入口取得（阶段4插件单路：插件 radarPlaylists
+    /// 直供，无插件回空、雷达分区不出现）；
     /// 页面只消费列表，不再持有 id 表。
 
     /// 官方排行榜分页区展示的官方榜（按展示顺序）：热歌、新歌、飙升、原创。
@@ -127,6 +130,66 @@ final class HomeViewModel {
         let platform: LXCatalogPlatform
     }
 
+    /// 阶段4可用性门：当前请求形态下无启用插件的
+    /// 平台（网易模式恒 wy；LX 模式看所选平台，
+    /// kg/kw 无插件概念恒可用）。nil = 可正常加载。
+    static func unavailablePlatform(mode: HomeRecommendationMode,
+                                    platform: LXCatalogPlatform) -> LXCatalogPlatform? {
+        // Stage 4 review H2: before plugin bootstrap settles
+        // every platform reads unavailable; that window is
+        // "still loading", not "plugin missing" — the
+        // bootstrap bit in homeTaskID re-runs the load once
+        // registration lands.
+        guard PluginManager.shared.isBootstrapped else { return nil }
+        let target = mode == .netease ? LXCatalogPlatform.wy : platform
+        return target.isPluginAvailable ? nil : target
+    }
+
+    /// 当前展示形态的不可用平台名（无插件空态用）。
+    var pluginUnavailablePlatformName: String? {
+        Self.unavailablePlatform(mode: activeMode, platform: activePlatform)?.displayName
+    }
+
+    /// 落无插件空态（阶段4）：取消在跑轮次与静默
+    /// 重试、清内容与回滚快照，不读缓存、不排重试；
+    /// 插件装回后由 homeTaskID 的在场位触发重拉。
+    private func enterPluginUnavailable(request: LoadRequest) {
+        // Stage 4 review H2: a pre-bootstrap platformUnavailable
+        // throw (funnel sees no registered plugin yet) must
+        // not clear the snapshot or settle the cold-start
+        // timing as failed; homeTaskID's bootstrap bit
+        // re-runs the load once registration lands.
+        guard PluginManager.shared.isBootstrapped else {
+            loadGeneration += 1
+            loadTask?.cancel()
+            loadTask = nil
+            return
+        }
+        loadGeneration += 1
+        loadTask?.cancel()
+        loadTask = nil
+        deferredExtrasTask?.cancel()
+        deferredExtrasTask = nil
+        backfillTask?.cancel()
+        backfillTask = nil
+        silentRetryTask?.cancel()
+        silentRetryTask = nil
+        resumeAllLXToplistsWaiters()
+        activeRequest = request
+        activeMode = request.mode
+        activePlatform = request.mode == .netease ? .wy : request.platform
+        refreshFallback = nil
+        resetContent()
+        pendingSections = []
+        resumeCoreSettleWaitersIfCoreSettled()
+        // 冷启动分段汇总落定（与整页失败同口径）：
+        // 无插件时首屏数据未就绪，分区齐段一并
+        // 落定，汇总行不悬挂。
+        StartupTiming.markSectionsReady()
+        StartupTiming.markHomeDataFailed()
+        state = .pluginUnavailable
+    }
+
     @ObservationIgnored private var activeRequest: LoadRequest?
     /// 下拉刷新前的旧内容快照：刷新期间旧内容保持上屏，
     /// 整轮失败时回滚到它，不让页面被骨架或错误页顶掉。
@@ -156,6 +219,12 @@ final class HomeViewModel {
             activePlatform = activeMode == .netease
                 ? .wy
                 : (LXCatalogPlatform(rawValue: key.platform) ?? .wy)
+            // 插件启动已落定且该平台无插件时不预载
+            // 快照（阶段4：旧内容不得冒充可用）；启动
+            // 未落定时无法判定，保留预载，load 入口
+            // 的可用性门为准、落空态前清内容。
+            guard !PluginManager.shared.isBootstrapped
+                || activePlatform.isPluginAvailable else { return }
             apply(snapshot)
             lastLoadedAt = snapshot.savedAt
             StartupTiming.mark("缓存快照上屏")
@@ -448,6 +517,10 @@ final class HomeViewModel {
                                      request: LoadRequest?,
                                      isRateLimitRetry: Bool = false) {
         guard let request else { return }
+        // 无插件不是可重试失败（阶段4）：不排静默
+        // 重试，插件装回靠 homeTaskID 在场位重拉。
+        guard Self.unavailablePlatform(mode: request.mode,
+                                       platform: request.platform) == nil else { return }
         silentRetryTask?.cancel()
         let generation = loadGeneration
         silentRetryTask = Task { @MainActor [weak self] in
@@ -465,6 +538,10 @@ final class HomeViewModel {
     /// （fix166）：先静默重试，耗尽才提示；网易云
     /// 限流时按冷却剩余排定并给明确稍后再试提示。
     private func handleRefreshRoundFailed(request: LoadRequest) {
+        if Self.unavailablePlatform(mode: request.mode, platform: request.platform) != nil {
+            enterPluginUnavailable(request: request)
+            return
+        }
         let wyRelevant = request.mode == .netease || request.platform == .wy
         if wyRelevant, AccountStore.shared.isLibraryRateLimited {
             let remaining = AccountStore.shared.libraryRateLimitRemaining
@@ -663,6 +740,14 @@ final class HomeViewModel {
         let forced = forceNextLoad
         forceNextLoad = false
 
+        // 可用性门（阶段4）：快照 apply 与限流门
+        // 之前判定——无插件直接落空态，不读快照、
+        // 不排静默重试、不进限流分支。
+        if Self.unavailablePlatform(mode: mode, platform: platform) != nil {
+            enterPluginUnavailable(request: request)
+            return
+        }
+
         // 同请求合并（fix166）：.task(id:) 在登录态翻转/
         // 快照失效时数秒内重触发多次，旧实现只在
         // loading/error 态合并，loaded 态每次都新起一轮
@@ -776,7 +861,7 @@ final class HomeViewModel {
                     await loadTask.value
                     return
                 }
-            case .idle:
+            case .idle, .pluginUnavailable:
                 break
             }
         }
@@ -820,6 +905,10 @@ final class HomeViewModel {
             await loadOnce(loggedIn: request.loggedIn, mode: request.mode,
                            platform: request.platform, generation: generation)
             guard generation == loadGeneration else { return }
+            if case .pluginUnavailable = state {
+                loadTask = nil
+                return
+            }
             if case .loaded = state {
                 lastLoadedAt = Date()
                 refreshFallback = nil
@@ -851,6 +940,11 @@ final class HomeViewModel {
     private func loadOnce(loggedIn: Bool, mode: HomeRecommendationMode,
                           platform: LXCatalogPlatform, generation: Int) async {
         guard generation == loadGeneration else { return }
+        if Self.unavailablePlatform(mode: mode, platform: platform) != nil {
+            enterPluginUnavailable(request: LoadRequest(
+                loggedIn: loggedIn, mode: mode, platform: platform))
+            return
+        }
         let variety = wantsVariety
         wantsVariety = false
         refreshPartialFailure = false
@@ -1074,6 +1168,13 @@ final class HomeViewModel {
             let lxAllEmpty = recommendTracks.isEmpty && lxRecommendPlaylists.isEmpty && lxToplists.isEmpty
                 && toplists.isEmpty && recommendPlaylists.isEmpty
                 && lxHotPlaylists.isEmpty && lxNewSongs.isEmpty
+            // 插件中途停用/崩溃（阶段4）：整轮全空
+            // 不回滚旧快照冒充可用，落无插件空态。
+            if Self.unavailablePlatform(mode: mode, platform: platform) != nil {
+                enterPluginUnavailable(request: LoadRequest(
+                    loggedIn: loggedIn, mode: mode, platform: platform))
+                return
+            }
             if lxAllEmpty, let refreshFallback, refreshFallback.hasContent {
                 // 下拉刷新整轮失败：回滚刷新前内容，不顶掉页面。
                 apply(refreshFallback)
@@ -1228,6 +1329,11 @@ final class HomeViewModel {
         guard generation == loadGeneration else { return }
         let netEaseAllEmpty = recommendPlaylists.isEmpty && recommendTracks.isEmpty
             && newAlbums.isEmpty && toplists.isEmpty && topArtists.isEmpty
+        if Self.unavailablePlatform(mode: mode, platform: platform) != nil {
+            enterPluginUnavailable(request: LoadRequest(
+                loggedIn: loggedIn, mode: mode, platform: platform))
+            return
+        }
         if netEaseAllEmpty, let refreshFallback, refreshFallback.hasContent {
             // 下拉刷新整轮失败：回滚刷新前内容，不顶掉页面。
             apply(refreshFallback)
@@ -1453,11 +1559,10 @@ final class HomeViewModel {
     }
 
     private func loadRadarPlaylists(generation: Int) async {
-        // 雷达列表经目录入口取得：插件接管时走插件
-        // radarPlaylists，无插件时入口内按官方雷达
-        // id 表逐张现拉标题/封面（内容由官方按登录
-        // 账号实时生成，不是本地固定内容）；标题与
-        // 副标题的拆分在入口内完成，页面只消费列表。
+        // 雷达列表经目录入口取得（阶段4插件单路）：
+        // 插件 radarPlaylists 直供列表，无插件回空、
+        // 分区不出现；标题与副标题的拆分在入口内
+        // 完成，页面只消费列表。
         let fresh = await LXCatalogService.radarPlaylists(platform: .wy)
         // 后台补齐期间用户可能已切平台/刷新：旧代次的雷达不落地。
         guard generation == loadGeneration else { return }
@@ -1633,7 +1738,14 @@ final class HomeViewModel {
         guard generation == loadGeneration else { return 0 }
         guard !charts.isEmpty else {
             // 榜单源本轮为空：保留已有预览/新歌速递（#123），
-            // 不整区清空。
+            // 不整区清空。无插件时例外（阶段4）：旧
+            // 预览不保留冒充可用，分区收起。
+            if !platform.isPluginAvailable {
+                lxChartPreviews = [:]
+                lxNewSongs = []
+                lxNewSongsFromChart = false
+                return 0
+            }
             if !lxChartPreviews.isEmpty || !lxNewSongs.isEmpty {
                 refreshPartialFailure = true
             }
@@ -1655,6 +1767,12 @@ final class HomeViewModel {
         }
         guard generation == loadGeneration else { return 0 }
         if fetched.isEmpty {
+            if !platform.isPluginAvailable {
+                lxChartPreviews = [:]
+                lxNewSongs = []
+                lxNewSongsFromChart = false
+                return 1
+            }
             if !lxChartPreviews.isEmpty || !lxNewSongs.isEmpty {
                 refreshPartialFailure = true
             }
@@ -1694,6 +1812,11 @@ final class HomeViewModel {
                 platform: platform, category: "最新", page: hotPage, limit: 12)
         } catch {
             failures = 1
+            // 无插件时不保留旧歌单（阶段4）：清旧值
+            // 走空态，keptIfEmpty 不再兜底。
+            if !platform.isPluginAvailable {
+                lxHotPlaylists = []
+            }
         }
         guard generation == loadGeneration else { return 0 }
         lxHotPlaylists = keptIfEmpty(Self.deduped(playlists.filter {
@@ -2210,7 +2333,9 @@ struct HomeView: View {
     }
 
     private var homeTaskID: String {
-        return "music-\(account.isLoggedIn)-\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)"
+        // 插件在场位并入任务键（阶段4）：装/停
+        // 插件回来自动重拉，不停在无插件空态。
+        return "music-\(account.isLoggedIn)-\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)-\(LXCatalogPlatform.wy.isPluginAvailable)-\(LXCatalogPlatform.tx.isPluginAvailable)-\(PluginManager.shared.isBootstrapped)"
     }
 
     @ViewBuilder
@@ -2225,6 +2350,10 @@ struct HomeView: View {
             .frame(minHeight: 400)
         case .loaded:
             loadedSections(width: width)
+        case .pluginUnavailable:
+            PlatformUnavailableView(
+                platformName: model.pluginUnavailablePlatformName ?? "网易云音乐")
+                .frame(minHeight: 400)
         }
     }
 
@@ -2665,6 +2794,10 @@ struct HomeView: View {
     }
 
     private func startHeartbeatMode() {
+        guard LXCatalogPlatform.wy.isPluginAvailable else {
+            FeedbackCenter.shared.show(String(localized: "网易云插件未启用"), kind: .failure)
+            return
+        }
         guard account.isLoggedIn else {
             FeedbackCenter.shared.show(String(localized: "登录网易云后即可使用心动模式"), kind: .failure)
             return
@@ -3544,6 +3677,10 @@ struct LikedSimilarAllView: View {
                         .buttonStyle(.plain)
                         .disabled(model.likedSimilarLoadingMore)
                     }
+                } else if model.state == .pluginUnavailable {
+                    PlatformUnavailableView(
+                        platformName: model.pluginUnavailablePlatformName ?? "网易云音乐")
+                        .frame(minHeight: 300)
                 } else if isLoading {
                     VStack(spacing: Theme.Spacing.xl) {
                         ProgressView()
@@ -3586,10 +3723,24 @@ struct LikedSimilarAllView: View {
 @MainActor
 func playNetEasePlaylist(id: Int) {
     Task {
-        guard let content = try? await LXCatalogService.playlistTracks(platform: .wy, id: id),
-              !content.tracks.isEmpty else { return }
-        PlayerService.shared.play(tracks: content.tracks, source: .playlist(id),
-                                  context: .playlist(id: id, name: content.name))
+        do {
+            let content = try await LXCatalogService.playlistTracks(platform: .wy, id: id)
+            guard !content.tracks.isEmpty else {
+                FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
+                return
+            }
+            PlayerService.shared.play(tracks: content.tracks, source: .playlist(id),
+                                      context: .playlist(id: id, name: content.name))
+        } catch {
+            // 无插件时点卡给不可用提示（阶段4），
+            // 不再静默无反应。
+            if let catalogError = error as? LXCatalogError,
+               catalogError == .platformUnavailable {
+                FeedbackCenter.shared.show(String(localized: "网易云插件未启用"), kind: .failure)
+            } else {
+                FeedbackCenter.shared.show(error.localizedDescription, kind: .failure)
+            }
+        }
     }
 }
 
@@ -3768,6 +3919,10 @@ struct HomePlaylistsAllView: View {
                             }
                         }
                     }
+                } else if model.state == .pluginUnavailable {
+                    PlatformUnavailableView(
+                        platformName: model.pluginUnavailablePlatformName ?? "网易云音乐")
+                        .frame(minHeight: 300)
                 } else if isLoading {
                     VStack(spacing: Theme.Spacing.xl) {
                         ProgressView()

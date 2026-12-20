@@ -8,6 +8,13 @@ private struct OpenProfileKey: EnvironmentKey {
     static let defaultValue: () -> Void = {}
 }
 
+/// 打开插件管理（阶段4）：无插件空态的「去插件管理」
+/// 入口经此环境动作抵达插件管理页，注入点在
+/// IOSMainWindow（仿 openLogin）。
+private struct OpenPluginManagerKey: EnvironmentKey {
+    static let defaultValue: () -> Void = {}
+}
+
 /// 封面 zoom 转场命名空间：由 AppDestinationsView 声明并
 /// 注入导航栈，各列表页封面以 matchedTransitionSource 登记
 /// 为源，详情页以 navigationTransition(.zoom) 承接。栈外
@@ -31,6 +38,11 @@ extension EnvironmentValues {
     var openProfile: () -> Void {
         get { self[OpenProfileKey.self] }
         set { self[OpenProfileKey.self] = newValue }
+    }
+
+    var openPluginManager: () -> Void {
+        get { self[OpenPluginManagerKey.self] }
+        set { self[OpenPluginManagerKey.self] = newValue }
     }
 }
 
@@ -123,8 +135,9 @@ enum Destination: Hashable {
     case localPlaylists
     case localPlaylist(UUID)
     case likedSongs
-    case neteaseSocial(uid: Int, kind: NeteaseAPI.SocialKind)
-    case neteaseUser(UserProfile)
+    /// 插件管理（阶段4）：无插件空态与账号页未启用行
+    /// 的引导落点，目标为 PluginManagerView。
+    case pluginManager
     // #123 栈序统一：原视图型 NavigationLink / item 型
     // navigationDestination 呈现的页面全部收进 value 路由，
     // 保证 path 驱动的栈里每一次 push 都在 path 内、顺序
@@ -177,7 +190,7 @@ enum Destination: Hashable {
         case .listeningReport:
             return "listeningReport"
         case .accountSync, .toplists, .collections, .cloud,
-             .search, .localPlaylists, .neteaseSocial, .neteaseUser,
+             .search, .localPlaylists, .pluginManager,
              .neteaseAccountPlaylists, .accountPlaylists,
              .platformPlaylistsAll, .providerProfile,
              .homePlaylistsAll, .likedSimilarAll,
@@ -200,7 +213,7 @@ enum Destination: Hashable {
              .artistAlbums, .lxArtistAllSongs, .lxArtistAlbums:
             return true
         case .accountSync, .toplists, .collections, .cloud, .search,
-             .localPlaylists, .neteaseSocial, .neteaseUser,
+             .localPlaylists, .pluginManager,
              .neteaseAccountPlaylists, .accountPlaylists,
              .platformPlaylistsAll, .listeningRank, .listeningReport,
              .providerProfile, .homePlaylistsAll, .likedSimilarAll,
@@ -269,6 +282,7 @@ private struct LibraryZoomSourceModifier: ViewModifier {
 struct ProviderProfileStatusView: View {
     let platform: LXCatalogPlatform
     @Environment(QQMusicSessionStore.self) private var qqMusic
+    @ObservedObject private var pluginManager = PluginManager.shared
     @State private var loading = false
     private var loggedIn: Bool { qqMusic.isLoggedIn }
 
@@ -286,8 +300,13 @@ struct ProviderProfileStatusView: View {
                         .disabled(loading)
                 }
                 Section("我的歌单") { PlatformAccountPlaylists(platform: platform) }
-            } else {
+            } else if PluginLoginRouting.isPluginManaged(platform) {
                 Text("尚未登录\(platform.displayName)，请返回我的页面登录。")
+            } else {
+                Text("\(platform.displayName)插件未启用，启用插件后可查看账号资料。")
+                NavigationLink(value: Destination.pluginManager) {
+                    Text("去插件管理")
+                }
             }
             PlayerClearanceSpacer()
         }
@@ -307,252 +326,6 @@ struct ProviderProfileStatusView: View {
 }
 
 #endif
-
-/// 网易云社交（关注/粉丝/他人主页）：插件协议无对应
-/// 能力，规格定保留内置只读（同账号）。入口可达性
-/// 不依赖插件状态：Destination.neteaseSocial /
-/// neteaseUser 无条件注册（AppDestinationsView），
-/// MyProfile 入口仅以 account.isLoggedIn + uid 门控，
-/// D 门面使插件会话同样满足门控，插件时仍可达。
-struct NeteaseSocialListView: View {
-    let uid: Int
-    let kind: NeteaseAPI.SocialKind
-    @Environment(AccountStore.self) private var account
-    @State private var users: [UserProfile] = []
-    @State private var offset = 0
-    @State private var hasMore = true
-    @State private var loading = false
-    @State private var error: String?
-    @State private var generation = UUID()
-    private var sessionID: Int? { account.isLoggedIn ? account.profile?.userId : nil }
-
-    var body: some View {
-        List {
-            if !account.isLoggedIn {
-                NavigationLink(value: Destination.accountSync) { Text("登录网易云后查看") }
-            } else {
-                ForEach(users, id: \.userId) { user in
-                    NavigationLink(value: Destination.neteaseUser(user)) {
-                        HStack {
-                            CachedAsyncImage(url: user.avatarUrl?.resizedImageURL(96)) {
-                                Image(systemName: "person.crop.circle")
-                            }
-                            .frame(width: 44, height: 44).clipShape(Circle())
-                            VStack(alignment: .leading) {
-                                Text(user.nickname)
-                                if let signature = user.signature, !signature.isEmpty {
-                                    Text(signature).font(AppFont.font(.caption)).foregroundStyle(.secondary).lineLimit(2)
-                                }
-                            }
-                        }
-                    }
-                }
-                if let error {
-                    Text(error).foregroundStyle(.secondary)
-                    Button("重试") { Task { await load() } }
-                } else if loading {
-                    ProgressView()
-                } else if hasMore {
-                    Button("加载更多") { Task { await load() } }
-
-                } else if users.isEmpty {
-                    Text("暂无\(kind.title)")
-                }
-                PlayerClearanceSpacer()
-            }
-        }
-        .detailSoftTopScrollEdge()
-        .navigationTitle(kind.title)
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-        .task(id: sessionID) {
-            generation = UUID()
-            users = []
-            offset = 0
-            hasMore = true
-            loading = false
-            error = nil
-            if sessionID != nil { await load() }
-        }
-    }
-
-    @MainActor private func load() async {
-        guard account.isLoggedIn, !loading else { return }
-        let requestGeneration = generation
-        let requestSession = sessionID
-        loading = true
-        error = nil
-        defer { if generation == requestGeneration { loading = false } }
-        do {
-            let page = try await NeteaseAPI.userSocial(uid: uid, kind: kind, offset: offset)
-            guard !Task.isCancelled, generation == requestGeneration, sessionID == requestSession else { return }
-            offset += page.users.count
-            for user in page.users where !users.contains(where: { $0.userId == user.userId }) {
-                users.append(user)
-            }
-            hasMore = page.hasMore
-        } catch {
-            guard !Task.isCancelled, generation == requestGeneration, sessionID == requestSession else { return }
-            self.error = error.localizedDescription
-        }
-    }
-}
-
-struct NeteaseSocialUserView: View {
-    let profile: UserProfile
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var detail: NeteaseAPI.UserDetail?
-    @State private var detailError: String?
-    @State private var playlists: [PlaylistSummary] = []
-    @State private var error: String?
-    @State private var loading = true
-    private var displayedProfile: UserProfile { detail?.profile ?? profile }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Spacing.wide) {
-                profileHeader
-                VStack(alignment: .leading, spacing: Theme.Spacing.page) {
-                    HStack(spacing: Theme.Spacing.none) {
-                        NavigationLink(value: Destination.neteaseSocial(uid: profile.userId, kind: .follows)) {
-                            socialStatistic("关注", count: detail?.follows)
-                        }
-                        Divider().frame(height: 32)
-                        NavigationLink(value: Destination.neteaseSocial(uid: profile.userId, kind: .fans)) {
-                            socialStatistic("粉丝", count: detail?.fans)
-                        }
-                        Divider().frame(height: 32)
-                        socialStatistic("累计听歌", count: detail?.listenSongs)
-                    }
-                    .buttonStyle(.plain)
-                    HStack {
-                        Text(socialLabel("歌单", count: detail?.playlistCount))
-                        Spacer()
-                        Text(socialLabel("动态", count: detail?.eventCount))
-                    }
-                    .font(AppFont.font(.subheadline))
-                    .foregroundStyle(.secondary)
-                    if let detailError {
-                        Text(detailError).font(AppFont.font(.caption)).foregroundStyle(.secondary)
-                        Button("重试个人资料") { Task { await loadDetail() } }
-                    }
-                    Divider()
-                    Text("公开歌单").font(AppFont.font(.title3, weight: .bold))
-                    if loading { ProgressView() }
-                    if let error {
-                        Text(error).foregroundStyle(.secondary)
-                        Button("重试歌单") { Task { await loadPlaylists() } }
-                    }
-                    ForEach(playlists) { playlist in
-                        NavigationLink(value: Destination.playlist(playlist.id)) { Text(playlist.name) }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, Theme.Spacing.md)
-                            .collectionContextMenu(.netEasePlaylist(playlist))
-                    }
-                    if !loading && error == nil && playlists.isEmpty { Text("暂无公开歌单") }
-                }
-                .padding(.horizontal, Theme.Spacing.section)
-                PlayerClearanceSpacer()
-            }
-        }
-        .detailSoftTopScrollEdge()
-        .navigationTitle("个人资料")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-        .task(id: profile.userId) {
-            async let profileRequest: Void = loadDetail()
-            async let playlistRequest: Void = loadPlaylists()
-            _ = await (profileRequest, playlistRequest)
-        }
-    }
-
-    private var profileHeader: some View {
-        VStack(spacing: Theme.Spacing.xxl) {
-            CachedAsyncImage(url: (displayedProfile.avatarUrl ?? profile.avatarUrl)?.resizedImageURL(320)) {
-                Image(systemName: "person.crop.circle.fill")
-                    .resizable().foregroundStyle(.secondary)
-            }
-            .frame(width: 104, height: 104)
-            .clipShape(Circle())
-            .overlay(Circle().stroke(.white.opacity(0.8), lineWidth: 3))
-            HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.xl) {
-                Text(displayedProfile.nickname).font(AppFont.font(.title2, weight: .bold))
-                if let level = detail?.level, level >= 0 {
-                    Text("Lv.\(level)").font(AppFont.font(.subheadline, weight: .bold))
-                }
-            }
-            Text("网易云音乐 · uid \(profile.userId)").font(AppFont.font(.caption)).foregroundStyle(.secondary)
-            if let signature = displayedProfile.signature, !signature.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(signature)
-                    .font(AppFont.font(.subheadline))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .multilineTextAlignment(.center)
-        .padding(.horizontal, Theme.Spacing.wide)
-        .padding(.top, 64)
-        .padding(.bottom, Theme.Spacing.wide)
-        .frame(maxWidth: .infinity)
-        .background {
-            GeometryReader { geometry in
-                ZStack {
-                    Color.clear
-                    if let background = displayedProfile.backgroundUrl ?? profile.backgroundUrl,
-                       !background.isEmpty {
-                        CachedAsyncImage(url: background.resizedImageURL(1200)) { Color.clear }
-                            .frame(width: geometry.size.width, height: geometry.size.height)
-                            .clipped()
-                    }
-                    LinearGradient(colors: [.clear, colorScheme == .dark ? .black : .white], startPoint: .top, endPoint: .bottom)
-                }
-            }
-        }
-    }
-
-    private func socialStatistic(_ title: String, count: Int?) -> some View {
-        VStack(spacing: Theme.Spacing.sm) {
-            Text(count.map { $0 >= 0 ? String($0) : "—" } ?? "—")
-                .font(AppFont.font(.title3, weight: .bold))
-            Text(title).font(AppFont.font(.caption)).foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private func socialLabel(_ title: String, count: Int?) -> String {
-        guard let count, count >= 0 else { return title }
-        return "\(count) \(title)"
-    }
-
-    @MainActor private func loadDetail() async {
-        detailError = nil
-        do {
-            let result = try await NeteaseAPI.userDetail(uid: profile.userId)
-            guard !Task.isCancelled else { return }
-            detail = result
-        } catch {
-            guard !Task.isCancelled else { return }
-            detailError = error.localizedDescription
-        }
-    }
-
-    @MainActor private func loadPlaylists() async {
-        loading = true
-        error = nil
-        defer { loading = false }
-        do {
-            let result = try await NeteaseAPI.userPlaylists(uid: profile.userId)
-            guard !Task.isCancelled else { return }
-            playlists = result.filter { $0.privacy == 0 }
-        } catch {
-            guard !Task.isCancelled else { return }
-            self.error = error.localizedDescription
-        }
-    }
-}
 
 /// Registers all shared navigation destinations on a stack.
 ///
@@ -642,10 +415,8 @@ struct AppDestinationsView<Content: View>: View {
         case .likedSongs:
             LikedSongsView()
                 .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)
-        case .neteaseSocial(let uid, let kind):
-            NeteaseSocialListView(uid: uid, kind: kind)
-        case .neteaseUser(let profile):
-            NeteaseSocialUserView(profile: profile)
+        case .pluginManager:
+            PluginManagerView()
         case .accountPlaylist(let route):
             AccountPlaylistDestinationView(route: route)
                 .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)

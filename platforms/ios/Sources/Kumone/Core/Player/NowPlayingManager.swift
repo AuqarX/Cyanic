@@ -1004,8 +1004,11 @@ final class NowPlayingManager {
         let query = [track.name, track.artistNames]
             .filter { !$0.isEmpty }
             .joined(separator: " ")
-        guard let result = try? await NeteaseAPI.search(query, type: .songs, limit: 6),
-              let match = result.songs?.first(where: { $0.name == track.name }) ?? result.songs?.first else { return nil }
+        // Stage 4: the NetEase catalogue search rides the
+        // funnel (the NetEase plugin supplies it; without the
+        // plugin there is no fallback artwork to find).
+        guard let results = try? await LXCatalogService.search(query, platform: .wy, limit: 6),
+              let match = results.first(where: { $0.name == track.name }) ?? results.first else { return nil }
         return match.album.picUrl?.resizedImageURL(size)
     }
 

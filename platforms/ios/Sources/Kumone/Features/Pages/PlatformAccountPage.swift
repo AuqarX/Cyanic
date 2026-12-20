@@ -8,8 +8,10 @@ struct PlatformAccountPage: View {
 
     @Environment(QQMusicSessionStore.self) private var qqMusic
     @Environment(\.dismiss) private var dismiss
-    @State private var showLogin = false
-    /// 插件接管时的登录呈现（非 nil 时走 PluginLoginSheet）。
+    /// 观察插件启停：状态文案与按钮三态随插件在场翻转。
+    @ObservedObject private var pluginManager = PluginManager.shared
+    /// 插件登录呈现（非 nil 时走 PluginLoginSheet，
+    /// 阶段4 唯一登录呈现）。
     @State private var pluginLoginTarget: PluginLoginTarget?
     /// 本页发起登录后武装：登录态翻转时才弹成功反馈。
     @State private var loginArmed = false
@@ -20,7 +22,11 @@ struct PlatformAccountPage: View {
     private var avatarURL: String? { qqMusic.avatarURL }
 
     private var statusText: String {
-        guard isLoggedIn else { return "未登录 · 扫码 / 手机号 / 网页登录" }
+        guard isLoggedIn else {
+            return PluginLoginRouting.isPluginManaged(platform)
+                ? "未登录 · 点击登录"
+                : "未启用 · 需安装 QQ 音乐插件"
+        }
         let vip = qqMusic.isVIP.map { $0 ? " · 会员" : " · 非会员" } ?? ""
         return (qqMusic.profileName ?? "已登录") + vip
     }
@@ -50,9 +56,14 @@ struct PlatformAccountPage: View {
                                     Text("退出登录").frame(maxWidth: .infinity, minHeight: 40)
                                 }
                                 .buttonStyle(.bordered)
-                            } else {
+                            } else if PluginLoginRouting.isPluginManaged(platform) {
                                 Button { presentLogin() } label: {
                                     Text("登录\(title)").frame(maxWidth: .infinity, minHeight: 44)
+                                }
+                                .buttonStyle(.borderedProminent)
+                            } else {
+                                NavigationLink(value: Destination.pluginManager) {
+                                    Text("去插件管理").frame(maxWidth: .infinity, minHeight: 44)
                                 }
                                 .buttonStyle(.borderedProminent)
                             }
@@ -78,9 +89,6 @@ struct PlatformAccountPage: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
-            .sheet(isPresented: $showLogin) {
-                QQMusicLoginSheet().environment(qqMusic)
-            }
             .sheet(item: $pluginLoginTarget) { target in
                 PluginLoginRouting.sheetContent(for: target)
             }
@@ -99,27 +107,21 @@ struct PlatformAccountPage: View {
         }
     }
 
-    /// 登录入口分发：插件接管时走插件登录页，否则内置登录页。
+    /// 登录入口分发（阶段4 插件单路）：插件在场弹
+    /// 插件登录页；未启用时按钮区已改走插件管理。
     private func presentLogin() {
         loginArmed = true
         if let target = PluginLoginRouting.target(for: platform) {
             pluginLoginTarget = target
-        } else {
-            showLogin = true
         }
     }
 
-    /// 退出登录：插件接管时经 PluginAccountBridge 登出
-    /// （插件 revoke/clear + 同步清内置存储），否则内置原路。
+    /// 退出登录：恒经 PluginAccountBridge 登出
+    /// （插件 revoke/clear + 同步清凭证存储）。
     private func performSignOut() {
-        if PluginLoginRouting.isPluginManaged(platform),
-           let provider = PluginLoginRouting.provider(for: platform) {
-            Task {
-                await PluginLoginRouting.signOut(provider: provider)
-                FeedbackCenter.shared.show("已退出\(title)登录", kind: .success)
-            }
-        } else {
-            qqMusic.signOut()
+        guard let provider = PluginLoginRouting.provider(for: platform) else { return }
+        Task {
+            await PluginLoginRouting.signOut(provider: provider)
             FeedbackCenter.shared.show("已退出\(title)登录", kind: .success)
         }
     }

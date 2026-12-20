@@ -156,13 +156,13 @@ struct LikedSongsView: View {
     @State private var showDownloadOptions = false
     #endif
 
-    /// 分区由「持有登录凭证」驱动，而不是等各 store 的资料
-    /// 校验把 `isLoggedIn` 翻转：启动恢复后资料请求慢/挂起
-    /// 时，已登录平台的分区不能缺席。凭证已失效时分区仍
+    /// 分区由「持有登录会话」驱动：阶段4 门面
+    /// isLoggedIn 即插件会话口径（凭证存储单一事实
+    /// 源，桥恢复后即翻转）。会话已失效时分区仍
     /// 呈现，拉取走失败提示与重试，不静默消失。
     private var availableSources: [Source] {
         var result: [Source] = []
-        if account.isLoggedIn || MeloXNeteaseDirectClient.shared.isLoggedIn { result.append(.netease) }
+        if account.isLoggedIn { result.append(.netease) }
         if qqMusic.isLoggedIn || qqMusic.cookie != nil { result.append(.qq) }
         result.append(.local)
         return result
@@ -612,7 +612,7 @@ struct LikedSongsView: View {
         let fetchedChunks = await PlaylistLoadConcurrency.map(
             chunks, maxConcurrent: 4
         ) { chunk -> [Track] in
-            guard let response = try? await NeteaseAPI.songDetails(ids: chunk) else {
+            guard let response = try? await LXCatalogService.songDetailsResponse(ids: chunk) else {
                 return []
             }
             let lookup = Dictionary(response.songs.map { ($0.id, $0.normalizedForLXPlayback()) },
@@ -645,7 +645,8 @@ struct LikedSongsView: View {
             likedID = entry.summaries.first(where: { $0.name.contains("我喜欢") })?.id
                 ?? entry.summaries.first?.id
         } else {
-            let lists = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
+            // 阶段4 插件单路：账号歌单经收藏门面取。
+            let lists = try await OfficialCollectionsService.accountPlaylists(platform: .tx)
             likedID = lists.first(where: { $0.name.contains("我喜欢") })?.id ?? lists.first?.id
         }
         guard let likedID else { return [] }

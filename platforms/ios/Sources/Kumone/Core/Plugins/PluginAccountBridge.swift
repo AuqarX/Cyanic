@@ -1,12 +1,12 @@
 // PluginAccountBridge.swift
 // Cyanic 插件阶段3 批次A：宿主账号桥
 //
-// 单一事实源 = 内置存储（阶段3规格「凭证」节）：
+// 单一事实源 = 宿主凭证存储（阶段3规格「凭证」节，阶段4不变）：
 // - QQ：钥匙串 service `com.moumusic.qqmusic.session` / account `cookie`
 //   （经 ProviderSessionSupport 读写，与 QQMusicSessionStore 同一存储）。
-// - 网易云：MeloXNeteaseDirectClient 的 cookies.json 罐
+// - 网易云：NeteaseCookieJar 的 cookies.json 罐
 //   （经其只读导出 pluginSessionCookies() 与既有 setCookies 读写）。
-// 本桥不另建凭证副本：PluginSavedAccount 一律由内置存储现派生；
+// 本桥不另建凭证副本：PluginSavedAccount 一律由宿主存储现派生；
 // 只把 userID / nickname / avatarURL 元数据存
 // Application Support/Cyanic/plugin-accounts.json，供派生时补齐
 // 网易云 userid 与展示名（凭证本体永不进该文件）。
@@ -21,6 +21,8 @@
 // - deriveAccount(for:) / currentAccount(for:) / pluginSessionActive(for:)：
 //   门面现查插件账号（判定现查、禁止缓存平台实例的账号侧对应物）。
 // - writeBack(credentials:nickname:for:)：插件续期等外部凭证回写入口。
+// - maintainSessionsIfNeeded()：续期回路重挂+即时续期检查
+//   （MusicSessionRefreshCoordinator 周期调用，阶段4新增）。
 // - invalidateCaches(for:reason:)：账号/平台变化时的缓存失效统一入口。
 // - accountDidChangeNotification / lyricsCacheInvalidationNotification：
 //   门面刷新与歌词缓存失效的订阅点（userInfo 键 providerKey / reasonKey）。
@@ -31,10 +33,9 @@
 //
 // 失效分工（已核实既有 API）：HomeRecommendationCache 按平台逐键
 // invalidate、AggregateSourceGate 以 recordSuccess 重置对应腿、
-// CloudFavoriteStore 以 refreshIfNeeded(force:) 重建（登出后云端
-// 分片清理：refreshPlatform 遇未登录抛错时旧分片保留，须批次D
-// 订阅 accountDidChangeNotification 的 signedOut 清分片，协调者
-// 整合时处理）；歌词缓存失效批次B以缓存键的供应方戳记
+// CloudFavoriteStore 以 refreshIfNeeded(force:) 重建（阶段4起
+// 其重建先剔除未登录平台的云端分片，登出后红心不残留）；
+// 歌词缓存失效批次B以缓存键的供应方戳记
 // （neteasePluginSupply / usesQQMusic 门）覆盖启停与更新，账号
 // 变化不改变歌词内容，本桥另发 lyricsCacheInvalidationNotification
 // 作可选订阅点，MeloX 歌词内部零改动。
@@ -69,19 +70,20 @@ final class PluginAccountBridge {
 
     // MARK: - Constants
 
-    /// 与 QQMusicSessionStore.keychainService 同一内置存储。
-    static let qqKeychainService = "com.moumusic.qqmusic.session"
+    /// 与 QQMusicSessionStore 同一钥匙串存储（常量单一事实源
+    /// 在 ProviderSessionSupport）。
+    static let qqKeychainService = ProviderSessionSupport.qqKeychainService
     /// QQ 清单声明的 legacy 钥匙串键（plugin.json legacy.qq.keychain）。
     static let qqLegacyCookieKey = "beans.qqmusic.cookie.v1"
     static let qqLegacyNicknameKey = "beans.qqmusic.nickname.v1"
 
     /// QQ 插件回传凭证的白名单（按 qq/index.js collectionCredentialOf
     /// 实际读取键 + loginResponseToCredentials / exchangeQQCode 写入键
-    /// + 内置 QQMusicAPI.credentialCompleteness 的网页键并集）：
+    /// + 网页完整性键并集，见 ProviderSessionSupport.qqCredentialCompleteness）：
     /// QQ 扫码回传整份 sess.cookies（含 qrsig / pt_login_sig 等过程
-    /// cookie），回写内置钥匙串前只保留下表键，顺序即重组 cookie
-    /// 串的顺序。skey / p_skey 必须保留：插件回退内置时网页路线
-    /// 靠它们算 g_tk（见 credentialCompleteness.missingWebKeys）。
+    /// cookie），回写宿主钥匙串前只保留下表键，顺序即重组 cookie
+    /// 串的顺序。skey / p_skey 必须保留：插件网页路线靠它们算
+    /// g_tk（见 qqCredentialCompleteness 的 missingWebKeys）。
     static let qqCredentialWhitelist: [String] = [
         "uin", "qqmusic_uin", "str_musicid", "pt2gguin", "p_uin", "loginuin",
         "wxuin", "wxopenid", "encryptUin", "euin", "encrypt_uin", "openid", "unionid",
@@ -93,7 +95,7 @@ final class PluginAccountBridge {
     ]
 
     /// 网易云插件凭证里可写回 cookie 罐的键（AUTH_COOKIES + 桌面
-    /// 设备对，与 MeloXNeteaseDirectClient.desktopCookiePairs 同集）；
+    /// 设备对，与 NeteaseCookieJar.desktopCookiePairs 同集）；
     /// userid / nickname / avatar 是元数据，不进罐。
     static let neteaseCookieKeys: Set<String> = [
         "MUSIC_U", "__csrf", "MUSIC_A_T", "JSESSIONID-WYYY", "NMTID", "WNMCID",
@@ -177,28 +179,19 @@ final class PluginAccountBridge {
 
     /// enabled 到达的完整流程：派生 → validity 验活 → restoreSession
     /// → 元数据刷新 → legacy 桥写入 → maintainSession 启动 → 缓存失效。
-    /// 验活判定 invalid 时不恢复、内置存储不动（插件呈未登录态）；
+    /// 验活判定 invalid 时不恢复、宿主存储不动（插件呈未登录态）；
     /// unknown（含验活抛错）按可恢复处理并记日志，插件业务调用遇
     /// auth-required 时由各消费面按规格回退/报失败。
     @discardableResult
     func restoreDerivedSession(for provider: MusicProvider) async -> Bool {
         guard let platform = PluginManager.shared.platform(for: provider) else { return false }
-        guard var account = deriveAccount(for: provider) else {
-            journal(.info, "\(provider.rawValue)：无内置凭证，插件保持未登录")
+        guard let account = deriveAccount(for: provider) else {
+            journal(.info, "\(provider.rawValue)：无宿主凭证，插件保持未登录")
             return false
         }
-        // QQ 派生补 euin（build-164）：cookie 缺 euin 时经内置
-        // 解析补齐再恢复，否则插件 dailySongs 等面 authRequired。
-        if provider == .qq,
-           (account.credentials["euin"] ?? "").isEmpty,
-           (account.credentials["encryptUin"] ?? "").isEmpty,
-           let cookie = ProviderSessionSupport.readCookie(service: Self.qqKeychainService),
-           let euin = await QQMusicAPI.shared.pluginEncryptedUIN(cookie: cookie),
-           !euin.isEmpty {
-            account.credentials["euin"] = euin
-            account.credentials["encryptUin"] = euin
-            journal(.info, "qq：插件会话派生已补 euin")
-        }
+        // 阶段4：euin 由 QQ 插件在 identify / getProfile 中自带
+        // （白名单已含 euin / encryptUin，回写链通），宿主不再
+        // 代为解析补齐。
         let restored = await restore(account: account, on: platform, provider: provider)
         guard restored, !Task.isCancelled else { return false }
         let fingerprint = ScriptPlatform.sessionFingerprint(
@@ -216,7 +209,7 @@ final class PluginAccountBridge {
     }
 
     /// matchOnly 平台只供流/歌词/匹配，同样需要会话（VIP 流与逐字
-    /// 歌词都靠登录态），但目录/账号/收藏仍走内置：只恢复会话与
+    /// 歌词都靠登录态），但目录/账号/收藏面不供数：只恢复会话与
     /// 续期，不写 legacy、不失效账号缓存（歌词源集合变化由
     /// PluginManager.lyricProvidersDidChangeNotification 另行信号）。
     func ensureSession(for provider: MusicProvider) async {
@@ -242,7 +235,7 @@ final class PluginAccountBridge {
         }
         guard !Task.isCancelled else { return false }
         if validity == .invalid {
-            journal(.warning, "\(provider.rawValue)：插件验活判定内置凭证已失效，保留内置凭证不恢复")
+            journal(.warning, "\(provider.rawValue)：插件验活判定宿主凭证已失效，保留宿主凭证不恢复")
             return false
         }
         platform.restoreSession(account)
@@ -262,9 +255,9 @@ final class PluginAccountBridge {
             == ScriptPlatform.sessionFingerprint(sourceID: account.sourceID, credentials: account.credentials)
     }
 
-    // MARK: - Derive (built-in storage -> PluginSavedAccount)
+    // MARK: - Derive (host storage -> PluginSavedAccount)
 
-    /// 由内置存储现派生插件账号；无可用内置凭证时返回 nil。
+    /// 由宿主存储现派生插件账号；无可用宿主凭证时返回 nil。
     /// 不缓存结果：每次调用都重读钥匙串/cookie 罐。
     func deriveAccount(for provider: MusicProvider) -> PluginSavedAccount? {
         loadMetadataIfNeeded()
@@ -282,7 +275,7 @@ final class PluginAccountBridge {
                 avatarURL: meta?.avatarURL ?? QQMusicSessionStore.shared.avatarURL,
                 credentials: map)
         case .netease:
-            guard let cookies = MeloXNeteaseDirectClient.shared.pluginSessionCookies() else { return nil }
+            guard let cookies = NeteaseCookieJar.shared.pluginSessionCookies() else { return nil }
             let meta = metadata[provider.rawValue]
             let profile = AccountStore.shared.profile
             let userID = meta?.userID ?? profile.map { String($0.userId) } ?? ""
@@ -326,8 +319,8 @@ final class PluginAccountBridge {
 
     /// 插件登录成功（QR confirmed / SMS / 网页）的统一采纳入口
     /// （批次F按此静态签名调用）：identify 确认 → restoreSession
-    /// 推回插件 → 回写内置存储并刷新门面 → 元数据/legacy/续期。
-    /// identify 失败抛错且不写内置存储（写路径禁止回退内置登录）。
+    /// 推回插件 → 回写宿主存储并刷新门面 → 元数据/legacy/续期。
+    /// identify 失败抛错且不写宿主存储（未确认的凭证不落盘）。
     /// restoreSession 先于回写内的门面 bootstrap：批次D门面读
     /// 插件会话取资料，会话未推回时 bootstrap 只会得到未登录态。
     static func completeSignIn(provider: MusicProvider, result: PluginLoginResult) async throws -> PluginSavedAccount {
@@ -359,6 +352,7 @@ final class PluginAccountBridge {
         account = await refreshMetadata(from: platform, provider: provider, fallback: account)
         writeLegacyCredentials(for: provider, account: account)
         startMaintain(for: provider, platform: platform)
+        clearSourceMissMemories()
         journal(.info, "\(provider.rawValue)：插件登录已采纳")
         return account
     }
@@ -391,7 +385,7 @@ final class PluginAccountBridge {
         }
     }
 
-    /// 插件凭证回写内置存储的公开入口（续期等外部调用方用）；
+    /// 插件凭证回写宿主存储的公开入口（续期等外部调用方用）；
     /// 登录采纳走 adoptLoginResult，不要绕过 identify 直接调此口。
     func writeBack(credentials: [String: String], nickname: String?, for provider: MusicProvider) async {
         await persistCredentials(credentials, nickname: nickname, for: provider, reason: .renewed)
@@ -413,23 +407,23 @@ final class PluginAccountBridge {
             newUserID = Self.qqUserID(from: filtered)
             guard !newUserID.isEmpty,
                   filtered.keys.contains(where: { ["musickey", "qqmusic_key", "qm_keyst", "music_key", "wxskey", "wx_skey"].contains($0) }) else {
-                journal(.warning, "qq：回写凭证缺账号 id 或 musickey，拒绝覆盖内置凭证")
+                journal(.warning, "qq：回写凭证缺账号 id 或 musickey，拒绝覆盖宿主凭证")
                 return
             }
             let cookie = Self.qqCookieString(from: filtered)
             do {
                 try ProviderSessionSupport.writeCookie(cookie, service: Self.qqKeychainService)
             } catch {
-                journal(.error, "qq：回写内置钥匙串失败（\(error.localizedDescription)）")
+                journal(.error, "qq：回写宿主钥匙串失败（\(error.localizedDescription)）")
                 return
             }
             let accountChanged = !previousUserID.isEmpty && previousUserID != newUserID
             // QQMusicSessionStore 的内存态与钥匙串同步：首次登录/换号
-            // 时经既有 signInFromQR 采纳（其 freshCookie 续期只在
-            // musickey 过期/不全时触发，新凭证不触发轮换）；同账号
-            // 重登录（.login）同样采纳，让门面与内存 cookie 刷新到
-            // 新凭证；同账号续期只写钥匙串，内存旧 cookie 仍可经
-            // 其 freshCookie 续期。
+            // 时经 signInFromQR 采纳（阶段4采纳语义：只同步内存，
+            // 钥匙串已由本桥写入，资料经其 refreshProfile 落地）；
+            // 同账号重登录（.login）同样采纳，让门面与内存 cookie
+            // 刷新到新凭证；同账号续期只写钥匙串，内存 cookie 由
+            // 其 freshCookie 从插件凭证重组刷新。
             if QQMusicSessionStore.shared.cookie == nil || accountChanged || previousUserID.isEmpty || reason == .login {
                 do {
                     try await QQMusicSessionStore.shared.signInFromQR(cookie: cookie)
@@ -446,11 +440,11 @@ final class PluginAccountBridge {
                 jarUpdate[key] = value
             }
             guard jarUpdate["MUSIC_U"] != nil else {
-                journal(.warning, "netease：回写凭证缺 MUSIC_U，拒绝覆盖内置 cookie 罐")
+                journal(.warning, "netease：回写凭证缺 MUSIC_U，拒绝覆盖宿主 cookie 罐")
                 return
             }
             newUserID = credentials["userid"] ?? previousUserID
-            MeloXNeteaseDirectClient.shared.setCookies(jarUpdate)
+            NeteaseCookieJar.shared.setCookies(jarUpdate)
             updateMetadata(for: provider, userID: newUserID,
                            nickname: nickname ?? credentials["nickname"],
                            avatarURL: credentials["avatar"])
@@ -506,7 +500,7 @@ final class PluginAccountBridge {
 
     /// 插件在场时先 revokeSession（网易云真登出服务端，QQ 无
     /// revoke 成员时 revokeSession 为空操作）+ clearSession，再清
-    /// 内置存储防回退复活，最后同步门面内存态。
+    /// 宿主存储防旧凭证复活，最后同步门面内存态。
     ///
     /// 门面同步防递归：批次D的 AccountStore.logout /
     /// QQMusicSessionStore.signOut 在插件接管时会反调本口。以
@@ -534,7 +528,7 @@ final class PluginAccountBridge {
         case .qq:
             ProviderSessionSupport.deleteCookie(service: Self.qqKeychainService)
         case .netease:
-            MeloXNeteaseDirectClient.shared.clearAuthCookies()
+            NeteaseCookieJar.shared.clearAuthCookies()
         default:
             break
         }
@@ -560,6 +554,7 @@ final class PluginAccountBridge {
             break
         }
         invalidateCaches(for: provider, reason: .signedOut)
+        clearSourceMissMemories()
         journal(.info, "\(provider.rawValue)：已登出")
     }
 
@@ -633,18 +628,54 @@ final class PluginAccountBridge {
 
     // MARK: - Session maintenance
 
-    private func startMaintain(for provider: MusicProvider, platform: ScriptPlatform) {
+    /// Re-hangs the renewal loops and runs one immediate
+    /// renewal check per signed-in plugin (stage 4 entry for
+    /// `MusicSessionRefreshCoordinator`): a maintenance loop
+    /// ends when the plugin stops answering a next-check
+    /// delay, so the coordinator's periodic pass restarts it
+    /// here. A restarted loop renews immediately on its first
+    /// iteration; when the plugin registered no
+    /// `refreshSession` there is no loop to restart and
+    /// `prepareSession` is the (no-op) check.
+    /// Stage 4 review H1: a session change (login, logout,
+    /// credential renewal) invalidates remembered source
+    /// failures — the plugin-only chain has no built-in
+    /// source left to mask a stale negative cache. Plugin
+    /// misses key on the session fingerprint and need no
+    /// clearing here.
+    private func clearSourceMissMemories() {
+        Task { await AudioSourceFailureMemory.shared.removeAll() }
+    }
+
+    func maintainSessionsIfNeeded() async {
+        for provider in [MusicProvider.netease, .qq] {
+            guard let platform = PluginManager.shared.platform(for: provider),
+                  platform.hasSession else { continue }
+            if !startMaintain(for: provider, platform: platform) {
+                await platform.prepareSession()
+                clearSourceMissMemories()
+            }
+        }
+    }
+
+    /// Starts (or restarts) the plugin's renewal loop.
+    /// Returns false when the plugin registered no
+    /// `auth@1.refreshSession`, so no loop exists.
+    @discardableResult
+    private func startMaintain(for provider: MusicProvider, platform: ScriptPlatform) -> Bool {
         stopMaintain(for: provider)
         guard let task = platform.maintainSession(onRenewed: { [weak self] renewed in
             guard let self else { return }
             Task { @MainActor in
                 await self.persistCredentials(renewed, nickname: nil, for: provider, reason: .renewed)
+                self.clearSourceMissMemories()
             }
         }) else {
             journal(.info, "\(provider.rawValue)：插件未注册 refreshSession，会话续期由插件内部承担")
-            return
+            return false
         }
         maintainTasks[provider.rawValue] = task
+        return true
     }
 
     private func stopMaintain(for provider: MusicProvider) {
@@ -739,7 +770,7 @@ final class PluginAccountBridge {
         return nil
     }
 
-    /// 移除 legacy 交接副本（登出/平台离开时）：副本可由内置存储在
+    /// 移除 legacy 交接副本（登出/平台离开时）：副本可由宿主存储在
     /// 下次到达时重写，留置只会让已停用插件的旧凭证残留钥匙串。
     private func removeLegacyCredentials(for provider: MusicProvider) {
         for key in declaredLegacyKeys(for: provider) {
@@ -749,7 +780,7 @@ final class PluginAccountBridge {
 
     // MARK: - QQ credential mapping (contract helpers)
 
-    /// 内置 cookie 串 → 插件期望的键值 map（collectionCredentialOf
+    /// 宿主 cookie 串 → 插件期望的键值 map（collectionCredentialOf
     /// 自行挑键，拆分保留全部键）。
     static func qqCredentialMap(fromCookie cookie: String) -> [String: String] {
         cookie.split(separator: ";").reduce(into: [String: String]()) { result, item in
@@ -767,7 +798,7 @@ final class PluginAccountBridge {
         return credentials.filter { allowed.contains($0.key) && !$0.value.isEmpty }
     }
 
-    /// 凭证 map → 内置 cookie 串（按白名单顺序重组）。
+    /// 凭证 map → 宿主 cookie 串（按白名单顺序重组）。
     static func qqCookieString(from credentials: [String: String]) -> String {
         qqCredentialWhitelist
             .compactMap { key in credentials[key].map { "\(key)=\($0)" } }

@@ -3,16 +3,19 @@ import Observation
 import Combine
 
 #if os(iOS) || os(macOS)
-/// QQ account facade. Plugin stage 3: when the QQ plugin is
-/// enabled, the published account fields come from the plugin
-/// (`sessionProfile` / `profileStatistics` / `membership`) and
-/// `isLoggedIn` mirrors the plugin session; otherwise the
-/// built-in keychain session drives everything unchanged. The
-/// `cookie` surface stays available in both modes: built-in
-/// fallback reads and host-only faces (dynamic cover) still
-/// consume a cookie string, which the plugin mode recomposes
-/// from the plugin session credentials. Credential derivation
-/// and write-back stay with `PluginAccountBridge` (batch A).
+/// QQ account facade. Plugin stage 4: the QQ plugin is the
+/// only supplier — the published account fields come from the
+/// plugin (`sessionProfile` / `profileStatistics` /
+/// `membership`), `isLoggedIn` mirrors the plugin session, and
+/// session renewal belongs to the plugin's
+/// `auth@1.refreshSession`. With no enabled plugin the facade
+/// presents the signed-out state. The `cookie` surface stays
+/// available for host-only faces (dynamic cover, account
+/// fingerprints): the plugin session credentials recomposed
+/// into a cookie string, or the persisted keychain candidate
+/// while no plugin session exists. Credential derivation and
+/// write-back stay with `PluginAccountBridge`; sign-in
+/// adoption goes through the bridge (see `signIn`).
 @MainActor
 @Observable
 final class QQMusicSessionStore {
@@ -22,12 +25,14 @@ final class QQMusicSessionStore {
         case emptyCookie
         case invalidCookie
         case validationFailed
+        case pluginUnavailable
 
         var errorDescription: String? {
             switch self {
             case .emptyCookie: return "请粘贴 QQ 音乐 Cookie"
             case .invalidCookie: return "Cookie 格式不正确，请粘贴 QQ 音乐网页中的完整 Cookie"
             case .validationFailed: return "QQ 音乐登录已失效或 Cookie 已过期"
+            case .pluginUnavailable: return "QQ 插件未启用，无法登录"
             }
         }
     }
@@ -51,20 +56,11 @@ final class QQMusicSessionStore {
 
     /// The enabled QQ plugin, looked up fresh on every use.
     var pluginPlatform: ScriptPlatform? { PluginManager.shared.platform(for: .qq) }
-    var isPluginBacked: Bool { pluginPlatform != nil }
 
     @ObservationIgnored private var pluginCancellables: Set<AnyCancellable> = []
 
-    @ObservationIgnored private let keychainService = "com.moumusic.qqmusic.session"
+    @ObservationIgnored private let keychainService = ProviderSessionSupport.qqKeychainService
     @ObservationIgnored private var storedCookie: String?
-    /// Single-flight musickey renewal plus its failure cooldown, so a
-    /// rejected refresh is not retried on every collections load.
-    @ObservationIgnored private var refreshTask: (id: UUID, task: Task<String?, Never>)?
-    @ObservationIgnored private var refreshRetryAt: Date?
-    /// Last successful renewal this launch. Renewal cannot mint an
-    /// skey/p_skey (LoginServer only rotates the musickey), so a
-    /// missing-skey session must not re-renew on every read.
-    @ObservationIgnored private var lastRenewalAt: Date?
 
     /// Completes once the persisted cookie has been read back.
     /// Async entry points (`freshCookie`, `refreshProfile`) await
@@ -141,7 +137,7 @@ final class QQMusicSessionStore {
     /// itself changes under the same plugin.
     func handlePluginPlatformChange() async {
         await Task.yield()
-        let fingerprint = pluginPlatform.map { "plugin:\($0.sessionFingerprint ?? "nosession")" } ?? "builtin"
+        let fingerprint = pluginPlatform.map { "plugin:\($0.sessionFingerprint ?? "nosession")" } ?? "noplugin"
         guard fingerprint != lastPluginFingerprint else { return }
         lastPluginFingerprint = fingerprint
         await refreshProfile()
@@ -182,196 +178,139 @@ final class QQMusicSessionStore {
         return cookie.isEmpty ? nil : cookie
     }
 
-    private func logPluginFallback(_ operation: String, _ error: Error) {
+    private func logPluginFailure(_ operation: String, _ error: Error) {
         // A capability the plugin never registered is not a read
-        // failure: the built-in path serves by design, so this
-        // stays an info line instead of a warning.
+        // failure: the feature simply does not exist under this
+        // plugin, so this stays an info line instead of a warning.
         if let platformError = error as? PluginPlatformError,
            case .unsupported = platformError {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "插件",
-                message: "QQ 插件未声明该能力，已用内置供数",
+                message: "QQ 插件未声明该能力",
                 detail: "operation=\(operation) error=\(error.localizedDescription)",
                 runCategory: .source)
             return
         }
         DiagnosticLogStore.shared.append(
             level: .warning, category: "插件",
-            message: "QQ 插件读取失败，已回退内置",
+            message: "QQ 插件读取失败",
             detail: "operation=\(operation) error=\(error.localizedDescription)",
             runCategory: .source)
     }
 
+    /// Paste-a-cookie sign-in: the credential is handed to the
+    /// account bridge, whose plugin `identify` confirms it
+    /// before anything is persisted. With no QQ plugin there
+    /// is no way to verify the credential, so nothing is
+    /// written and `SessionError.pluginUnavailable` is thrown.
     func signIn(cookie rawCookie: String) async throws {
-        try await signIn(cookie: rawCookie, requireProfile: true)
+        try await signInViaBridge(cookie: rawCookie)
     }
 
-    /// A successful QQ QR callback already contains the Music credential.
-    /// Persist it before asking the profile endpoint for optional metadata;
-    /// the profile endpoint frequently lags behind the OAuth exchange.
+    /// Adoption entry for a credential the bridge has already
+    /// confirmed and persisted (the bridge calls this back
+    /// from `persistCredentials` on login / account change):
+    /// sync the in-memory facade only — the keychain write is
+    /// the bridge's, and profile metadata lands through
+    /// `refreshProfile`.
     func signInFromQR(cookie rawCookie: String) async throws {
-        try await signIn(cookie: rawCookie, requireProfile: false)
-        Task { @MainActor [weak self] in
-            await self?.refreshProfile()
-        }
-    }
-
-    /// Web/phone login has already been completed by QQ Music.  The profile
-    /// endpoint is only metadata and can lag behind a successful session
-    /// exchange, so do not make it a prerequisite for saving the credential.
-    func signInFromWeb(cookie rawCookie: String) async throws {
-        try await signIn(cookie: rawCookie, requireProfile: false)
-        Task { @MainActor [weak self] in
-            await self?.refreshProfile()
-        }
-    }
-
-    private func signIn(cookie rawCookie: String, requireProfile: Bool) async throws {
         let cookie = ProviderSessionSupport.normalizedCookie(rawCookie)
         guard !cookie.isEmpty else { throw SessionError.emptyCookie }
         guard ProviderSessionSupport.looksLikeCookie(cookie) else { throw SessionError.invalidCookie }
-        var profile: QQMusicAPI.Profile?
-        if requireProfile {
-            profile = try? await QQMusicAPI.shared.profile(cookie: cookie)
-        }
-        if requireProfile, profile == nil {
-            throw SessionError.validationFailed
-        }
-        do {
-            try ProviderSessionSupport.writeCookie(cookie, service: keychainService)
-        } catch {
-            throw SessionError.validationFailed
-        }
-        storedCookie = cookie
-        if let refreshedCookie = profile?.refreshedCookie {
-            try? ProviderSessionSupport.writeCookie(refreshedCookie, service: keychainService)
-            storedCookie = refreshedCookie
-        }
-        profileName = profile?.name ?? "QQ 音乐用户"
-        avatarURL = profile?.avatarURL
-        applyCounts(profile)
-        isLoggedIn = true
-        sessionRevision &+= 1
-        DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐登录", message: "登录凭证完整性", detail: QQMusicAPI.credentialCompleteness(cookie: storedCookie ?? cookie).logDetail, runCategory: .network)
-        // A fresh web/QR session may carry only a musickey; renew it
-        // once in the background so collection reads start from a
-        // complete, long-lived credential.
+        adoptPersistedCookie(cookie)
         Task { @MainActor [weak self] in
-            _ = await self?.freshCookie()
+            await self?.refreshProfile()
         }
-        refreshVIP()
+    }
+
+    /// Web/phone login has already been completed by QQ Music;
+    /// like the paste path, the credential is confirmed by the
+    /// plugin through the bridge before it is persisted.
+    func signInFromWeb(cookie rawCookie: String) async throws {
+        try await signInViaBridge(cookie: rawCookie)
+    }
+
+    private func signInViaBridge(cookie rawCookie: String) async throws {
+        let cookie = ProviderSessionSupport.normalizedCookie(rawCookie)
+        guard !cookie.isEmpty else { throw SessionError.emptyCookie }
+        guard ProviderSessionSupport.looksLikeCookie(cookie) else { throw SessionError.invalidCookie }
+        do {
+            _ = try await PluginAccountBridge.completeSignIn(
+                provider: .qq,
+                result: PluginLoginResult(
+                    credentials: PluginAccountBridge.qqCredentialMap(fromCookie: cookie),
+                    nickname: ""))
+        } catch let error as PluginAccountBridge.BridgeError {
+            switch error {
+            case .platformUnavailable:
+                throw SessionError.pluginUnavailable
+            case .signInSyncFailed:
+                throw SessionError.validationFailed
+            }
+        }
+        // The bridge persisted the credential and adopted it
+        // back into this store (`signInFromQR`); refresh the
+        // profile fields behind the sign-in.
+        Task { @MainActor [weak self] in
+            await self?.refreshProfile()
+        }
+    }
+
+    /// Syncs a bridge-persisted credential into the in-memory
+    /// facade. The keychain copy is written by the bridge;
+    /// this only mirrors it for synchronous `cookie` readers
+    /// and seeds the display fields from the plugin session.
+    func adoptPersistedCookie(_ cookie: String) {
+        storedCookie = cookie
+        if let profile = pluginPlatform?.sessionProfile, !profile.nickname.isEmpty {
+            profileName = profile.nickname
+            if let avatar = profile.avatarUrl { avatarURL = avatar }
+        } else if profileName == nil {
+            profileName = "QQ 音乐用户"
+        }
+        isLoggedIn = pluginPlatform?.hasSession ?? false
+        sessionRevision &+= 1
+        // Stage 4 review H1: a freshly adopted session must
+        // not inherit source misses remembered under the
+        // previous one.
+        Task { await AudioSourceFailureMemory.shared.removeAll() }
+        DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐登录", message: "登录凭证完整性", detail: ProviderSessionSupport.qqCredentialCompleteness(cookie: cookie).logDetail, runCategory: .network)
     }
 
     private func refreshVIP() {
-        if let plugin = pluginPlatform {
-            guard plugin.hasSession else { return }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let membership = try? await plugin.membership(of: self.pluginSavedAccount(plugin))
-                self.isVIP = membership?.isMember
-                self.vipLabel = (membership?.isMember == true && !(membership?.name.isEmpty ?? true))
-                    ? membership?.name : nil
-            }
+        guard let plugin = pluginPlatform, plugin.hasSession else {
+            isVIP = nil
+            vipLabel = nil
             return
         }
-        guard let cookie = storedCookie else { return }
         Task { @MainActor [weak self] in
-            let info = await QQMusicAPI.shared.vipInfo(cookie: cookie)
-            self?.isVIP = info?.isVIP
-            self?.vipLabel = info?.label
+            guard let self else { return }
+            let membership = try? await plugin.membership(of: self.pluginSavedAccount(plugin))
+            self.isVIP = membership?.isMember
+            self.vipLabel = (membership?.isMember == true && !(membership?.name.isEmpty ?? true))
+                ? membership?.name : nil
         }
     }
 
-    /// Cookie for account reads, renewed first when the saved session
-    /// is incomplete (no skey/p_skey) or its musickey is expired /
-    /// near expiry and refresh material exists. Renewal goes through
-    /// the official LoginServer route; on failure the saved cookie
-    /// is returned unchanged and the caller surfaces QQ's rejection.
+    /// Cookie for account reads: the plugin session credentials
+    /// recomposed into a cookie string, after one immediate
+    /// renewal check (`prepareSession` runs the plugin's
+    /// `auth@1.refreshSession` when registered; the bridge
+    /// maintenance loop writes a renewed credential back to
+    /// the keychain). The in-memory copy keeps synchronous
+    /// `cookie` readers current without writing the keychain
+    /// from here. With no plugin session the persisted
+    /// keychain candidate is returned unchanged.
     func freshCookie() async -> String? {
         await awaitRestore()
-        if let plugin = pluginPlatform {
-            // Plugin session cookie, recomposed from the plugin
-            // credentials. Renewal belongs to the plugin's
-            // session maintenance (account bridge); the in-memory
-            // copy keeps synchronous `cookie` readers current
-            // without writing the keychain from here.
-            if plugin.hasSession, let cookie = pluginSessionCookie(plugin) {
-                if storedCookie != cookie {
-                    storedCookie = cookie
-                    sessionRevision &+= 1
-                }
-                return cookie
-            }
-            return storedCookie
+        guard let plugin = pluginPlatform, plugin.hasSession else { return storedCookie }
+        await plugin.prepareSession()
+        guard let cookie = pluginSessionCookie(plugin) else { return storedCookie }
+        if storedCookie != cookie {
+            storedCookie = cookie
+            sessionRevision &+= 1
         }
-        guard let storedCookie else { return nil }
-        guard needsRenewal(storedCookie) else { return storedCookie }
-        if let refreshTask { return await refreshTask.task.value ?? storedCookie }
-        if let refreshRetryAt, refreshRetryAt > Date() { return storedCookie }
-        let snapshot = storedCookie
-        let task = Task { @MainActor [weak self] () -> String? in
-            guard let self else { return nil }
-            guard let renewed = await QQMusicAPI.shared.refreshSession(cookie: snapshot) else {
-                if self.storedCookie == snapshot {
-                    self.refreshRetryAt = Date().addingTimeInterval(300)
-                }
-                return nil
-            }
-            guard self.storedCookie == snapshot else { return self.storedCookie }
-            try? ProviderSessionSupport.writeCookie(renewed, service: self.keychainService)
-            self.storedCookie = renewed
-            self.refreshRetryAt = nil
-            self.lastRenewalAt = Date()
-            self.sessionRevision &+= 1
-            DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐登录", message: "凭证已自动续期", detail: QQMusicAPI.credentialCompleteness(cookie: renewed).logDetail, runCategory: .network)
-            return renewed
-        }
-        let refreshID = UUID()
-        refreshTask = (refreshID, task)
-        defer {
-            if refreshTask?.id == refreshID { refreshTask = nil }
-        }
-        return await task.value ?? storedCookie
-    }
-
-    /// Renew when the musickey is expired / within six hours of
-    /// expiry, or when the ptlogin keys are missing (web/QR sessions
-    /// that only carry a musickey) and the musickey is not fresh:
-    /// renewal rotates the musickey and backfills euin/refresh
-    /// fields, but it cannot mint an skey, so a just-renewed session
-    /// must not renew again on the next read. Without refresh
-    /// material there is nothing to renew with, so the saved cookie
-    /// is used as-is.
-    private func needsRenewal(_ cookie: String) -> Bool {
-        let completeness = QQMusicAPI.credentialCompleteness(cookie: cookie)
-        guard completeness.hasRefreshMaterial, completeness.hasMusicKey else { return false }
-        let fields = cookie.split(separator: ";").reduce(into: [String: String]()) { result, item in
-            let pair = item.split(separator: "=", maxSplits: 1).map(String.init)
-            guard pair.count == 2 else { return }
-            result[pair[0].trimmingCharacters(in: .whitespaces)] = pair[1].trimmingCharacters(in: .whitespaces)
-        }
-        let now = Date().timeIntervalSince1970
-        // musickeyCreateTime is epoch seconds; tolerate a
-        // millisecond value from a future server change.
-        var created = (fields["musickeyCreateTime"] ?? fields["psrf_musickey_createtime"]).flatMap(Double.init)
-        if let value = created, value > 1_000_000_000_000 { created = value / 1000 }
-        let lifetime = fields["keyExpiresIn"].flatMap(Double.init)
-        if let created, created > 0 {
-            let expiry = created + (lifetime ?? 7 * 24 * 3600)
-            if now + 6 * 3600 >= expiry { return true }
-            if !completeness.hasSKey && !completeness.hasPSKey {
-                let renewedRecently = lastRenewalAt.map { now - $0.timeIntervalSince1970 < 12 * 3600 } ?? false
-                return now - created > 12 * 3600 && !renewedRecently
-            }
-            return false
-        }
-        // Unknown musickey age: renew a missing-skey session once
-        // per launch to normalize it; a complete session with an
-        // unknown age is left alone.
-        if !completeness.hasSKey && !completeness.hasPSKey {
-            return lastRenewalAt == nil
-        }
-        return false
+        return cookie
     }
 
     /// Single-flight: the launch restore, the session-refresh
@@ -390,158 +329,20 @@ final class QQMusicSessionStore {
 
     private func performRefreshProfile() async {
         await awaitRestore()
-        if let plugin = pluginPlatform {
-            if await performRefreshProfilePlugin(plugin) { return }
-        }
-        await performRefreshProfileBuiltin()
-    }
-
-    /// Plugin profile refresh: name/avatar from the plugin
-    /// session profile, counts from `profileStatistics` (fans =
-    /// `followeds`), membership from `membership`. Returns
-    /// false when the plugin read hard-failed so the caller
-    /// retries the built-in profile read once.
-    private func performRefreshProfilePlugin(_ plugin: ScriptPlatform) async -> Bool {
-        guard plugin.hasSession else {
-            profileName = nil
-            avatarURL = nil
-            isVIP = nil
-            vipLabel = nil
-            level = 0
-            fans = nil
-            follows = nil
-            listenSongs = nil
+        guard let plugin = pluginPlatform else {
+            // No plugin: the facade is signed out. The keychain
+            // candidate stays for the bridge to derive a session
+            // from when the plugin arrives.
+            clearProfileFields()
             profileError = nil
             isLoggedIn = false
             sessionRevision &+= 1
-            return true
-        }
-        _ = await plugin.refreshSessionProfile()
-        let profile = plugin.sessionProfile
-        // Capability pre-check: a plugin that never registered
-        // coda.stats@1.getProfileStatistics (the QQ plugin) must
-        // not be called at all — its counts come from the
-        // built-in profile endpoint directly, with no failure
-        // journaled.
-        guard plugin.hasCapability("coda.stats@1", "getProfileStatistics") else {
-            if let cookie = await freshCookie(),
-               let builtinProfile = try? await QQMusicAPI.shared.profile(cookie: cookie) {
-                profileName = (profile?.nickname.isEmpty == false) ? profile?.nickname : builtinProfile.name
-                if let avatar = profile?.avatarUrl ?? builtinProfile.avatarURL { avatarURL = avatar }
-                applyCounts(builtinProfile)
-            } else if profile != nil {
-                profileName = (profile?.nickname.isEmpty == false) ? profile?.nickname : "QQ 音乐用户"
-                if let avatar = profile?.avatarUrl { avatarURL = avatar }
-                level = profile?.level ?? 0
-                fans = (profile?.followeds).flatMap { $0 > 0 ? $0 : nil }
-                follows = (profile?.follows).flatMap { $0 > 0 ? $0 : nil }
-                listenSongs = (profile?.listenSongs).flatMap { $0 > 0 ? $0 : nil }
-                profileError = "QQ 音乐未返回完整的粉丝/关注统计"
-            } else {
-                return false
-            }
-            isLoggedIn = true
-            sessionRevision &+= 1
-            _ = await freshCookie()
-            refreshVIP()
-            return true
-        }
-        do {
-            let statistics = try await plugin.profileStatistics(userID: plugin.activeUserID)
-            profileName = (profile?.nickname.isEmpty == false) ? profile?.nickname : "QQ 音乐用户"
-            if let avatar = profile?.avatarUrl { avatarURL = avatar }
-            level = statistics.level ?? 0
-            fans = statistics.followeds
-            follows = statistics.follows
-            listenSongs = statistics.listenSongs
-            profileError = (fans == nil || follows == nil) ? "QQ 音乐未返回完整的粉丝/关注统计" : nil
-        } catch {
-            if error is CancellationError { return true }
-            logPluginFallback("profileStatistics", error)
-            // One built-in retry for the failing read: fill the
-            // counts from the built-in profile endpoint (same
-            // account, session cookie recomposed above). Only
-            // when that also fails does the whole refresh fall
-            // back to the built-in profile path.
-            if let cookie = await freshCookie(),
-               let builtinProfile = try? await QQMusicAPI.shared.profile(cookie: cookie) {
-                profileName = (profile?.nickname.isEmpty == false) ? profile?.nickname : builtinProfile.name
-                if let avatar = profile?.avatarUrl ?? builtinProfile.avatarURL { avatarURL = avatar }
-                applyCounts(builtinProfile)
-            } else if profile != nil {
-                profileName = (profile?.nickname.isEmpty == false) ? profile?.nickname : "QQ 音乐用户"
-                if let avatar = profile?.avatarUrl { avatarURL = avatar }
-                level = profile?.level ?? 0
-                fans = (profile?.followeds).flatMap { $0 > 0 ? $0 : nil }
-                follows = (profile?.follows).flatMap { $0 > 0 ? $0 : nil }
-                listenSongs = (profile?.listenSongs).flatMap { $0 > 0 ? $0 : nil }
-                profileError = "QQ 音乐未返回完整的粉丝/关注统计"
-            } else {
-                return false
-            }
-        }
-        isLoggedIn = true
-        sessionRevision &+= 1
-        // Keep the synchronous cookie surface on the plugin session.
-        _ = await freshCookie()
-        refreshVIP()
-        return true
-    }
-
-    private func performRefreshProfileBuiltin() async {
-        guard storedCookie != nil else { return }
-        // Renew an incomplete/expired musickey first; the profile
-        // endpoint rejecting an expired key must not strand the
-        // session when QQ can still renew it.
-        guard let storedCookie = await freshCookie() else { return }
-        let revision = sessionRevision
-        guard let profile = try? await QQMusicAPI.shared.profile(cookie: storedCookie) else {
-            guard self.storedCookie == storedCookie, sessionRevision == revision else { return }
-            profileError = "账号资料未获取，请刷新或重新登录"
-            // QQ can issue a valid music credential before its legacy profile
-            // endpoint is ready. Keep the credential usable for account audio
-            // and retry enrichment on the next refresh instead of converting a
-            // successful QR/phone login into “未登录”.
-            guard Self.hasUsableCredential(storedCookie) else {
-                signOut()
-                return
-            }
-            profileName = profileName ?? "QQ 音乐用户"
-            isLoggedIn = true
-            sessionRevision &+= 1
-            refreshVIP()
             return
         }
-        guard self.storedCookie == storedCookie, sessionRevision == revision else { return }
-        profileName = profile.name
-        if let avatarURL = profile.avatarURL { self.avatarURL = avatarURL }
-        applyCounts(profile)
-        isLoggedIn = true
-        sessionRevision &+= 1
-        refreshVIP()
-        if let refreshedCookie = profile.refreshedCookie {
-            try? ProviderSessionSupport.writeCookie(refreshedCookie, service: keychainService)
-            self.storedCookie = refreshedCookie
-        }
+        await performRefreshProfilePlugin(plugin)
     }
 
-    func signOut() {
-        if isPluginBacked {
-            // Plugin-active logout goes through the account
-            // bridge: plugin revoke/clear plus clearing the
-            // built-in session store, so a later fallback cannot
-            // resurrect the signed-out account. Local state
-            // clears synchronously below for the interface.
-            Task { @MainActor in
-                await PluginAccountBridge.logout(provider: .qq)
-            }
-        }
-        refreshTask?.task.cancel()
-        refreshTask = nil
-        refreshRetryAt = nil
-        lastRenewalAt = nil
-        ProviderSessionSupport.deleteCookie(service: keychainService)
-        storedCookie = nil
+    private func clearProfileFields() {
         profileName = nil
         avatarURL = nil
         isVIP = nil
@@ -550,23 +351,111 @@ final class QQMusicSessionStore {
         fans = nil
         follows = nil
         listenSongs = nil
+    }
+
+    /// Plugin profile refresh: name/avatar from the plugin
+    /// session profile, counts from `profileStatistics` when
+    /// the plugin registered it, membership from `membership`.
+    /// Without the statistics capability (or when it fails)
+    /// the counts degrade to whatever the session profile
+    /// carries (`> 0` adopted, otherwise nil — the account
+    /// card shows "—", never an invented number). A live
+    /// session whose profile has not landed yet keeps the
+    /// account signed in with a retryable profile error
+    /// instead of flipping to signed-out.
+    private func performRefreshProfilePlugin(_ plugin: ScriptPlatform) async {
+        guard plugin.hasSession else {
+            clearProfileFields()
+            profileError = nil
+            isLoggedIn = false
+            sessionRevision &+= 1
+            return
+        }
+        _ = await plugin.refreshSessionProfile()
+        let profile = plugin.sessionProfile
+        if plugin.hasCapability("coda.stats@1", "getProfileStatistics") {
+            do {
+                let statistics = try await plugin.profileStatistics(userID: plugin.activeUserID)
+                profileName = (profile?.nickname.isEmpty == false) ? profile?.nickname : "QQ 音乐用户"
+                if let avatar = profile?.avatarUrl { avatarURL = avatar }
+                applyCounts(level: statistics.level ?? 0,
+                            fans: statistics.followeds,
+                            follows: statistics.follows,
+                            listenSongs: statistics.listenSongs)
+            } catch {
+                if error is CancellationError { return }
+                logPluginFailure("profileStatistics", error)
+                guard applySessionProfileCounts(profile, plugin: plugin) else { return }
+            }
+        } else {
+            guard applySessionProfileCounts(profile, plugin: plugin) else { return }
+        }
+        isLoggedIn = true
+        sessionRevision &+= 1
+        // Keep the synchronous cookie surface on the plugin session.
+        _ = await freshCookie()
+        refreshVIP()
+    }
+
+    /// Degraded counts from the session profile itself.
+    /// Returns false when there is no profile and the session
+    /// credential is not usable either — the facade has been
+    /// cleared to signed-out and the caller must stop.
+    private func applySessionProfileCounts(_ profile: UserProfile?, plugin: ScriptPlatform) -> Bool {
+        if let profile {
+            profileName = profile.nickname.isEmpty ? "QQ 音乐用户" : profile.nickname
+            if let avatar = profile.avatarUrl { avatarURL = avatar }
+            applyCounts(level: profile.level,
+                        fans: profile.followeds > 0 ? profile.followeds : nil,
+                        follows: profile.follows > 0 ? profile.follows : nil,
+                        listenSongs: profile.listenSongs > 0 ? profile.listenSongs : nil)
+            return true
+        }
+        // QQ can hold a valid music credential before its
+        // profile is readable. Keep the credential usable and
+        // retry enrichment on the next refresh instead of
+        // converting a live session into "未登录".
+        guard let sessionCookie = pluginSessionCookie(plugin),
+              Self.hasUsableCredential(sessionCookie) else {
+            clearProfileFields()
+            profileError = nil
+            isLoggedIn = false
+            sessionRevision &+= 1
+            return false
+        }
+        profileName = profileName ?? "QQ 音乐用户"
+        level = 0
+        fans = nil
+        follows = nil
+        listenSongs = nil
+        profileError = "账号资料未获取，请刷新或重新登录"
+        return true
+    }
+
+    func signOut() {
+        // Logout always goes through the account bridge: plugin
+        // revoke/clear plus clearing the keychain session, so a
+        // later plugin arrival cannot resurrect the signed-out
+        // account. Local state clears synchronously below for
+        // the interface (the bridge's keychain delete is
+        // idempotent with the one here).
+        Task { @MainActor in
+            await PluginAccountBridge.logout(provider: .qq)
+        }
+        ProviderSessionSupport.deleteCookie(service: keychainService)
+        storedCookie = nil
+        clearProfileFields()
         profileError = nil
         isLoggedIn = false
         sessionRevision &+= 1
     }
 
-    private func applyCounts(_ profile: QQMusicAPI.Profile?) {
-        level = profile?.level ?? 0
-        fans = profile?.fans
-        follows = profile?.follows
-        listenSongs = profile?.listenSongs
-        if profile == nil {
-            profileError = "账号资料未获取，请刷新或重新登录"
-        } else if fans == nil || follows == nil {
-            profileError = "QQ 音乐未返回完整的粉丝/关注统计"
-        } else {
-            profileError = nil
-        }
+    private func applyCounts(level: Int, fans: Int?, follows: Int?, listenSongs: Int?) {
+        self.level = level
+        self.fans = fans
+        self.follows = follows
+        self.listenSongs = listenSongs
+        profileError = (fans == nil || follows == nil) ? "QQ 音乐未返回完整的粉丝/关注统计" : nil
     }
 
     private static func hasUsableCredential(_ cookie: String) -> Bool {

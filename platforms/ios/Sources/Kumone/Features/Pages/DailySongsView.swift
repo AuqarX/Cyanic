@@ -6,10 +6,10 @@ import SwiftUI
 /// 模式）、右键是下载键（下载当前段全部曲目）、右上不挂
 /// 液态玻璃胶囊（无搜索/分享/…，返回走系统导航栏）。
 /// Hero 下方有系统液态玻璃分段胶囊（默认推荐 / 风格推荐），
-/// 两段数据均为网易云官方：默认推荐走每日推荐官方接口；
-/// 风格推荐无现成单接口，用既有官方接口组合——官方私人
-/// 雷达族（私人/华语/欧美/日系/韩系，内容按账号听歌风格
-/// 生成）经既有歌单预览接口取曲合并去重，不新写平台请求。
+/// 两段数据均为网易云插件供数（阶段4插件单路）：
+/// 默认推荐走插件每日推荐；风格推荐走插件私人
+/// 雷达列表（与推荐页雷达分区同源）逐张取曲合并
+/// 去重，不新写平台请求。
 /// 播放统一归一化到 LX 音源；队列与三功能键作用于当前段。
 struct DailySongsView: View {
     @State private var segment: DailySegment = .default
@@ -119,7 +119,9 @@ struct DailySongsView: View {
     }
 
     private var taskID: String {
-        "daily-\(segment.rawValue)-\(account.isLoggedIn)"
+        // 插件在场位并入任务键（阶段4）：装回
+        // 插件后自动重拉，不停在无插件空态。
+        "daily-\(segment.rawValue)-\(account.isLoggedIn)-\(LXCatalogPlatform.wy.isPluginAvailable)"
     }
 
     /// 系统液态玻璃横胶囊：分段选择器可点选也可滑动切换，
@@ -203,8 +205,13 @@ struct DailySongsView: View {
 
     @ViewBuilder
     private func content(pageWidth: CGFloat) -> some View {
-        if !account.isLoggedIn {
-            // 两段数据均为网易云账号官方推荐，未登录先引导登录。
+        if !LXCatalogPlatform.wy.isPluginAvailable {
+            // 无插件与未登录分开（阶段4）：先判
+            // 插件在场，再判登录。
+            PlatformUnavailableView(platformName: "网易云音乐")
+                .frame(minHeight: 520)
+        } else if !account.isLoggedIn {
+            // 两段数据均为网易云账号推荐，未登录先引导登录。
             loginState
                 .frame(minHeight: 520)
         } else {
@@ -246,7 +253,7 @@ struct DailySongsView: View {
         case .default:
             return "根据你的网易云音乐账号生成 · 每天 6:00 更新"
         case .style:
-            return "来自网易云官方私人雷达（私人 / 华语 / 欧美 / 日系 / 韩系），按你的听歌风格生成"
+            return "来自你的私人雷达歌单，按你的听歌风格生成"
         }
     }
 
@@ -377,17 +384,6 @@ struct DailySongsView: View {
 
     // MARK: - Data
 
-    /// 官方私人雷达族中按听歌风格生成的五张（与推荐页雷达
-    /// 分区同一组官方歌单 ID）：私人 / 华语 / 欧美 / 日系 /
-    /// 韩系私人雷达。风格推荐经既有歌单预览接口逐张取曲。
-    private static let styleRadarIDs = [
-        3_136_952_023, // 私人雷达
-        2_829_883_282, // 华语私人雷达
-        2_829_816_518, // 欧美私人雷达
-        2_829_896_389, // 日系私人雷达
-        2_829_920_189  // 韩系私人雷达
-    ]
-
     private func loadCurrentSegment(force: Bool = false) async {
         guard account.isLoggedIn else { return }
         switch segment {
@@ -398,9 +394,9 @@ struct DailySongsView: View {
         }
     }
 
-    /// 默认推荐：经目录入口取每日推荐（插件接管时走
-    /// 插件 dailySongs，无插件走官方接口）。播放仍走
-    /// 已导入的 LX 音源，曲目统一归一化（同一口径）。
+    /// 默认推荐：经目录入口取每日推荐（阶段4
+    /// 插件单路 dailySongs）。播放仍走已导入的
+    /// LX 音源，曲目统一归一化（同一口径）。
     private func loadDefault() async {
         isLoadingDefault = true
         errorDefault = nil
@@ -419,9 +415,11 @@ struct DailySongsView: View {
         }
     }
 
-    /// 风格推荐：无现成单接口，用既有官方接口组合——五张
-    /// 官方私人雷达逐张经歌单预览接口取曲，合并去重后截
-    /// 50 首。单张失败不拖垮整段；全失败/全空如实报错，
+    /// 风格推荐（阶段4）：走插件私人雷达列表
+    /// （与推荐页雷达分区同源，列表构成以插件
+    /// 返回为准，不再恒为官方五张风格雷达），
+    /// 逐张经歌单预览取曲，合并去重后截 50 首。
+    /// 单张失败不拖垮整段；全失败/全空如实报错，
     /// 不编数据。
     private func loadStyle() async {
         isLoadingStyle = true
@@ -429,7 +427,9 @@ struct DailySongsView: View {
         var merged: [Track] = []
         var seen = Set<String>()
         var lastError: Error?
-        for id in Self.styleRadarIDs {
+        let radarPlaylists = await LXCatalogService.radarPlaylists(platform: .wy)
+        for radar in radarPlaylists {
+            let id = radar.id
             if Task.isCancelled { return }
             do {
                 let preview = try await LXCatalogService.playlistPreview(platform: .wy, id: id, limit: 12)
@@ -489,8 +489,8 @@ struct DailySongsView: View {
     }
 }
 
-/// 每日推荐分段：默认推荐（每日推荐官方接口）与风格推荐
-/// （官方私人雷达按听歌风格生成）。
+/// 每日推荐分段：默认推荐（插件每日推荐）与风格推荐
+/// （插件私人雷达按听歌风格生成）。
 enum DailySegment: String, CaseIterable, Identifiable {
     case `default`
     case style

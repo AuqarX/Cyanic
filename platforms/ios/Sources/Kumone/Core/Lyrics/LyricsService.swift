@@ -13,9 +13,6 @@ final class LyricsService {
         case netease(NeteaseLyricPayload)
         case neteaseEmpty
         case neteaseFailed
-        case qqMusic(QQLyricPayload)
-        case qqEmpty
-        case qqFailed
         case kugou(KugouLyricPayload)
         case kugouEmpty
         case kugouFailed
@@ -31,7 +28,6 @@ final class LyricsService {
         let song: LyricsSongMetadata
         let preference: LyricSourcePreference
         let usesAMLL: Bool
-        let usesQQMusic: Bool
         let customSource: CustomLyricsSource?
         /// Stage 3: which supply fills the NetEase seam — nil
         /// for the built-in supply, `<plugin>@<version>` while
@@ -47,7 +43,6 @@ final class LyricsService {
     private let neteaseLyrics: @Sendable (Int) async throws -> NeteaseLyricPayload
     private let settings: AppSettings
     private let amllClient: AMLLLyricsClient
-    private let qqMusicClient: QQMusicLyricsClient
     private var cache: [CacheKey: ResolvedLyrics] = [:]
     private var cacheOrder: [CacheKey] = []
 
@@ -62,7 +57,6 @@ final class LyricsService {
 
     private enum OwnLyricSource {
         case netease
-        case qq
         case kugou
         case kuwo
         case none
@@ -79,13 +73,11 @@ final class LyricsService {
     init(
         settings: AppSettings,
         neteaseLyrics: @escaping @Sendable (Int) async throws -> NeteaseLyricPayload,
-        amllClient: AMLLLyricsClient = AMLLLyricsClient(),
-        qqMusicClient: QQMusicLyricsClient = QQMusicLyricsClient()
+        amllClient: AMLLLyricsClient = AMLLLyricsClient()
     ) {
         self.neteaseLyrics = neteaseLyrics
         self.settings = settings
         self.amllClient = amllClient
-        self.qqMusicClient = qqMusicClient
     }
 
     /// Per-source fetch outcome for the pure-music verdict
@@ -115,26 +107,21 @@ final class LyricsService {
             .amll,
             enabledInAuto: settings.lyricsAMLLSourceEnabled
         )
-        // Stage 3 host gate: while the QQ plugin is enabled it
-        // supplies QQ lyrics through the host fallback leg, so
-        // this pipeline's built-in QQ leg stands down (the gate
-        // value is synthesized in AppSettings, the host settings
-        // layer; the merger, parser and QRC decoder below are
-        // untouched). The cache key carries `usesQQMusic`, so a
-        // gate flip never serves lyrics cached under the other
-        // supply.
-        let usesQQMusic = preference.usesSource(
-            .qqMusic,
-            enabledInAuto: settings.lyricsQQMusicSourceEnabled
-        ) && !settings.qqMusicLyricsSuppliedByPlugin
+        // Stage 4: QQ lyrics are supplied only by the host
+        // plugin leg (`EchoPlatformLyricsFallback`), which runs
+        // when this pipeline finds nothing — the pipeline's own
+        // QQ leg is deleted (the merger, parser and QRC decoder
+        // below are untouched; the collection's QQ slot is
+        // simply never filled). A QQ track's own source therefore
+        // resolves through the NetEase seam (id > 0) or none,
+        // and supplemental sources still run whenever that
+        // produced nothing.
         // The track's own platform, mirroring the own-first
         // fetch order below. Background deferral keys off it:
         // supplemental sources only run behind the lock screen
         // when this source produced nothing.
         let ownSource: OwnLyricSource
-        if song.qqSongID != nil, usesQQMusic {
-            ownSource = .qq
-        } else if song.kugouHash != nil {
+        if song.kugouHash != nil {
             ownSource = .kugou
         } else if song.kuwoRID != nil {
             ownSource = .kuwo
@@ -151,7 +138,6 @@ final class LyricsService {
             song: song,
             preference: preference,
             usesAMLL: usesAMLL,
-            usesQQMusic: usesQQMusic,
             customSource: preference == .custom ? settings.customLyrics.selected : nil,
             neteasePluginSupply: neteasePluginSupply
         )
@@ -170,11 +156,9 @@ final class LyricsService {
 
         let neteaseLyrics = neteaseLyrics
         let amllClient = amllClient
-        let qqMusicClient = qqMusicClient
         var sources = LyricSourceCollection()
         var neteaseOutcome: SourceOutcome = song.id > 0 ? .failed : .skipped
         var amllOutcome: SourceOutcome = usesAMLL ? .failed : .skipped
-        var qqOutcome: SourceOutcome = usesQQMusic ? .failed : .skipped
         // Built-in aggregate sources (build131) join the
         // automatic race; explicit single-source
         // preferences keep their single-source semantics.
@@ -191,9 +175,6 @@ final class LyricsService {
         let fetchAMLL: @Sendable () async -> (ttml: String?, yrc: String?, outcome: SourceOutcome) = {
             await Self.fetchAMLL(song: song, using: amllClient)
         }
-        let fetchQQ: @Sendable () async -> (QQLyricPayload?, SourceOutcome) = {
-            await Self.fetchQQ(song: song, using: qqMusicClient)
-        }
         let fetchKugou: @Sendable () async -> (KugouLyricPayload?, SourceOutcome) = {
             await Self.fetchKugou(song: song)
         }
@@ -205,25 +186,16 @@ final class LyricsService {
             await Self.fetchLRCLIB(song: song, using: lrclibClient)
         }
         if preference == .automatic {
-            // Own-platform source first (build130): QQ-origin
-            // tracks fetch QQ by exact song ID before the
-            // NetEase-first race, because NetEase may not carry
-            // the recording at all (e.g. 周杰伦 catalogue).
-            if song.qqSongID != nil, usesQQMusic {
-                let (payload, outcome) = await fetchQQ()
-                qqOutcome = outcome
-                if let payload {
-                    sources.qqMusic = payload
-                    publish(
-                        await resolveOffMain(sources, preference: .qqMusic, song: song),
-                        into: &latest,
-                        onUpdate: onUpdate
-                    )
-                }
-                try Task.checkCancellation()
-            } else if song.kugouHash != nil {
+            // Own-platform source first (build130): a
+            // Kugou/Kuwo-origin track fetches its own catalogue
+            // before the NetEase-first race, because NetEase may
+            // not carry the recording at all. (QQ-origin tracks
+            // have no own leg here since stage 4 — the host QQ
+            // plugin leg answers when this pipeline finds
+            // nothing.)
+            if song.kugouHash != nil {
                 // Kugou-origin track: its own KRC first
-                // (build131), same own-platform rule as QQ.
+                // (build131).
                 let (payload, outcome) = await fetchKugou()
                 kugouOutcome = outcome
                 if let payload {
@@ -295,7 +267,6 @@ final class LyricsService {
             lastLoadDeferredSupplemental = deferredSupplemental
             if deferredSupplemental {
                 if ownSource != .netease { neteaseOutcome = .skipped }
-                if ownSource != .qq { qqOutcome = .skipped }
                 if ownSource != .kugou { kugouOutcome = .skipped }
                 if ownSource != .kuwo { kuwoOutcome = .skipped }
                 lrclibOutcome = .skipped
@@ -306,12 +277,10 @@ final class LyricsService {
             // complete collection.
             let needsNetease = song.id > 0 && sources.netease == nil
                 && neteaseOutcome == .failed
-            let needsQQ = usesQQMusic && sources.qqMusic == nil
-                && qqOutcome == .failed
             let needsKugou = sources.kugou == nil && kugouOutcome == .failed
             let needsKuwo = sources.kuwoLine == nil && kuwoOutcome == .failed
             let needsLRCLIB = sources.lrclibSynced == nil && lrclibOutcome == .failed
-            if usesAMLL || needsNetease || needsQQ || needsKugou || needsKuwo || needsLRCLIB {
+            if usesAMLL || needsNetease || needsKugou || needsKuwo || needsLRCLIB {
                 await withTaskGroup(of: FetchEvent?.self) { group in
                     if needsNetease {
                         group.addTask {
@@ -328,15 +297,6 @@ final class LyricsService {
                             if let ttml = result.ttml { return .amll(ttml) }
                             if let yrc = result.yrc { return .amllYRC(yrc) }
                             return result.outcome == .empty ? .amllEmpty : .amllFailed
-                        }
-                    }
-                    if needsQQ {
-                        group.addTask {
-                            let (payload, outcome) = await fetchQQ()
-                            guard let payload else {
-                                return outcome == .empty ? .qqEmpty : .qqFailed
-                            }
-                            return .qqMusic(payload)
                         }
                     }
                     if needsKugou {
@@ -386,13 +346,6 @@ final class LyricsService {
                             amllOutcome = .empty
                         case .amllFailed:
                             amllOutcome = .failed
-                        case .qqMusic(let payload):
-                            sources.qqMusic = payload
-                            qqOutcome = .responded
-                        case .qqEmpty:
-                            qqOutcome = .empty
-                        case .qqFailed:
-                            qqOutcome = .failed
                         case .kugou(let payload):
                             sources.kugou = payload
                             kugouOutcome = .responded
@@ -423,7 +376,6 @@ final class LyricsService {
             sources.pureMusicVerdictAllowed = Self.verdictAllowed(
                 netease: neteaseOutcome,
                 amll: amllOutcome,
-                qq: qqOutcome,
                 kugou: kugouOutcome,
                 kuwo: kuwoOutcome,
                 lrclib: lrclibOutcome,
@@ -451,16 +403,6 @@ final class LyricsService {
                         return result.outcome == .empty ? .amllEmpty : .amllFailed
                     }
                 }
-                if usesQQMusic {
-                    group.addTask {
-                        let (payload, outcome) = await fetchQQ()
-                        guard let payload else {
-                            return outcome == .empty ? .qqEmpty : .qqFailed
-                        }
-                        return .qqMusic(payload)
-                    }
-                }
-
                 for await event in group {
                     guard !Task.isCancelled, let event else { continue }
                     switch event {
@@ -492,15 +434,6 @@ final class LyricsService {
                         // automatic race; explicit preferences
                         // never emit these events.
                         continue
-                    case .qqMusic(let payload):
-                        sources.qqMusic = payload
-                        qqOutcome = .responded
-                    case .qqEmpty:
-                        qqOutcome = .empty
-                        continue
-                    case .qqFailed:
-                        qqOutcome = .failed
-                        continue
                     }
                     publish(
                         await resolveOffMain(
@@ -518,7 +451,6 @@ final class LyricsService {
             sources.pureMusicVerdictAllowed = Self.verdictAllowed(
                 netease: neteaseOutcome,
                 amll: amllOutcome,
-                qq: qqOutcome,
                 kugou: kugouOutcome,
                 kuwo: kuwoOutcome,
                 lrclib: lrclibOutcome,
@@ -537,7 +469,6 @@ final class LyricsService {
             sources: sources,
             neteaseOutcome: neteaseOutcome,
             amllOutcome: amllOutcome,
-            qqOutcome: qqOutcome,
             kugouOutcome: kugouOutcome,
             kuwoOutcome: kuwoOutcome,
             lrclibOutcome: lrclibOutcome,
@@ -740,33 +671,19 @@ final class LyricsService {
         return best?.track
     }
 
-    private nonisolated static func fetchQQ(
-        song: LyricsSongMetadata,
-        using qqMusicClient: QQMusicLyricsClient
-    ) async -> (QQLyricPayload?, SourceOutcome) {
-        do {
-            return (try await qqMusicClient.lyrics(for: song), .responded)
-        } catch LyricSourceError.noLyrics {
-            return (nil, .empty)
-        } catch {
-            return (nil, .failed)
-        }
-    }
-
     /// Pure-music verdict gate (build130): no attempted
     /// source may have hard-failed. Whether pure-music
-    /// evidence exists (NetEase official flag or QQ
-    /// placeholder-only payload) is judged by the merger.
+    /// evidence exists (the NetEase official flag) is judged
+    /// by the merger.
     private static func verdictAllowed(
         netease: SourceOutcome,
         amll: SourceOutcome,
-        qq: SourceOutcome,
         kugou: SourceOutcome,
         kuwo: SourceOutcome,
         lrclib: SourceOutcome,
         payload: NeteaseLyricPayload?
     ) -> Bool {
-        netease != .failed && amll != .failed && qq != .failed
+        netease != .failed && amll != .failed
             && kugou != .failed && kuwo != .failed && lrclib != .failed
     }
 
@@ -775,7 +692,6 @@ final class LyricsService {
         sources: LyricSourceCollection,
         neteaseOutcome: SourceOutcome,
         amllOutcome: SourceOutcome,
-        qqOutcome: SourceOutcome,
         kugouOutcome: SourceOutcome,
         kuwoOutcome: SourceOutcome,
         lrclibOutcome: SourceOutcome,
@@ -798,15 +714,6 @@ final class LyricsService {
             if payload.neteaseNoLyrics { neteaseDetail += "/未收录" }
             neteaseDetail += ")"
         }
-        var qqDetail = describe(qqOutcome)
-        if let payload = sources.qqMusic {
-            let kind = payload.verbatim != nil ? "逐字" : "逐行"
-            qqDetail += "(\(kind)"
-            if let matched = payload.matchedSongID {
-                qqDetail += "/QQ \(matched)"
-            }
-            qqDetail += ")"
-        }
         let verdict: String
         if let resolved {
             verdict = resolved.isPureMusic
@@ -827,7 +734,7 @@ final class LyricsService {
             level: .info,
             category: "歌词",
             message: "歌词判定",
-            detail: "\(song.title) · \(song.artist) · 网易云 \(neteaseDetail) · AMLL \(describe(amllOutcome)) · QQ \(qqDetail) · 酷狗 \(kugouDetail) · 酷我 \(describe(kuwoOutcome)) · LRCLIB \(describe(lrclibOutcome)) · 判定：\(verdict)", runCategory: .lyrics)
+            detail: "\(song.title) · \(song.artist) · 网易云 \(neteaseDetail) · AMLL \(describe(amllOutcome)) · 酷狗 \(kugouDetail) · 酷我 \(describe(kuwoOutcome)) · LRCLIB \(describe(lrclibOutcome)) · 判定：\(verdict)", runCategory: .lyrics)
     }
 
     /// Parsing (TTML/YRC/LRC/QRC) is the heavy part of a lyric load and

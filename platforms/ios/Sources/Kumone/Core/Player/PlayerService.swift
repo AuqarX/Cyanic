@@ -2239,39 +2239,15 @@ final class PlayerService {
     }
 
 #if os(macOS)
-    /// Desktop resolve: the official playback URL chain
-    /// only (the unblock fallback is retired with the rest
-    /// of Cyanic's own source layer).
+    /// Desktop resolve: stage 4 removed the built-in NetEase
+    /// playback chain and macOS has no plugin stream source
+    /// (the CodaChain is iOS-only), so no source can answer
+    /// here. The shell stays so the macOS target keeps
+    /// compiling; every macOS resolve fails with this reason.
     private func resolveMacOSSource(track: Track, quality: AudioQuality) async throws -> LoadedSource {
-        let isLXCatalogTrack = track.source != nil
-        var data: SongURLData?
-        var resolvedURL: URL?
-        if !isLXCatalogTrack {
-            data = try? await NeteaseAPI.officialPlaybackURL(
-                for: track, quality: quality)
-            if let urlString = data?.url {
-                resolvedURL = URL(string: urlString.replacingOccurrences(
-                    of: "http://", with: "https://"))
-            }
-        }
-        guard let url = resolvedURL else {
-            let reason = track.playability(
-                privilege: nil, isLoggedIn: AccountStore.shared.isLoggedIn,
-                vipType: AccountStore.shared.vipType).reason
-            throw NSError(
-                domain: "Cyanic.Player", code: -1,
-                userInfo: [NSLocalizedDescriptionKey: reason ?? "账号音源未返回完整音频"])
-        }
-        let level = data?.level
-        return LoadedSource(
-            url: url,
-            quality: level.flatMap { AudioQuality(neteaseLevel: $0) } ?? quality,
-            qualityToken: level,
-            bitrate: nil,
-            format: url.pathExtension.isEmpty ? nil : url.pathExtension,
-            sourceLabel: "网易云",
-            isLocal: url.isFileURL,
-            isTrial: data?.freeTrialInfo != nil)
+        throw NSError(
+            domain: "Cyanic.Player", code: -1,
+            userInfo: [NSLocalizedDescriptionKey: "macOS 无可用音源"])
     }
 #endif
 
@@ -2788,8 +2764,8 @@ final class PlayerService {
     @ObservationIgnored private var listeningStartTask: Task<ListeningSegmentContext?, Never>?
     @ObservationIgnored private var listeningFinishTask: Task<Void, Never>?
     /// Whether the current session's start report is live with
-    /// its reporter (stage 3 plugin pairing: a pause-settle end
-    /// consumes it, the re-armed start restores it).
+    /// the plugin (plugin pairing: a pause-settle end consumes
+    /// it, the re-armed start restores it).
     @ObservationIgnored private var listeningStartAccepted = false
     /// Seconds of the current listening session already sent to NetEase
     /// (pause/background segments report incrementally; the final settle
@@ -2801,52 +2777,48 @@ final class PlayerService {
     /// Capped so a long outage cannot grow this without bound.
     @ObservationIgnored private var pendingScrobbleSegments: [PendingScrobbleSegment] = []
 
-    /// Who reports one listening segment (stage 3): the NetEase
-    /// plugin while it is enabled with `reports@1`, otherwise
-    /// the built-in NCBL reporter. Captured when the segment
-    /// starts (`beginListeningStart`) so a plugin toggle
-    /// mid-segment never splits a start/settle pair across two
-    /// reporters.
-    private enum ListeningReporter: Sendable {
-        case builtin
-        case plugin
+    /// One listening segment's settle outcome. `accepted`
+    /// means the plugin took the end event; `failed` keeps the
+    /// segment in the pending queue for the next flush (plugin
+    /// stopped, without the reports capability or without a
+    /// session — stage 4 has no second reporter to fall back
+    /// to, and an unconfirmed segment is never sent elsewhere).
+    private enum ListeningReportOutcome: Sendable {
+        case accepted
+        case failed
     }
 
     /// Everything one listening segment's settle needs, resolved
-    /// at start: the NCBL payload, the NetEase track it names
-    /// (the plugin event's song), the served tier for the plugin
-    /// event, and the captured reporter.
+    /// at start: the NetEase track it names (the plugin event's
+    /// song, plus the ids the readback and journals key on) and
+    /// the served tier for the plugin event.
     private struct ListeningSegmentContext: Sendable {
-        let song: NeteaseNCBLSong
+        let trackID: Int
+        let sourceID: Int
         let track: Track
         let quality: AudioQuality
-        let reporter: ListeningReporter
-        /// Whether the start report reached its reporter. A
-        /// plugin settle whose start never landed re-sends the
-        /// start first, so the plugin's start/settle pairing
-        /// stays whole.
+        /// Whether the start report reached the plugin. A settle
+        /// whose start never landed re-sends the start first, so
+        /// the plugin's start/settle pairing stays whole.
         var startAccepted: Bool
     }
 
     private struct PendingScrobbleSegment: Sendable {
-        let song: NeteaseNCBLSong
+        let trackID: Int
+        let sourceID: Int
         let track: Track
         let quality: AudioQuality
         let seconds: Int
         let interrupted: Bool
-        /// The reporter captured for this segment; a flush
-        /// retries through it (a plugin stopped since falls
-        /// back to the built-in reporter, journaled).
-        let reporter: ListeningReporter
         var startAccepted: Bool
 
         init(context: ListeningSegmentContext, seconds: Int, interrupted: Bool) {
-            self.song = context.song
+            self.trackID = context.trackID
+            self.sourceID = context.sourceID
             self.track = context.track
             self.quality = context.quality
             self.seconds = seconds
             self.interrupted = interrupted
-            self.reporter = context.reporter
             self.startAccepted = context.startAccepted
         }
     }
@@ -3658,8 +3630,8 @@ final class PlayerService {
         Task { @MainActor in
             let source = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
             var seedID: Int? = (source.isEmpty || ["wy", "163", "netease"].contains(source)) ? track.id : nil
-            if seedID == nil { seedID = try? await NeteaseAPI.matchingSong(for: track, requireDuration: false)?.id }
-            guard let seedID, let songs = try? await NeteaseAPI.similarSongs(id: seedID, limit: 20), !songs.isEmpty else {
+            if seedID == nil { seedID = await LXCatalogService.matchingTrack(track, on: "wy")?.id }
+            guard let seedID, let songs = try? await LXCatalogService.similarSongs(platform: .wy, id: seedID, limit: 20), !songs.isEmpty else {
                 FeedbackCenter.shared.show("没有找到相似歌曲", kind: .failure)
                 return
             }
@@ -4325,10 +4297,10 @@ final class PlayerService {
                 case .wy:
                     var seedID: Int? = seed.id > 0 ? seed.id : nil
                     if seedID == nil {
-                        seedID = try? await NeteaseAPI.matchingSong(for: seed, requireDuration: false)?.id
+                        seedID = await LXCatalogService.matchingTrack(seed, on: "wy")?.id
                     }
                     guard let seedID else { throw AutoPlayFetchError.noSeed }
-                    fetched = try await NeteaseAPI.similarSongs(id: seedID, limit: 20)
+                    fetched = try await LXCatalogService.similarSongs(platform: .wy, id: seedID, limit: 20)
                 case .tx:
                     let batch = try await LXCatalogService.recommendedTracks(platform: platform, limit: 30)
                     let seedArtists = Set(seed.artists.map(\.name))
@@ -6095,10 +6067,26 @@ final class PlayerService {
 #endif
     }
 
+    /// QQ CDN filename-prefix → tier heuristic (host-side
+    /// measurement of the served stream; applies to plugin and
+    /// LX answers alike).
     private static func tierFromURL(_ url: URL) -> String? {
-        let guess = QQMusicAPI.quality(forFilename: url.lastPathComponent)
+        let guess = qqTier(forFilename: url.lastPathComponent)
         if guess != "unknown", guess != "192k" { return guess }
         return url.pathExtension.lowercased() == "flac" ? "flac" : nil
+    }
+
+    private static func qqTier(forFilename filename: String) -> String {
+        let value = filename.uppercased()
+        if value.hasPrefix("AI00") { return "jymaster" }
+        if value.hasPrefix("Q000") { return "flac24bit" }
+        if value.hasPrefix("Q001") { return "atmos" }
+        if value.hasPrefix("D004") { return "dolby" }
+        if value.hasPrefix("F000") { return "flac" }
+        if value.hasPrefix("M800") { return "320k" }
+        if value.hasPrefix("C600") { return "192k" }
+        if value.hasPrefix("M500") { return "128k" }
+        return "unknown"
     }
 
     /// Reloads lyrics for the current track (lyric source preference or
@@ -6124,7 +6112,7 @@ final class PlayerService {
         let sourceKey = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
         var neteaseID: Int? = ["wy", "netease", "163", ""].contains(sourceKey) ? track.id : nil
         if neteaseID == nil {
-            neteaseID = try? await NeteaseAPI.matchingSong(for: track, requireDuration: false)?.id
+            neteaseID = await LXCatalogService.matchingTrack(track, on: "wy")?.id
         }
         guard !Task.isCancelled, generation == resolveGeneration, requestID == lyricsRequestID,
               currentTrack?.playbackKey == track.playbackKey else { return }
@@ -6183,50 +6171,16 @@ final class PlayerService {
         if (track.source ?? track.sourceMetadata["source"] ?? "wy") == "wy" {
             return track
         }
-        // Stage 3: the match rides the LXCatalogService funnel
-        // first, so an active NetEase plugin's search supplies
-        // the candidates; the looser built-in metadata match
-        // stays as the second chance it always was.
-        if let matched = await LXCatalogService.matchingTrack(track, on: "wy") {
-            return matched
-        }
-        return try? await NeteaseAPI.matchingSong(
-            for: track, limit: 12, requireDuration: false
-        )
+        // The match is the funnel's strict same-recording match
+        // (the NetEase plugin's search supplies the candidates).
+        // Stage 4 drops the looser built-in second chance: a
+        // segment the strict match cannot name is not reported
+        // rather than reported against a merely similar song.
+        return await LXCatalogService.matchingTrack(track, on: "wy")
     }
 
 
 #endif
-
-    /// Builds the NCBL song payload from the resolved NetEase
-    /// track: queue source first, album id as the sourceId
-    /// fallback so search / single-song / FM playback never
-    /// reports sourceId 0; bitrate/level describe the stream
-    /// actually served.
-    private func ncblSong(for neteaseTrack: Track, queueSourceID: Int,
-                          tier: AudioQuality) -> NeteaseNCBLSong {
-        return NeteaseNCBLSong(
-            trackID: neteaseTrack.id,
-            sourceID: queueSourceID > 0 ? queueSourceID : neteaseTrack.album.id,
-            sourceName: "list",
-            durationSeconds: max(0, neteaseTrack.durationMS / 1_000),
-            bitrateKbps: Self.ncblBitrateKbps(for: tier),
-            level: tier.neteaseLevel,
-            fee: neteaseTrack.fee,
-            vipType: String(AccountStore.shared.profile?.vipType ?? 0))
-    }
-
-    private static func ncblBitrateKbps(for tier: AudioQuality) -> Int {
-        switch tier {
-        case .standard: return 128
-        case .higher: return 192
-        case .exhigh: return 320
-        case .lossless, .atmos, .dolby, .surround: return 999
-        case .hires, .master: return 2_400
-        }
-    }
-
-
 
     /// Pause/background settle: report the not-yet-reported segment as an
     /// `interrupt` play event but keep the session open, so resuming
@@ -6255,17 +6209,6 @@ final class PlayerService {
             && backendIsRenderingAudio ? now : nil
     }
 
-    /// The reporter a new segment captures (stage 3): the
-    /// NetEase plugin while it is enabled and declares
-    /// `reports@1.reportPlayback`, otherwise the built-in NCBL
-    /// reporter. Exactly one reporter is ever live per segment.
-    private var capturedListeningReporter: ListeningReporter {
-        guard let platform = PluginManager.shared.platform(for: .netease),
-              platform.hasCapability("reports@1", "reportPlayback")
-        else { return .builtin }
-        return .plugin
-    }
-
     private func beginListeningStart(track: Track) {
         guard !startScrobbled else { return }
         guard AccountStore.shared.isLoggedIn else {
@@ -6274,9 +6217,6 @@ final class PlayerService {
         }
         startScrobbled = true
         let queueSourceID = source.sourceID
-        // Stage 3: capture this segment's reporter now; a plugin
-        // toggle during the segment does not move its settle.
-        let reporter = capturedListeningReporter
         let previousFinish = listeningFinishTask
         let previousStart = listeningStartTask
         listeningStartTask = Task { [weak self] in
@@ -6295,17 +6235,20 @@ final class PlayerService {
             let neteaseTrack = track
 #endif
             let tier = self.currentServedQuality ?? self.requestedQualityTier ?? .exhigh
-            let song = self.ncblSong(for: neteaseTrack, queueSourceID: queueSourceID, tier: tier)
+            // Queue source first, album id as the sourceId
+            // fallback so search / single-song / FM playback
+            // never reports sourceId 0.
             var context = ListeningSegmentContext(
-                song: song, track: neteaseTrack, quality: tier,
-                reporter: reporter, startAccepted: false)
-            switch reporter {
-            case .builtin:
-                // A transport failure may follow a successful server write; do not retry.
-                context.startAccepted = await NeteaseAPI.reportPlaybackStart(song: song)
-            case .plugin:
-                context.startAccepted = await self.dispatchPluginPlaybackStart(context)
-            }
+                trackID: neteaseTrack.id,
+                sourceID: queueSourceID > 0 ? queueSourceID : neteaseTrack.album.id,
+                track: neteaseTrack, quality: tier,
+                startAccepted: false)
+            // Stage 4: the segment always settles through the
+            // plugin. A start the plugin cannot take now leaves
+            // `startAccepted` false; the settle re-sends the
+            // start first, or the segment waits in the pending
+            // queue — it is never sent anywhere else.
+            context.startAccepted = await self.dispatchPluginPlaybackStart(context)
             self.listeningStartAccepted = context.startAccepted
             // Carry the resolved payload so a later finish never
             // reads state a track change has already reset.
@@ -6316,8 +6259,7 @@ final class PlayerService {
     /// Sends the plugin `start` event for a segment. False when
     /// the plugin cannot take it now (stopped, sessionless, or
     /// no reports capability) — the settle then re-sends the
-    /// start before its end event, or falls back per the
-    /// segment's reporter rules.
+    /// start before its end event, or the segment stays queued.
     private func dispatchPluginPlaybackStart(_ context: ListeningSegmentContext,
                                              position: TimeInterval = 0) async -> Bool {
         guard let platform = PluginManager.shared.platform(for: .netease),
@@ -6394,10 +6336,10 @@ final class PlayerService {
                 if let uid = AccountStore.shared.profile?.userId {
                     await ListeningSyncStore.shared.refreshRemoteRecords(uid: uid)
                 }
-                // Plugin pause-settle: the end event consumed the
+                // Pause-settle: the end event consumed the
                 // plugin's start pairing, so re-arm a start at
                 // the cumulative position for the resumed tail.
-                if !final, segment.reporter == .plugin {
+                if !final {
                     self.listeningStartAccepted = await self.dispatchPluginPlaybackStart(
                         context, position: TimeInterval(resumePosition))
                 }
@@ -6407,93 +6349,74 @@ final class PlayerService {
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "网易云时长",
                     message: "听歌时长上报重试后仍未确认，已排队待补报",
-                    detail: "trackID=\(context.song.trackID) sourceId=\(context.song.sourceID) seconds=\(seconds) interrupted=\(interrupted) reporter=\(segment.reporter == .plugin ? "plugin" : "builtin")", runCategory: .network)
+                    detail: "trackID=\(context.trackID) sourceId=\(context.sourceID) seconds=\(seconds) interrupted=\(interrupted)", runCategory: .network)
             }
         }
     }
 
-    /// Settles one segment through its captured reporter. The
-    /// host keeps the segment accounting (media cap, 24 h
-    /// ceiling, pending queue) on both paths; only the wire
-    /// differs. A plugin segment whose plugin has since stopped
-    /// settles through the built-in reporter instead — start
-    /// first, so the built-in pairing stays whole — and the
-    /// switch is journaled.
-    private func reportListeningSegment(_ segment: PendingScrobbleSegment) async -> NeteaseNCBLOutcome {
-        switch segment.reporter {
-        case .builtin:
-            return await NeteaseAPI.reportPlaybackFinish(
-                song: segment.song, playedSeconds: segment.seconds,
-                interrupted: segment.interrupted, confirmReadback: true)
-        case .plugin:
-            guard let platform = PluginManager.shared.platform(for: .netease) else {
-                DiagnosticLogStore.shared.append(
-                    level: .warning, category: "插件",
-                    message: "插件已停用，待补段改走内置 NCBL 上报",
-                    detail: "trackID=\(segment.song.trackID) seconds=\(segment.seconds)",
-                    runCategory: .network)
-                _ = await NeteaseAPI.reportPlaybackStart(song: segment.song)
-                return await NeteaseAPI.reportPlaybackFinish(
-                    song: segment.song, playedSeconds: segment.seconds,
-                    interrupted: segment.interrupted, confirmReadback: true)
-            }
-            guard platform.hasCapability("reports@1", "reportPlayback"),
-                  platform.hasSession else {
-                // Enabled but unable to take the event now: the
-                // segment stays queued for its own reporter.
-                return .failed
-            }
-            let context = ListeningSegmentContext(
-                song: segment.song, track: segment.track,
-                quality: segment.quality, reporter: .plugin,
-                startAccepted: segment.startAccepted)
-            if !segment.startAccepted {
-                guard await dispatchPluginPlaybackStart(context) else { return .failed }
-            }
-            let accepted = await platform.reportPlayback(PluginPlaybackEvent(
-                kind: .end,
-                track: segment.track,
-                position: TimeInterval(segment.seconds),
-                progress: Double(segment.seconds),
-                duration: segment.track.duration,
-                completed: !segment.interrupted,
-                quality: PluginModelBridge.pluginQuality(segment.quality)))
-            // The plugin refused or errored on the event: the
-            // segment stays queued for its reporter instead of
-            // counting as reported.
-            guard accepted else { return .failed }
-            DiagnosticLogStore.shared.append(
-                level: .info, category: "网易云时长",
-                message: "NCBL 上报已接收（插件通道）",
-                detail: "trackID=\(segment.song.trackID) seconds=\(segment.seconds) interrupted=\(segment.interrupted) 事件已交插件，入账以回读确认为准",
-                runCategory: .network)
-            // Readback runs off the settle chain, mirroring the
-            // built-in reporter's confirmation poll.
-            Task { await self.confirmPluginReportInRecentPlays(song: segment.song) }
-            return .accepted
+    /// Settles one segment through the plugin (stage 4: the
+    /// only reporter). The host keeps the segment accounting
+    /// (media cap, 24 h ceiling, pending queue); only the wire
+    /// is the plugin's `reportPlayback`. A plugin that is
+    /// stopped, lacks the reports capability or has no session
+    /// cannot take the segment now: it returns `.failed` and
+    /// stays in the pending queue for the next flush — it is
+    /// never sent through any other channel.
+    private func reportListeningSegment(_ segment: PendingScrobbleSegment) async -> ListeningReportOutcome {
+        guard let platform = PluginManager.shared.platform(for: .netease),
+              platform.hasCapability("reports@1", "reportPlayback"),
+              platform.hasSession else {
+            return .failed
         }
+        let context = ListeningSegmentContext(
+            trackID: segment.trackID, sourceID: segment.sourceID,
+            track: segment.track,
+            quality: segment.quality,
+            startAccepted: segment.startAccepted)
+        if !segment.startAccepted {
+            guard await dispatchPluginPlaybackStart(context) else { return .failed }
+        }
+        let accepted = await platform.reportPlayback(PluginPlaybackEvent(
+            kind: .end,
+            track: segment.track,
+            position: TimeInterval(segment.seconds),
+            progress: Double(segment.seconds),
+            duration: segment.track.duration,
+            completed: !segment.interrupted,
+            quality: PluginModelBridge.pluginQuality(segment.quality)))
+        // The plugin refused or errored on the event: the
+        // segment stays queued instead of counting as reported.
+        guard accepted else { return .failed }
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "网易云时长",
+            message: "NCBL 上报已接收（插件通道）",
+            detail: "trackID=\(segment.trackID) seconds=\(segment.seconds) interrupted=\(segment.interrupted) 事件已交插件，入账以回读确认为准",
+            runCategory: .network)
+        // Readback runs off the settle chain, mirroring the
+        // confirmation poll's cadence.
+        Task { await self.confirmPluginReportInRecentPlays(trackID: segment.trackID) }
+        return .accepted
     }
 
     /// Plugin-path readback: polls the plugin's recent plays
-    /// for the reported song on the built-in confirmation
-    /// cadence (5/15/40 s). A hit is the same verdict as the
-    /// built-in readback — the play landed in 最近播放 — and
-    /// logs under the same 已入账确认 wording, marked as the
-    /// plugin channel.
-    private func confirmPluginReportInRecentPlays(song: NeteaseNCBLSong) async {
+    /// for the reported song on the confirmation cadence
+    /// (5/15/40/120 s). A hit — the play landed in 最近播放 —
+    /// logs under the 已入账确认 wording, marked as the plugin
+    /// channel. The cumulative listening total is not read
+    /// here (stage 4: no built-in ledger read; the weekly
+    /// settlement is the account of record).
+    private func confirmPluginReportInRecentPlays(trackID: Int) async {
         for delay in [5.0, 15.0, 40.0, 120.0] {
             try? await Task.sleep(for: .seconds(delay))
             guard AccountStore.shared.isLoggedIn,
                   let platform = PluginManager.shared.platform(for: .netease)
             else { return }
             if let recents = try? await platform.recentSongs(limit: 30),
-               recents.contains(where: { $0.track.id == song.trackID }) {
-                let total = await NeteaseAPI.listenDataTotalSeconds()
+               recents.contains(where: { $0.track.id == trackID }) {
                 DiagnosticLogStore.shared.append(
                     level: .info, category: "网易云时长",
                     message: "NCBL 上报已入账确认（插件通道）",
-                    detail: "trackID=\(song.trackID) 最近播放已出现"
-                        + (total.map { " 累计时长=\($0)秒" } ?? ""),
+                    detail: "trackID=\(trackID) 最近播放已出现",
                     runCategory: .network)
                 return
             }
@@ -6501,7 +6424,7 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .info, category: "网易云时长",
             message: "NCBL 上报已接收，回读未确认（插件通道，延迟入账待结算核对）",
-            detail: "trackID=\(song.trackID) 最近播放暂未出现（终态：已接收）",
+            detail: "trackID=\(trackID) 最近播放暂未出现（终态：已接收）",
             runCategory: .network, importance: .normal)
     }
 
@@ -6684,17 +6607,20 @@ final class PlayerService {
         case .fm:
             return nil
         case .album:
-            return (try await NeteaseAPI.album(id: context.id).songs, .album(context.id))
+            return (try await LXCatalogService.albumTracks(
+                source: .wy, albumID: String(context.id),
+                name: context.name, artistName: context.artistName ?? ""), .album(context.id))
         case .artist:
-            return (try await NeteaseAPI.artist(id: context.id).hotSongs, .artist(context.id))
+            return (try await LXCatalogService.artistTracks(
+                source: .wy, id: String(context.id)), .artist(context.id))
         case .daily:
-            // Stage 3: daily songs ride the catalogue funnel
-            // (plugin while enabled, built-in fallback inside).
+            // Daily songs ride the catalogue funnel (the
+            // NetEase plugin supplies them; no plugin, no data).
             let tracks = try await LXCatalogService.dailySongs()
                 .map { $0.normalizedForLXPlayback() }
             return (tracks, .daily)
         case .cloud:
-            let songs = try await NeteaseAPI.cloudSongs().data?.compactMap(\.simpleSong) ?? []
+            let songs = try await LXCatalogService.cloudSongs().data?.compactMap(\.simpleSong) ?? []
             return (songs, .cloud)
         case .recents:
             return (recentTracks, .none)
@@ -6702,10 +6628,10 @@ final class PlayerService {
             // Regenerated from a fresh seed, the same way the Home card does it.
             guard let liked = AccountStore.shared.likedSongsPlaylist,
                   let seed = AccountStore.shared.likedTrackIDs.randomElement() else { return nil }
-            // Stage 3: heartbeat rides the catalogue funnel; the
-            // seed track resolves through the funnel too, with
-            // an id-only stand-in when details cannot load (the
-            // funnel's built-in path keys off the id alone).
+            // Heartbeat rides the catalogue funnel; the seed
+            // track resolves through the funnel too, with an
+            // id-only stand-in when details cannot load (the
+            // funnel keys the seed off the id alone).
             let seedDetails = try? await LXCatalogService.songDetails(ids: [seed])
             let seedTrack = seedDetails?.first
                 ?? Track(id: seed, name: "", artists: [],
@@ -6715,21 +6641,21 @@ final class PlayerService {
                 track: seedTrack, playlistID: liked.id)
             return (tracks, .playlist(liked.id))
         case .playlist:
-            let response = try await NeteaseAPI.playlistDetail(id: context.id)
+            let response = try await LXCatalogService.playlistDetail(playlistID: context.id)
             var tracks = response.playlist.tracks
-            // MeloX playlist completion already fills every resolvable
-            // track in trackIds order. Fetch only ids still missing
-            // (entries the detail payload could not resolve) and merge
-            // them back in trackIds order.
+            // The funnel's playlist completion already fills every
+            // resolvable track in trackIds order. Fetch only ids
+            // still missing (entries the detail payload could not
+            // resolve) and merge them back in trackIds order.
             let have = Set(tracks.map(\.id))
             let missing = response.playlist.trackIds.map(\.id).filter { !have.contains($0) }
             if !missing.isEmpty,
-               let more = try? await NeteaseAPI.songDetails(ids: missing) {
+               let more = try? await LXCatalogService.songDetails(ids: missing) {
                 var byID = Dictionary(
                     tracks.map { ($0.id, $0) },
                     uniquingKeysWith: { first, _ in first }
                 )
-                for song in more.songs { byID[song.id] = song }
+                for song in more { byID[song.id] = song }
                 tracks = response.playlist.trackIds.map(\.id).compactMap { byID[$0] }
             }
             return (tracks, .playlist(context.id))

@@ -9,8 +9,10 @@ final class PlaylistDetailViewModel {
     var tracks: [Track] = [] {
         didSet { rebuildSearchIndex() }
     }
-    var privileges: [Int: TrackPrivilege] = [:]
     var isLoading = true
+    /// 阶段4：网易云插件未启用空态（不读缓存、
+    /// 不发请求），与加载失败分开呈现。
+    var isPluginUnavailable = false
     var isLoadingMore = false
     /// 剩余曲目补齐是否已跑完一轮（build131）：
     /// 补齐完成前页内搜索的空结果只呈现加载态，
@@ -101,18 +103,29 @@ final class PlaylistDetailViewModel {
         didFinishRemainingLoad = false
         remainingLoadFailed = false
         let started = Date()
-        // 插件/内置数据源分开缓存键（阶段3 E2）：插件详情
-        // 无 privileges、trackIds 由曲目派生，与内置详情
-        // 同账号不同形，启停切换不得互相冒充缓存。
+        // 可用性门（阶段4）：无插件不读缓存、
+        // 不发请求，落无插件空态；已上屏旧内容
+        // 一并清除，不冒充可用。
+        guard LXCatalogPlatform.wy.isPluginAvailable else {
+            isPluginUnavailable = true
+            isLoading = false
+            detail = nil
+            tracks = []
+            errorMessage = nil
+            lastLoadError = nil
+            return
+        }
+        isPluginUnavailable = false
+        // 缓存键只剩插件形态（阶段4）：指纹由插件
+        // 会话派生（profile 为插件资料），阶段3 的
+        // "|plugin" 后缀随内置删除一并去掉。
         let account = PlaylistAccountFingerprint.netease(
-            uid: AccountStore.shared.profile?.userId) +
-            (PluginManager.shared.platform(for: .netease) != nil ? "|plugin" : "")
+            uid: AccountStore.shared.profile?.userId)
         let cache = NeteasePlaylistDetailCache.shared
 
         if !force, let entry = cache.entry(playlistID: playlistID, account: account) {
             detail = entry.detail
             tracks = entry.tracks
-            privileges = entry.privileges
             errorMessage = nil
             isLoading = false
             PlaylistLoadTiming.log(
@@ -135,7 +148,6 @@ final class PlaylistDetailViewModel {
             guard generation == loadGeneration, !Task.isCancelled else { return }
             detail = response.playlist
             tracks = response.playlist.tracks
-            merge(privileges: response.privileges)
             isLoading = false
             PlaylistLoadTiming.log(
                 category: "歌单详情", message: "网易云歌单首屏就绪",
@@ -144,10 +156,21 @@ final class PlaylistDetailViewModel {
             guard generation == loadGeneration, !Task.isCancelled,
                   let detail else { return }
             cache.save(detail: detail, tracks: tracks,
-                       privileges: privileges, account: account)
+                       account: account)
         } catch {
             guard generation == loadGeneration, !Task.isCancelled else { return }
             isLoading = false
+            // 插件中途停用（阶段4）：落无插件空态，
+            // 缓存旧内容不保留冒充可用。
+            if let catalogError = error as? LXCatalogError,
+               catalogError == .platformUnavailable {
+                isPluginUnavailable = true
+                detail = nil
+                tracks = []
+                errorMessage = nil
+                lastLoadError = nil
+                return
+            }
             lastLoadError = error.localizedDescription
             if !tracks.isEmpty {
                 // 缓存兜底呈现：缓存曲目保存于补齐
@@ -229,7 +252,6 @@ final class PlaylistDetailViewModel {
             guard let self, generation == self.loadGeneration else { return }
             if chunkResult.failed { anyChunkFailed = true }
             fetched += chunkResult.songs
-            self.merge(privileges: chunkResult.privileges)
             self.tracks = Self.orderedTracks(
                 base: baseTracks + fetched, order: detail.trackIds)
         }
@@ -245,21 +267,16 @@ final class PlaylistDetailViewModel {
 
     private struct ChunkResult: Sendable {
         let songs: [Track]
-        let privileges: [TrackPrivilege]?
         /// 接口抛错为 true（复核 P2-1）：与「成功但
         /// 分片 id 全部不可解析」的空结果区分。
         let failed: Bool
     }
 
     private static func fetchChunk(_ chunk: [Int]) async -> ChunkResult {
-        // C 入口须带 privileges（插件为 nil、内置透传
-        // SongDetailResponse）；C 现有 songDetails(ids:)
-        // 只回曲目表，整合时按 BATCH-REPORT 期望签名补。
         guard let response = try? await LXCatalogService.songDetailsResponse(ids: chunk) else {
-            return ChunkResult(songs: [], privileges: nil, failed: true)
+            return ChunkResult(songs: [], failed: true)
         }
-        return ChunkResult(songs: response.songs, privileges: response.privileges,
-                           failed: false)
+        return ChunkResult(songs: response.songs, failed: false)
     }
 
     /// Reassembles tracks in official `trackIds` order, honouring
@@ -272,12 +289,6 @@ final class PlaylistDetailViewModel {
             let track = bucket.removeFirst()
             pool[ref.id] = bucket
             return track
-        }
-    }
-
-    private func merge(privileges list: [TrackPrivilege]?) {
-        for privilege in list ?? [] {
-            privileges[privilege.id] = privilege
         }
     }
 
@@ -323,25 +334,9 @@ struct PlaylistDetailView: View {
         return creatorID == profileID
     }
 
-    /// 创建者行导航目标（#137 C16）：点创建者进
-    /// 其用户页（详情按 uid 拉取，种子只带名/头像）；
-    /// 我喜欢歌单与 creator 缺失时不可点。
-    private var creatorDestination: Destination? {
-        guard !isLikedPlaylist, let creator = model.detail?.creator,
-              creator.userId > 0 else { return nil }
-        return .neteaseUser(UserProfile(
-            userId: creator.userId,
-            nickname: creator.nickname,
-            avatarUrl: creator.avatarUrl,
-            backgroundUrl: nil,
-            signature: nil,
-            vipType: 0,
-            level: 0,
-            follows: 0,
-            followeds: 0,
-            listenSongs: 0,
-            playlistBeSubscribedCount: 0))
-    }
+    /// 创建者行不可点（阶段4社交整删）：社交用户页
+    /// 已随 Destination.neteaseUser 删除，创建者行
+    /// 只展示名/头像，不再导航。
 
     /// 官方「我喜欢的音乐」：入口显式标记，或详情 specialType==5
     /// 自识别（我的页分区、账号歌单等入口不带标记，必须靠
@@ -410,6 +405,9 @@ struct PlaylistDetailView: View {
                         if let detail = model.detail {
                             content(detail, pageWidth: geometry.size.width,
                                     topInset: geometry.safeAreaInsets.top)
+                        } else if model.isPluginUnavailable {
+                            PlatformUnavailableView(platformName: "网易云音乐")
+                                .frame(minHeight: 520)
                         } else if model.isLoading {
                             DetailLoadingState(text: "正在载入歌单")
                         } else if let message = model.errorMessage {
@@ -449,7 +447,7 @@ struct PlaylistDetailView: View {
         .environment(\.detailInk, effectiveIsLight ? .black : .white)
         .publishDetailBackdrop(isLight: effectiveIsLight)
         .artistNavigationChromeHidden()
-        .task(id: playlistID) {
+        .task(id: "\(playlistID)-\(LXCatalogPlatform.wy.isPluginAvailable)") {
             await model.load()
             syncCollectMirror()
         }
@@ -491,7 +489,7 @@ struct PlaylistDetailView: View {
                     title: isLikedPlaylist ? String(localized: "我喜欢的音乐") : detail.name,
                     creatorName: isLikedPlaylist ? nil : detail.creator?.nickname,
                     creatorAvatarURL: isLikedPlaylist ? nil : detail.creator?.avatarUrl?.resizedImageURL(96),
-                    creatorDestination: creatorDestination,
+                    creatorDestination: nil,
                     metadataLine: metadataLine(detail),
                     onTapCover: { openCover(detail) }
                 )
@@ -565,7 +563,6 @@ struct PlaylistDetailView: View {
                     tracks: model.filteredTracks,
                     queueTracks: model.tracks,
                     style: .playlist,
-                    privileges: model.privileges,
                     source: .playlist(playlistID),
                     context: .playlist(id: playlistID, name: detail.name),
                     removableFromPlaylistID: isOwnPlaylist ? playlistID : nil,
@@ -684,8 +681,7 @@ struct PlaylistDetailView: View {
         }
         #endif
         return model.tracks.filter {
-            $0.playability(privilege: model.privileges[$0.id],
-                           isLoggedIn: account.isLoggedIn,
+            $0.playability(isLoggedIn: account.isLoggedIn,
                            vipType: account.vipType) == .playable
         }
     }

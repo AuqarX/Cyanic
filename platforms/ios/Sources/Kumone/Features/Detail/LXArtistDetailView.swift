@@ -312,11 +312,11 @@ private final class LXArtistDetailViewModel {
         searchCorpusExhausted = true
     }
 
-    /// 语料分页拉取（复核 P1-1）：QQ 走官方分页
-    /// 接口；网易云 LX 路线走网易云官方
-    /// /artist/songs（LXCatalogService.artistSongsPage
-    /// 对 .wy 恒回空页，不能用）。failed 只认接口
-    /// 抛错；QQ 空页由调用方按已拉页数判定。
+    /// 语料分页拉取（复核 P1-1）：QQ 走 LX 分页
+    /// 入口；网易云走 LX 歌手歌曲入口（阶段4 插件
+    /// 单路，artistSongsPage 对 .wy 恒回空页，不能
+    /// 用）。failed 只认接口抛错；QQ 空页由调用方
+    /// 按已拉页数判定。
     private func fetchCorpusPage(
         source: LXCatalogPlatform, artistID: String, offset: Int
     ) async -> (tracks: [Track], total: Int?, rawCount: Int,
@@ -332,8 +332,8 @@ private final class LXArtistDetailViewModel {
                 return ([], nil, 0, true, false)
             }
             do {
-                let page = try await NeteaseAPI.artistSongs(
-                    id: numericID, limit: 50, offset: offset)
+                let page = try await LXCatalogService.artistSongs(
+                    artistID: numericID, limit: 50, offset: offset)
                 return (page.tracks, page.total, page.rawCount,
                         !(page.more ?? false) || page.tracks.isEmpty, false)
             } catch {
