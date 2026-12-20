@@ -337,17 +337,16 @@ struct MelismaSurfaceUpdater {
         config.behavior.interaction.showsTapHighlight = true
         config.typography.fontSize = max(20, (settings.effectiveAppleMusicLyricsPrimaryFontSize * 0.92).rounded())
         config.typography.fontWeight = profile != nil ? MelismaKit.LyricsFontWeight.bold : Self.melismaFontWeight(for: settings.lyricsFontWeight)
-        // 导入字体真全局覆盖（fix174）：AppFont 为
-        // Melisma 预留的 importedFamilyName 此前无人
-        // 调用，导入字体时 Melisma 歌词仍走系统字体。
-        // 主行/副行/背景行同族，拉丁与 CJK 同喂导入
-        // 族（导入字体缺字形时 Core Text 自动回退）。
-        if let importedFamily = AppFont.importedFamilyName {
-            config.typography.fontFamily = importedFamily
-            config.typography.cjkFontFamily = importedFamily
-            config.typography.secondaryFontFamily = importedFamily
-            config.typography.backgroundFontFamily = importedFamily
-        }
+        // Melisma 歌词字体恒为苹方（用户 2026-12-20
+        // 18:05 定版）：主行/副行/背景行同族，拉丁
+        // 与 CJK 同喂 PingFang SC；导入全局字体不
+        // 影响歌词字体（fix174 的导入字体喂入按
+        // 此定版撤销，AppFont.importedFamilyName
+        // 不再喂 Melisma）。
+        config.typography.fontFamily = "PingFang SC"
+        config.typography.cjkFontFamily = "PingFang SC"
+        config.typography.secondaryFontFamily = "PingFang SC"
+        config.typography.backgroundFontFamily = "PingFang SC"
         // 0.5.2 的 translationFontWeight 0.55 按 css = 400 + w * 500 换算。
         config.typography.secondaryFontWeight = .css(675)
         // Match Apple Music's ~15pt interlude dots (rendered diameter is
@@ -403,6 +402,11 @@ struct MelismaSurfaceUpdater {
         config.effects.blurTransition = 0.40
         #else
         config.typography.fontSize = settings.lyricsFontSize
+        // 同 iOS 口径：Melisma 歌词字体恒为苹方。
+        config.typography.fontFamily = "PingFang SC"
+        config.typography.cjkFontFamily = "PingFang SC"
+        config.typography.secondaryFontFamily = "PingFang SC"
+        config.typography.backgroundFontFamily = "PingFang SC"
         config.effects.blurTransition = profile?.focusBlurTransitionDuration ?? 0.12
         #endif
         let blurRadius = profile?.nonFocusedBlurRadius ?? settings.lyricsBlurIntensity
