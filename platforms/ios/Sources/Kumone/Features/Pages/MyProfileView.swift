@@ -1533,6 +1533,10 @@ private struct MyProfileImmersiveBackground: View {
     let fallbackAvatarURL: URL?
     @Binding var isLight: Bool
     let appColorScheme: ColorScheme
+    /// tab 过渡背板抵消位移（fix186）：整栈微移
+    /// 时背板反向抵消，壁纸/封面渐变静止、只有
+    /// 内容层过渡；非过渡期恒 0。
+    @Environment(\.tabBackdropCounterOffsetX) private var backdropCounterOffsetX
     private var player = PlayerService.shared
     private var backgroundStore = BackgroundImageStore.shared
     private var imageURL: URL? {
@@ -1556,12 +1560,18 @@ private struct MyProfileImmersiveBackground: View {
     var body: some View {
         Group {
             if wallpaperAligned {
+                // 壁纸背板抵消位移（fix186）：露边带由
+                // 栈外同源静态背板补齐（同图同框）。
                 AppWallpaperBackdropView(resolvedColorScheme: appColorScheme)
+                    .offset(x: backdropCounterOffsetX)
                     .onAppear { isLight = appColorScheme == .light }
                     .onChange(of: appColorScheme) { _, scheme in
                         isLight = scheme == .light
                     }
             } else {
+                // 封面渐变背板抵消位移已下沉进
+                // ArtistFusedBackground 本体（fix186
+                // 复核 L1），此处不再重复抵消。
                 ArtistFusedBackground(
                     imageURL: imageURL,
                     isLight: $isLight,

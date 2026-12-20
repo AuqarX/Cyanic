@@ -51,6 +51,9 @@ struct ListeningReportPage: View {
     @State private var topModeDrag: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    /// tab 过渡背板抵消位移（fix186）：整栈微移
+    /// 时封面渐变背板反向抵消保持静止。
+    @Environment(\.tabBackdropCounterOffsetX) private var backdropCounterOffsetX
 
     var body: some View {
         ScrollView {
@@ -417,6 +420,11 @@ struct ListeningReportPage: View {
             }
         }
         .ignoresSafeArea()
+        // 背板抵消位移（fix186）：横向扩边 20pt
+        // 后反向抵消整栈微移，背板静止且不露边带；
+        // 渐变纵向分布，扩边无视觉差。
+        .padding(.horizontal, -20)
+        .offset(x: backdropCounterOffsetX)
         .animation(Theme.Animation.gated(Theme.Animation.smooth, reduceMotion: reduceMotion),
                    value: loadedWeekCoverURL)
     }

@@ -397,6 +397,13 @@ struct ArtistFusedBackground: View {
     /// 与其它 tab 的浅色背板同明暗族，互切不跳变。
     let forcesLightBackdrop: Bool
 
+    /// tab 过渡背板抵消位移（fix186）：本背板是
+    /// 全部详情/推送页与「我的」页共用的封面渐变
+    /// 背板，抵消下沉到本体一处收口——整栈微移
+    /// 时背板反向抵消保持静止、只有内容层过渡；
+    /// 非 tab 栈内呈现时环境默认 0、无影响。
+    @Environment(\.tabBackdropCounterOffsetX) private var backdropCounterOffsetX
+
     @State private var colors: ArtworkColors = .fallback
     /// colors 当前对应的图片 URL：深浅切换只改
     /// forcesDarkBackdrop 时不重置调色板，避免种子
@@ -568,6 +575,12 @@ struct ArtistFusedBackground: View {
         // 背景层单独忽略安全区：封面图铺满屏幕四边、
         // 顶部不留白边；内容层与顶栏不受影响、留在安全区内。
         .ignoresSafeArea()
+        // 背板抵消位移（fix186）：先横向扩边 20pt
+        // （≥ 整栈最大微移 16pt）再反向抵消，位移
+        // 全程不露底色边带；渐变纵向分布、封面强
+        // 模糊，扩边无视觉差。
+        .padding(.horizontal, -20)
+        .offset(x: backdropCounterOffsetX)
         .allowsHitTesting(false)
         .gatedAnimation(Theme.Animation.emphasis, value: colors)
         .gatedAnimation(Theme.Animation.emphasis, value: isLight)

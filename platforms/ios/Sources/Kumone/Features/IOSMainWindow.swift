@@ -93,8 +93,9 @@ public struct IOSMainWindow: View {
     @State private var transitionInFlight = false
     @State private var outgoingSnapshot: UIView?
     @State private var outgoingSnapshotFrame: CGRect = .zero
-    @State private var snapshotOffsetX: CGFloat = 0
-    @State private var snapshotEndOffsetX: CGFloat = 0
+    // 快照只淡化不位移（fix186）：快照里烤入的
+    // 壁纸与常驻背板像素对齐，淡化全程壁纸视觉
+    // 静止；方向微移只由进入页内容层承担。
     @State private var snapshotOpacity: Double = 1
     @State private var tabTransitionTask: Task<Void, Never>?
     @State private var snapshotRegistry = TabSnapshotRegistry()
@@ -715,11 +716,11 @@ public struct IOSMainWindow: View {
     /// C 版过渡参数（与预览 C 段对照）：时长
     /// 240ms、easeOutCubic；位移量按预览画布
     /// 宽 620px 对应屏宽 440pt 换算——进入页
-    /// 起始位移 22px→16pt、离开页快照终点位移
-    /// 14px→10pt（取整 pt，偏差 <3%），方向按
-    /// tab 视觉顺序（tabTransitionOrderIndex）。
+    /// 起始位移 22px→16pt（取整 pt，偏差 <3%），
+    /// 方向按 tab 视觉顺序（tabTransitionOrderIndex）。
+    /// 离开页快照只淡化不位移（fix186）：壁纸背板
+    /// 固定不动，方向感由进入页内容层微移承担。
     private var tabIncomingDrift: CGFloat { 16 }
-    private var tabSnapshotDrift: CGFloat { 10 }
     private var tabTransitionAnimation: Animation {
         .timingCurve(0.33, 1.0, 0.68, 1.0, duration: 0.24)
     }
@@ -750,13 +751,17 @@ public struct IOSMainWindow: View {
 
     /// 切 tab 请求（底栏点选与程序化切换共用，
     /// fix184 C 版淡化 + 方向微移）：点选瞬间截
-    /// 取离开页快照、同帧提交选中；进入页自方
-    /// 向侧位移淡入落位，快照淡出并反向微移
-    /// （有快照时进入页保持不透明、由快照淡出
-    /// 揭示，合成等价双向淡化；无快照时进入页
-    /// 自身淡入 + 微移）；快速连点时取消在途段并以当
-    /// 前显示页重新截快照。减动效或同 tab 时不
-    /// 走过渡（同 tab 由调用方回根/收尾）。
+    /// 取离开页快照、同帧提交选中；进入页内容
+    /// 层自方向侧位移淡入落位，快照只原地淡出
+    /// （fix186：快照位移会带着烤入的壁纸一起
+    /// 动，改只淡化——壁纸与常驻背板像素对齐，
+    /// 淡化全程壁纸静止；进入页壁纸层经反向
+    /// 抵消位移同样静止，见 tabStack）。有快照
+    /// 时进入页保持不透明、由快照淡出揭示，合成
+    /// 等价双向淡化；无快照时进入页自身淡入 +
+    /// 微移。快速连点时取消在途段并以当前显示
+    /// 页重新截快照。减动效或同 tab 时不走过渡
+    /// （同 tab 由调用方回根/收尾）。
     private func requestTab(_ newValue: IOSTab) {
         if newValue == selectedTab {
             // 程序化切回当前 tab 且过渡在途：淡到
@@ -786,7 +791,6 @@ public struct IOSMainWindow: View {
         if let captured = snapshotRegistry.snapshot(for: from) {
             outgoingSnapshot = captured.view
             outgoingSnapshotFrame = captured.frame
-            snapshotOffsetX = 0
             snapshotOpacity = 1
             hasSnapshot = true
         } else {
@@ -794,11 +798,9 @@ public struct IOSMainWindow: View {
             hasSnapshot = false
         }
         // 方向按 tab 视觉顺序：向右切（目标序号
-        // 大）进入页自右侧微移入、快照向左微移
-        // 出；向左切镜像。快照终点位移存入
-        // snapshotEndOffsetX，供同 tab 打断收尾复用。
+        // 大）进入页内容自右侧微移入；向左切镜像。
+        // 快照不位移（fix186），方向只作用于进入页。
         let direction: CGFloat = tabTransitionOrderIndex(newValue) > tabTransitionOrderIndex(from) ? 1 : -1
-        snapshotEndOffsetX = -direction * tabSnapshotDrift
         // 门控只在过渡真正起止时各记一次（复核
         // 建议）：快速连点不重复 begin，收尾只
         // end 一次，计数配平。
@@ -817,7 +819,6 @@ public struct IOSMainWindow: View {
         withAnimation(tabTransitionAnimation) {
             incomingOffsetX = 0
             incomingOpacity = 1
-            snapshotOffsetX = snapshotEndOffsetX
             snapshotOpacity = 0
         }
         tabTransitionTask = Task { @MainActor in
@@ -844,7 +845,6 @@ public struct IOSMainWindow: View {
         withAnimation(tabTransitionAnimation) {
             incomingOffsetX = 0
             incomingOpacity = 1
-            snapshotOffsetX = snapshotEndOffsetX
             snapshotOpacity = 0
         }
         tabTransitionTask = Task { @MainActor in
@@ -858,8 +858,6 @@ public struct IOSMainWindow: View {
         tabTransitionTask?.cancel()
         tabTransitionTask = nil
         outgoingSnapshot = nil
-        snapshotOffsetX = 0
-        snapshotEndOffsetX = 0
         snapshotOpacity = 1
         incomingOffsetX = 0
         incomingOpacity = 1
@@ -872,17 +870,19 @@ public struct IOSMainWindow: View {
         transitionInFlight = false
     }
 
-    /// 离开页快照叠层：与离开页栈同框，淡出并
-    /// 反向微移覆盖进入页；不拦截命中——过
-    /// 渡期点按与滑动直接落进入页（复核建议：
-    /// 进入页不再关命中，首触不被过渡窗口吞掉）。
+    /// 离开页快照叠层：与离开页栈同框、原地
+    /// 淡出覆盖进入页（fix186 只淡化不位移，
+    /// 快照里的壁纸与常驻背板对齐静止）；不拦
+    /// 截命中——过渡期点按与滑动直接落进入页
+    /// （复核建议：进入页不再关命中，首触不被
+    /// 过渡窗口吞掉）。
     @ViewBuilder
     private var outgoingSnapshotOverlay: some View {
         if let snapshot = outgoingSnapshot {
             TabSnapshotView(snapshot: snapshot, registry: snapshotRegistry)
                 .frame(width: outgoingSnapshotFrame.width,
                        height: outgoingSnapshotFrame.height)
-                .offset(x: outgoingSnapshotFrame.minX + snapshotOffsetX,
+                .offset(x: outgoingSnapshotFrame.minX,
                         y: outgoingSnapshotFrame.minY)
                 .opacity(snapshotOpacity)
                 .allowsHitTesting(false)
@@ -1138,9 +1138,14 @@ public struct IOSMainWindow: View {
                     .appDestinations()
                     .background(FullScreenPopGestureInstaller())
                     .containerBackground(for: .navigation) {
+                        // 壁纸背板抵消位移（fix186）：整栈
+                        // 微移时容器壁纸反向等量位移，
+                        // 屏幕上纹丝不动；露边带由栈外
+                        // 同源静态背板补齐（同图同框）。
                         RootWallpaperLayer(resolvedColorScheme: resolvedColorScheme)
                             .ignoresSafeArea()
                             .allowsHitTesting(false)
+                            .offset(x: -tabOffsetX(for: tab))
                     }
                     // 底栏选中色走系统蓝（TabView .tint(.blue)），
                     // 页面内控件（含 push 的详情页）恢复品牌
@@ -1148,6 +1153,11 @@ public struct IOSMainWindow: View {
                     .tint(Theme.accent)
             }
             .environment(\.detailTopBarInset, proxy.safeAreaInsets.top)
+            // 背板抵消位移注入栈内（fix186）：页面级
+            // 壁纸/封面渐变背板（「我的」页、搜索页）
+            // 据此反向抵消整栈微移，背板静止、内容
+            // 照常过渡；非进入页恒 0。
+            .environment(\.tabBackdropCounterOffsetX, -tabOffsetX(for: tab))
             // 快照锚点：登记本栈的 UIKit 宿主视图，
             // 切 tab 时据此截取离开页快照（fix176）。
             .background { TabSnapshotAnchor(tab: tab, registry: snapshotRegistry) }
@@ -1155,13 +1165,16 @@ public struct IOSMainWindow: View {
             // （根页+已 push 详情页）自方向侧位移
             // 淡入落位（渲染变换，合成成本只剩图层
             // 变换与玻璃背板，玻璃另经 tabTransitionActive
-            // 降级材质）；有快照时进入页保持不透明、
-            // 由快照叠层淡出揭示（等价双向淡化），
-            // 无快照时进入页自身淡入。不重建视图、
-            // 不触发重拉、滚动位置保留；过渡期进入
-            // 页保持命中（复核建议：关命中会吞掉切
-            // 换后首触），快照叠层本身不拦截；底栏
-            // 与迷你栏在 TabView 层不受影响。
+            // 降级材质）；壁纸背板层不跟随位移
+            // （fix186：容器壁纸与页面级背板反向抵消
+            // 位移、快照只淡化，壁纸全程静止）；有
+            // 快照时进入页保持不透明、由快照叠层淡
+            // 出揭示（等价双向淡化），无快照时进入
+            // 页自身淡入。不重建视图、不触发重拉、
+            // 滚动位置保留；过渡期进入页保持命中
+            // （复核建议：关命中会吞掉切换后首触），
+            // 快照叠层本身不拦截；底栏与迷你栏在
+            // TabView 层不受影响。
             .opacity(tabOpacity(for: tab))
             .offset(x: tabOffsetX(for: tab))
         }
@@ -1872,8 +1885,9 @@ private struct SoftScrollEdgeModifier: ViewModifier {
 
 /// 离开页快照登记表：每个 tab 栈登记一个 UIKit
 /// 锚点视图（与栈同框），切 tab 时截取窗口快照
-/// 并裁剪到锚点框，作为离开页的单纹理替身淡出
-/// 并反向微移；叠层宿主锚点提供裁剪框的坐标换算基准。
+/// 并裁剪到锚点框，作为离开页的单纹理替身原地
+/// 淡出（fix186 不位移，壁纸静止）；叠层宿主锚点
+/// 提供裁剪框的坐标换算基准。
 /// 快照走 window.snapshotView（GPU 图层拷贝），
 /// 成本一次、远低于离开页整页逐帧合成。
 @MainActor

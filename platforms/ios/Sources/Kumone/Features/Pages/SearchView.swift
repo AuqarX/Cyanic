@@ -1604,6 +1604,9 @@ struct SearchView: View {
     @Environment(\.dismissSearchAction) private var dismissSearchAction
     @Environment(\.openPluginManager) private var openPluginManager
     @Environment(\.colorScheme) private var colorScheme
+    /// tab 过渡背板抵消位移（fix186）：进出搜索
+    /// 过渡时壁纸背板反向抵消整栈微移、保持静止。
+    @Environment(\.tabBackdropCounterOffsetX) private var backdropCounterOffsetX
     /// 查询的唯一事实源：系统搜索条直接绑它，模型只接收
     /// 同步后的值做数据层工作，不再有第二份查询状态。
     @State private var searchText: String = ""
@@ -1658,7 +1661,11 @@ struct SearchView: View {
             // 形态不加（所在栈容器背景已同口径）。
             .background {
                 if isTabRoot {
+                    // 背板抵消位移（fix186）：壁纸静止、
+                    // 内容微移；露边带由栈外同源静态
+                    // 背板补齐（同图同框）。
                     AppWallpaperBackdropView(resolvedColorScheme: colorScheme)
+                        .offset(x: backdropCounterOffsetX)
                 }
             }
             .modifier(SearchSystemFieldModifier(

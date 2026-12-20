@@ -242,10 +242,23 @@ private struct TabTransitionActiveKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+/// tab 过渡背板抵消位移（fix186）：进入页整栈做
+/// 方向微移时，壁纸/封面渐变背板层以等量反向
+/// 位移抵消，背板在屏幕上纹丝不动、只有内容层
+/// 微移；非过渡期与非进入页恒 0。
+private struct TabBackdropCounterOffsetXKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
 extension EnvironmentValues {
     var tabTransitionActive: Bool {
         get { self[TabTransitionActiveKey.self] }
         set { self[TabTransitionActiveKey.self] = newValue }
+    }
+
+    var tabBackdropCounterOffsetX: CGFloat {
+        get { self[TabBackdropCounterOffsetXKey.self] }
+        set { self[TabBackdropCounterOffsetXKey.self] = newValue }
     }
 }
 

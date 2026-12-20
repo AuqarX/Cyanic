@@ -216,6 +216,10 @@ struct ToplistHeroView: View {
 struct LikedPlaylistBackground: View {
     let coverURL: URL?
     @Binding var isLight: Bool
+    /// tab 过渡背板抵消位移（fix186）：回退渐变
+    /// 背板与封面背板同口径静止（封面分支的抵消
+    /// 已在 ArtistFusedBackground 本体内）。
+    @Environment(\.tabBackdropCounterOffsetX) private var backdropCounterOffsetX
 
     var body: some View {
         if let coverURL {
@@ -231,6 +235,11 @@ struct LikedPlaylistBackground: View {
                 endPoint: .bottom
             )
             .ignoresSafeArea()
+            // 背板抵消位移（fix186）：横向扩边 20pt
+            // 后反向抵消整栈微移，不露边带；渐变纵
+            // 向分布，扩边无视觉差。
+            .padding(.horizontal, -20)
+            .offset(x: backdropCounterOffsetX)
             .allowsHitTesting(false)
         }
     }

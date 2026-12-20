@@ -9,6 +9,9 @@ struct FMView: View {
     @Environment(AccountStore.self) private var account
     @Environment(\.openLogin) private var openLogin
     @Environment(\.colorScheme) private var colorScheme
+    /// tab 过渡背板抵消位移（fix186）：整栈微移
+    /// 时封面背板反向抵消保持静止。
+    @Environment(\.tabBackdropCounterOffsetX) private var backdropCounterOffsetX
 
     var body: some View {
         ZStack {
@@ -55,6 +58,10 @@ struct FMView: View {
             )
         }
         .ignoresSafeArea()
+        // 背板抵消位移（fix186）：横向扩边 20pt
+        // 后反向抵消整栈微移，背板静止且不露边带。
+        .padding(.horizontal, -20)
+        .offset(x: backdropCounterOffsetX)
         .animation(AppAnimation.smooth, value: track?.id)
     }
 
