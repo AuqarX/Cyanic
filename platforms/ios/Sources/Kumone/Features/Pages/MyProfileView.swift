@@ -39,11 +39,11 @@ struct MyProfileView: View {
     private var player = PlayerService.shared
     private var pendingSync = PendingFavoriteSyncStore.shared
     @Environment(\.openLogin) private var openLogin
-    /// 沉浸背景明暗（ArtworkPalette 按封面真实平均亮度判定）：
-    /// 驱动整页前景色自适应（colorScheme 环境翻转），
-    /// 与详情页同一机制。状态共享给 TabView 层迷你栏
-    /// （#125：accessory 不在页面环境子树内，须同源信号
-    /// 才能与页面前景同步翻转，避免亮底白字不可读）。
+    /// 沉浸背景明暗（fix180 起与 App 模式同族：深色
+    /// 恒深、浅色恒浅）：驱动整页前景色自适应
+    /// （colorScheme 环境翻转）。状态共享给 TabView 层
+    /// 迷你栏（#125：accessory 不在页面环境子树内，
+    /// 须同源信号才能与页面前景同步翻转）。
     @Bindable private var backdrop = ProfileBackdropLightState.shared
     private var immersiveIsLight: Bool { backdrop.isLight }
     /// 头部计数同批拉到的云端歌单摘要（歌单横滑复用，
@@ -79,12 +79,13 @@ struct MyProfileView: View {
     /// 关时回到系统底色与常规深浅配色。
     private var immersiveEnabled: Bool { settings.profileImmersiveBackground }
 
-    /// 沉浸背板实际明暗（fix180）：App 深色模式下
-    /// 背景强制取封面渐变色压暗，前景恒按深色背板
-    /// 判定，不让浅色封面把整页翻回浅色；App 浅色
-    /// 模式保持原有按封面明暗自适应。
+    /// 沉浸背板实际明暗（fix180）：背板明暗与 App
+    /// 模式同族——深色模式恒深色背板（壁纸对齐压暗
+    /// 或封面渐变压暗）、浅色模式恒浅色背板（壁纸
+    /// 对齐或封面渐变提亮），前景同口径判定，四 tab
+    /// 互切不跳变；不读封面原始明暗信号。
     private var effectiveBackdropIsLight: Bool {
-        immersiveEnabled && colorScheme != .dark && immersiveIsLight
+        immersiveEnabled && colorScheme == .light
     }
 
     /// 沉浸背景有效配色（拆出 body 表达式防类型检查超时）。
@@ -105,7 +106,7 @@ struct MyProfileView: View {
             MyProfileImmersiveBackground(
                 fallbackAvatarURL: currentPlatformAvatarURL,
                 isLight: $backdrop.isLight,
-                forcesDarkBackdrop: colorScheme == .dark)
+                appColorScheme: colorScheme)
         }
     }
 
@@ -137,10 +138,10 @@ struct MyProfileView: View {
         // 状态栏下），与详情页同语言；背景层自成子树观察
         // 播放直读，切歌只重绘背景层。前景自适应走
         // colorScheme 环境翻转（.primary/.secondary、玻璃
-        // 材质、平台字形 .primary 全部随之切换）。App
-        // 浅色时判定来自 ArtworkPalette 对封面的真实平均
-        // 亮度；App 深色时背景取同一封面渐变色压暗一层
-        // 并恒用深色前景（fix180），切换瞬间不闪白。
+        // 材质、平台字形 .primary 全部随之切换）。背板
+        // 明暗与 App 模式同族（fix180）：有静态壁纸时
+        // 取统一壁纸背板与其它 tab 同源，无壁纸时封面
+        // 渐变按模式压暗/提亮，切换不闪白不跳变。
         .background { immersiveBackground }
         .environment(\.colorScheme, effectiveColorScheme)
         .environment(\.detailInk, effectiveDetailInk)
@@ -1508,7 +1509,8 @@ struct MyProfileView: View {
 }
 /// 「我的」页沉浸背景明暗的共享状态（#125）：背景层写入、
 /// 页面前景与 TabView 层迷你栏同读，保证两处翻转同源
-/// 同步（同一 ArtworkPalette 亮度判定、同一 0.60 阈值）。
+/// 同步（fix180 起背板明暗与 App 模式同族，写入值即
+/// 当前模式的背板明暗）。
 /// 相册图片的 Transferable 兜底表示（与报告页同法）。
 private struct ProfileEarphoneImageTransfer: Transferable {
     let data: Data
@@ -1531,34 +1533,56 @@ final class ProfileBackdropLightState {
 /// 背景，复用详情页融合背景（封面模糊铺满 + 取色渐变 +
 /// 融合罩，种子图先画、主图分档解码 1024）。背景层自成
 /// 子树直读播放状态：切歌只重绘背景，内容层不陪跑。
-/// App 浅色时明暗判定来自 ArtworkPalette 对封面小图的
-/// 真实平均亮度（brightness > 0.60 为浅），经 isLight
-/// 回报页面翻转前景色；App 深色时 forcesDarkBackdrop
-/// 让融合背景取封面渐变色压暗一层并回报深色（fix180）。
-/// 无当前歌曲时回退当前平台头像，头像也没有时融合背景
-/// 自带中性渐变兜底。
+/// 背板明暗与 App 模式同族（fix180）：静态壁纸同步到
+/// App 时直接取统一壁纸背板（与其它 tab 的导航容器
+/// 背景、过渡打底同源同呈现，深色叠压罩、浅色原样），
+/// 四 tab 互切不跳变；无壁纸时封面渐变按模式压暗
+/// （深色）或提亮（浅色）并回报同族前景。无当前歌曲
+/// 时回退当前平台头像，头像也没有时融合背景自带中性
+/// 渐变兜底。
 private struct MyProfileImmersiveBackground: View {
     let fallbackAvatarURL: URL?
     @Binding var isLight: Bool
-    let forcesDarkBackdrop: Bool
+    let appColorScheme: ColorScheme
     private var player = PlayerService.shared
+    private var backgroundStore = BackgroundImageStore.shared
     private var imageURL: URL? {
         player.currentTrack?.album.picUrl?.resizedImageURL(1024) ?? fallbackAvatarURL
     }
 
-    init(fallbackAvatarURL: URL?, isLight: Binding<Bool>, forcesDarkBackdrop: Bool) {
+    /// 壁纸对齐是否生效：与统一背板同口径（syncToApp
+    /// 开且当前方案有图，方案图缺失时回退另一张，
+    /// 与其它 tab 显示的同一张）。
+    private var wallpaperAligned: Bool {
+        backgroundStore.syncToApp
+            && backgroundStore.image(for: appColorScheme) != nil
+    }
+
+    init(fallbackAvatarURL: URL?, isLight: Binding<Bool>, appColorScheme: ColorScheme) {
         self.fallbackAvatarURL = fallbackAvatarURL
         self._isLight = isLight
-        self.forcesDarkBackdrop = forcesDarkBackdrop
+        self.appColorScheme = appColorScheme
     }
 
     var body: some View {
-        ArtistFusedBackground(
-            imageURL: imageURL,
-            isLight: $isLight,
-            forcesDarkBackdrop: forcesDarkBackdrop)
-            .gatedAnimation(Theme.Animation.emphasis, value: imageURL)
-            .gatedAnimation(Theme.Animation.emphasis, value: forcesDarkBackdrop)
+        Group {
+            if wallpaperAligned {
+                AppWallpaperBackdropView(resolvedColorScheme: appColorScheme)
+                    .onAppear { isLight = appColorScheme == .light }
+                    .onChange(of: appColorScheme) { _, scheme in
+                        isLight = scheme == .light
+                    }
+            } else {
+                ArtistFusedBackground(
+                    imageURL: imageURL,
+                    isLight: $isLight,
+                    forcesDarkBackdrop: appColorScheme == .dark,
+                    forcesLightBackdrop: appColorScheme == .light)
+                    .gatedAnimation(Theme.Animation.emphasis, value: imageURL)
+                    .gatedAnimation(Theme.Animation.emphasis, value: appColorScheme)
+            }
+        }
+        .gatedAnimation(Theme.Animation.emphasis, value: wallpaperAligned)
     }
 }
 

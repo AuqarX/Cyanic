@@ -668,6 +668,14 @@ public struct IOSMainWindow: View {
         // 下滚收缩由 tabBarMinimizeBehavior 接管。部署目标
         // iOS 26.0，这套 API 恒可用，不再保留自定义 dock。
         iOS26TabInterface
+        // 过渡不透明打底（fix180）：与各 tab 导航容器
+        // 背景同源的统一背板全屏垫在 TabView 之下，
+        // 交叉淡化期间进入页 98% 缩放露边、页面透明
+        // 区与快照 99.5% 缩放环只露这层同源背板，
+        // 不露窗体底色，深浅两模式都不闪白/闪跳。
+        .background {
+            AppWallpaperBackdropView(resolvedColorScheme: resolvedColorScheme)
+        }
         .background { TabSnapshotHostAnchor(registry: snapshotRegistry) }
         .overlay(alignment: .topLeading) { outgoingSnapshotOverlay }
         .environment(\.tabTransitionActive, transitionInFlight)
@@ -1131,7 +1139,13 @@ public struct IOSMainWindow: View {
         // 底栏与迷你播放器在全部 tab 的任意深度页面常驻
         // 显示（#117）：不在栈根或 push 页上做任何 tabBar
         // 隐藏，系统底栏与 accessory 由 TabView 层统一呈现。
-        .background(Color.clear)
+        // 每 tab 自带未缩放打底（fix180 复核 L1）：缩放
+        // 作用在栈内层，本层背景不随缩放，过渡中段快照
+        // 与进入页边缘之间的露边带只露同源背板，与
+        // TabView 宿主是否透明无关。
+        .background {
+            AppWallpaperBackdropView(resolvedColorScheme: resolvedColorScheme)
+        }
     }
 
     private func binding(for tab: IOSTab) -> Binding<NavigationPath> {
@@ -1649,31 +1663,15 @@ final class RootAppearanceMirror {
 private struct RootWallpaperLayer: View {
     let resolvedColorScheme: ColorScheme
 
-    private var backgroundStore = BackgroundImageStore.shared
-
-    /// 壁纸同步到应用页面的有效值，与设置页开关
-    /// 同口径：只看静态壁纸的同步开关。
-    private var effectiveWallpaperSyncToApp: Bool {
-        backgroundStore.syncToApp
-    }
-
     init(resolvedColorScheme: ColorScheme) {
         self.resolvedColorScheme = resolvedColorScheme
     }
 
     var body: some View {
-        Group {
-            if effectiveWallpaperSyncToApp, let image = backgroundStore.image(for: resolvedColorScheme) {
-                MoumusicWallpaperView(
-                    image: image,
-                    blurRadius: backgroundStore.blurRadius,
-                    dimAmount: 0.16
-                )
-            } else {
-                Color(uiColor: .systemBackground)
-            }
-        }
-        .animation(AppAnimation.smooth, value: backgroundStore.image != nil)
+        // 统一背板（fix180）：深色模式壁纸叠深色压罩，
+        // 与 tab 过渡打底、「我的」页壁纸对齐背景同源
+        // 同呈现，四 tab 明暗同口径。
+        AppWallpaperBackdropView(resolvedColorScheme: resolvedColorScheme)
     }
 }
 
@@ -1718,14 +1716,13 @@ private struct MiniPlayerAccessoryView: View {
         selectedTab == .profile && appearanceMirror.profileImmersiveBackground
     }
 
-    /// 「我的」页背板实际明暗（fix180）：App 深色时
-    /// 背景已强制压暗，迷你栏恒按深色背板判定，
-    /// 不读浅色封面留下的旧浅色信号；App 浅色时
-    /// 保持原有封面明暗自适应。
+    /// 「我的」页背板实际明暗（fix180）：沉浸背景开
+    /// 时背板明暗与 App 模式同族——深色恒深色背板、
+    /// 浅色恒浅色背板（壁纸对齐或封面压暗/提亮），
+    /// 迷你栏同口径判定，不读封面原始明暗信号，
+    /// 过渡瞬间不残留异族墨色。
     private var profileBackdropIsLight: Bool {
-        profileBackdropActive
-            && resolvedColorScheme != .dark
-            && profileBackdrop.isLight
+        profileBackdropActive && resolvedColorScheme == .light
     }
 
     private var miniPlayerColorScheme: ColorScheme {

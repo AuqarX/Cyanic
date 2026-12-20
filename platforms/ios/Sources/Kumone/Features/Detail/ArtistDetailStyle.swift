@@ -380,9 +380,9 @@ extension View {
 /// 背景与前景墨色同帧切换、不出两态不一致）。
 /// 无封面时回退调色板渐变。网易版与 LX 版（QQ
 /// 等）都走这里，入口不同、背景规则一致。「我的」
-/// 页在深色模式下可要求强制深色背板：仍取封面
-/// 色相与饱和度生成渐变，但亮度压入深色区间并
-/// 加深压罩，同时回报深色前景；详情页默认不启用。
+/// 页可要求强制深色或浅色背板：仍取封面色相与
+/// 饱和度生成渐变，但亮度压入目标明暗区间并配
+/// 同族压罩，同时回报同族前景；详情页默认不启用。
 struct ArtistFusedBackground: View {
     let imageURL: URL?
     /// 背景明暗回报给页面：浅色封面为 true，
@@ -392,6 +392,10 @@ struct ArtistFusedBackground: View {
     /// 封面本身再浅也只生成深色渐变与深色压罩，
     /// 避免深色模式切入「我的」页时整页闪白。
     let forcesDarkBackdrop: Bool
+    /// 浅色模式专用提亮（fix180，仅「我的」页传入）：
+    /// 封面本身再深也只生成浅色渐变与浅色压罩，
+    /// 与其它 tab 的浅色背板同明暗族，互切不跳变。
+    let forcesLightBackdrop: Bool
 
     @State private var colors: ArtworkColors = .fallback
     /// colors 当前对应的图片 URL：深浅切换只改
@@ -402,17 +406,30 @@ struct ArtistFusedBackground: View {
     init(
         imageURL: URL?,
         isLight: Binding<Bool> = .constant(false),
-        forcesDarkBackdrop: Bool = false
+        forcesDarkBackdrop: Bool = false,
+        forcesLightBackdrop: Bool = false
     ) {
         self.imageURL = imageURL
         self._isLight = isLight
         self.forcesDarkBackdrop = forcesDarkBackdrop
+        self.forcesLightBackdrop = forcesLightBackdrop
     }
 
     /// 实际参与渐变、压罩与前景回报的明暗。强制
-    /// 深色时不看封面原始亮度，首帧即为深色背板。
+    /// 深/浅时不看封面原始亮度，首帧即为目标明暗
+    /// 族背板；两者同传时深色优先（调用方互斥传入）。
     private var effectiveIsLight: Bool {
-        forcesDarkBackdrop ? false : colors.isLight
+        if forcesDarkBackdrop { return false }
+        if forcesLightBackdrop { return true }
+        return colors.isLight
+    }
+
+    /// 回报给页面的明暗值：与 effectiveIsLight 同源，
+    /// 强制深/浅时不回封面原始判定。
+    private func reportedIsLight(paletteIsLight: Bool) -> Bool {
+        if forcesDarkBackdrop { return false }
+        if forcesLightBackdrop { return true }
+        return paletteIsLight
     }
 
     /// 无封面（或封面未到）时的回退渐变：全页一条
@@ -422,11 +439,19 @@ struct ArtistFusedBackground: View {
         let h = colors.hue
         let sat = colors.saturation
         if effectiveIsLight {
-            let top = min(max(colors.brightness, 0.72), 0.94)
+            // 浅色模式强制提亮时，深色封面的原始亮度映射
+            // 到 0.78–0.94 并收一档饱和度，再由下方浅色
+            // 压罩继续提亮；色相仍来自封面。
+            let top = forcesLightBackdrop
+                ? min(max(colors.brightness * 0.55 + 0.45, 0.78), 0.94)
+                : min(max(colors.brightness, 0.72), 0.94)
+            let topSaturation = sat * (forcesLightBackdrop ? 0.72 : 0.9)
+            let middleSaturation = sat * (forcesLightBackdrop ? 0.42 : 0.5)
+            let bottomSaturation = sat * (forcesLightBackdrop ? 0.18 : 0.22)
             return [
-                .init(color: Color(hue: h, saturation: sat * 0.9, brightness: top), location: 0),
-                .init(color: Color(hue: h, saturation: sat * 0.5, brightness: 0.96), location: 0.55),
-                .init(color: Color(hue: h, saturation: sat * 0.22, brightness: 0.985), location: 1)
+                .init(color: Color(hue: h, saturation: topSaturation, brightness: top), location: 0),
+                .init(color: Color(hue: h, saturation: middleSaturation, brightness: 0.96), location: 0.55),
+                .init(color: Color(hue: h, saturation: bottomSaturation, brightness: 0.985), location: 1)
             ]
         }
         // 深色/中等亮度封面：顶部封顶压到 0.44，下半部再压深一档，
@@ -455,6 +480,12 @@ struct ArtistFusedBackground: View {
     /// 一层，浅色封面图本身也不会把背板顶回近白。
     private var scrimStops: [Gradient.Stop] {
         if effectiveIsLight {
+            if forcesLightBackdrop {
+                return [
+                    .init(color: .white.opacity(0.52), location: 0),
+                    .init(color: .white.opacity(0.68), location: 1)
+                ]
+            }
             return [
                 .init(color: .white.opacity(0.40), location: 0),
                 .init(color: .white.opacity(0.58), location: 1)
@@ -517,8 +548,8 @@ struct ArtistFusedBackground: View {
                         .blur(radius: 15)
                         .drawingGroup()
                         .scaleEffect(12 * 1.3)
-                        .brightness(forcesDarkBackdrop ? -0.12 : 0)
-                        .saturation(forcesDarkBackdrop ? 1.05 : 1.15)
+                        .brightness(forcesDarkBackdrop ? -0.12 : (forcesLightBackdrop ? 0.12 : 0))
+                        .saturation(forcesDarkBackdrop || forcesLightBackdrop ? 1.05 : 1.15)
                 }
 
                 // 可读性压罩：浅色封面罩白、深色封面罩
@@ -541,23 +572,27 @@ struct ArtistFusedBackground: View {
         .gatedAnimation(Theme.Animation.emphasis, value: colors)
         .gatedAnimation(Theme.Animation.emphasis, value: isLight)
         .gatedAnimation(Theme.Animation.emphasis, value: forcesDarkBackdrop)
-        .onChange(of: forcesDarkBackdrop) { _, forcesDark in
+        .gatedAnimation(Theme.Animation.emphasis, value: forcesLightBackdrop)
+        .onChange(of: forcesDarkBackdrop) { _, _ in
             // App 深浅切换同帧同步回报值（下方 task 也会
             // 因 id 变化重跑取色，但回报先行一步，页面与
-            // 迷你栏不残留上一外观的浅色前景判定）。
-            isLight = forcesDark ? false : colors.isLight
+            // 迷你栏不残留上一外观的前景判定）。
+            isLight = reportedIsLight(paletteIsLight: colors.isLight)
         }
-        // task id 纳入 forcesDarkBackdrop：App 深浅切换时
-        // 取消旧取色任务重跑，旧任务 await 后不会用切换前
-        // 捕获的压暗值覆盖 onChange 刚同步的回报值。
-        .task(id: "\(imageURL?.absoluteString ?? "none")-\(forcesDarkBackdrop)") {
+        .onChange(of: forcesLightBackdrop) { _, _ in
+            isLight = reportedIsLight(paletteIsLight: colors.isLight)
+        }
+        // task id 纳入两个强制标记：App 深浅切换时取消
+        // 旧取色任务重跑，旧任务 await 后不会用切换前
+        // 捕获的标记覆盖 onChange 刚同步的回报值。
+        .task(id: "\(imageURL?.absoluteString ?? "none")-\(forcesDarkBackdrop)-\(forcesLightBackdrop)") {
             // 仅图片变化时重置调色板；深浅切换时 colors
-            // 仍是当前封面的取色，直接按新压暗口径重算
+            // 仍是当前封面的取色，直接按新明暗口径重算
             // 渐变，不短暂去饱和。
             if paletteImageURL != imageURL {
                 colors = .fallback
             }
-            isLight = forcesDarkBackdrop ? false : colors.isLight
+            isLight = reportedIsLight(paletteIsLight: colors.isLight)
             guard let imageURL else {
                 paletteImageURL = nil
                 return
@@ -568,7 +603,7 @@ struct ArtistFusedBackground: View {
                 let palette = ArtworkPalette.extract(from: seed, cacheKey: imageURL.absoluteString)
                 colors = palette
                 paletteImageURL = imageURL
-                isLight = forcesDarkBackdrop ? false : palette.isLight
+                isLight = reportedIsLight(paletteIsLight: palette.isLight)
             }
             guard let image = await ImageCache.shared.image(for: imageURL),
                   !Task.isCancelled else { return }
@@ -577,7 +612,7 @@ struct ArtistFusedBackground: View {
             // Motion 开时近瞬时），此处只赋值。
             colors = palette
             paletteImageURL = imageURL
-            isLight = forcesDarkBackdrop ? false : palette.isLight
+            isLight = reportedIsLight(paletteIsLight: palette.isLight)
         }
     }
 }

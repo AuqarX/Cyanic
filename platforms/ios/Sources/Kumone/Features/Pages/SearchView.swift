@@ -1603,6 +1603,7 @@ struct SearchView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dismissSearchAction) private var dismissSearchAction
     @Environment(\.openPluginManager) private var openPluginManager
+    @Environment(\.colorScheme) private var colorScheme
     /// 查询的唯一事实源：系统搜索条直接绑它，模型只接收
     /// 同步后的值做数据层工作，不再有第二份查询状态。
     @State private var searchText: String = ""
@@ -1650,6 +1651,16 @@ struct SearchView: View {
 
     var body: some View {
         searchScrollView
+            // 搜索页背景先行铺满（fix180）：tab 根页形态
+            // 自带与其它 tab 同源的统一背板，进出搜索的
+            // 过渡首帧即不透明同口径背景，不等系统搜索
+            // 呈现与容器背景的时序、不露窗体底色。push
+            // 形态不加（所在栈容器背景已同口径）。
+            .background {
+                if isTabRoot {
+                    AppWallpaperBackdropView(resolvedColorScheme: colorScheme)
+                }
+            }
             .modifier(SearchSystemFieldModifier(
                 isEnabled: usesSystemSearchField,
                 text: $searchText,

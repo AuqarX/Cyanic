@@ -331,6 +331,65 @@ struct MoumusicWallpaperView: View {
     }
 }
 
+/// 全 App 统一的页面背板（fix180）：四 tab 的导航容器
+/// 背景、tab 过渡打底与「我的」页壁纸对齐背景共用同一
+/// 呈现——壁纸同步时取当前方案壁纸（同图、同模糊、
+/// 同 0.16 压暗），深色模式再叠一层深色渐变压罩把
+/// 亮壁纸压入深色明暗族；无壁纸时回系统底色。过渡
+/// 缩放露边与页面透明区只露这层同源背板，不露窗体
+/// 底色，四 tab 明暗同口径、互切不闪跳。
+struct AppWallpaperBackdropView: View {
+    let resolvedColorScheme: ColorScheme
+
+    private var backgroundStore = BackgroundImageStore.shared
+
+    /// 壁纸同步到应用页面的有效值，与设置页开关同
+    /// 口径：只看静态壁纸的同步开关。
+    private var effectiveWallpaperSyncToApp: Bool {
+        backgroundStore.syncToApp
+    }
+
+    init(resolvedColorScheme: ColorScheme) {
+        self.resolvedColorScheme = resolvedColorScheme
+    }
+
+    var body: some View {
+        Group {
+            if effectiveWallpaperSyncToApp,
+               let image = backgroundStore.image(for: resolvedColorScheme) {
+                ZStack {
+                    MoumusicWallpaperView(
+                        image: image,
+                        blurRadius: backgroundStore.blurRadius,
+                        dimAmount: 0.16
+                    )
+                    if resolvedColorScheme == .dark {
+                        // 深色压罩：亮壁纸（或深色方案回退
+                        // 到浅色图时）压入深色明暗族，与
+                        // 「我的」页压暗封面同量级，白字
+                        // 与玻璃面在四 tab 都够对比。
+                        LinearGradient(
+                            stops: [
+                                .init(color: .black.opacity(0.40), location: 0),
+                                .init(color: .black.opacity(0.54), location: 1)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom)
+                    }
+                }
+            } else {
+                Color(uiColor: .systemBackground)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .animation(AppAnimation.smooth, value: backgroundStore.image != nil)
+        .animation(AppAnimation.smooth, value: resolvedColorScheme)
+    }
+}
+
 /// A low-frequency artwork glow migrated from Beans' AmbientGlowView.
 /// The glow is artwork-driven rather than a second global wallpaper layer,
 /// and is drawn as a static frame (the former ambience settings were
