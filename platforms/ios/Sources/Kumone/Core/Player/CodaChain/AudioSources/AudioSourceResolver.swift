@@ -382,7 +382,12 @@ struct PluginPlatformSource: AudioSource, Sendable {
     /// it, so misses remembered under the old session stop
     /// benching the song immediately.
     private func sessionKey() async -> String {
-        await MainActor.run { plugin.sessionFingerprint ?? "" }
+        // The fingerprint lives on the owning `ScriptPlatform`
+        // (keyed by the same source id), not on the audio
+        // source itself.
+        await MainActor.run {
+            PluginManager.shared.platforms[plugin.sourceID]?.sessionFingerprint ?? ""
+        }
     }
 
     func resolve(_ query: AudioSourceQuery, quality: AudioQuality) async throws -> AudioSourceStream? {

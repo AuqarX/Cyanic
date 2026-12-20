@@ -890,7 +890,7 @@ enum PlaybackSourceResolver {
     static func officialQualities(track: Track) async -> SectionResult {
         let query = AudioSourceQuery(track: track)
         guard let own = AudioSourceResolver.ownPlatformSource(query) else {
-            return SectionResult(failure: missingOwnSourceReason(query.origin))
+            return SectionResult(failure: query.origin.map { missingOwnSourceReason($0) } ?? "没有官方音源")
         }
         return await sectionResult(source: own, query: query)
     }

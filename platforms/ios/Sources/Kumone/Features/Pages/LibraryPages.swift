@@ -136,7 +136,7 @@ struct CloudView: View {
                 } else if let loadError {
                     VStack(spacing: Theme.Spacing.xxl) {
                         EmptyStateView(icon: "icloud.slash", title: "云盘暂时不可用",
-                                       subtitle: loadError)
+                                       subtitle: LocalizedStringKey(loadError))
                         Button("重新加载") { Task { await load() } }
                             .buttonStyle(.borderedProminent)
                     }
