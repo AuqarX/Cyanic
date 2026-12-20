@@ -410,6 +410,24 @@ final class CodaChainCustomSourceStore: ObservableObject {
         return (runtime, capabilities)
     }
 
+    /// Drops the resident runtime and loads the script
+    /// afresh (fix168): the recovery path when a resolve
+    /// finds the runtime missing or wedged — a memory
+    /// reclaim or a replaced in-flight load rebuilds
+    /// instead of reporting the script as never ready.
+    func reloadRuntime(for id: String) async throws -> (LXScriptRuntime, LXScriptRuntime.Capabilities) {
+        if let pending = loading[id] {
+            // Let an in-flight load settle first: cancelling
+            // it would fail every other resolve waiting on
+            // the same script. The load is bounded by the
+            // runtime's init timeout, so this cannot hang.
+            _ = try? await pending.task.value
+            if runtimes[id] != nil { return try await runtime(for: id) }
+        }
+        unload(id)
+        return try await runtime(for: id)
+    }
+
     @discardableResult
     private func capabilities(of id: String) async throws -> LXScriptRuntime.Capabilities {
         if let pending = loading[id] { return try await pending.task.value }

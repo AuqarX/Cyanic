@@ -419,7 +419,7 @@ struct PluginShadowSource: AudioSource, Sendable {
         // The plugin answered with no stream and no refusal
         // (kept for source shapes that still return nil): a
         // definite miss, remembered like a `noStream` refusal.
-        let miss = AudioSourceMiss.noStream("插件没有返回可播放地址")
+        let miss = AudioSourceMiss.noStream("插件未返回播放地址（期望档 \(String(describing: quality))，无拒绝原因）")
         await PluginMissMemory.shared.remember(
             miss, source: plugin.sourceID, query: query, quality: quality)
         return try await builtinStream(query, quality: quality, pluginError: miss, journal: true)

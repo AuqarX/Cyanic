@@ -248,7 +248,7 @@ final class LXHostCoordinator {
             if Date().timeIntervalSince(cached.at) < cooldown {
                 throw CodaChainResolveError.allSourcesFailed([
                     .init(source: .custom, kind: .noStream,
-                          reason: cached.reason.isEmpty ? "LX 音源没有返回可播放地址" : cached.reason),
+                          reason: cached.reason.isEmpty ? "脚本未返回任何档位结果（预取冷却）" : cached.reason),
                 ])
             }
         }
@@ -275,7 +275,7 @@ final class LXHostCoordinator {
             let active = states.filter { state in !state.done && state.tokens.contains { Self.round(of: $0) == round } }
             guard !active.isEmpty else { continue }
             let runs: [@Sendable () async -> QualityRace.Answer<AudioSourceStream>] = active.map { state in
-                { await Self.answer(state, round: round, query: query, priority: priority) }
+                { await Self.answer(state, round: round, query: query, priority: priority, store: store) }
             }
             // At the master stop (fix166): an answer below
             // the master tier does not win the round at
@@ -341,11 +341,15 @@ final class LXHostCoordinator {
             detail: "《\(query.track.name)》条目 \(states.count) 个，耗时 \(String(format: "%.1f", Date().timeIntervalSince(started)))s：\(failure.errorDescription ?? "")", runCategory: .source)
         var reason = failure.errorDescription ?? ""
         if reason.isEmpty {
-            // No entry named a refusal (fix166): say so
-            // plainly instead of the generic no-address
-            // line, and do not bench the song in the
-            // prefetch cooldown for an unnamed transient.
-            reason = "脚本未返回任何档位结果"
+            // No entry named a refusal: carry the per-entry
+            // state summary instead of a generic no-address
+            // line (fix168), and do not bench the song in
+            // the prefetch cooldown for an unnamed
+            // transient.
+            let summary = states.map { state in
+                state.reason ?? "\(CustomSourcePin.platformName(state.entry.platform)) 未提问"
+            }.joined(separator: "；")
+            reason = summary.isEmpty ? "脚本未返回任何档位结果" : summary
         }
         if priority != .user, failure.errorDescription?.isEmpty == false {
             let attempts = (prefetchFailures[failureKey]?.attempts ?? 0) + 1
@@ -361,7 +365,7 @@ final class LXHostCoordinator {
         }
         throw CodaChainResolveError.allSourcesFailed([
             .init(source: .custom, kind: .noStream,
-                  reason: reason.isEmpty ? "LX 音源没有返回可播放地址" : reason),
+                  reason: reason.isEmpty ? "脚本未返回任何档位结果" : reason),
         ])
     }
 
@@ -382,7 +386,55 @@ final class LXHostCoordinator {
     private func ladderProbe(query: AudioSourceQuery, goal: QualityRace.Goal,
                              states: [EntryState], deadline: QualityRace.Deadline,
                              priority: CodaChainCustomSourcePriority) async -> AudioSourceStream? {
-        let rounds = Set(states.flatMap { $0.tokens.map(Self.round) }).sorted(by: >)
+        // Pins are built from each script's live capabilities
+        // (fix168), not from prepare's tokens: on build-166
+        // prepare left every entry unarmed and done, the old
+        // `where !state.done` gate then skipped the whole
+        // ladder, and no 选档行 ever reached the log. Loading
+        // here is the same bounded retry prepare uses, and
+        // askPin loads on its own path too, so a transient
+        // prepare failure no longer decides the outcome.
+        let store = CodaChainCustomSourceStore.shared
+        var pinsByRound: [Int: [(pin: CustomSourcePin, state: EntryState)]] = [:]
+        var attemptedScripts: Set<String> = []
+        var capabilitiesByScript: [String: LXScriptRuntime.Capabilities] = [:]
+        for state in states {
+            // The build phase honors the same deadline as
+            // the probe phase: script loads must not eat
+            // the whole preparation budget before a single
+            // pin is asked (fix168 review).
+            guard ContinuousClock.now < deadline.instant, !Task.isCancelled else { break }
+            let scriptID = state.entry.scriptID
+            if !attemptedScripts.contains(scriptID) {
+                attemptedScripts.insert(scriptID)
+                switch await Self.loadRuntimeWithRetry(scriptID, store: store) {
+                case .success(let (runtime, capabilities)):
+                    capabilitiesByScript[scriptID] = capabilities
+                    for peer in states where peer.entry.scriptID == scriptID {
+                        if peer.runtime == nil { peer.runtime = runtime }
+                    }
+                case .failure(let error):
+                    for peer in states where peer.entry.scriptID == scriptID {
+                        peer.noteError(error)
+                    }
+                }
+            }
+            guard let declared = capabilitiesByScript[scriptID]?[state.entry.platform] else {
+                if capabilitiesByScript[scriptID] != nil {
+                    state.noteError(AudioSourceMiss.noStream("不支持\(CustomSourcePin.platformName(state.entry.platform))"))
+                }
+                continue
+            }
+            let tokens = LXQualityToken.tokens(for: goal.wanted, declared: declared, spatial: goal.spatial)
+            if state.tokens.isEmpty { state.tokens = tokens }
+            for token in tokens {
+                let pin = CustomSourcePin(
+                    sourceID: scriptID, sourceName: state.entry.script,
+                    platform: state.entry.platform, token: token)
+                pinsByRound[Self.round(of: token), default: []].append((pin: pin, state: state))
+            }
+        }
+        let rounds = pinsByRound.keys.sorted(by: >)
         var best: (stream: AudioSourceStream, rank: Int)?
         func consider(_ stream: AudioSourceStream, pin: CustomSourcePin) -> Bool {
             var stream = stream
@@ -392,15 +444,15 @@ final class LXHostCoordinator {
             return goal.meets(stream.quality)
         }
         for round in rounds {
-            for state in states where !state.done {
+            for (pin, state) in pinsByRound[round] ?? [] where !state.done {
                 guard ContinuousClock.now < deadline.instant, !Task.isCancelled else {
-                    if let best { logLadder(query: query, stream: best.stream, priority: priority) }
+                    if let best {
+                        logLadder(query: query, stream: best.stream, priority: priority)
+                    } else {
+                        logLadderMiss(query: query, states: states, priority: priority)
+                    }
                     return best?.stream
                 }
-                guard let token = state.tokens.first(where: { Self.round(of: $0) == round }) else { continue }
-                let pin = CustomSourcePin(
-                    sourceID: state.entry.scriptID, sourceName: state.entry.script,
-                    platform: state.entry.platform, token: token)
                 if let known = CodaChainCustomSourceResults.shared.outcome(
                     query, pin, failureMaxAge: priority == .user ? 30 : .infinity) {
                     switch known {
@@ -427,14 +479,37 @@ final class LXHostCoordinator {
                 case .failed(let reason, _):
                     state.noteError(AudioSourceMiss.noStream(reason))
                 case .cancelled:
-                    if let best { logLadder(query: query, stream: best.stream, priority: priority) }
+                    if let best {
+                        logLadder(query: query, stream: best.stream, priority: priority)
+                    } else {
+                        logLadderMiss(query: query, states: states, priority: priority)
+                    }
                     return best?.stream
                 }
             }
             if let best, goal.meets(best.stream.quality) { break }
         }
-        if let best { logLadder(query: query, stream: best.stream, priority: priority) }
+        if let best {
+            logLadder(query: query, stream: best.stream, priority: priority)
+        } else {
+            logLadderMiss(query: query, states: states, priority: priority)
+        }
         return best?.stream
+    }
+
+    /// The ladder locked nothing: leave the per-entry
+    /// reasons in the log so the failure names its tier
+    /// and cause, on every exit path (fix168).
+    private func logLadderMiss(query: AudioSourceQuery, states: [EntryState],
+                               priority: CodaChainCustomSourcePriority) {
+        let reasons = states.map { state in
+            state.reason ?? "\(CustomSourcePin.platformName(state.entry.platform)) 未提问"
+        }.joined(separator: "；")
+        DiagnosticLogStore.shared.append(
+            level: .warning, category: "音源解析",
+            message: priority == .user ? "阶梯选档无结果" : "预备选档无结果",
+            detail: "《\(query.track.name)》\(reasons)",
+            runCategory: .source)
     }
 
     /// One line per locked ladder result: which source,
@@ -460,22 +535,26 @@ final class LXHostCoordinator {
         return score
     }
 
-    /// Loads every script once (in parallel) and works out the
-    /// tiers each entry asks; a script that fails to load, or a
-    /// platform it does not serve, answers no round.
+    /// Loads every script and works out the tiers each entry
+    /// asks; a platform a script does not serve answers no
+    /// round. Loads run one script at a time with a bounded
+    /// retry (fix168): on build-166 every entry of the
+    /// resident script reported a runtime-not-ready reason
+    /// long after the host-ready line had landed, and no entry
+    /// ever reached the script. The parallel task-group load
+    /// could hand this function no result for a script at
+    /// all; a sequential load cannot lose a result that
+    /// way — each script ends armed, or failed with the
+    /// store's own named reason. A load failure no longer
+    /// marks the entry done: the ladder probe loads on
+    /// demand, so a transient failure here must not bar
+    /// the entry from it.
     private nonisolated static func prepare(_ states: [EntryState], goal: QualityRace.Goal,
                                 store: CodaChainCustomSourceStore) async {
         let scripts = Array(Set(states.map(\.entry.scriptID)))
-        let loaded: [String: Result<(LXScriptRuntime, LXScriptRuntime.Capabilities), Error>] = await withTaskGroup(
-            of: (String, Result<(LXScriptRuntime, LXScriptRuntime.Capabilities), Error>).self) { group in
-            for id in scripts {
-                group.addTask {
-                    do { return (id, .success(try await store.runtime(for: id))) } catch { return (id, .failure(error)) }
-                }
-            }
-            var loaded: [String: Result<(LXScriptRuntime, LXScriptRuntime.Capabilities), Error>] = [:]
-            for await (id, result) in group { loaded[id] = result }
-            return loaded
+        var loaded: [String: Result<(LXScriptRuntime, LXScriptRuntime.Capabilities), Error>] = [:]
+        for id in scripts {
+            loaded[id] = await loadRuntimeWithRetry(id, store: store)
         }
         for state in states {
             switch loaded[state.entry.scriptID] {
@@ -489,15 +568,47 @@ final class LXHostCoordinator {
                 state.tokens = LXQualityToken.tokens(for: goal.wanted, declared: declared, spatial: goal.spatial)
             case .failure(let error)?:
                 state.firstError = error
-                state.done = true
             case nil:
-                // No load result at all: name it, or the entry
-                // fails silently and the whole resolve reports
-                // an unnamed no-address (fix166b).
-                state.firstError = AudioSourceMiss.noStream("音源运行时未就绪")
-                state.done = true
+                state.firstError = AudioSourceMiss.noStream("音源脚本加载结果丢失")
             }
         }
+    }
+
+    /// One script's runtime, with bounded retries: a plain
+    /// load, then a forced reload that drops the resident
+    /// runtime and loads afresh, so a runtime lost to a
+    /// memory reclaim or a replaced in-flight load is
+    /// rebuilt instead of reported as never ready (fix168).
+    /// The wait is bounded — at most three attempts with a
+    /// short backoff — never an instant refusal.
+    private nonisolated static func loadRuntimeWithRetry(_ id: String, store: CodaChainCustomSourceStore) async -> Result<(LXScriptRuntime, LXScriptRuntime.Capabilities), Error> {
+        var lastError: Error = LXScriptRuntime.RuntimeError.notLoaded
+        for attempt in 0..<3 {
+            // Cancellation ends the retry at once: a resolve
+            // the race already abandoned must not keep
+            // loading scripts behind it (fix168 review).
+            if Task.isCancelled { return .failure(CancellationError()) }
+            do {
+                return .success(try await store.runtime(for: id))
+            } catch is CancellationError {
+                return .failure(CancellationError())
+            } catch {
+                lastError = error
+            }
+            if attempt == 1 {
+                do {
+                    return .success(try await store.reloadRuntime(for: id))
+                } catch is CancellationError {
+                    return .failure(CancellationError())
+                } catch {
+                    lastError = error
+                }
+            }
+            if attempt < 2 {
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+        return .failure(lastError)
     }
 
     /// One entry's answer in one round: the first of its tokens
@@ -509,7 +620,8 @@ final class LXHostCoordinator {
     /// the check is kept for the entry's last round.
     private nonisolated static func answer(_ state: EntryState, round: Int,
                                query: AudioSourceQuery,
-                               priority: CodaChainCustomSourcePriority) async -> QualityRace.Answer<AudioSourceStream> {
+                               priority: CodaChainCustomSourcePriority,
+                               store: CodaChainCustomSourceStore) async -> QualityRace.Answer<AudioSourceStream> {
         let entry = state.entry
         let script = (id: entry.scriptID, name: entry.script)
         let platform = entry.platform
@@ -557,13 +669,21 @@ final class LXHostCoordinator {
                     state.info = fetched
                     info = fetched
                 }
-                guard let runtime = state.runtime, let info else {
-                    // Never fail unnamed (fix166b): a missing
-                    // runtime here means prepare did not arm
-                    // this entry.
-                    state.noteError(AudioSourceMiss.noStream("音源运行时未就绪"))
-                    break
+                var runtime = state.runtime
+                if runtime == nil {
+                    // Prepare could not arm this entry; load
+                    // on demand with the same bounded retry
+                    // instead of refusing the round outright
+                    // (fix168).
+                    switch await loadRuntimeWithRetry(script.id, store: store) {
+                    case .success(let (loadedRuntime, _)):
+                        state.runtime = loadedRuntime
+                        runtime = loadedRuntime
+                    case .failure(let error):
+                        state.noteError(error)
+                    }
                 }
+                guard let runtime, let info else { break }
                 let result = try await ask(pin, info: info, runtime: runtime, query: query).stream
                 // The server did not answer the check: a lower tier may.
                 if result.quality == nil {
@@ -622,13 +742,29 @@ final class LXHostCoordinator {
                 }
                 return answer
             } catch {
-                let reason = PlaybackFailure.describe(error)
+                // Name the refusal with its platform and tier
+                // (fix168): a script error used to surface as
+                // the bare "音源没有返回有效地址", which
+                // hid which tier refused and what the script
+                // actually said.
+                let platformName = CustomSourcePin.platformName(pin.platform)
+                let named: Error
+                if case LXScriptRuntime.RuntimeError.script(let message) = error {
+                    let detail = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                    named = AudioSourceMiss.noStream(
+                        detail.isEmpty
+                            ? "脚本未返回地址（\(platformName) \(pin.token) 档无结果）"
+                            : "脚本报错：\(detail)（\(platformName) \(pin.token)）")
+                } else {
+                    named = error
+                }
+                let reason = PlaybackFailure.describe(named)
                 await MainActor.run {
                     guard !(error is CancellationError) else { return }
                     CodaChainCustomSourceResults.shared.record(query, pin, .failed(reason))
                     CodaChainCustomSourceStats.shared.note(pin.sourceID, platform: pin.platform, token: pin.token, found: false)
                 }
-                throw error
+                throw named
             }
         }
         return try await waitDetached(request)
@@ -680,8 +816,11 @@ final class LXHostCoordinator {
     /// tries a lower tier before falling back to the address.
     private nonisolated static func checked(_ address: String, durationMS: Int,
                                 pin: CustomSourcePin) async throws -> CodaChainCustomSourceResults.Found {
+        guard !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AudioSourceMiss.noStream("脚本返回了空地址（\(CustomSourcePin.platformName(pin.platform)) \(pin.token)）")
+        }
         guard let parsed = LXScriptRuntime.url(address), parsed.host != nil else {
-            throw AudioSourceMiss.noStream("返回的播放地址无效")
+            throw AudioSourceMiss.noStream("返回的播放地址格式无效（\(CustomSourcePin.platformName(pin.platform)) \(pin.token)）")
         }
         // An encrypted file is checked through its key, which
         // the address keeps carrying to playback.
@@ -724,11 +863,14 @@ final class LXHostCoordinator {
     /// and stops the platform; anything else stays with the list.
     func askPin(query: AudioSourceQuery, pin: CustomSourcePin) async -> PinAskResult {
         let runtime: LXScriptRuntime
-        do {
-            runtime = try await CodaChainCustomSourceStore.shared.runtime(for: pin.sourceID).0
-        } catch is CancellationError {
-            return .cancelled
-        } catch {
+        // Same bounded load retry as prepare (fix168): a
+        // pin ask must not fail on a transiently unloaded
+        // runtime the panel path would have rebuilt.
+        switch await Self.loadRuntimeWithRetry(pin.sourceID, store: .shared) {
+        case .success(let (loaded, _)):
+            runtime = loaded
+        case .failure(let error):
+            if error is CancellationError { return .cancelled }
             return .failed(PlaybackFailure.describe(error), stopsEntry: false)
         }
         let info: [String: Any]?

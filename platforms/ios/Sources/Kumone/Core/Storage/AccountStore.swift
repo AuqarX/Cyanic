@@ -256,6 +256,16 @@ final class AccountStore {
     /// Plugin bootstrap. Returns false when the plugin session
     /// could not produce a profile, so the caller retries the
     /// built-in bootstrap once.
+    ///
+    /// Profile-first (fix168): the restored session profile
+    /// lands synchronously, so account recovery completes as
+    /// soon as the login state is known; the profile
+    /// refresh, the statistics enrichment, the library
+    /// refresh and the membership read then run behind it
+    /// instead of serially gating the cold-start account
+    /// segment (1.1–1.5s on build-166). The library still
+    /// refreshes immediately — it just publishes when it
+    /// lands, as it already did.
     private func performBootstrapPlugin(_ plugin: ScriptPlatform) async -> Bool {
         guard plugin.hasSession else {
             profile = nil
@@ -263,8 +273,11 @@ final class AccountStore {
             ListeningSyncStore.shared.markSignedOut()
             return true
         }
-        _ = await plugin.refreshSessionProfile()
-        profile = await plugin.enrichedSessionProfile() ?? plugin.sessionProfile
+        profile = plugin.sessionProfile
+        if profile == nil {
+            _ = await plugin.refreshSessionProfile()
+            profile = plugin.sessionProfile
+        }
         guard let profile else {
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "插件",
@@ -273,10 +286,33 @@ final class AccountStore {
                 runCategory: .source)
             return false
         }
-        async let membership = try? plugin.membership(of: pluginSavedAccount(plugin))
-        await refreshLibrary(force: true)
-        pluginMembership = await membership
-        scheduleListeningSyncRefresh(uid: profile.userId)
+        let account = pluginSavedAccount(plugin)
+        let fingerprint = currentBootstrapFingerprint
+        let uid = profile.userId
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // Generation guard (fix168 review): an account
+            // switch or sign-out during the background work
+            // must not let this task write the old account's
+            // results back over the new state.
+            func isCurrent() -> Bool {
+                self.currentBootstrapFingerprint == fingerprint
+                    && self.profile?.userId == uid
+            }
+            async let membership = try? plugin.membership(of: account)
+            async let library: Void = self.refreshLibrary(force: true)
+            _ = await plugin.refreshSessionProfile()
+            let enriched = await plugin.enrichedSessionProfile()
+            if isCurrent(), let enriched {
+                self.profile = enriched
+            }
+            await library
+            guard isCurrent() else { return }
+            self.pluginMembership = await membership
+            // Listening-record readback stays staggered
+            // behind the library landing (fix166 intent).
+            self.scheduleListeningSyncRefresh(uid: uid)
+        }
         return true
     }
 
@@ -298,13 +334,22 @@ final class AccountStore {
             ListeningSyncStore.shared.markSignedOut()
             return
         }
-        // VIP membership and the library refresh are independent;
-        // run them together so the playlist list is not held
-        // behind the membership round-trip.
-        async let vip = NeteaseAPI.vipInfo()
-        await refreshLibrary(force: true)
-        vipInfo = await vip
-        scheduleListeningSyncRefresh(uid: profile.userId)
+        // Profile-first (fix168): account recovery completes
+        // with the profile; the VIP read and the library
+        // refresh run behind it and publish when they land,
+        // instead of gating the cold-start account segment.
+        let uid = profile.userId
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            async let vip = NeteaseAPI.vipInfo()
+            await self.refreshLibrary(force: true)
+            // Generation guard (fix168 review): do not
+            // write this account's results back after a
+            // switch or sign-out.
+            guard self.profile?.userId == uid else { return }
+            self.vipInfo = await vip
+            self.scheduleListeningSyncRefresh(uid: uid)
+        }
     }
 
     /// 听歌记录远端回读错峰（fix166）：登录后批量拉取

@@ -282,6 +282,12 @@ public struct IOSMainWindow: View {
             PluginAccountBridge.shared.install()
             await PluginManager.shared.bootstrap()
             StartupTiming.markPluginReady()
+            // LX 宿主预热随插件就绪立即并行启动（fix168）：
+            // 此前预热被压到首页加载完成后 +600ms，冷启动
+            // 后首播仍撞上未预热的宿主；解析路径已有界
+            // 重试兜底，预热提前只与账号恢复的网络等待
+            // 重叠，不与首帧布局抢主线程。
+            LXHostCoordinator.shared.warmUp()
             // AccountStore.bootstrap 非幂等（完成即清
             // task）：HomeView 的双门可能已先行完成，
             // 此处守卫防冷启动内重复全量恢复。
@@ -299,14 +305,6 @@ public struct IOSMainWindow: View {
                 mode: settings.homeRecommendationMode,
                 platform: settings.homeRecommendationPlatform
             )
-            // LX 宿主预热改插件就绪后 +600ms：避免与两个
-            // 插件 JSContext 构建同窗叠加（原独立 1200ms
-            // 任务删除）；预热落地前点播由解析路径的宿主
-            // 就绪门兜底。
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(600))
-                LXHostCoordinator.shared.warmUp()
-            }
         }
 
         Task { @MainActor in
