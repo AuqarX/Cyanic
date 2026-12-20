@@ -175,28 +175,30 @@ final class HomeWidgetStatePublisher {
                 result.append(id)
             }
         }
-        for id in Self.altAppGroups(in: Bundle.main.infoDictionary) {
+        for id in HomeWidgetStatePublisher.altAppGroups(in: Bundle.main.infoDictionary) {
             append(id)
         }
         // 扩展 plist 来源：个别重签工具只给 appex 写 ALTAppGroups。
         let appexPlist = Bundle.main.bundleURL
             .appendingPathComponent("PlugIns/EchoMusicWidget.appex/Info.plist")
-        for id in Self.altAppGroups(
+        for id in HomeWidgetStatePublisher.altAppGroups(
             in: NSDictionary(contentsOf: appexPlist) as? [String: Any]) {
             append(id)
         }
-        if let suffix = Self.bundleTeamSuffix() {
-            append(literalGroupID + "." + suffix)
+        if let suffix = HomeWidgetStatePublisher.bundleTeamSuffix() {
+            append(HomeWidgetStatePublisher.literalGroupID + "." + suffix)
         }
-        append(literalGroupID)
+        append(HomeWidgetStatePublisher.literalGroupID)
         return result
     }()
 
     private static let groupID: String = {
-        for id in Self.candidateGroupIDs where Self.containerURL(for: id) != nil {
+        for id in HomeWidgetStatePublisher.candidateGroupIDs
+        where HomeWidgetStatePublisher.containerURL(for: id) != nil {
             return id
         }
-        return Self.candidateGroupIDs.first ?? literalGroupID
+        return HomeWidgetStatePublisher.candidateGroupIDs.first
+            ?? HomeWidgetStatePublisher.literalGroupID
     }()
 
     private nonisolated static func altAppGroups(in info: [String: Any]?) -> [String] {

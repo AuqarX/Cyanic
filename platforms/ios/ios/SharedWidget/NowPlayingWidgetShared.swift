@@ -71,30 +71,32 @@ enum NowPlayingWidgetStore {
                 result.append(id)
             }
         }
-        for id in Self.altAppGroups(in: Bundle.main.infoDictionary) {
+        for id in NowPlayingWidgetStore.altAppGroups(in: Bundle.main.infoDictionary) {
             append(id)
         }
         #if WIDGET_EXTENSION
-        for id in Self.altAppGroups(in: Self.hostAppInfoDictionary()) {
+        for id in NowPlayingWidgetStore.altAppGroups(
+            in: NowPlayingWidgetStore.hostAppInfoDictionary()) {
             append(id)
         }
         #endif
-        if let suffix = Self.bundleTeamSuffix() {
-            append(literalGroupID + "." + suffix)
+        if let suffix = NowPlayingWidgetStore.bundleTeamSuffix() {
+            append(NowPlayingWidgetStore.literalGroupID + "." + suffix)
         }
-        append(literalGroupID)
+        append(NowPlayingWidgetStore.literalGroupID)
         return result
     }()
 
     /// 首选 group：第一个容器可用的候选；全不可用时取首候选
     /// （诊断日志会报出每候选的容器可用性）。
     static let groupID: String = {
-        for id in candidateGroupIDs
+        for id in NowPlayingWidgetStore.candidateGroupIDs
         where FileManager.default
             .containerURL(forSecurityApplicationGroupIdentifier: id) != nil {
             return id
         }
-        return candidateGroupIDs.first ?? literalGroupID
+        return NowPlayingWidgetStore.candidateGroupIDs.first
+            ?? NowPlayingWidgetStore.literalGroupID
     }()
 
     static var groupIDSource: String {
