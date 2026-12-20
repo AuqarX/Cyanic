@@ -310,7 +310,6 @@ struct PlaylistDetailView: View {
     @Environment(AccountStore.self) private var account
     @Environment(\.dismiss) private var dismiss
     @State private var isUpdatingSubscription = false
-    @State private var previewImage: PreviewImage?
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
@@ -456,9 +455,6 @@ struct PlaylistDetailView: View {
             if expanded { model.ensureCompleteForSearch() }
         }
         #if os(iOS)
-        .fullScreenCover(item: $previewImage) { image in
-            ImagePreviewViewer(image: image)
-        }
         .sheet(isPresented: $showBatchDownload) {
             DownloadOptionsSheet(
                 tracks: model.filteredTracks,
@@ -478,8 +474,7 @@ struct PlaylistDetailView: View {
                 coverURL: detail.coverImgUrl?.resizedImageURL(1024),
                 pageWidth: pageWidth,
                 title: detail.name,
-                metadataLine: metadataLine(detail),
-                onTapCover: { openCover(detail) }
+                metadataLine: metadataLine(detail)
             )
         } else {
             ZStack(alignment: .top) {
@@ -490,8 +485,7 @@ struct PlaylistDetailView: View {
                     creatorName: isLikedPlaylist ? nil : detail.creator?.nickname,
                     creatorAvatarURL: isLikedPlaylist ? nil : detail.creator?.avatarUrl?.resizedImageURL(96),
                     creatorDestination: nil,
-                    metadataLine: metadataLine(detail),
-                    onTapCover: { openCover(detail) }
+                    metadataLine: metadataLine(detail)
                 )
                 if isLikedPlaylist && likedCoverURL == nil {
                     LikedHeartHeroMark(pageWidth: pageWidth)
@@ -759,9 +753,4 @@ struct PlaylistDetailView: View {
         }
     }
 
-    private func openCover(_ detail: PlaylistDetail) {
-        // 喜欢歌单预览的是首曲封面，与 Hero/背景同源。
-        guard let url = isLikedPlaylist ? likedCoverURL : detail.coverImgUrl?.resizedImageURL(1024) else { return }
-        previewImage = PreviewImage(url: url, title: detail.name)
-    }
 }

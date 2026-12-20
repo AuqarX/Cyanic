@@ -195,6 +195,16 @@ struct PluginComment: Sendable, Identifiable, Equatable {
     /// source (QQ host read, fix173); empty otherwise.
     var replies: [PluginComment] = []
     var location: String? = nil
+    /// Written by the signed-in account (QQ host read
+    /// IsSelf / enable_delete, fix184); plugin sources
+    /// leave it false and the sheet falls back to the
+    /// user-id comparison.
+    var isOwn: Bool = false
+    /// Floor owner's id for replies (QQ rootCmID,
+    /// fix184 review L5); empty for floor owners and
+    /// plugin sources. Lets a rejected sub-comment
+    /// reply fall back to the floor owner.
+    var rootID: String = ""
 }
 
 enum PluginCommentSort: String, Sendable {
@@ -206,6 +216,9 @@ struct PluginCommentsPage: Sendable {
     var hotComments: [PluginComment]
     var total: Int
     var hasMore: Bool
+    /// Server row count before local filtering (QQ
+    /// host read); 0 means "use comments.count".
+    var rawCount: Int = 0
 }
 
 /// One home-page block a plugin declared (`coda.home@1` `blocks`).

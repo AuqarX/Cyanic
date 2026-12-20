@@ -150,7 +150,6 @@ struct LikedSongsView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
-    @State private var previewImage: PreviewImage?
     @Environment(\.dismiss) private var dismiss
     #if os(iOS)
     @State private var showDownloadOptions = false
@@ -354,9 +353,6 @@ struct LikedSongsView: View {
             if qqMusic.cookie != nil, !qqMusic.isLoggedIn { await qqMusic.refreshProfile() }
         }
         #if os(iOS)
-        .fullScreenCover(item: $previewImage) { image in
-            ImagePreviewViewer(image: image)
-        }
         .sheet(isPresented: $showDownloadOptions) {
             DownloadOptionsSheet(tracks: visibleTracks)
         }
@@ -405,10 +401,7 @@ struct LikedSongsView: View {
                 title: "我喜欢的音乐",
                 metadataLine: current == .local
                     ? "\(tracks.count) 首 · 仅保存在本机"
-                    : "\(tracks.count) 首 · \(current.rawValue)账号同步",
-                onTapCover: heroCoverURL.map { url in
-                    { previewImage = PreviewImage(url: url, title: "我喜欢的音乐") }
-                }
+                    : "\(tracks.count) 首 · \(current.rawValue)账号同步"
             )
             if heroCoverURL == nil {
                 Image(systemName: "heart.fill")
@@ -792,7 +785,6 @@ struct LocalPlaylistDetailView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
-    @State private var previewImage: PreviewImage?
     #if os(iOS)
     @State private var showSelectedDownload = false
     @State private var showBatchDownload = false
@@ -872,9 +864,6 @@ struct LocalPlaylistDetailView: View {
             }
         }
         #if os(iOS)
-        .fullScreenCover(item: $previewImage) { image in
-            ImagePreviewViewer(image: image)
-        }
         .sheet(isPresented: $showSelectedDownload) {
             if let playlist {
                 DownloadOptionsSheet(tracks: selectedTracks(from: playlist))
@@ -897,10 +886,7 @@ struct LocalPlaylistDetailView: View {
                 coverURL: heroCoverURL(playlist),
                 pageWidth: pageWidth,
                 title: playlist.name,
-                metadataLine: metadataLine(playlist),
-                onTapCover: heroCoverURL(playlist).map { url in
-                    { previewImage = PreviewImage(url: url, title: playlist.name) }
-                }
+                metadataLine: metadataLine(playlist)
             )
             if isMirroredLikedPlaylist && heroCoverURL(playlist) == nil {
                 LikedHeartHeroMark(pageWidth: pageWidth)

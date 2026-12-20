@@ -31,7 +31,6 @@ struct ImmersiveCoverHero: View {
     /// 头像形变展开）；nil 时不登记。
     var creatorZoomID: String? = nil
     var metadataLine: String?
-    var onTapCover: (() -> Void)?
 
     /// 封面方形区高度：方形封面按屏宽铺满，宽屏时
     /// 封顶，保证下方的标题区不被推出首屏太多。
@@ -78,16 +77,9 @@ struct ImmersiveCoverHero: View {
         .foregroundStyle(ink)
     }
 
+    /// 封面纯展示（fix184）：不再点按查看大图。
     private var cover: some View {
-        Group {
-            if let onTapCover {
-                Button(action: onTapCover) { coverImage }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("查看封面")
-            } else {
-                coverImage
-            }
-        }
+        coverImage
     }
 
     private var coverImage: some View {
@@ -184,7 +176,6 @@ struct DetailCoverHero: View {
     var creatorDestination: Destination? = nil
     var creatorZoomID: String? = nil
     var metadataLine: String?
-    var onTapCover: (() -> Void)?
 
     var body: some View {
         ImmersiveCoverHero(
@@ -195,8 +186,7 @@ struct DetailCoverHero: View {
             creatorAvatarURL: creatorAvatarURL,
             creatorDestination: creatorDestination,
             creatorZoomID: creatorZoomID,
-            metadataLine: metadataLine,
-            onTapCover: onTapCover
+            metadataLine: metadataLine
         )
     }
 }
@@ -208,15 +198,13 @@ struct ToplistHeroView: View {
     let pageWidth: CGFloat
     let title: String
     var metadataLine: String?
-    var onTapCover: (() -> Void)?
 
     var body: some View {
         ImmersiveCoverHero(
             coverURL: coverURL,
             pageWidth: pageWidth,
             title: title,
-            metadataLine: metadataLine,
-            onTapCover: onTapCover
+            metadataLine: metadataLine
         )
     }
 }

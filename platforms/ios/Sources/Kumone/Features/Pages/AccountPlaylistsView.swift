@@ -241,7 +241,6 @@ struct AccountPlaylistTracksView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
-    @State private var previewImage: PreviewImage?
     @State private var showBatchDownload = false
 
     private var filteredTracks: [Track] {
@@ -298,10 +297,7 @@ struct AccountPlaylistTracksView: View {
                                 coverURL: heroCoverURL,
                                 pageWidth: geometry.size.width,
                                 title: title,
-                                metadataLine: metadataLine,
-                                onTapCover: heroCoverURL.map { url in
-                                    { previewImage = PreviewImage(url: url, title: title) }
-                                }
+                                metadataLine: metadataLine
                             )
                             if isLikedList && heroCoverURL == nil {
                                 LikedHeartHeroMark(pageWidth: geometry.size.width)
@@ -352,9 +348,6 @@ struct AccountPlaylistTracksView: View {
         .environment(\.detailInk, effectiveIsLight ? .black : .white)
         .publishDetailBackdrop(isLight: effectiveIsLight)
         .artistNavigationChromeHidden()
-        .fullScreenCover(item: $previewImage) { image in
-            ImagePreviewViewer(image: image)
-        }
         .sheet(isPresented: $showBatchDownload) {
             DownloadOptionsSheet(tracks: filteredTracks)
         }

@@ -4684,8 +4684,8 @@ extension LXCatalogService {
     /// 侧（fix173 恢复阶段4前行为：QQ 插件把热门/
     /// 最新合并成同一列表且分页口径错位，宿主直读
     /// 官方 H5 最新 + musicu 热门两路，含楼中楼与
-    /// 真实总数）。QQ 写操作仍插件单路（插件无写
-    /// 能力时界面只读呈现）。
+    /// 真实总数）。QQ 写操作走宿主官方写通道
+    /// （fix184，见 postComment）。
     static func comments(track: Track, sort: PluginCommentSort = .hot,
                          offset: Int = 0, limit: Int = 50,
                          before: Double = 0) async throws -> PluginCommentsPage {
@@ -4731,9 +4731,9 @@ extension LXCatalogService {
     /// official endpoints, converted to the shared page
     /// model. The numeric song id resolves from track
     /// metadata or the reporter's cached detail lookup.
-    private static func qqComments(
-        track: Track, sort: PluginCommentSort, offset: Int, limit: Int
-    ) async throws -> PluginCommentsPage {
+    /// Numeric QQ song id for the host comment routes
+    /// (read fix173, write fix184 share this chain).
+    private static func qqSongID(for track: Track) async -> Int? {
         let songMid = track.sourceMetadata["songmid"] ?? ""
         // Numeric id sources (fix173): plugin_data.qqSongId
         // / metadata songId carry the real QQ song id;
@@ -4745,8 +4745,14 @@ extension LXCatalogService {
             ?? pluginData["qqSongId"].flatMap(Int.init)
             ?? pluginData["songId"].flatMap(Int.init)
             ?? (songMid.allSatisfy(\.isNumber) && !songMid.isEmpty ? Int(songMid) : nil)
-        guard let songID = await QQDurationReporter.shared.numericSongID(
-            songMid: songMid, knownID: knownID) else {
+        return await QQDurationReporter.shared.numericSongID(
+            songMid: songMid, knownID: knownID)
+    }
+
+    private static func qqComments(
+        track: Track, sort: PluginCommentSort, offset: Int, limit: Int
+    ) async throws -> PluginCommentsPage {
+        guard let songID = await qqSongID(for: track) else {
             throw LXCatalogError.unsupported
         }
         let pageSize = max(1, min(limit, 50))
@@ -4769,32 +4775,76 @@ extension LXCatalogService {
             comments: converted,
             hotComments: sort == .hot ? converted : [],
             total: result.total,
-            hasMore: result.hasMore)
+            hasMore: result.hasMore,
+            rawCount: result.rawCount)
     }
 
     private static func pluginComment(_ entry: QQDurationReporter.QQCommentEntry) -> PluginComment {
+        // fix184: id is the raw CmId and praise/own state
+        // comes from the logged-in read, so the sheet's
+        // like toggle and delete entry work for QQ.
         PluginComment(
             id: entry.id,
             content: entry.content,
             time: entry.time ?? Date(timeIntervalSince1970: 0),
             likedCount: entry.likedCount,
-            liked: false,
+            liked: entry.isPraised,
             user: PluginCommentUser(
-                id: "", nickname: entry.nickname, avatarURL: entry.avatarURL),
+                id: entry.authorEncryptUIN ?? "",
+                nickname: entry.nickname, avatarURL: entry.avatarURL),
             replyToNickname: nil,
             replyToContent: nil,
             replies: entry.replies.map { pluginComment($0) },
-            location: entry.location)
+            location: entry.location,
+            isOwn: entry.isSelf,
+            rootID: entry.rootCmID)
     }
 
-    /// 发表评论。写操作：插件单路，失败抛错。
-    /// `replyingTo` 非空时作为楼中楼回复发表（插件
-    /// postComment 的 replyTo 参数，fix173 接通）。
+    /// 发表评论。网易云走插件单路；QQ 走宿主官方
+    /// 写通道（fix184，QQ 插件无评论写能力，与读侧
+    /// 宿主直连对称）。`replyingTo` 非空时作为回复
+    /// 发表（原始 CmId）；`replyRootID` 为回复目标
+    /// 所属楼主 CmId（子评论回复被服务端明确拒绝
+    /// 时退回楼主重发一次，fix184 复核 L5）。返回
+    /// 新评论 CmId（QQ 路径，供发表后可见性核对；
+    /// 插件路径无此数据返回 nil）。
     static func postComment(
-        track: Track, content: String, replyingTo commentID: String? = nil
-    ) async throws {
+        track: Track, content: String, replyingTo commentID: String? = nil,
+        replyRootID: String? = nil
+    ) async throws -> String? {
         guard let platform = commentPlatform(for: track) else {
             throw LXCatalogError.unsupported
+        }
+        if platform == .tx {
+            guard let songID = await qqSongID(for: track) else {
+                throw LXCatalogError.unsupported
+            }
+            do {
+                let result = try await QQDurationReporter.shared.postQQComment(
+                    songID: songID, content: content,
+                    replyingToCmID: commentID)
+                return result.addedCmID
+            } catch let error as QQDurationReporter.QQCommentWriteError {
+                // Sub-comment reply rejected outright (not
+                // 10009, not auth, not uncertain): the
+                // server may not accept a sub CmId as
+                // RepliedCmId; fall back to the floor
+                // owner once. The rejected attempt did
+                // not execute, so this cannot duplicate.
+                if case .rejected = error,
+                   let commentID, let replyRootID,
+                   !replyRootID.isEmpty, replyRootID != commentID {
+                    do {
+                        let result = try await QQDurationReporter.shared.postQQComment(
+                            songID: songID, content: content,
+                            replyingToCmID: replyRootID)
+                        return result.addedCmID
+                    } catch let retryError as QQDurationReporter.QQCommentWriteError {
+                        throw Self.mapQQWriteError(retryError)
+                    }
+                }
+                throw Self.mapQQWriteError(error)
+            }
         }
         guard let plugin = await pluginPlatform(for: platform) else {
             throw LXCatalogError.platformUnavailable
@@ -4812,16 +4862,51 @@ extension LXCatalogService {
             await MainActor.run { plugin.repushSession() }
             try await plugin.postComment(track: track, content: content, replyingTo: commentID)
         }
+        return nil
     }
 
     private static func isAuthRequired(_ error: Error) -> Bool {
         (error as? PluginPlatformError) == .authRequired
     }
 
-    /// 评论点赞（插件独有面）。
+    /// 网易云数字歌曲 id（宿主评论点赞用）：插件轨道
+    /// 的原生 id 在 `songmid` 元数据里（网易云为数字
+    /// 串），`track.id` 是其 intID 形态，作兜底。
+    private static func wySongID(for track: Track) -> Int? {
+        if let native = track.sourceMetadata["songmid"],
+           let id = Int(native), id > 0 {
+            return id
+        }
+        return track.id > 0 ? track.id : nil
+    }
+
+    /// 评论点赞。QQ 走宿主官方写通道（fix184）；网易
+    /// 云同样改宿主直连（fix184：插件请求被官方风控
+    /// 以「设备存在安全风险」拦截，宿主以自洽设备指
+    /// 纹走官方 eapi/weapi 口径，见
+    /// NeteaseCommentLike）。歌曲 id 解析不出的轨道
+    /// 保留插件单路兜底。
     static func likeComment(track: Track, commentID: String, liked: Bool) async throws {
         guard let platform = commentPlatform(for: track) else {
             throw LXCatalogError.unsupported
+        }
+        if platform == .tx {
+            do {
+                try await QQDurationReporter.shared.setQQCommentPraised(
+                    cmID: commentID, praised: liked)
+            } catch let error as QQDurationReporter.QQCommentWriteError {
+                throw Self.mapQQWriteError(error)
+            }
+            return
+        }
+        if platform == .wy, let songID = wySongID(for: track) {
+            do {
+                try await NeteaseCommentLike.setCommentLiked(
+                    songID: songID, commentID: commentID, liked: liked)
+            } catch NeteaseCommentLikeError.notLoggedIn {
+                throw PluginPlatformError.authRequired
+            }
+            return
         }
         guard let plugin = await pluginPlatform(for: platform) else {
             throw LXCatalogError.platformUnavailable
@@ -4830,16 +4915,42 @@ extension LXCatalogService {
         try await plugin.likeComment(track: track, commentID: commentID, liked: liked)
     }
 
-    /// 删除评论（插件独有面）。
+    /// 删除评论。QQ 走宿主官方写通道（fix184）。
     static func deleteComment(track: Track, commentID: String) async throws {
         guard let platform = commentPlatform(for: track) else {
             throw LXCatalogError.unsupported
+        }
+        if platform == .tx {
+            do {
+                try await QQDurationReporter.shared.deleteQQComment(cmID: commentID)
+            } catch let error as QQDurationReporter.QQCommentWriteError {
+                throw Self.mapQQWriteError(error)
+            }
+            return
         }
         guard let plugin = await pluginPlatform(for: platform) else {
             throw LXCatalogError.platformUnavailable
         }
         await MainActor.run { plugin.repushSession() }
         try await plugin.deleteComment(track: track, commentID: commentID)
+    }
+
+    /// QQ 写错误映射：未登录与插件 authRequired 同
+    /// 待遇（登录过期提示）；风控验证原样上抛给
+    /// 评论页弹验证入口；其余透传服务端文案。
+    private static func mapQQWriteError(
+        _ error: QQDurationReporter.QQCommentWriteError
+    ) -> Error {
+        switch error {
+        case .notLoggedIn:
+            return PluginPlatformError.authRequired
+        case .verifyRequired:
+            return error
+        case .rejected(_, let message):
+            return QQHostMusicuError(code: nil, detail: message ?? "评论操作被拒绝")
+        case .uncertain(let detail):
+            return QQHostMusicuError(code: nil, detail: detail)
+        }
     }
 
 }

@@ -229,7 +229,6 @@ struct LXPlaylistDetailView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
-    @State private var previewImage: PreviewImage?
     /// 本页歌单是否为当前账号的官方「我喜欢」歌单
     /// （resolveLikedPlaylist 按平台账号歌单 id 核对）。
     @State private var isLikedPlaylist = false
@@ -394,9 +393,6 @@ struct LXPlaylistDetailView: View {
             await refreshCollectState()
         }
         #if os(iOS)
-        .fullScreenCover(item: $previewImage) { image in
-            ImagePreviewViewer(image: image)
-        }
         .sheet(isPresented: $showBatchDownload) {
             DownloadOptionsSheet(
                 tracks: filteredTracks,
@@ -417,8 +413,7 @@ struct LXPlaylistDetailView: View {
                 pageWidth: pageWidth,
                 title: detail.name,
                 creatorName: detail.author,
-                metadataLine: metadataLine(detail),
-                onTapCover: { openCover(detail) }
+                metadataLine: metadataLine(detail)
             )
             if isLikedPlaylist && likedCoverURL == nil {
                 LikedHeartHeroMark(pageWidth: pageWidth)
@@ -635,11 +630,6 @@ struct LXPlaylistDetailView: View {
             subtitle: detail.author, collected: target)
     }
 
-    private func openCover(_ detail: LXPlaylistDetail) {
-        // 喜欢歌单预览的是首曲封面，与 Hero/背景同源。
-        guard let url = isLikedPlaylist ? likedCoverURL : detail.coverURL?.resizedImageURL(1024) else { return }
-        previewImage = PreviewImage(url: url, title: detail.name)
-    }
 
     /// 核对本页歌单是否为当前账号的官方「我喜欢」歌单：
     /// 拉该平台账号歌单列表，按与 LikedSongsView 相同的

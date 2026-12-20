@@ -64,7 +64,6 @@ struct LXAlbumDetailView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
-    @State private var previewImage: PreviewImage?
     #if os(iOS)
     @State private var showBatchDownload = false
     #endif
@@ -159,9 +158,6 @@ struct LXAlbumDetailView: View {
             }
         }
         #if os(iOS)
-        .fullScreenCover(item: $previewImage) { image in
-            ImagePreviewViewer(image: image)
-        }
         .sheet(isPresented: $showBatchDownload) {
             DownloadOptionsSheet(
                 tracks: filteredTracks,
@@ -186,8 +182,7 @@ struct LXAlbumDetailView: View {
             creatorZoomID: artistName.isEmpty ? nil
                 : Destination.lxArtist(source: source, name: artistName,
                                        avatarURL: nil, artistID: nil).zoomSourceID,
-            metadataLine: metadataLine,
-            onTapCover: { openCover() }
+            metadataLine: metadataLine
         )
 
         DetailActionRow(
@@ -353,9 +348,4 @@ struct LXAlbumDetailView: View {
             subtitle: artistName.isEmpty ? nil : artistName, collected: target)
     }
 
-    private func openCover() {
-        guard let url = coverURL?.resizedImageURL(1024)
-                ?? model.tracks.first?.album.picUrl?.resizedImageURL(1024) else { return }
-        previewImage = PreviewImage(url: url, title: albumName)
-    }
 }

@@ -18,7 +18,6 @@ struct AlbumDetailView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
-    @State private var previewImage: PreviewImage?
     #if os(iOS)
     @State private var showBatchDownload = false
     #endif
@@ -113,9 +112,6 @@ struct AlbumDetailView: View {
             await load()
         }
         #if os(iOS)
-        .fullScreenCover(item: $previewImage) { image in
-            ImagePreviewViewer(image: image)
-        }
         .sheet(isPresented: $showBatchDownload) {
             DownloadOptionsSheet(
                 tracks: filteredTracks,
@@ -137,8 +133,7 @@ struct AlbumDetailView: View {
             creatorName: album.artist?.name,
             creatorDestination: album.artist.map { Destination.artist($0.id, seedName: $0.name, seedAvatarURL: $0.picUrl?.resizedImageURL(512)) },
             creatorZoomID: album.artist.map { Destination.artist($0.id, seedName: nil, seedAvatarURL: nil).zoomSourceID } ?? nil,
-            metadataLine: metadataLine(album),
-            onTapCover: { openCover(album) }
+            metadataLine: metadataLine(album)
         )
 
         DetailActionRow(
@@ -371,8 +366,4 @@ struct AlbumDetailView: View {
             subtitle: album.artist?.name, collected: target)
     }
 
-    private func openCover(_ album: AlbumDetail) {
-        guard let url = album.picUrl?.resizedImageURL(1024) else { return }
-        previewImage = PreviewImage(url: url, title: album.name)
-    }
 }

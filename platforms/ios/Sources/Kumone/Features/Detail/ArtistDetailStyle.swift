@@ -643,7 +643,6 @@ struct ArtistHeroView: View {
     var detailLine: String?
     let buttons: [ArtistHeroButton]
     var isCompact: Bool = true
-    var onTapPhoto: (() -> Void)?
 
     @Environment(\.detailInk) private var ink
     @Environment(\.colorScheme) private var colorScheme
@@ -696,39 +695,34 @@ struct ArtistHeroView: View {
         .foregroundStyle(ink)
     }
 
+    /// 头图纯展示（fix184）：不再点按查看大图。
     private var photo: some View {
-        Button {
-            onTapPhoto?()
-        } label: {
-            ZStack {
-                if imageURL == nil {
-                    Image(systemName: "music.note")
-                        .font(.system(size: 72, weight: .light))
-                        .foregroundColor(ink.opacity(0.45))
-                        .offset(y: -70)
-                }
+        ZStack {
+            if imageURL == nil {
+                Image(systemName: "music.note")
+                    .font(.system(size: 72, weight: .light))
+                    .foregroundColor(ink.opacity(0.45))
+                    .offset(y: -70)
+            }
 
-                // 清晰照片全幅铺开，静态不动，底部用
-                // alpha 渐隐融进沉浸背景，不留矩形下
-                // 边缘；滚动时照片随内容正常滚出。
-                CachedAsyncImage(url: imageURL, animated: false) {
-                    Color.clear
-                }
-                .frame(width: width, height: photoHeight)
-                .clipped()
-
-                photoScrims
+            // 清晰照片全幅铺开，静态不动，底部用
+            // alpha 渐隐融进沉浸背景，不留矩形下
+            // 边缘；滚动时照片随内容正常滚出。
+            CachedAsyncImage(url: imageURL, animated: false) {
+                Color.clear
             }
             .frame(width: width, height: photoHeight)
             .clipped()
-            // 照片与压暗渐变整组一起渐隐：任何一层单独
-            // 留下硬下边缘，都会在 Hero 与内容区之间
-            // 形成一条看得见的分界线。
+
+            photoScrims
+        }
+        .frame(width: width, height: photoHeight)
+        .clipped()
+        // 照片与压暗渐变整组一起渐隐：任何一层单独
+        // 留下硬下边缘，都会在 Hero 与内容区之间
+        // 形成一条看得见的分界线。
             .mask { photoMask }
             .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("查看艺人封面")
     }
 
     /// 照片底部融合 mask：下部 alpha 渐变融进沉浸

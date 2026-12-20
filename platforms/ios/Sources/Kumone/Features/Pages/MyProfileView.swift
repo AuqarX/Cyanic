@@ -22,7 +22,6 @@ struct MyProfileView: View {
     /// 观察插件启停：账号卡文案与登录分发随插件
     /// 在场翻转即时更新（未登录态无门面变化兜底）。
     @ObservedObject private var pluginManager = PluginManager.shared
-    @State private var previewImage: PreviewImage?
     @Environment(\.colorScheme) private var colorScheme
     private var appearance = ProfileAppearanceStore.shared
     @State private var signedInTarget: SignedInTarget?
@@ -168,9 +167,6 @@ struct MyProfileView: View {
         .onChange(of: pendingSync.entries.map { "\($0.entityKey)|\($0.liked)" }) { _, _ in
             refreshRailCaches()
         }
-        .fullScreenCover(item: $previewImage) { image in
-            ImagePreviewViewer(image: image)
-        }
         .photosPicker(isPresented: $showEarphonePicker, selection: $earphoneItem, matching: .images)
         .onChange(of: earphoneItem) { _, item in
             guard let item else { return }
@@ -247,48 +243,19 @@ struct MyProfileView: View {
         }
     }
 
-    /// 头像右下角平台圆钮（#124 恢复原口径，取代 #123
-    /// 平台横排行）：液态玻璃圆钮显示当前平台标识，
-    /// 点按展开系统 Menu（玻璃胀开）切换平台，菜单项
-    /// 图标在前文字在后、无对勾、选中加粗，顺序
-    /// switcherCases（网易云/QQ）；切换后整页
-    /// 数据随 platformHome 的平台 id 重建同步切换（代次
-    /// 守卫防旧平台回写）；点未登录平台切换后走该平台
-    /// 现行登录流程。字形走模板图 + foregroundStyle，
-    /// 沉浸背景下随 colorScheme 环境翻转。
+    /// 头像右下角平台小玻璃球（fix184）：纯装饰，
+    /// 只标识当前平台，不再承担切换——切换改由点按
+    /// 头像本身在已登录平台间轮换（见
+    /// cycleLoggedInPlatform）。保留 44pt 布局框使
+    /// 视觉圆位置与原圆钮一致，但不参与命中测试。
     private func platformBall(current: LXCatalogPlatform) -> some View {
-        Menu {
-            ForEach(LXCatalogPlatform.switcherCases) { platform in
-                Button {
-                    selectProfilePlatform(platform)
-                    if !isLoggedIn(platform) { presentLogin(platform) }
-                } label: {
-                    if isActiveProfilePlatform(platform) {
-                        Label {
-                            Text(platform.displayName).fontWeight(.semibold)
-                        } icon: {
-                            PlatformGlyph(platform: platform, size: 18)
-                        }
-                    } else {
-                        Label {
-                            Text(platform.displayName)
-                        } icon: {
-                            PlatformGlyph(platform: platform, size: 18)
-                        }
-                    }
-                }
-            }
-        } label: {
-            PlatformGlyph(platform: current, size: 15)
-                .foregroundStyle(.primary)
-                .frame(width: 27, height: 27)
-                .compatGlass(interactive: true, flattenOnWallpaper: false, in: Circle())
-                // 视觉圆 27pt，命中区扩到 44pt 规范下限，
-                // 边缘点按不误落头像预览。
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-        }
-        .accessibilityLabel(Text(verbatim: "切换音乐平台，当前\(current.displayName)"))
+        PlatformGlyph(platform: current, size: 15)
+            .foregroundStyle(.primary)
+            .frame(width: 27, height: 27)
+            .compatGlass(flattenOnWallpaper: false, in: Circle())
+            .frame(width: 44, height: 44)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 
     private func isLoggedIn(_ platform: LXCatalogPlatform) -> Bool {
@@ -332,17 +299,38 @@ struct MyProfileView: View {
         return raw?.resizedImageURL(512)
     }
 
-    private func isActiveProfilePlatform(_ platform: LXCatalogPlatform) -> Bool {
-        if platform == .wy { return settings.homeRecommendationMode == .netease }
-        return settings.homeRecommendationMode == .lx
-            && settings.homeRecommendationPlatform == platform
-    }
-
     private func selectProfilePlatform(_ platform: LXCatalogPlatform) {
         // 与首页平台切换同序：先 mode 后 platform，避免半更新
         // 的组合触发错误数据源的加载。
         settings.homeRecommendationMode = platform == .wy ? .netease : .lx
         settings.homeRecommendationPlatform = platform
+    }
+
+    /// 点按头像切换平台（fix184）：在已登录平台间
+    /// 按 switcherCases 顺序轮换到下一个；当前平台
+    /// 未登录时切到第一个已登录平台；仅一个已登录
+    /// 平台且即当前平台时给明确反馈不切换；无已
+    /// 登录平台时走当前平台现行登录流程。切换后整
+    /// 页数据随 platformHome 的平台 id 重建同步切换。
+    private func cycleLoggedInPlatform() {
+        let loggedInPlatforms = LXCatalogPlatform.switcherCases.filter { isLoggedIn($0) }
+        guard let first = loggedInPlatforms.first else {
+            presentLogin(activeProfilePlatform)
+            return
+        }
+        guard loggedInPlatforms.count > 1 else {
+            if first == activeProfilePlatform {
+                FeedbackCenter.shared.show("仅登录了一个平台", kind: .info)
+            } else {
+                selectProfilePlatform(first)
+            }
+            return
+        }
+        if let index = loggedInPlatforms.firstIndex(of: activeProfilePlatform) {
+            selectProfilePlatform(loggedInPlatforms[(index + 1) % loggedInPlatforms.count])
+        } else {
+            selectProfilePlatform(first)
+        }
     }
 
     /// A 个人主页式结构（#123 定版，#124 平台切换改回
@@ -416,7 +404,7 @@ struct MyProfileView: View {
                 CardStat(slot: HeaderSlot(label: "听歌", value: account.profile?.listenSongs),
                          destination: account.isLoggedIn ? .listeningRank(.wy) : nil),
             ],
-            avatarAction: { previewAvatar() },
+            avatarAction: { cycleLoggedInPlatform() },
             login: {
                 if let target = PluginLoginRouting.target(for: .wy) {
                     pluginLoginTarget = target
@@ -459,7 +447,7 @@ struct MyProfileView: View {
     /// 在封面背景上、文字随
     /// colorScheme 环境按背景明暗自适应；关闭时为普通
     /// 分组卡面。账号管理入口维持现行（设置顶部账号卡），
-    /// 本卡纯展示（头像点按预览、四格点按跳转除外）。
+    /// 本卡纯展示（头像点按切换已登录平台、四格点按跳转除外）。
     /// 已登录不显示「重新登录」按钮（现行口径）。
     @ViewBuilder
     private func accountCard(
@@ -495,7 +483,7 @@ struct MyProfileView: View {
                 .overlay(Circle().strokeBorder(.primary.opacity(0.14), lineWidth: 1))
                 .contentShape(Circle())
                 .onTapGesture { avatarAction() }
-                .accessibilityLabel("头像")
+                .accessibilityLabel("切换音乐平台，当前\(title)")
                 .overlay(alignment: .bottomTrailing) {
                     // 圆钮命中框 44pt、视觉圆居中：offset
                     // 11.5 使视觉圆心与 27pt 框时一致（贴
@@ -560,6 +548,17 @@ struct MyProfileView: View {
         .padding(.horizontal, Theme.Spacing.page)
         .padding(.vertical, Theme.Spacing.section)
         .background { profileCardGlass }
+        .overlay(alignment: .topTrailing) {
+            // 右上角灰色小字提示（fix184）：头像点按
+            // 切换平台的入口说明，纯文本不参与命中。
+            Text("点击头像切换平台")
+                .font(AppFont.font(size: 11))
+                .foregroundStyle(.secondary)
+                .padding(.top, Theme.Spacing.sm)
+                .padding(.trailing, Theme.Spacing.page)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
         .padding(.horizontal, Theme.Spacing.page)
     }
 
@@ -646,7 +645,7 @@ struct MyProfileView: View {
                 CardStat(slot: qqListenSlot,
                          destination: .providerProfile(.tx, section: .listening)),
             ],
-            avatarAction: { previewAvatar(urlString: qqMusic.avatarURL, title: qqMusic.profileName ?? "QQ 音乐") },
+            avatarAction: { cycleLoggedInPlatform() },
             login: { presentLogin(.tx) }
         )
         .task(id: headerLoadKey(.tx)) { await loadHeaderCounts(.tx) }
@@ -767,16 +766,6 @@ struct MyProfileView: View {
         case missingCredential
 
         var errorDescription: String? { "登录凭证缺失" }
-    }
-
-    private func previewAvatar() {
-        guard let url = account.profile?.avatarUrl?.resizedImageURL(1024) else { return }
-        previewImage = PreviewImage(url: url, title: account.profile?.nickname)
-    }
-
-    private func previewAvatar(urlString: String?, title: String?) {
-        guard let urlString, let url = urlString.resizedImageURL(1024) else { return }
-        previewImage = PreviewImage(url: url, title: title)
     }
 
     // MARK: - 四入口（取代三小球）

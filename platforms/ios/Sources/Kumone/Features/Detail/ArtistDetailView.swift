@@ -61,7 +61,6 @@ struct ArtistDetailView: View {
     /// 不呈现、不发请求），与加载失败分开。
     @State private var isPluginUnavailable = false
     @State private var errorMessage: String?
-    @State private var previewImage: PreviewImage?
     @State private var pageWidth: CGFloat = 0
     @State private var searchQuery = ""
     @State private var searchExpanded = false
@@ -251,11 +250,6 @@ struct ArtistDetailView: View {
                 )
             }
         }
-        #if os(iOS)
-        .fullScreenCover(item: $previewImage) { image in
-            ImagePreviewViewer(image: image)
-        }
-        #endif
     }
 
     // MARK: - … menu (glass card items, all wired to real actions)
@@ -440,8 +434,7 @@ struct ArtistDetailView: View {
                 ArtistHeroButton(id: "follow", systemImage: "star",
                                  isDisabled: true, accessibilityLabel: "关注歌手") {}
             ],
-            isCompact: isCompact,
-            onTapPhoto: nil
+            isCompact: isCompact
         )
         .padding(.horizontal, isCompact ? 0 : Theme.Layout.contentInset)
         .padding(.top, isCompact ? 0 : 16)
@@ -483,8 +476,7 @@ struct ArtistDetailView: View {
                     }
                 }
             ],
-            isCompact: isCompact,
-            onTapPhoto: { openAvatar(artist) }
+            isCompact: isCompact
         )
         .padding(.horizontal, isCompact ? 0 : Theme.Layout.contentInset)
         .padding(.top, isCompact ? 0 : 16)
@@ -957,10 +949,6 @@ struct ArtistDetailView: View {
             detail: "歌手：\(artistID) · 耗时：\(PlaylistLoadTiming.milliseconds(since: start))ms · 数量：\(similar.count)")
     }
 
-    private func openAvatar(_ artist: ArtistSummary) {
-        guard let url = artist.picUrl?.resizedImageURL(1024) else { return }
-        previewImage = PreviewImage(url: url, title: artist.name)
-    }
 
     private func toggleFollow() {
         guard !isLoading, !isUpdatingFollow else { return }

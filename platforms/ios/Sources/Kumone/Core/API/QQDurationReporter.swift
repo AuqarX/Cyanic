@@ -2040,8 +2040,14 @@ final class QQDurationReporter {
     // MARK: - QQ comments (fix173, host read)
 
     /// One QQ comment with its floor replies （楼中楼）.
+    /// `id` is the raw CmId (fix184): the write endpoints
+    /// take it verbatim, and the hot/latest segments
+    /// share one CmId namespace, so praise state stays
+    /// linked across segments. `rootCmID` is the floor
+    /// owner's CmId (== cmID for a top-level comment).
     struct QQCommentEntry: Sendable, Identifiable {
         var id: String
+        var rootCmID: String
         var content: String
         var time: Date?
         var likedCount: Int
@@ -2049,12 +2055,20 @@ final class QQDurationReporter {
         var avatarURL: String?
         var location: String?
         var replies: [QQCommentEntry]
+        var isPraised: Bool = false
+        var isSelf: Bool = false
+        var authorEncryptUIN: String? = nil
+        var replyCount: Int = 0
     }
 
     struct QQCommentPage: Sendable {
         var entries: [QQCommentEntry]
         var total: Int
         var hasMore: Bool
+        /// Server row count before local filtering, so
+        /// paging advances by what the server sent even
+        /// when some rows are dropped (fix184 S10).
+        var rawCount: Int = 0
     }
 
     /// Numeric QQ song id for comment endpoints: metadata
@@ -2078,18 +2092,63 @@ final class QQDurationReporter {
     /// host's limit, which made both tabs identical and
     /// paging skip entries.
     func latestComments(songID: Int, page: Int, pageSize: Int) async throws -> QQCommentPage {
+        // Logged-in reads carry the session (fix184) so
+        // ispraise / enable_delete reflect this account;
+        // anonymous reads keep the exact pre-fix184
+        // shape. An expired session must never make
+        // reads worse than anonymous (fix184 review
+        // L3): auth rejections refresh once, then fall
+        // back to the anonymous read.
+        var cred = await credentials()
+        var root = try await latestRoot(songID: songID, page: page, pageSize: pageSize, cred: cred)
+        if cred != nil, Self.qqAuthCodes.contains(Self.intValue(root["code"]) ?? -1) {
+            logRead("QQ 最新评论登录态失效", "刷新凭证重试")
+            await refreshCredentialsForReport()
+            cred = await credentials()
+            root = try await latestRoot(songID: songID, page: page, pageSize: pageSize, cred: cred)
+            if cred != nil, Self.qqAuthCodes.contains(Self.intValue(root["code"]) ?? -1) {
+                logRead("QQ 最新评论登录态仍失效", "回退匿名读取")
+                root = try await latestRoot(songID: songID, page: page, pageSize: pageSize, cred: nil)
+            }
+        }
+        guard Self.intValue(root["code"]) == 0,
+              let comment = root["comment"] as? [String: Any] else {
+            throw QQHostMusicuError(
+                code: Self.intValue(root["code"]),
+                detail: "QQ 评论读取失败")
+        }
+        let rows = (comment["commentlist"] as? [[String: Any]]) ?? []
+        let total = Self.intValue(comment["commenttotal"]) ?? 0
+        let entries = rows.compactMap { Self.latestCommentEntry($0) }
+        logRead("QQ 最新评论", "页=\(page) 条数=\(entries.count) 总数=\(total)")
+        return QQCommentPage(
+            entries: entries, total: total,
+            hasMore: (page + 1) * pageSize < total,
+            rawCount: rows.count)
+    }
+
+    private func latestRoot(
+        songID: Int, page: Int, pageSize: Int, cred: QQCredentials?
+    ) async throws -> [String: Any] {
         guard let url = URL(string: "https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg") else {
             throw QQHostMusicuError(code: nil, detail: "QQ 评论地址不可用")
         }
-        let fields: [(String, String)] = [
+        var fields: [(String, String)] = [
             ("uin", "0"), ("format", "json"), ("cid", "205360772"),
             ("reqtype", "2"), ("biztype", "1"), ("topid", String(songID)),
             ("cmd", "8"), ("needmusiccrit", "1"),
             ("pagenum", String(max(0, page))), ("pagesize", String(pageSize)),
         ]
+        if let cred {
+            fields.append(("loginUin", cred.musicID))
+            fields.append(("g_tk", String(Self.gtk(cred.gtkKey))))
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 20
+        if let cred {
+            request.setValue(cred.cookieHeader, forHTTPHeaderField: "Cookie")
+        }
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.setValue(
             "Mozilla/5.0 (compatible; MSIE 9.0; Windows NT 6.1; WOW64; Trident/5.0)",
@@ -2103,28 +2162,59 @@ final class QQDurationReporter {
             if Task.isCancelled { throw CancellationError() }
             throw QQHostMusicuError(code: nil, detail: "QQ 评论请求失败")
         }
-        let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         guard (response as? HTTPURLResponse)?.statusCode == 200,
-              let root,
-              Self.intValue(root["code"]) == 0,
-              let comment = root["comment"] as? [String: Any] else {
-            throw QQHostMusicuError(
-                code: root.flatMap { Self.intValue($0["code"]) },
-                detail: "QQ 评论读取失败")
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw QQHostMusicuError(code: nil, detail: "QQ 评论读取失败")
         }
-        let rows = (comment["commentlist"] as? [[String: Any]]) ?? []
-        let total = Self.intValue(comment["commenttotal"]) ?? 0
-        let entries = rows.compactMap { Self.latestCommentEntry($0) }
-        logRead("QQ 最新评论", "页=\(page) 条数=\(entries.count) 总数=\(total)")
-        return QQCommentPage(
-            entries: entries, total: total,
-            hasMore: (page + 1) * pageSize < total)
+        return root
     }
 
     /// Hot comments through the official musicu
     /// GetHotCommentList (the pre-stage-4 host route),
     /// paged by page number with floor replies inline.
     func hotComments(songID: Int, page: Int, pageSize: Int) async throws -> QQCommentPage {
+        // Logged-in hot reads go through the host Android
+        // musicu channel (fix184) so IsPraised / IsSelf
+        // reflect this account; anonymous reads keep the
+        // Web-comm shape below unchanged. An expired
+        // session must never make reads worse than the
+        // anonymous route (fix184 review L3): auth
+        // rejections refresh once, then fall back to the
+        // anonymous read below.
+        if let cred = await credentials() {
+            await ensureDeviceBootstrap()
+            let param: [String: Any] = [
+                "BizType": 1, "BizId": String(songID),
+                "LastCommentSeqNo": "", "PageSize": pageSize,
+                "PageNum": max(0, page), "HotType": 1,
+                "WithAirborne": 0, "PicEnable": 1,
+            ]
+            do {
+                let data = try await musicu(
+                    module: "music.globalComment.CommentRead",
+                    method: "GetHotCommentList", param: param, cred: cred)
+                return try Self.hotPage(from: data, page: page, pageSize: pageSize)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as QQReportError
+                where Self.qqAuthCodes.contains(error.code ?? -1) {
+                logRead("QQ 热门评论登录态失效", "刷新凭证重试")
+                await refreshCredentialsForReport()
+                if let refreshed = await credentials() {
+                    do {
+                        let data = try await musicu(
+                            module: "music.globalComment.CommentRead",
+                            method: "GetHotCommentList", param: param, cred: refreshed)
+                        return try Self.hotPage(from: data, page: page, pageSize: pageSize)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch let retryError as QQReportError
+                        where Self.qqAuthCodes.contains(retryError.code ?? -1) {
+                        logRead("QQ 热门评论登录态仍失效", "回退匿名读取")
+                    }
+                }
+            }
+        }
         let payload: [String: Any] = [
             "comm": [
                 "cv": 4747474, "ct": 24, "format": "json",
@@ -2179,19 +2269,239 @@ final class QQDurationReporter {
         logRead("QQ 热门评论", "页=\(page) 条数=\(entries.count) 总数=\(total)")
         return QQCommentPage(
             entries: entries, total: total,
-            hasMore: (page + 1) * pageSize < total)
+            hasMore: (page + 1) * pageSize < total,
+            rawCount: rows.count)
+    }
+
+    // MARK: - QQ comments (fix184, host write)
+
+    struct QQCommentPostResult: Sendable {
+        var addedCmID: String
+        var parentCmID: String?
+        var floor: Int?
+    }
+
+    enum QQCommentWriteError: Error, LocalizedError {
+        case notLoggedIn
+        /// code=10009: the comment was recorded but needs
+        /// a security verification before it shows.
+        case verifyRequired(url: String, addedCmID: String?)
+        /// Server rejected with a business code; message
+        /// is the server Msg when present.
+        case rejected(code: Int, message: String?)
+        /// Transport failed after the request may have
+        /// landed: never resend, refresh to reconcile.
+        case uncertain(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .notLoggedIn:
+                return "QQ 音乐登录已过期"
+            case .verifyRequired:
+                return "评论需要完成安全验证"
+            case .rejected(_, let message):
+                return message ?? "评论操作被拒绝"
+            case .uncertain(let detail):
+                return detail
+            }
+        }
+    }
+
+    /// Whether a QQ session usable for comment writes
+    /// is present (same predicate as the write path).
+    func hasQQCommentSession() async -> Bool {
+        await credentials() != nil
+    }
+
+    /// Auth-rejection class shared by the read fallback
+    /// and the write replay (1000 = not logged in /
+    /// expired session on the QQ musicu channels).
+    private static let qqAuthCodes: Set<Int> = [1000, 4000, 104400, 104401]
+
+    private static func hotPage(
+        from data: [String: Any], page: Int, pageSize: Int
+    ) throws -> QQCommentPage {
+        guard let list = data["CommentList"] as? [String: Any] else {
+            throw QQHostMusicuError(code: nil, detail: "QQ 热门评论读取失败")
+        }
+        let rows = (list["Comments"] as? [[String: Any]]) ?? []
+        let total = intValue(list["Total"]) ?? 0
+        let entries = rows.compactMap { hotCommentEntry($0) }
+        return QQCommentPage(
+            entries: entries, total: total,
+            hasMore: (page + 1) * pageSize < total,
+            rawCount: rows.count)
+    }
+
+    /// Post a comment; `replyingToCmID` (a raw CmId of
+    /// the comment being replied to) makes it a reply.
+    /// Single submission: the only replay is after a
+    /// clear auth rejection (code 1000 class), where the
+    /// server states the write did not execute.
+    func postQQComment(
+        songID: Int, content: String, replyingToCmID: String?
+    ) async throws -> QQCommentPostResult {
+        guard let cred = await credentials() else {
+            throw QQCommentWriteError.notLoggedIn
+        }
+        await ensureDeviceBootstrap()
+        var param: [String: Any] = [
+            "Content": content, "BizType": 1,
+            "BizId": String(songID), "BizSubType": 2,
+        ]
+        if let replyingToCmID, !replyingToCmID.isEmpty {
+            param["RepliedCmId"] = replyingToCmID
+        }
+        let raw = try await musicuWrite(
+            module: "music.globalComment.CommentWriteServer",
+            method: "AddComment", param: param, cred: cred)
+        if raw.codes.contains(10009) {
+            let url = Self.stringValue(raw.data["VerifyUrl"]) ?? ""
+            logRead("QQ 发表评论被风控拦截", "层码=\(raw.codes) 验证页=\(url.isEmpty ? "无" : "有")")
+            throw QQCommentWriteError.verifyRequired(
+                url: url,
+                addedCmID: Self.stringValue(raw.data["AddedCmId"]))
+        }
+        let added = Self.stringValue(raw.data["AddedCmId"]) ?? ""
+        guard raw.codes.allSatisfy({ $0 == 0 }), !added.isEmpty else {
+            logRead("QQ 发表评论失败", "层码=\(raw.codes)")
+            throw QQCommentWriteError.rejected(
+                code: raw.codes.first(where: { $0 != 0 }) ?? -1,
+                message: Self.stringValue(raw.data["Msg"]))
+        }
+        logRead("QQ 发表评论成功", "回复=\(replyingToCmID == nil ? "否" : "是")")
+        return QQCommentPostResult(
+            addedCmID: added,
+            parentCmID: Self.stringValue(raw.data["ParentCmId"]),
+            floor: Self.intValue((raw.data["Floor"] as? [String: Any])?["Num"]))
+    }
+
+    /// Praise (true) or unpraise (false) a comment by
+    /// raw CmId. Set-state semantics, idempotent.
+    func setQQCommentPraised(cmID: String, praised: Bool) async throws {
+        guard let cred = await credentials() else {
+            throw QQCommentWriteError.notLoggedIn
+        }
+        await ensureDeviceBootstrap()
+        let raw = try await musicuWrite(
+            module: "music.globalComment.CommentWrite",
+            method: "PraiseComment",
+            param: [
+                "new_": praised ? 1 : 0, "CmId": cmID,
+                "Type": 1, "IMEI": "", "Ext": "",
+            ],
+            cred: cred)
+        guard raw.codes.allSatisfy({ $0 == 0 }) else {
+            logRead("QQ 评论点赞失败", "层码=\(raw.codes)")
+            throw QQCommentWriteError.rejected(
+                code: raw.codes.first(where: { $0 != 0 }) ?? -1,
+                message: Self.stringValue(raw.data["Msg"]))
+        }
+        logRead("QQ 评论点赞成功", "状态=\(praised ? "赞" : "取消")")
+    }
+
+    /// Delete an own comment by raw CmId; a missing
+    /// comment also answers success server-side.
+    func deleteQQComment(cmID: String) async throws {
+        guard let cred = await credentials() else {
+            throw QQCommentWriteError.notLoggedIn
+        }
+        await ensureDeviceBootstrap()
+        let raw = try await musicuWrite(
+            module: "music.globalComment.CommentWriteServer",
+            method: "DelComment",
+            param: ["CommentId": cmID],
+            cred: cred)
+        guard raw.codes.allSatisfy({ $0 == 0 }) else {
+            logRead("QQ 删除评论失败", "层码=\(raw.codes)")
+            throw QQCommentWriteError.rejected(
+                code: raw.codes.first(where: { $0 != 0 }) ?? -1,
+                message: Self.stringValue(raw.data["Msg"]))
+        }
+        logRead("QQ 删除评论成功", "CmId 已删除")
+    }
+
+    /// Write-path transport: returns every code layer
+    /// (top / req_0.code / block subcode / data.code /
+    /// data.SubCode) instead of throwing on business
+    /// codes, because 10009 carries its VerifyUrl
+    /// inside data and business codes may sit on any
+    /// layer (fix184 review L2). The single replay
+    /// covers the auth-rejection class (1000 / host
+    /// expiry set) after a credential refresh;
+    /// transport failures surface as `.uncertain` and
+    /// are never resent.
+    private func musicuWrite(
+        module: String, method: String,
+        param: [String: Any], cred: QQCredentials
+    ) async throws -> (codes: [Int], data: [String: Any]) {
+        @MainActor
+        func attempt(_ activeCred: QQCredentials) async throws -> (codes: [Int], data: [String: Any]) {
+            var comm = deviceComm()
+            comm["qq"] = activeCred.musicID
+            comm["authst"] = activeCred.authst
+            comm["tmeLoginType"] = activeCred.loginType
+            let payload: [String: Any] = [
+                "comm": comm,
+                "req_0": ["module": module, "method": method, "param": param],
+            ]
+            let root: [String: Any]
+            do {
+                root = try await postMusicu(payload: payload, cred: activeCred)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw QQCommentWriteError.uncertain("网络请求失败，请刷新评论确认结果")
+            }
+            let block = root["req_0"] as? [String: Any] ?? [:]
+            let data = block["data"] as? [String: Any] ?? [:]
+            // A missing layer stays out of the list (an
+            // absent data layer is normal for praise);
+            // a present-but-unparseable layer counts -1.
+            var codes: [Int] = [Self.intValue(root["code"]) ?? -1]
+            codes.append(Self.intValue(block["code"]) ?? -1)
+            if block["subcode"] != nil {
+                codes.append(Self.intValue(block["subcode"]) ?? -1)
+            }
+            if data["code"] != nil {
+                codes.append(Self.intValue(data["code"]) ?? -1)
+            }
+            if data["SubCode"] != nil {
+                codes.append(Self.intValue(data["SubCode"]) ?? -1)
+            }
+            return (codes, data)
+        }
+        var result = try await attempt(cred)
+        let authCodes: Set<Int> = [1000, 4000, 104400, 104401]
+        if result.codes.contains(where: authCodes.contains) {
+            // The server refused before executing: refresh
+            // the session once and replay exactly once.
+            await ensureDeviceBootstrap()
+            if let refreshed = await credentials() {
+                result = try await attempt(refreshed)
+            }
+            if result.codes.contains(where: authCodes.contains) {
+                throw QQCommentWriteError.notLoggedIn
+            }
+        }
+        return result
     }
 
     private static func latestCommentEntry(_ row: [String: Any]) -> QQCommentEntry? {
+        // `rootcommentid` is the floor owner's CmId;
+        // `commentid` is the floor's newest comment id
+        // (== rootcommentid only when there are no
+        // replies), so write targets must use the root
+        // and sub ids, never `commentid` (fix184).
         let rootID = stringValue(row["rootcommentid"]) ?? ""
-        let commentID = stringValue(row["commentid"]) ?? ""
         var content = decodeCommentEmoji(stringValue(row["rootcommentcontent"]) ?? "")
         content = content.replacingOccurrences(of: "\\n", with: "\n")
-        guard !content.isEmpty else { return nil }
+        guard !content.isEmpty, !rootID.isEmpty else { return nil }
         var nickname = stringValue(row["rootcommentnick"]) ?? stringValue(row["nick"]) ?? ""
         if nickname.hasPrefix("@") { nickname = String(nickname.dropFirst()) }
         var avatar = stringValue(row["avatarurl"])
         var liked = intValue(row["praisenum"]) ?? 0
+        var praised = (intValue(row["ispraise"]) ?? 0) != 0
         var replies: [QQCommentEntry] = []
         if let middles = row["middlecommentcontent"] as? [[String: Any]], !middles.isEmpty {
             // The H5 payload puts the floor owner's avatar
@@ -2201,60 +2511,80 @@ final class QQDurationReporter {
             if var first = ordered.first {
                 avatar = stringValue(first["avatarurl"]) ?? avatar
                 liked = intValue(first["praisenum"]) ?? liked
+                praised = praised || (intValue(first["ispraise"]) ?? 0) != 0
                 first["avatarurl"] = nil
                 ordered[0] = first
             }
             replies = ordered.reversed().compactMap { sub in
                 let text = decodeCommentEmoji(stringValue(sub["subcommentcontent"]) ?? "")
                     .replacingOccurrences(of: "\\n", with: "\n")
-                guard !text.isEmpty else { return nil }
+                let subID = stringValue(sub["subcommentid"]) ?? ""
+                guard !text.isEmpty, !subID.isEmpty else { return nil }
                 var subNick = stringValue(sub["replynick"]) ?? ""
                 if subNick.hasPrefix("@") { subNick = String(subNick.dropFirst()) }
                 return QQCommentEntry(
-                    id: "sub_\(rootID)_\(stringValue(sub["subcommentid"]) ?? "")",
+                    id: subID, rootCmID: rootID,
                     content: text, time: nil,
                     likedCount: intValue(sub["praisenum"]) ?? 0,
                     nickname: subNick,
                     avatarURL: stringValue(sub["avatarurl"]),
-                    location: nil, replies: [])
+                    location: nil, replies: [],
+                    isPraised: (intValue(sub["ispraise"]) ?? 0) != 0,
+                    isSelf: (intValue(sub["enable_delete"]) ?? 0) != 0,
+                    authorEncryptUIN: stringValue(sub["encrypt_replyuin"]))
             }
         }
         let seconds = intValue(row["time"]) ?? 0
         return QQCommentEntry(
-            id: "\(rootID)_\(commentID)", content: content,
+            id: rootID, rootCmID: rootID, content: content,
             time: seconds > 0 ? Date(timeIntervalSince1970: TimeInterval(seconds)) : nil,
             likedCount: liked, nickname: nickname,
-            avatarURL: avatar, location: nil, replies: replies)
+            avatarURL: avatar, location: nil, replies: replies,
+            isPraised: praised,
+            // Root ownership trusts root_enable_delete
+            // only: the plain enable_delete may describe
+            // the floor's newest reply instead (S8).
+            isSelf: (intValue(row["root_enable_delete"]) ?? 0) != 0,
+            authorEncryptUIN: stringValue(row["encrypt_rootcommentuin"]),
+            replyCount: replies.count)
     }
 
     private static func hotCommentEntry(_ row: [String: Any]) -> QQCommentEntry? {
         let content = decodeCommentEmoji(stringValue(row["Content"]) ?? "")
             .replacingOccurrences(of: "\\n", with: "\n")
-        guard !content.isEmpty else { return nil }
-        let seqNo = stringValue(row["SeqNo"]) ?? ""
         let cmID = stringValue(row["CmId"]) ?? ""
+        guard !content.isEmpty, !cmID.isEmpty else { return nil }
         let seconds = intValue(row["PubTime"]) ?? 0
         let replies = ((row["SubComments"] as? [[String: Any]]) ?? []).compactMap { sub -> QQCommentEntry? in
             let text = decodeCommentEmoji(stringValue(sub["Content"]) ?? "")
                 .replacingOccurrences(of: "\\n", with: "\n")
-            guard !text.isEmpty else { return nil }
+            let subCmID = stringValue(sub["CmId"]) ?? ""
+            guard !text.isEmpty, !subCmID.isEmpty else { return nil }
             let subSeconds = intValue(sub["PubTime"]) ?? 0
             return QQCommentEntry(
-                id: "sub_\(stringValue(sub["SeqNo"]) ?? "")_\(stringValue(sub["CmId"]) ?? "")",
+                id: subCmID, rootCmID: cmID,
                 content: text,
                 time: subSeconds > 0 ? Date(timeIntervalSince1970: TimeInterval(subSeconds)) : nil,
                 likedCount: intValue(sub["PraiseNum"]) ?? 0,
                 nickname: stringValue(sub["Nick"]) ?? "",
                 avatarURL: stringValue(sub["Avatar"]),
-                location: stringValue(row["Location"]), replies: [])
+                location: stringValue(sub["Location"]) ?? stringValue(row["Location"]),
+                replies: [],
+                isPraised: (intValue(sub["IsPraised"]) ?? 0) != 0,
+                isSelf: (intValue(sub["IsSelf"]) ?? 0) != 0,
+                authorEncryptUIN: stringValue(sub["EncryptUin"]))
         }
         return QQCommentEntry(
-            id: "\(seqNo)_\(cmID)", content: content,
+            id: cmID, rootCmID: cmID, content: content,
             time: seconds > 0 ? Date(timeIntervalSince1970: TimeInterval(seconds)) : nil,
             likedCount: intValue(row["PraiseNum"]) ?? 0,
             nickname: stringValue(row["Nick"]) ?? "",
             avatarURL: stringValue(row["Avatar"]),
-            location: stringValue(row["Location"]), replies: replies)
+            location: stringValue(row["Location"]), replies: replies,
+            isPraised: (intValue(row["IsPraised"]) ?? 0) != 0,
+            isSelf: (intValue(row["IsSelf"]) ?? 0) != 0,
+            authorEncryptUIN: stringValue(row["EncryptUin"]),
+            replyCount: intValue(row["ReplyCnt"]) ?? replies.count)
     }
 
     private static func decodeCommentEmoji(_ raw: String) -> String {
