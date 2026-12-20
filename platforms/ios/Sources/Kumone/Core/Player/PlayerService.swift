@@ -6293,8 +6293,8 @@ final class PlayerService {
         return "unknown"
     }
 
-    /// Reloads lyrics for the current track (lyric source preference or
-    /// custom source changed in settings).
+    /// Reloads lyrics for the current track (lyric source preference
+    /// changed in settings or the player menu).
     func reloadLyrics() {
         guard let track = currentTrack else { return }
         lyricsTask?.cancel()
@@ -6304,11 +6304,12 @@ final class PlayerService {
         }
     }
 
-    /// MeloX lyric loading: resolve the NetEase id MeloX's sources key on,
-    /// run MeloX's own source race (NetEase / AMLL TTML / QQ Music /
-    /// custom source, ranked by MeloX's merger), and only when that finds
-    /// nothing fall back to Echo's platform supply (LX scripts and
-    /// catalogues), parsed by MeloX's parser.
+    /// Lyric loading: resolve the NetEase id the pipeline keys on,
+    /// run the Cyanic five-source race (NetEase / QQ Music / Kugou /
+    /// AMLL / LRCLIB, ranked by measured word coverage; a pinned
+    /// source runs first with an automatic fallback), and only when
+    /// that finds nothing fall back to Echo's platform supply (LX
+    /// scripts and catalogues).
     private func loadLyrics(for track: Track, generation: Int) async {
         guard generation == resolveGeneration else { return }
         let requestID = UUID()

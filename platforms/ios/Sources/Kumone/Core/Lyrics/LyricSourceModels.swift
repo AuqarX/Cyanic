@@ -4,7 +4,6 @@ nonisolated enum LyricSource: String, Hashable, Sendable {
     case amll
     case netease
     case qqMusic
-    case custom
     case local
     /// Echo seam: lyrics supplied by Echo's platform layer (LX
     /// scripts/catalogues) when the Cyanic pipeline's own
@@ -20,7 +19,6 @@ nonisolated enum LyricSource: String, Hashable, Sendable {
         case .netease: L10n.string("ui.lyrics.source.netease")
         case .qqMusic: L10n.string("ui.lyrics.source.qq_music")
         case .local: L10n.string("ui.lyrics.source.local")
-        case .custom: L10n.string("ui.lyrics.source.custom")
         case .echoPlatform: "平台歌词"
         case .kugou: "酷狗音乐"
         case .lrclib: "LRCLIB"
@@ -28,32 +26,44 @@ nonisolated enum LyricSource: String, Hashable, Sendable {
     }
 }
 
+/// Lyric source preference (fix178): automatic ranking
+/// over the five Cyanic pipeline sources, or one manual
+/// source that is tried first and falls back to the
+/// automatic race when it yields nothing. The former
+/// custom-template preference is gone; a stored
+/// `"custom"` raw value no longer decodes and loads as
+/// `.automatic`.
 nonisolated enum LyricSourcePreference: String, CaseIterable, Identifiable, Hashable, Sendable {
     case automatic
-    case amll
     case netease
     case qqMusic
-    case custom
+    case kugou
+    case amll
+    case lrclib
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .automatic: L10n.string("ui.lyrics.source.automatic")
-        case .amll: L10n.string("ui.lyrics.source.amll_ttml")
         case .netease: L10n.string("ui.lyrics.source.netease")
         case .qqMusic: L10n.string("ui.lyrics.source.qq_music")
-        case .custom: L10n.string("ui.lyrics.source.custom")
+        case .kugou: "酷狗音乐"
+        case .amll: L10n.string("ui.lyrics.source.amll")
+        case .lrclib: "LRCLIB"
         }
     }
 
+    /// The manually pinned pipeline source, nil for the
+    /// automatic race.
     var source: LyricSource? {
         switch self {
         case .automatic: nil
-        case .amll: .amll
         case .netease: .netease
         case .qqMusic: .qqMusic
-        case .custom: .custom
+        case .kugou: .kugou
+        case .amll: .amll
+        case .lrclib: .lrclib
         }
     }
 }
@@ -64,6 +74,12 @@ nonisolated struct ResolvedLyrics: Hashable, Sendable {
     let lines: [LyricLine]
     let isPureMusic: Bool
     var plainText: String? = nil
+    /// Set when a manually pinned source yielded nothing
+    /// and the automatic race supplied these lyrics
+    /// (fix178); the source menu names the fallback
+    /// instead of silently presenting another source's
+    /// lyrics under the pinned choice.
+    var manualFallbackFrom: LyricSource? = nil
 }
 
 nonisolated enum LyricQuality: Int, Hashable, Sendable {
@@ -77,7 +93,6 @@ nonisolated enum LyricQuality: Int, Hashable, Sendable {
     case neteaseVerbatim = 7
     case amllTTML = 8
     case localSynchronized = 9
-    case customSynchronized = 10
 }
 
 nonisolated struct LyricsSongMetadata: Hashable, Sendable {

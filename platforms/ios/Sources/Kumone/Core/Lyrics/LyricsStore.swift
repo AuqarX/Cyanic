@@ -8,6 +8,12 @@ final class LyricsStore {
     private(set) var lyrics: [LyricLine] = []
     private(set) var plainText: String?
     private(set) var source: LyricSource?
+    /// fix178: the manually pinned source that yielded
+    /// nothing for the displayed lyrics, when the
+    /// automatic race supplied them instead. The source
+    /// menu names it so a fallback never passes as the
+    /// pinned source's own result.
+    private(set) var manualFallbackFrom: LyricSource?
     private(set) var isLoading = false
     private(set) var errorMessage: String?
 
@@ -54,6 +60,7 @@ final class LyricsStore {
             lyrics = []
             plainText = nil
             source = nil
+            manualFallbackFrom = nil
         }
         errorMessage = nil
         isLoading = song != nil && !preservingExisting
@@ -73,6 +80,7 @@ final class LyricsStore {
                 self.lyrics = self.repaired(update.lines, for: song)
                 self.plainText = update.plainText
                 self.source = update.source
+                self.manualFallbackFrom = update.manualFallbackFrom
                 self.errorMessage = nil
                 self.isLoading = false
             }
@@ -82,6 +90,7 @@ final class LyricsStore {
             lyrics = repaired(loaded.lines, for: song)
             plainText = loaded.plainText
             source = loaded.source
+            manualFallbackFrom = loaded.manualFallbackFrom
             errorMessage = loaded.lines.isEmpty && loaded.plainText == nil
                 ? L10n.string("ui.error.lyrics.unavailable")
                 : nil
@@ -108,6 +117,7 @@ final class LyricsStore {
         lyrics = currentSong.map { repaired(lines, for: $0) } ?? lines
         self.plainText = plainText
         self.source = source
+        manualFallbackFrom = nil
         errorMessage = nil
         isLoading = false
     }

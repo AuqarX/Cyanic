@@ -1310,7 +1310,7 @@
 "ui.settings.lyrics.content.section.word_by_word" = "逐字歌词";
 "ui.settings.lyrics.content.show_romanization" = "显示发音（罗马音）";
 "ui.settings.lyrics.content.show_translation" = "显示歌词翻译";
-"ui.settings.lyrics.content.source.footer" = "自动优选会先加载并显示网易云歌词，等待 AMLL 与 QQ 音乐返回后再按 AMLL TTML、网易云 YRC、QQ QRC、网易云 LRC、QQ LRC 的顺序统一优选。手动选择某个来源后，将仅使用该来源；也可以随时在播放器菜单中切换。";
+"ui.settings.lyrics.content.source.footer" = "自动优选在网易云、QQ 音乐、酷狗、AMLL、LRCLIB 五源间按逐字完整度排名取词，逐行歌词兜底。手动指定某个来源时先用该来源，该来源无结果时回落自动优选并在播放器菜单注明。下方开关决定哪些来源参加自动优选（网易云在有歌曲 ID 时恒尝试），手动指定的来源不受开关影响；也可以随时在播放器菜单中切换。";
 "ui.settings.lyrics.content.subtitle" = "翻译、YRC、伪逐字、高光与长音";
 "ui.settings.lyrics.content.syllable_lift" = "音节抬升";
 "ui.settings.lyrics.content.title" = "翻译与逐字";

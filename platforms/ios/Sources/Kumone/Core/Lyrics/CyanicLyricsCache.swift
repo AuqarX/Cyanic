@@ -8,7 +8,12 @@ import Foundation
 /// different key, so lyrics cached under another supply
 /// or switch combination are never served.
 nonisolated struct CyanicLyricsCacheKey: Hashable, Sendable {
-    static let pipelineVersion = "cyanic-lyrics-v1"
+    // fix178: v2 — manual preferences now fall back to
+    // the automatic race, so pre-v2 negative entries
+    // written by the single-source manual mode (and any
+    // custom-era winners) must not suppress the new
+    // behaviour; the bump refetches each song once.
+    static let pipelineVersion = "cyanic-lyrics-v2"
 
     let songID: Int
     let qqSongMid: String?
@@ -23,7 +28,6 @@ nonisolated struct CyanicLyricsCacheKey: Hashable, Sendable {
     let lrclibEnabled: Bool
     let neteaseSupply: String?
     let qqSupply: String?
-    let customSourceID: String?
 
     init(
         song: LyricsSongMetadata,
@@ -33,8 +37,7 @@ nonisolated struct CyanicLyricsCacheKey: Hashable, Sendable {
         kugouEnabled: Bool,
         lrclibEnabled: Bool,
         neteaseSupply: String?,
-        qqSupply: String?,
-        customSourceID: String? = nil
+        qqSupply: String?
     ) {
         songID = song.id
         qqSongMid = song.qqSongMid
@@ -49,7 +52,6 @@ nonisolated struct CyanicLyricsCacheKey: Hashable, Sendable {
         self.lrclibEnabled = lrclibEnabled
         self.neteaseSupply = neteaseSupply
         self.qqSupply = qqSupply
-        self.customSourceID = customSourceID
     }
 
     /// Canonical string hashed into the on-disk file name.
@@ -69,7 +71,11 @@ nonisolated struct CyanicLyricsCacheKey: Hashable, Sendable {
             lrclibEnabled ? "lr1" : "lr0",
             neteaseSupply ?? "-",
             qqSupply ?? "-",
-            customSourceID ?? "-",
+            // fix178: the former custom-template segment
+            // stays as a constant so canonical strings
+            // (and therefore existing cache files) for
+            // the surviving preferences are unchanged.
+            "-",
         ].joined(separator: "|")
     }
 }
@@ -277,6 +283,11 @@ private nonisolated struct CacheDTO: Codable {
     var quality: Int?
     var isPureMusic: Bool?
     var plainText: String?
+    /// fix178: pinned source that fell back to the
+    /// automatic race, persisted so the source menu
+    /// keeps naming the fallback on cache hits.
+    /// Optional, so pre-fix178 files decode as nil.
+    var manualFallbackFrom: String?
     var lines: [LineDTO]?
 
     init(resolved: ResolvedLyrics, canonical: String) {
@@ -289,6 +300,7 @@ private nonisolated struct CacheDTO: Codable {
         quality = resolved.quality.rawValue
         isPureMusic = resolved.isPureMusic
         plainText = resolved.plainText
+        manualFallbackFrom = resolved.manualFallbackFrom?.rawValue
         lines = resolved.lines.map(LineDTO.init)
     }
 
@@ -302,6 +314,7 @@ private nonisolated struct CacheDTO: Codable {
         quality = nil
         isPureMusic = nil
         plainText = nil
+        manualFallbackFrom = nil
         lines = nil
     }
 
@@ -319,7 +332,10 @@ private nonisolated struct CacheDTO: Codable {
             quality: quality,
             lines: lineDTOs.map { $0.lyricLine },
             isPureMusic: isPureMusic ?? false,
-            plainText: plainText
+            plainText: plainText,
+            manualFallbackFrom: manualFallbackFrom.flatMap {
+                LyricSource(rawValue: $0)
+            }
         )
     }
 }

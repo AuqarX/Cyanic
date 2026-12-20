@@ -153,7 +153,6 @@ final class AppSettings {
             "appleMusicLyricsInterfaceAutoHideDelay"
         static let appleMusicLyricsScrollHideThreshold =
             "appleMusicLyricsScrollHideThreshold"
-        static let customLyrics = "customLyricsSources"
         static let legacyLyricsFocusCascadeMinimumBounceDuration =
             "lyricsFocusCascadeMinimumBounceDuration"
         static let legacyLyricsKeepsScreenAwake = "lyricsKeepsScreenAwake"
@@ -668,10 +667,6 @@ final class AppSettings {
                 forKey: Key.lyricsLRCLIBSourceEnabled
             )
         }
-    }
-
-    var customLyrics: CustomLyricsCatalog {
-        didSet { defaults.set(try? JSONEncoder().encode(customLyrics), forKey: Key.customLyrics) }
     }
 
     var lyricsSourcePreference: LyricSourcePreference {
@@ -1287,13 +1282,12 @@ final class AppSettings {
         lyricsLRCLIBSourceEnabled = defaults.object(
             forKey: Key.lyricsLRCLIBSourceEnabled
         ) as? Bool ?? true
-        customLyrics = defaults.data(forKey: Key.customLyrics).flatMap {
-            try? JSONDecoder().decode(CustomLyricsCatalog.self, from: $0)
-        } ?? CustomLyricsCatalog()
         // fix175: the QQ lyric preference is a real supply
         // again — the Cyanic pipeline carries its own QQ leg
         // (plugin search + lyrics), so a stored `.qqMusic`
-        // preference stands as chosen.
+        // preference stands as chosen. fix178: the former
+        // custom-template preference no longer decodes, so
+        // a stored `"custom"` value loads as automatic.
         lyricsSourcePreference = LyricSourcePreference(
             rawValue: defaults.string(
                 forKey: Key.lyricsSourcePreference
@@ -1666,7 +1660,6 @@ final class AppSettings {
         lyricsQQMusicSourceEnabled = true
         lyricsKugouSourceEnabled = true
         lyricsLRCLIBSourceEnabled = true
-        customLyrics = CustomLyricsCatalog()
         lyricsSourcePreference = Self.defaultLyricsSourcePreference
         lyricsLiftMode = Self.defaultLyricsLiftMode
         lyricsHighlightGradientWidth =

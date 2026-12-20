@@ -147,7 +147,7 @@ nonisolated enum CyanicLyricsRanking {
         case .qqMusic: return 8
         case .kugou: return 7
         case .lrclib: return 3
-        case .custom, .local, .echoPlatform: return 0
+        case .local, .echoPlatform: return 0
         }
     }
 
@@ -168,8 +168,6 @@ nonisolated enum CyanicLyricsRanking {
             return tier < 2 ? .kugouVerbatim : .kugouLineSynchronized
         case .lrclib:
             return .lrclibLineSynchronized
-        case .custom:
-            return .customSynchronized
         case .local:
             return .localSynchronized
         case .echoPlatform:

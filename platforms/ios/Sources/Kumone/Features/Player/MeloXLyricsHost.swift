@@ -152,35 +152,53 @@ struct FloatingLyricsAlertModifier: ViewModifier {
 #endif
 
 
-/// MeloX lyric source picker: choosing a preference reloads the current
-/// track's lyrics through MeloX's source race; the footer names the source
-/// that actually supplied the displayed lyrics.
+/// Lyric source picker (fix178): automatic ranking
+/// over the five Cyanic pipeline sources, or one pinned
+/// source tried first with an automatic fallback. The
+/// footer names the source that actually supplied the
+/// displayed lyrics, its word/line tier, and the pinned
+/// source when the fallback supplied them.
 struct MeloXLyricsSourceMenu: View {
     private var player: PlayerService { PlayerService.shared }
 
     private var currentSourceInfo: String {
         let store = player.lyricsStore
-        if store.isLoading { return "自动优选中…" }
+        if store.isLoading {
+            let preference = AppSettings.shared.lyricsSourcePreference
+            return preference == .automatic
+                ? "自动优选中…"
+                : "\(preference.title)取词中…"
+        }
         guard let source = store.source else { return "" }
         let format: String
         if store.plainText != nil {
             format = "纯文本歌词"
-        } else if store.lyrics.contains(where: \.isSyllableSynced) {
-            format = "逐字歌词"
+        } else if CyanicLyricsRanking.isPureMusicPlaceholder(store.lyrics) {
+            format = "纯音乐"
         } else {
-            format = "逐行歌词"
+            // Same measured-coverage tiering as the
+            // pipeline ranking: tier 0/1 read as word
+            // lyrics, tier 2 as line lyrics.
+            let substantive = store.lyrics.filter {
+                CyanicLyricsRanking.isSubstantiveLine($0.text)
+            }
+            let tier = CyanicLyricsRanking.tier(
+                forCoverage: CyanicLyricsRanking.wordCoverage(
+                    substantiveLines: substantive
+                )
+            )
+            format = tier < 2 ? "逐字歌词" : "逐行歌词"
         }
-        return "当前：\(source.title) · \(format)"
+        var info = "当前：\(source.title) · \(format)"
+        if let fallbackFrom = store.manualFallbackFrom {
+            info += "（\(fallbackFrom.title)无结果，已自动优选）"
+        }
+        return info
     }
 
     var body: some View {
         Menu {
-            // Stage 4: `.qqMusic` stays in the enum for stored
-            // -preference compatibility but is no longer offered
-            // (QQ lyrics are supplied by the host plugin leg);
-            // a stored `.qqMusic` migrates to `.automatic` at
-            // settings load.
-            ForEach(LyricSourcePreference.allCases.filter { $0 != .qqMusic }) { preference in
+            ForEach(LyricSourcePreference.allCases) { preference in
                 Button {
                     AppSettings.shared.lyricsSourcePreference = preference
                     player.reloadLyrics()

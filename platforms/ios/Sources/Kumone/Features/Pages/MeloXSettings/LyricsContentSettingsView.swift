@@ -197,8 +197,6 @@ struct LyricsContentSettingsView: View {
 
             }
 
-            CustomLyricsSettingsSection(settings: settings)
-
             MeloXSettingsCard(
                 title: "ui.settings.lyrics.content.section.performer_layout",
                 footerText: L10n.string("ui.settings.lyrics.content.duet_layout.footer")

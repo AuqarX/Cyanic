@@ -57,21 +57,8 @@ final class LyricsService {
     ) async throws -> ResolvedLyrics {
         lastLoadDeferredSupplemental = false
         let preference = settings.lyricsSourcePreference
+        let manualSource = preference.source
         let cacheKey = makeCacheKey(song: song, preference: preference)
-
-        if preference == .custom {
-            guard let source = settings.customLyrics.selected else {
-                throw URLError(.badURL)
-            }
-            if case .resolved(let cached) = cache.get(cacheKey) {
-                onUpdate(cached)
-                return cached
-            }
-            let resolved = try await CustomLyricsClient.load(source, for: song)
-            cache.put(resolved, for: cacheKey)
-            onUpdate(resolved)
-            return resolved
-        }
 
         var latest: ResolvedLyrics?
         var latestKey: PublishKey?
@@ -86,7 +73,6 @@ final class LyricsService {
             break
         }
 
-        let attempted = attemptedSources(preference: preference, song: song)
         var outcomes: [LyricSource: CyanicSourceOutcome] = [:]
         for source in [LyricSource.netease, .qqMusic, .kugou, .amll, .lrclib] {
             outcomes[source] = .skipped
@@ -95,13 +81,67 @@ final class LyricsService {
         var neteasePayload: NeteaseLyricPayload?
         var lastRanked: [CyanicRankedCandidate] = []
         var raceWinner: ResolvedLyrics?
+        // fix178: a manually pinned source that yielded
+        // nothing; the automatic race below then supplies
+        // the lyrics and the winner is stamped with it.
+        var fallbackFrom: LyricSource?
 
-        // Own-platform source first in automatic mode, so
-        // lyrics appear without waiting for cross-platform
-        // lookups. The pure-music gate stays closed until
-        // every attempted source settles.
-        var remaining = attempted
-        if preference == .automatic, let own = ownSource(attempted: attempted, song: song) {
+        // Manual preference (fix178): the pinned source
+        // runs first and its substantive result is final,
+        // whatever tier another source might have reached.
+        // Only a pinned source with no substantive result
+        // falls back to the automatic race, which then
+        // covers the automatic set plus the pinned source
+        // (already settled, never refetched).
+        let attempted: Set<LyricSource>
+        var remaining: Set<LyricSource>
+        if let manualSource {
+            attempted = automaticSources(song: song).union([manualSource])
+            let event = await Self.fetch(
+                source: manualSource, song: song, neteaseLyrics: neteaseLyrics
+            )
+            apply(event, outcomes: &outcomes, candidates: &candidates, neteasePayload: &neteasePayload)
+            try Task.checkCancellation()
+            let ranked = await rankOffMain(candidates: candidates, song: song)
+            lastRanked = ranked.ranked
+            if let winner = ranked.winner, let best = ranked.ranked.first {
+                // Force-publish over any cached fallback
+                // winner: the pinned source answering now
+                // outranks a previous run's fallback.
+                latest = winner
+                latestKey = PublishKey(tier: best.tier, score: best.score)
+                raceWinner = winner
+                onUpdate(winner)
+                cache.put(winner, for: cacheKey)
+                logVerdict(
+                    song: song, outcomes: outcomes,
+                    ranked: lastRanked, resolved: winner,
+                    gateAllowed: outcomes[manualSource] != .failed,
+                    neteasePayload: neteasePayload,
+                    qqLines: candidates.first { $0.source == .qqMusic }?.lines ?? [],
+                    fallbackFrom: nil
+                )
+                return winner
+            }
+            // A pinned NetEase instrumental flag does not
+            // settle the load here (fix178 review): like
+            // the automatic flow, pure music is the last
+            // verdict, so substantive lyrics from the
+            // fallback race still win and the race-end
+            // adjudication stamps the fallback.
+            fallbackFrom = manualSource
+            remaining = attempted.subtracting([manualSource])
+        } else {
+            attempted = automaticSources(song: song)
+            remaining = attempted
+        }
+
+        // Own-platform source first in the automatic
+        // race, so lyrics appear without waiting for
+        // cross-platform lookups. The pure-music gate
+        // stays closed until every attempted source
+        // settles.
+        if let own = ownSource(attempted: remaining, song: song) {
             let event = await Self.fetch(
                 source: own, song: song, neteaseLyrics: neteaseLyrics
             )
@@ -112,6 +152,7 @@ final class LyricsService {
             raceWinner = ranked.winner
             publish(
                 winner: ranked.winner, ranked: ranked.ranked,
+                fallbackFrom: fallbackFrom,
                 into: &latest, key: &latestKey, onUpdate: onUpdate
             )
             try Task.checkCancellation()
@@ -130,7 +171,12 @@ final class LyricsService {
             if isInBackground && ownHasSubstantive {
                 lastLoadDeferredSupplemental = true
                 remaining = remaining.intersection([.amll])
-                for source in attempted where !remaining.contains(source) && source != own {
+                // The pinned source already settled in the
+                // manual phase; its outcome (including a
+                // hard failure closing the pure-music
+                // gate) must survive the deferral marking.
+                for source in attempted
+                where !remaining.contains(source) && source != own && source != manualSource {
                     outcomes[source] = .skipped
                 }
             }
@@ -155,6 +201,7 @@ final class LyricsService {
                     raceWinner = ranked.winner
                     publish(
                         winner: ranked.winner, ranked: ranked.ranked,
+                        fallbackFrom: fallbackFrom,
                         into: &latest, key: &latestKey, onUpdate: onUpdate
                     )
                 }
@@ -162,13 +209,15 @@ final class LyricsService {
             try Task.checkCancellation()
         }
 
-        // Explicit AMLL mode carries no pure-music evidence
-        // of its own; borrow the NetEase payload for the
-        // verdict only (it never joins the ranking), so an
-        // instrumental track still reads as pure music
-        // instead of falling through to the fallback legs.
+        // A pinned AMLL source carries no pure-music
+        // evidence of its own; when the fallback race did
+        // not already produce a NetEase payload, borrow
+        // one for the verdict only (it never joins the
+        // ranking), so an instrumental track still reads
+        // as pure music instead of falling through to the
+        // fallback legs.
         var verdictFetchFailed = false
-        if preference == .amll, neteasePayload == nil, song.id > 0 {
+        if manualSource == .amll, neteasePayload == nil, song.id > 0 {
             do {
                 neteasePayload = try await neteaseLyrics(song.id)
             } catch {
@@ -189,16 +238,18 @@ final class LyricsService {
                 song: song, outcomes: outcomes,
                 ranked: lastRanked, resolved: latest,
                 gateAllowed: gateAllowed,
-                neteasePayload: neteasePayload, qqLines: qqLines
+                neteasePayload: neteasePayload, qqLines: qqLines,
+                fallbackFrom: fallbackFrom
             )
             return latest
         }
 
-        if let pureMusic = CyanicLyricsRanking.resolvePureMusic(
+        if var pureMusic = CyanicLyricsRanking.resolvePureMusic(
             gateAllowed: gateAllowed,
             neteasePayload: neteasePayload,
             qqLines: qqLines
         ) {
+            pureMusic.manualFallbackFrom = fallbackFrom
             latest = pureMusic
             onUpdate(pureMusic)
             if !lastLoadDeferredSupplemental {
@@ -208,19 +259,33 @@ final class LyricsService {
                 song: song, outcomes: outcomes,
                 ranked: lastRanked, resolved: pureMusic,
                 gateAllowed: gateAllowed,
-                neteasePayload: neteasePayload, qqLines: qqLines
+                neteasePayload: neteasePayload, qqLines: qqLines,
+                fallbackFrom: fallbackFrom
             )
             return pureMusic
         }
 
         // A cached pure-music verdict under the same key
         // stands even when this run's sources hard-failed.
-        if let latest {
+        if var latest {
+            // fix178: a cached winner written before this
+            // run's pinned source fell back carries no
+            // stamp; add this run's so the menu names the
+            // fallback instead of presenting the cached
+            // lyrics as the pinned source's own.
+            if let fallbackFrom, latest.manualFallbackFrom == nil {
+                latest.manualFallbackFrom = fallbackFrom
+                onUpdate(latest)
+                if !lastLoadDeferredSupplemental {
+                    cache.put(latest, for: cacheKey)
+                }
+            }
             logVerdict(
                 song: song, outcomes: outcomes,
                 ranked: lastRanked, resolved: latest,
                 gateAllowed: gateAllowed,
-                neteasePayload: neteasePayload, qqLines: qqLines
+                neteasePayload: neteasePayload, qqLines: qqLines,
+                fallbackFrom: fallbackFrom
             )
             return latest
         }
@@ -235,35 +300,29 @@ final class LyricsService {
             song: song, outcomes: outcomes,
             ranked: lastRanked, resolved: nil,
             gateAllowed: gateAllowed,
-            neteasePayload: neteasePayload, qqLines: qqLines
+            neteasePayload: neteasePayload, qqLines: qqLines,
+            fallbackFrom: fallbackFrom
         )
         throw LyricSourceError.noLyrics
     }
 
     // MARK: - Source selection
 
-    private func attemptedSources(
-        preference: LyricSourcePreference,
+    /// Sources joining the automatic race (fix178): the
+    /// settings toggles gate QQ / Kugou / AMLL / LRCLIB,
+    /// NetEase attempts whenever an ID resolved. A
+    /// manually pinned source is attempted on top of
+    /// this set regardless of its toggle.
+    private func automaticSources(
         song: LyricsSongMetadata
     ) -> Set<LyricSource> {
-        switch preference {
-        case .automatic:
-            var attempted: Set<LyricSource> = []
-            if song.id > 0 { attempted.insert(.netease) }
-            if settings.lyricsQQMusicSourceEnabled { attempted.insert(.qqMusic) }
-            if settings.lyricsKugouSourceEnabled { attempted.insert(.kugou) }
-            if settings.lyricsAMLLSourceEnabled { attempted.insert(.amll) }
-            if settings.lyricsLRCLIBSourceEnabled { attempted.insert(.lrclib) }
-            return attempted
-        case .amll:
-            return [.amll]
-        case .netease:
-            return [.netease]
-        case .qqMusic:
-            return [.qqMusic]
-        case .custom:
-            return []
-        }
+        var attempted: Set<LyricSource> = []
+        if song.id > 0 { attempted.insert(.netease) }
+        if settings.lyricsQQMusicSourceEnabled { attempted.insert(.qqMusic) }
+        if settings.lyricsKugouSourceEnabled { attempted.insert(.kugou) }
+        if settings.lyricsAMLLSourceEnabled { attempted.insert(.amll) }
+        if settings.lyricsLRCLIBSourceEnabled { attempted.insert(.lrclib) }
+        return attempted
     }
 
     private func ownSource(
@@ -288,25 +347,8 @@ final class LyricsService {
             kugouEnabled: settings.lyricsKugouSourceEnabled,
             lrclibEnabled: settings.lyricsLRCLIBSourceEnabled,
             neteaseSupply: pluginSupply(for: .netease),
-            qqSupply: pluginSupply(for: .qq),
-            customSourceID: preference == .custom
-                ? settings.customLyrics.selected.map {
-                    "\($0.id.uuidString)#\(Self.templateFingerprint($0.template))"
-                }
-                : nil
+            qqSupply: pluginSupply(for: .qq)
         )
-    }
-
-    /// FNV-1a fingerprint of a custom source template, so
-    /// editing the template of the same source (UUID
-    /// unchanged) still changes the cache key.
-    private static func templateFingerprint(_ template: String) -> String {
-        var hash: UInt64 = 14_695_981_039_346_656_037
-        for byte in template.utf8 {
-            hash ^= UInt64(byte)
-            hash &*= 1_099_511_628_211
-        }
-        return String(hash, radix: 16)
     }
 
     private func pluginSupply(for provider: MusicProvider) -> String? {
@@ -353,7 +395,7 @@ final class LyricsService {
                 source: source, candidate: result.candidate,
                 outcome: result.outcome, neteasePayload: nil
             )
-        case .custom, .local, .echoPlatform:
+        case .local, .echoPlatform:
             return FetchEvent(
                 source: source, candidate: nil,
                 outcome: .skipped, neteasePayload: nil
@@ -400,11 +442,16 @@ final class LyricsService {
     private func publish(
         winner: ResolvedLyrics?,
         ranked: [CyanicRankedCandidate],
+        fallbackFrom: LyricSource?,
         into latest: inout ResolvedLyrics?,
         key: inout PublishKey?,
         onUpdate: @MainActor (ResolvedLyrics) -> Void
     ) {
-        guard let winner, let best = ranked.first else { return }
+        guard var winner, let best = ranked.first else { return }
+        // fix178: stamp the pinned source that fell back
+        // so the store and cache carry the fallback
+        // notice with the lyrics themselves.
+        winner.manualFallbackFrom = fallbackFrom
         let newKey = PublishKey(tier: best.tier, score: best.score)
         if let current = key {
             let notWorse = newKey.tier < current.tier
@@ -450,7 +497,8 @@ final class LyricsService {
         resolved: ResolvedLyrics?,
         gateAllowed: Bool,
         neteasePayload: NeteaseLyricPayload?,
-        qqLines: [LyricLine]
+        qqLines: [LyricLine],
+        fallbackFrom: LyricSource?
     ) {
         func describe(_ outcome: CyanicSourceOutcome?) -> String {
             switch outcome {
@@ -488,11 +536,14 @@ final class LyricsService {
         let rankingDetail = ranked.map { entry in
             "\(entry.candidate.source.title)[\(entry.note)]"
         }.joined(separator: " ")
+        let fallbackDetail = fallbackFrom.map {
+            " · 手动源\($0.title)无结果，回落自动优选"
+        } ?? ""
         DiagnosticLogStore.shared.append(
             level: .info,
             category: "歌词",
             message: "歌词判定",
-            detail: "\(song.title) · \(song.artist) · 网易云 \(neteaseDetail) · QQ \(describe(outcomes[.qqMusic])) · 酷狗 \(describe(outcomes[.kugou])) · AMLL \(describe(outcomes[.amll])) · LRCLIB \(describe(outcomes[.lrclib])) · 判定：\(verdict)\(rankingDetail.isEmpty ? "" : " · 排名：\(rankingDetail)")",
+            detail: "\(song.title) · \(song.artist) · 网易云 \(neteaseDetail) · QQ \(describe(outcomes[.qqMusic])) · 酷狗 \(describe(outcomes[.kugou])) · AMLL \(describe(outcomes[.amll])) · LRCLIB \(describe(outcomes[.lrclib])) · 判定：\(verdict)\(fallbackDetail)\(rankingDetail.isEmpty ? "" : " · 排名：\(rankingDetail)")",
             runCategory: .lyrics)
     }
 }

@@ -100,11 +100,17 @@ struct QQAccountDetailView: View {
     }
 
     /// Weekly report row value (fix176): this week's
-    /// official listening duration.
+    /// official listening duration. The report ledger
+    /// settles daily, so when today's realtime figure
+    /// already exceeds the settled week total the row
+    /// says today is not in yet instead of looking
+    /// contradictory (fix178).
     private var reportSummaryText: String? {
-        qqMusic.officialReportWeekSeconds.map {
-            "本周 \(Self.durationText($0))"
+        guard let week = qqMusic.officialReportWeekSeconds else { return nil }
+        if let today = qqMusic.officialTodaySeconds, today > week {
+            return "本周 \(Self.durationText(week))（不含今日）"
         }
+        return "本周 \(Self.durationText(week))"
     }
 
     var body: some View {

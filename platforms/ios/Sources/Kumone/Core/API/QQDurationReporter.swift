@@ -737,16 +737,28 @@ final class QQDurationReporter {
             // acceleration ledger has not settled for this
             // account, so the report-sum fallback below
             // takes over instead of publishing zero.
-            let rawDuration = Self.intValue(rule["currentDuration"])
-                ?? Self.intValue(rule["current_duration"])
+            // fix178: search the whole payload, not just
+            // the top level — the rule response may nest
+            // the duration beside the rule table, and a
+            // top-level-only read silently missed it.
+            // This ledger is the SVIP acceleration
+            // account; a non-SVIP account legitimately
+            // reports zero here, which is why the
+            // report-sum fallback below exists.
+            let rawDuration = Self.findCount(
+                in: rule, keys: ["currentDuration", "current_duration"])
             if let minutes = rawDuration, minutes > 0 {
-                counts.totalDurationSeconds = minutes * 60
+                // Clamp before multiplying (fix178 review):
+                // an absurd server value must not overflow.
+                counts.totalDurationSeconds = min(minutes, 100_000_000) * 60
             }
             if counts.level == nil {
                 counts.level = Self.intValue(rule["level"])
             }
+            let ruleCount = (rule["rules"] as? [Any])?.count
+                ?? (rule["ruleList"] as? [Any])?.count
             logRead("QueryHugevipLevelRule 字段命中",
-                    "currentDuration=\(rawDuration.map(String.init) ?? "无") 键=\(Self.keyNames(rule))")
+                    "currentDuration=\(rawDuration.map(String.init) ?? "无") nextLevelDuration=\(Self.findCount(in: rule, keys: ["nextLevelDuration", "next_level_duration"]).map(String.init) ?? "无") 规则条数=\(ruleCount.map(String.init) ?? "无") 键=\(Self.keyNames(rule))")
         }
         var unitCorrected = false
         if let total = counts.totalDurationSeconds, let today = counts.todaySeconds,
@@ -795,8 +807,12 @@ final class QQDurationReporter {
             cred: cred)
         if let weekBar {
             let listenTime = (weekBar["listenTime"] as? [String: Any]) ?? [:]
-            counts.reportWeekSeconds = Self.intValue(listenTime["listenTimeSec"])
+            // Same multi-shape seconds read as the year
+            // leg (fix178 review): an array-shaped week
+            // payload must not silently empty the row.
+            counts.reportWeekSeconds = Self.barListenSeconds(in: weekBar)
             counts.reportWeekCount = Self.intValue(listenTime["listenCnt"])
+                ?? Self.findCount(in: weekBar, keys: ["listenCnt"])
             logRead("GetBar本周 字段命中",
                     "listenTimeSec=\(counts.reportWeekSeconds.map(String.init) ?? "无") listenCnt=\(counts.reportWeekCount.map(String.init) ?? "无") listenTime键=\(Self.keyNames(listenTime)) 键=\(Self.keyNames(weekBar))")
         }
@@ -815,6 +831,17 @@ final class QQDurationReporter {
                 counts.totalDurationSeconds = max(
                     counts.totalDurationSeconds ?? 0, reportTotal)
             }
+        }
+        // The report ledger settles daily, so on a day
+        // of heavy listening its cumulative can sit
+        // below today's realtime figure; a cumulative
+        // below today is impossible, so today floors it
+        // (fix178). The weekly report row carries the
+        // same settlement lag and says so in the UI.
+        if let today = counts.todaySeconds, today > 0,
+           (counts.totalDurationSeconds ?? 0) < today {
+            counts.totalDurationSeconds = today
+            logRead("累计时长今日兜底", "报告账累计低于今日实时，累计按今日 \(today) 秒下限")
         }
         if counts.follows == nil || counts.fans == nil {
             // Relation lists take the encrypted uin as
@@ -894,38 +921,72 @@ final class QQDurationReporter {
     /// capped; any year that fails is skipped and named
     /// in the log, and a zero sum publishes nothing.
     private func readReportCumulativeSeconds(cred: QQCredentials) async -> Int? {
+        // fix178: the year report is always queried with
+        // an explicit year (the official client never
+        // omits `date`); the dateless probe fix176 used
+        // could return no `availableDates` at all, which
+        // silently emptied this whole fallback.
+        let currentYear = Calendar.current.component(.year, from: Date())
         let yearBar = await readCall(
             module: "music.individuation.ListenReportSvr",
             method: "GetBar",
-            param: ["type": 4, "optionType": 1, "token": "", "uin": "", "version": "v2"],
+            param: ["type": 4, "date": String(currentYear), "optionType": 1,
+                    "token": "", "uin": "", "version": "v2"],
             cred: cred)
-        guard let yearBar else { return nil }
-        let rawYears = (yearBar["availableDates"] as? [Any]) ?? []
         var years: [String] = []
-        for raw in rawYears {
-            // 年份条目取前四位数字（条目可能是纯年份
-            // 或年月日串，年报 date 参数只认 YYYY）。
-            guard let text = Self.stringValue(raw),
-                  text.count >= 4,
-                  Int(text.prefix(4)) != nil else { continue }
-            let year = String(text.prefix(4))
-            if !years.contains(year) { years.append(year) }
+        var defaultYearSeconds: Int?
+        if let yearBar {
+            years = Self.reportYears(in: yearBar)
+            defaultYearSeconds = Self.barListenSeconds(in: yearBar)
+            logRead("GetBar年报 字段命中",
+                    "availableDates=\(years.joined(separator: ",")) 默认年秒=\(defaultYearSeconds.map(String.init) ?? "无") 键=\(Self.keyNames(yearBar))")
         }
-        years.sort()
-        if years.count > 20 { years = Array(years.suffix(20)) }
-        let defaultYearSeconds = Self.intValue(
-            ((yearBar["listenTime"] as? [String: Any]) ?? [:])["listenTimeSec"])
-        logRead("GetBar年报 字段命中",
-                "availableDates=\(years.joined(separator: ",")) 默认年秒=\(defaultYearSeconds.map(String.init) ?? "无") 键=\(Self.keyNames(yearBar))")
-        guard !years.isEmpty else { return nil }
         // 单年秒数钳制到日历上限（闰年全年秒数），
         // 服务端异常大值不溢出求和（复核建议）。
         let yearSecondsCap = 366 * 24 * 3_600
         var total = 0
         var settledYears: [String] = []
         var failedYears: [String] = []
+        if years.isEmpty {
+            // No year list came back: probe recent years
+            // directly. A year with no report answers
+            // without seconds and is skipped; probing
+            // stops after three consecutive empty years
+            // past the first hit, so a young account
+            // costs only a few calls.
+            var emptyStreak = 0
+            for offset in 0..<12 {
+                if Task.isCancelled { return nil }
+                let year = String(currentYear - offset)
+                let bar = await readCall(
+                    module: "music.individuation.ListenReportSvr",
+                    method: "GetBar",
+                    param: ["type": 4, "date": year, "optionType": 1,
+                            "token": "", "uin": "", "version": "v2"],
+                    cred: cred)
+                if let bar, let seconds = Self.barListenSeconds(in: bar), seconds > 0 {
+                    let clamped = min(seconds, yearSecondsCap)
+                    total += clamped
+                    settledYears.append("\(year)=\(clamped)")
+                    emptyStreak = 0
+                } else {
+                    failedYears.append(year)
+                    emptyStreak += 1
+                    if !settledYears.isEmpty, emptyStreak >= 3 { break }
+                }
+            }
+            logRead("累计时长报告汇总",
+                    "年份秒数=\(settledYears.joined(separator: ",")) 失败年=\(failedYears.joined(separator: ",")) 合计=\(total)（逐年探测）")
+            return total > 0 ? total : nil
+        }
         for year in years {
             if Task.isCancelled { return nil }
+            if year == String(currentYear), let seconds = defaultYearSeconds {
+                let clamped = min(max(seconds, 0), yearSecondsCap)
+                total += clamped
+                settledYears.append("\(year)=\(clamped)")
+                continue
+            }
             let bar = await readCall(
                 module: "music.individuation.ListenReportSvr",
                 method: "GetBar",
@@ -936,18 +997,77 @@ final class QQDurationReporter {
                 failedYears.append(year)
                 continue
             }
-            let listenTime = (bar["listenTime"] as? [String: Any]) ?? [:]
-            if let seconds = Self.intValue(listenTime["listenTimeSec"]), seconds >= 0 {
+            if let seconds = Self.barListenSeconds(in: bar), seconds >= 0 {
                 let clamped = min(seconds, yearSecondsCap)
                 total += clamped
                 settledYears.append("\(year)=\(clamped)")
             } else {
                 failedYears.append(year)
+                logRead("GetBar年报单年无秒数",
+                        "年份=\(year) 键=\(Self.keyNames(bar))")
             }
         }
         logRead("累计时长报告汇总",
                 "年份秒数=\(settledYears.joined(separator: ",")) 失败年=\(failedYears.joined(separator: ",")) 合计=\(total)")
         return total > 0 ? total : nil
+    }
+
+    /// Years a GetBar payload lists as available
+    /// (fix178): entries may be bare years, date
+    /// strings, numbers, or objects carrying the year
+    /// under `date`/`year`/`value`/`name`; the first
+    /// four-digit year in each entry wins.
+    private static func reportYears(in bar: [String: Any]) -> [String] {
+        let raw = (bar["availableDates"] as? [Any])
+            ?? (bar["availableDate"] as? [Any])
+            ?? (bar["dates"] as? [Any])
+            ?? []
+        var years: [String] = []
+        for entry in raw {
+            let text: String?
+            if let dict = entry as? [String: Any] {
+                text = stringValue(dict["date"]) ?? stringValue(dict["year"])
+                    ?? stringValue(dict["value"]) ?? stringValue(dict["name"])
+            } else {
+                text = stringValue(entry)
+            }
+            guard let text, text.count >= 4,
+                  let year = Int(text.prefix(4)), year >= 2000 else { continue }
+            let yearText = String(text.prefix(4))
+            if !years.contains(yearText) { years.append(yearText) }
+        }
+        years.sort()
+        if years.count > 20 { years = Array(years.suffix(20)) }
+        return years
+    }
+
+    /// Settled listening seconds of one GetBar payload
+    /// (fix178): the `listenTime` object form first,
+    /// then a `listenTime` bar array summed, then any
+    /// nested `listenTimeSec` in the payload.
+    private static func barListenSeconds(in bar: [String: Any]) -> Int? {
+        if let listenTime = bar["listenTime"] as? [String: Any],
+           let seconds = intValue(listenTime["listenTimeSec"]) {
+            return seconds
+        }
+        if let bars = bar["listenTime"] as? [Any] {
+            // Clamp each bar before summing (fix178
+            // review): absurd server values must not
+            // overflow the accumulator.
+            let entryCap = 366 * 24 * 3_600
+            var sum = 0
+            var found = false
+            for entry in bars {
+                if let dict = entry as? [String: Any],
+                   let seconds = intValue(dict["listenTimeSec"]) {
+                    sum += min(max(seconds, 0), entryCap)
+                    if sum > 40 * entryCap { sum = 40 * entryCap }
+                    found = true
+                }
+            }
+            if found { return sum }
+        }
+        return findCount(in: bar, keys: ["listenTimeSec", "listen_time_sec"])
     }
 
     // MARK: - Relation lists (fix173)
