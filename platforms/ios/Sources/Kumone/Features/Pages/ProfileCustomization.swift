@@ -327,10 +327,21 @@ struct ProfileCardMembershipBadge: View {
     var body: some View {
         if let assetName = badge.assetName, UIImage(named: assetName) != nil {
             // Bundled official artwork for this tier.
+            // The 畅听会员 wordmark is pale pink on
+            // transparent (officially drawn for dark
+            // member cards); on a light card it would
+            // vanish, so that one tier sits on a dark
+            // capsule (fix172 复核 M3).
             Image(assetName)
                 .resizable()
                 .scaledToFit()
                 .frame(height: 20)
+                .padding(.horizontal, assetName == "MembershipBadgeWyChangTing" ? 6 : 0)
+                .padding(.vertical, assetName == "MembershipBadgeWyChangTing" ? 3 : 0)
+                .background(
+                    assetName == "MembershipBadgeWyChangTing"
+                        ? Color.black.opacity(0.5) : Color.clear,
+                    in: Capsule())
                 .accessibilityLabel(badge.title)
         } else {
             // No official artwork bundled for this tier yet:

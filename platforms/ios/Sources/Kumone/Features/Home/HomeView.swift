@@ -3086,13 +3086,18 @@ struct HomeView: View {
             similarArtistCard = nil
             starMixSettled = false
             listeningSettled = false
-            let radios = await LXCatalogService.qqRadios()
+            // Star Mix 宿主直连猜你喜欢流（fix172）：
+            // 固定电台 id=99 首拉一批，卡面封面取首曲
+            // 专辑图；无货/未登录时卡隐藏，不回退插件
+            // 电台列表。
+            let guessTracks = (try? await LXCatalogService.qqGuessTracks(first: true)) ?? []
             guard !Task.isCancelled else { return }
-            if let radio = radios.first(where: { $0.title.contains("歌手") }) ?? radios.first {
-                let tracks = (try? await LXCatalogService.qqRadioTracks(id: radio.id)) ?? []
-                guard !Task.isCancelled else { return }
-                starMixCard = tracks.isEmpty
-                    ? nil : StarMixCardData(radio: radio, tracks: tracks)
+            if let first = guessTracks.first {
+                starMixCard = StarMixCardData(
+                    radio: LXCatalogService.LXRadioSummary(
+                        id: "99", title: "猜你喜欢",
+                        coverURL: first.album.picUrl?.resizedImageURL(1024)),
+                    tracks: guessTracks)
             } else {
                 starMixCard = nil
             }

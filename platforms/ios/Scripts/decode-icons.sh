@@ -49,5 +49,20 @@ decode "PlatformGlyphKw" "$ASSETS/PlatformGlyphKw.imageset/PlatformGlyphKw.png" 
 decode "TranslateGlyphFilled" "$ASSETS/TranslateGlyphFilled.imageset/TranslateGlyphFilled.png" "2358b104b3caf2d8c5992ce37063aff6991378ac3034f67da91fa5cc1c2bed13"
 decode "TranslateGlyphOutline" "$ASSETS/TranslateGlyphOutline.imageset/TranslateGlyphOutline.png" "adcbb6f658a17330711d728bdbbfbcdded3679a4fb0beb2c70550c3806ea64fa"
 
+# Official membership badge artwork (fix172): NetEase/QQ tier
+# badges fetched from official CDN URLs (sources recorded in
+# the fix172 report). Non-template images; tiers without
+# bundled artwork （红胶/听书会员） keep the text fallback.
+decode "MembershipBadgeWySVIP" "$ASSETS/MembershipBadgeWySVIP.imageset/MembershipBadgeWySVIP.png" "641bf28a476ef54b3e0918e1811903c3c15c63615c48b9d9aa7222f8beb8f3bc"
+decode "MembershipBadgeWyVIP" "$ASSETS/MembershipBadgeWyVIP.imageset/MembershipBadgeWyVIP.png" "cad155af08c2768edcc1d34b2b58e31d835c8e9c898fcec36ecc6667dbcf6c8d"
+decode "MembershipBadgeWyLuxuryMusicPack" "$ASSETS/MembershipBadgeWyLuxuryMusicPack.imageset/MembershipBadgeWyLuxuryMusicPack.png" "b421d5f6ba825993a2237372b36c5ef9143244898fef7ca7d3e588924af465cd"
+decode "MembershipBadgeWyChangTing" "$ASSETS/MembershipBadgeWyChangTing.imageset/MembershipBadgeWyChangTing.png" "7aa9118da271123e1ea8b7636e8408c39213febf208727deae43a38cc629e6fd"
+decode "MembershipBadgeWyMusicPack" "$ASSETS/MembershipBadgeWyMusicPack.imageset/MembershipBadgeWyMusicPack.png" "53c2f64aa4be8452e3bcbd40106f515af89fd2785af96cf4aa28adbb94cd5f43"
+decode "MembershipBadgeQQSuper" "$ASSETS/MembershipBadgeQQSuper.imageset/MembershipBadgeQQSuper.png" "6e9763350a7d4cb3b12ccc51cd287650745735e1bfe15b651aca907cfdd4127b"
+decode "MembershipBadgeQQGreenDiamondLuxury" "$ASSETS/MembershipBadgeQQGreenDiamondLuxury.imageset/MembershipBadgeQQGreenDiamondLuxury.png" "f18379af2b8d558c55d2ab45d04799be8dfde538974a5c6f39c3ef2a6cbb1d56"
+decode "MembershipBadgeQQGreenDiamond" "$ASSETS/MembershipBadgeQQGreenDiamond.imageset/MembershipBadgeQQGreenDiamond.png" "2b259cd7c44f67a10fd265f6791e0699f3f90b9f9ca2f9fa1b46e6065db17c7a"
+decode "MembershipBadgeQQLuxuryPaidMusicPack" "$ASSETS/MembershipBadgeQQLuxuryPaidMusicPack.imageset/MembershipBadgeQQLuxuryPaidMusicPack.png" "429743bb1acfe8cc35c2a3beaeb48f43cc4af5c1ac5d0e03cdee957d15bbbe9f"
+decode "MembershipBadgeQQPaidMusicPack" "$ASSETS/MembershipBadgeQQPaidMusicPack.imageset/MembershipBadgeQQPaidMusicPack.png" "4b33a97692fb54bca8ec64537fa9ad036ff3c14ee08bcb065d17ab61512224e3"
+
 # macOS Icon Composer bundle layer (build-app.sh).
 decode "AppIcon" "$ICON_COMPOSER/AppIcon.png" "ee9f029b1b224ae73494422587ddfcb5648f33b9b394e87354ffa229431fe64d"

@@ -3459,6 +3459,9 @@ final class PlayerService {
         } else {
             starMixRadioID = nil
         }
+        starMixDryBatches = 0
+        starMixRefillExhausted = false
+        starMixDryToastShown = false
         isFMMode = false
         queue = tracks
         self.source = source
@@ -4295,7 +4298,7 @@ final class PlayerService {
                 let token = userPlayBeganToken
                 autoPlayFetchTask = Task { [weak self] in
                     guard let self else { return }
-                    let appended = await self.fetchAndAppendAutoPlayBatch()
+                    let appended = await self.fetchAndAppendAutoPlayBatch(fromQueueEnd: true)
                     guard !Task.isCancelled, token == self.userPlayBeganToken else { return }
                     self.autoPlayFetchTask = nil
                     guard self.isPlaying else { return }
@@ -4314,7 +4317,7 @@ final class PlayerService {
                 let token = userPlayBeganToken
                 autoPlayFetchTask = Task { [weak self] in
                     guard let self else { return }
-                    let appended = await self.fetchAndAppendAutoPlayBatch()
+                    let appended = await self.fetchAndAppendAutoPlayBatch(fromQueueEnd: true)
                     guard !Task.isCancelled, token == self.userPlayBeganToken else { return }
                     self.autoPlayFetchTask = nil
                     // The user may have paused while the batch
@@ -4360,6 +4363,17 @@ final class PlayerService {
 
     @ObservationIgnored private var autoPlayFetchTask: Task<Void, Never>?
 
+    /// Star Mix dry-batch guard (fix172 复核 B1): the
+    /// 猜你喜欢 stream has no cursor, so a batch can
+    /// legitimately return only songs already queued.
+    /// Two consecutive zero-new batches suspend prefetch
+    /// refills for this queue instead of re-asking the
+    /// stream every couple of seconds and re-toasting;
+    /// a fresh play (starMixRadioID reassigned) resets.
+    @ObservationIgnored private var starMixDryBatches = 0
+    @ObservationIgnored private var starMixRefillExhausted = false
+    @ObservationIgnored private var starMixDryToastShown = false
+
     /// Prefetch trigger: entering the last two effective
     /// positions with repeat off fetches the next similar batch
     /// early, so the queue page shows the continuation and the
@@ -4373,6 +4387,7 @@ final class PlayerService {
               repeatMode == .off,
               !isFMMode, currentIndex >= 0,
               effectiveOrder.count - currentIndex <= 2,
+              starMixRadioID == nil || !starMixRefillExhausted,
               autoPlayFetchTask == nil else { return }
         autoPlayFetchTask = Task { [weak self] in
             guard let self else { return }
@@ -4387,7 +4402,9 @@ final class PlayerService {
     /// QQ official recommendation batches with same-artist
     /// songs first (that catalogue exposes no per-song
     /// similar endpoint in this app).
-    private func fetchAndAppendAutoPlayBatch() async -> Int {
+    private func fetchAndAppendAutoPlayBatch(
+        fromQueueEnd: Bool = false
+    ) async -> Int {
         // 队列代次守卫（fix170 复核 S4）：取歌期间
         // 用户新点播（userPlayBeganToken 变化）或任务
         // 被取消时，本批过期——不 append、不弹失败
@@ -4407,7 +4424,31 @@ final class PlayerService {
         for attempt in 0..<2 {
             do {
                 if let starMixID {
-                    fetched = try await LXCatalogService.qqRadioTracks(id: starMixID)
+                    // Star Mix 续拉（fix172）：猜你喜欢流
+                    // 无游标，续拉重复调用并按 songmid 对
+                    // 队列去重；存量非 99 电台上下文走旧
+                    // 电台路径。
+                    if starMixID == "99" {
+                        let batch = try await LXCatalogService.qqGuessTracks(first: false)
+                        let queueMids = Set(activeQueue.compactMap {
+                            $0.sourceMetadata["songmid"]
+                        })
+                        var batchSeen = Set<String>()
+                        fetched = batch.filter { track in
+                            guard let mid = track.sourceMetadata["songmid"],
+                                  !mid.isEmpty else { return true }
+                            return !queueMids.contains(mid)
+                                && batchSeen.insert(mid).inserted
+                        }
+                        DiagnosticLogStore.shared.append(
+                            level: fetched.isEmpty ? .warning : .info,
+                            category: "QQ 音乐",
+                            message: "歌手漫游续拉",
+                            detail: "猜你喜欢流本批 \(batch.count) 首，去重后新增 \(fetched.count) 首",
+                            runCategory: .network, importance: .debug)
+                    } else {
+                        fetched = try await LXCatalogService.qqRadioTracks(id: starMixID)
+                    }
                     failureReason = nil
                     break
                 }
@@ -4461,9 +4502,27 @@ final class PlayerService {
         let batch = Array(fresh.prefix(15))
         guard !batch.isEmpty else {
             if starMixRadioID != nil {
-                FeedbackCenter.shared.show(
-                    failureReason.map { "歌手漫游续拉取歌失败：\($0)" } ?? "歌手漫游暂时没有新的歌曲",
-                    kind: .failure)
+                // Dry-batch accounting (fix172 复核 B1):
+                // prefetch-triggered empties stay silent;
+                // the toast fires once — when the queue
+                // really ends or the refill suspends
+                // after two consecutive zero-new batches.
+                starMixDryBatches += 1
+                let suspended = starMixDryBatches >= 2
+                if suspended { starMixRefillExhausted = true }
+                DiagnosticLogStore.shared.append(
+                    level: .warning, category: "歌手漫游",
+                    message: "续拉零新增（连续 \(starMixDryBatches) 批）",
+                    detail: suspended
+                        ? "已暂停本队列预拉续拉；重新起播后恢复。"
+                        : "预拉静默等待队尾再取一批。",
+                    runCategory: .playback)
+                if (suspended || fromQueueEnd), !starMixDryToastShown {
+                    starMixDryToastShown = true
+                    FeedbackCenter.shared.show(
+                        failureReason.map { "歌手漫游续拉取歌失败：\($0)" } ?? "歌手漫游暂时没有新的歌曲",
+                        kind: .failure)
+                }
             } else if heartbeatPlatform == .tx {
                 FeedbackCenter.shared.show(
                     failureReason.map { "心动续拉取歌失败：\($0)" } ?? "心动模式暂时没有新的歌曲",
@@ -4476,6 +4535,11 @@ final class PlayerService {
             return 0
         }
         appendAutoPlayBatch(batch)
+        if starMixRadioID != nil {
+            starMixDryBatches = 0
+            starMixRefillExhausted = false
+            starMixDryToastShown = false
+        }
         return batch.count
     }
 

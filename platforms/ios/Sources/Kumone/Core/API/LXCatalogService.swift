@@ -4047,43 +4047,48 @@ extension LXCatalogService {
         return result
     }
 
-    /// QQ 电台条目（fix171「歌手漫游 Star Mix」）：
-    /// 插件 coda.home@1 radios 槽（pf.radiosvr
-    /// GetRadiolist），id 为电台原生 id。
+    /// QQ 电台条目（fix171「歌手漫游 Star Mix」卡面
+    /// 载体）：fix172 起 Star Mix 固定为猜你喜欢流
+    /// id=99，条目由宿主直连首批曲目合成（标题
+    /// 「猜你喜欢」、封面取首曲专辑图）。
     struct LXRadioSummary: Sendable {
         var id: String
         var title: String
         var coverURL: URL?
     }
 
-    static func qqRadios() async -> [LXRadioSummary] {
-        guard let plugin = await pluginPlatform(for: .tx) else { return [] }
+    /// QQ 猜你喜欢流（fix172 Star Mix 宿主直连）：
+    /// 官方个性化电台 id=99，宿主经 QQGuessStreamClient
+    /// 直调 musicu，不经插件电台列表。`first` 为新会话
+    /// 首拉，续拉由调用方按 songmid 去重（流无游标）。
+    static func qqGuessTracks(first: Bool) async throws -> [Track] {
         do {
-            let bridge = await pluginBridge(plugin)
-            let feed = try await plugin.homeFeed(refresh: false)
-            guard case .playlists(let summaries)? = feed["radios"] else { return [] }
-            let radios = summaries.compactMap { summary -> LXRadioSummary? in
-                let native = bridge.playlistNativeID(summary.id)
-                guard !native.isEmpty, !summary.name.isEmpty else { return nil }
-                return LXRadioSummary(
-                    id: native, title: summary.name,
-                    coverURL: summary.coverURL?.resizedImageURL(1024))
-            }
-            logSection(.tx, page: "推荐页", section: "歌手漫游电台",
-                       endpoint: "插件 coda.home@1/getHomeFeed radios（pf.radiosvr/GetRadiolist）",
-                       count: radios.count)
-            return radios
-        } catch is CancellationError {
-            return []
+            let tracks = try await QQGuessStreamClient.guessTracks(first: first)
+            logSection(.tx, page: "推荐页", section: "歌手漫游猜你喜欢",
+                       endpoint: "宿主直连 music.radioProxy.MbTrackRadioSvr/get_radio_track id=99 firstplay=\(first ? 1 : 0)",
+                       count: tracks.count)
+            return tracks
         } catch {
-            logPluginFailure(platform: .tx, surface: "qqRadios", error: error)
-            return []
+            // Failure detail for the first real-device
+            // verdict (fix172 复核 S1): the reason plus
+            // firstplay distinguish credential, session
+            // and module rejections in the log.
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "歌手漫游",
+                message: "猜你喜欢流取歌失败（firstplay=\(first ? 1 : 0)）",
+                detail: error.localizedDescription, runCategory: .network)
+            throw error
         }
     }
 
-    /// 电台歌曲（pf.radiosvr/GetRadiosonglist，经插
-    /// 件 playlistDetail 的电台路径）。
+    /// 电台歌曲：id=99 走宿主直连猜你喜欢流（新会话
+    /// 首拉口径，供最近播放重载）；其余电台 id 为
+    /// build-169 及以前的存量电台上下文，保留插件
+    /// 电台路径（pf.radiosvr/GetRadiosonglist）不失效。
     static func qqRadioTracks(id: String) async throws -> [Track] {
+        if id == "99" {
+            return try await qqGuessTracks(first: true)
+        }
         let detail = try await playlistDetail(source: .tx, id: id)
         logSection(.tx, page: "推荐页", section: "歌手漫游电台",
                    endpoint: "插件 catalog@1/getPlaylistDetail 电台路径（pf.radiosvr/GetRadiosonglist）",

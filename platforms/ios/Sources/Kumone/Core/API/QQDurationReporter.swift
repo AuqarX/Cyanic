@@ -50,6 +50,15 @@ struct QQOfficialCounts: Sendable {
     }
 }
 
+/// Failure of a host-direct QQ musicu call (fix172):
+/// carries the wire code when the server answered, so
+/// callers can tell an expired session from a rejection.
+struct QQHostMusicuError: Error, LocalizedError {
+    var code: Int?
+    let detail: String
+    var errorDescription: String? { detail }
+}
+
 /// Host-built QQ listening-duration reporter (fix170),
 /// the QQ counterpart of the built-in NCBL reporter. The
 /// QQ plugin carries no playback reporting at all, so the
@@ -496,6 +505,39 @@ final class QQDurationReporter {
     }
 
     // MARK: - Official read side
+
+    /// Host-direct musicu call for catalogue surfaces
+    /// (fix172 Star Mix): reuses this reporter's Android
+    /// device profile and credential parsing so the host
+    /// speaks with one device identity. An expired-session
+    /// code refreshes the cookie once (the session store's
+    /// freshCookie already rides the plugin refresh chain)
+    /// and retries a single time.
+    func hostMusicuData(
+        module: String, method: String, param: [String: Any]
+    ) async throws -> [String: Any] {
+        guard let cred = await credentials() else {
+            throw QQHostMusicuError(code: nil, detail: "QQ 登录凭证不可用")
+        }
+        do {
+            return try await musicu(module: module, method: method, param: param, cred: cred)
+        } catch let error as QQReportError {
+            guard let code = error.code,
+                  Self.expiredSessionCodes.contains(code),
+                  let refreshed = await credentials() else {
+                throw QQHostMusicuError(code: error.code, detail: error.detail)
+            }
+            do {
+                return try await musicu(
+                    module: module, method: method, param: param, cred: refreshed)
+            } catch let retryError as QQReportError {
+                throw QQHostMusicuError(code: retryError.code, detail: retryError.detail)
+            }
+        }
+    }
+
+    /// Session-expired wire codes (plugin EXPIRED_CODES).
+    private static let expiredSessionCodes: Set<Int> = [1000, 4000, 104400, 104401]
 
     /// Host official read for the account card: homepage
     /// header counts plus SoundPower's level / today /
