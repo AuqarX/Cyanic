@@ -295,7 +295,11 @@ final class AccountStore {
             // switch or sign-out during the background work
             // must not let this task write the old account's
             // results back over the new state.
-            func isCurrent() -> Bool {
+            // A closure, not a nested function: nested
+            // functions do not inherit the enclosing
+            // @MainActor isolation (fix168b first-compile
+            // error), closures do.
+            let isCurrent: @MainActor () -> Bool = {
                 self.currentBootstrapFingerprint == fingerprint
                     && self.profile?.userId == uid
             }
