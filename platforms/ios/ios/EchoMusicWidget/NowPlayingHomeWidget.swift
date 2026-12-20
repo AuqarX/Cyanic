@@ -1,12 +1,11 @@
 import SwiftUI
 import WidgetKit
 
-/// 桌面播放器小组件（fix187，D 混合版）：
-/// 小尺寸按用户草图——上半圆形唱片式封面（静止，外圈系统自走
-/// 进度环）、下半背景取封面渐隐色、歌名/歌手居中、底部三键；
-/// 中尺寸全幅真封面沉浸 + 自走进度；大尺寸沉浸区 + 信息区 +
-/// 「下一首」一行；锁屏矩形/圆形。点本体深链直达播放页，
-/// 按钮走 AudioPlaybackIntent 只控制不打开 App。
+/// 桌面播放器小组件（fix187 D 混合版，fix188 小尺寸只改封面）：
+/// 小尺寸上半真封面整块铺满、底部下凹弧形收边，歌名/歌手居中、
+/// 细进度条自走、底部三键；中尺寸全幅真封面沉浸 + 自走进度；
+/// 大尺寸沉浸区 + 信息区 + 「下一首」一行；锁屏矩形/圆形。
+/// 点本体深链直达播放页，按钮走 AudioPlaybackIntent 只控制不打开 App。
 struct NowPlayingHomeWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: NowPlayingWidgetStore.kind,
@@ -42,8 +41,8 @@ struct NowPlayingProvider: TimelineProvider {
         let entry = loadEntry()
         var entries = [entry]
         var policy: TimelineReloadPolicy = .never
-        // 播放中在预计曲末排一个 entry 兜底刷新；进度与进度环
-        // 靠 timerInterval 自外推，不逐秒重载。
+        // 播放中在预计曲末排一个 entry 兜底刷新；进度靠
+        // timerInterval 自外推，不逐秒重载。
         if let state = entry.state, let range = state.progressRange,
            range.upperBound > Date() {
             entries.append(NowPlayingEntry(date: range.upperBound,
@@ -88,64 +87,47 @@ struct NowPlayingWidgetView: View {
         .widgetURL(URL(string: "cyanic://nowplaying"))
     }
 
-    // MARK: - 小尺寸（用户草图：圆形唱片 + 进度环 + 居中信息 + 底部三键）
+    // MARK: - 小尺寸（fix188 只改封面：上半整块真封面 + 下凹弧形收边，
+    // 歌名/歌手居中、细进度条自走、底部三键维持 fix187）
 
     private var smallView: some View {
-        VStack(spacing: 5) {
-            vinylArtwork(size: 54)
-            if let state = entry.state {
-                Text(verbatim: state.title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .lineLimit(1)
-                    .foregroundStyle(.white)
-                Text(verbatim: state.artist)
-                    .font(.system(size: 11))
-                    .lineLimit(1)
-                    .foregroundStyle(.white.opacity(0.75))
-                controlsRow(playSize: 21, skipSize: 15, spacing: 17)
-                    .padding(.top, 1)
-            } else {
-                emptyText
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                arcCover(height: geo.size.height * 0.44)
+                VStack(spacing: 3) {
+                    if let state = entry.state {
+                        Text(verbatim: state.title)
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                            .foregroundStyle(.white)
+                        Text(verbatim: state.artist)
+                            .font(.system(size: 11))
+                            .lineLimit(1)
+                            .foregroundStyle(.white.opacity(0.75))
+                        progressBar(state: state)
+                            .padding(.horizontal, 14)
+                            .padding(.top, 2)
+                        controlsRow(playSize: 21, skipSize: 15, spacing: 17)
+                            .padding(.top, 1)
+                    } else {
+                        emptyText
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.horizontal, 10)
+                .padding(.top, 5)
+                .padding(.bottom, 6)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.vertical, 8)
         .containerBackground(for: .widget) { coverWashBackground }
     }
 
-    /// 圆形唱片式封面：静止不转，外圈进度环由系统 timerInterval
-    /// 平滑自走（暂停时停在锚点分数）。
-    private func vinylArtwork(size: CGFloat) -> some View {
-        ZStack {
-            artworkImage
-                .frame(width: size, height: size)
-                .clipShape(Circle())
-            Circle()
-                .fill(Color.black.opacity(0.55))
-                .frame(width: 11, height: 11)
-            Circle()
-                .fill(Color.white.opacity(0.9))
-                .frame(width: 3.5, height: 3.5)
-            progressRing(size: size + 9)
-        }
-        .frame(width: size + 9, height: size + 9)
-    }
-
-    @ViewBuilder
-    private func progressRing(size: CGFloat) -> some View {
-        if let state = entry.state, state.duration > 0 {
-            if let range = state.progressRange {
-                ProgressView(timerInterval: range, countsDown: false)
-                .progressViewStyle(.circular)
-                .tint(.white)
-                .frame(width: size, height: size)
-            } else {
-                ProgressView(value: state.progressFraction)
-                    .progressViewStyle(.circular)
-                    .tint(.white)
-                    .frame(width: size, height: size)
-            }
-        }
+    /// 上半整块真封面：铺满宽度，底部下凹弧形收边（参考图形态）。
+    private func arcCover(height: CGFloat) -> some View {
+        artworkImage
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .clipShape(CoverArcShape(dip: 13))
     }
 
     // MARK: - 中尺寸（全幅真封面沉浸 + 底部压暗 + 自走进度 + 三键）
@@ -385,5 +367,21 @@ struct NowPlayingWidgetView: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(.white)
+    }
+}
+
+/// 封面底部下凹弧形收边：两侧上抬、中央下探（fix188 参考图形态）。
+struct CoverArcShape: Shape {
+    var dip: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - dip))
+        path.addQuadCurve(to: CGPoint(x: rect.minX, y: rect.maxY - dip),
+                          control: CGPoint(x: rect.midX, y: rect.maxY + dip))
+        path.closeSubpath()
+        return path
     }
 }
