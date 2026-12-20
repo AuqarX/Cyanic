@@ -116,6 +116,15 @@ struct PlayContext: Codable, Hashable, Sendable {
         .init(kind: .heartbeat, id: 0, name: String(localized: "心动模式"),
               platform: LXCatalogPlatform.tx.rawValue)
     }
+
+    /// QQ 歌手漫游 Star Mix 上下文（fix171）：电台
+    /// 以 providerID "radio:<id>" 标记，重载与队尾
+    /// 续拉走 QQ 电台歌曲流。
+    static func qqStarMix(radioID: String, name: String) -> PlayContext {
+        .init(kind: .playlist, id: Int(radioID) ?? 0, name: name,
+              platform: LXCatalogPlatform.tx.rawValue,
+              providerID: "radio:\(radioID)")
+    }
     static var cloud: PlayContext { .init(kind: .cloud, id: 0, name: String(localized: "音乐云盘")) }
     static var recents: PlayContext { .init(kind: .recents, id: 0, name: String(localized: "最近播放")) }
     static var heartbeat: PlayContext { .init(kind: .heartbeat, id: 0, name: String(localized: "心动模式")) }
@@ -514,6 +523,10 @@ final class PlayerService {
     /// 官方沉浸刷歌流；网易云心动维持种子智能列表
     /// 重载口径。非心动队列为 nil。
     @ObservationIgnored private var heartbeatPlatform: LXCatalogPlatform?
+    /// QQ 歌手漫游 Star Mix 电台 id（fix171）：队尾
+    /// 续拉同一电台的下一批歌曲；非 Star Mix 队列
+    /// 为 nil。卡片左下「当前曲」以此判归属。
+    @ObservationIgnored private(set) var starMixRadioID: String?
     private(set) var fmUpcoming: [Track] = []
     /// Where playback was most recently started from, newest first —
     /// surfaced as "Recently Played" in the Dock menu.
@@ -3437,6 +3450,15 @@ final class PlayerService {
         } else {
             heartbeatPlatform = nil
         }
+        // QQ 歌手漫游 Star Mix 续拉标记（fix171）：
+        // providerID "radio:<id>" 的歌单上下文记电台
+        // id，队尾续拉同电台下一批；其余起播清掉。
+        if let providerID = context?.providerID,
+           providerID.hasPrefix("radio:") {
+            starMixRadioID = String(providerID.dropFirst("radio:".count))
+        } else {
+            starMixRadioID = nil
+        }
         isFMMode = false
         queue = tracks
         self.source = source
@@ -4107,6 +4129,7 @@ final class PlayerService {
         autoPlayFetchTask?.cancel()
         autoPlayFetchTask = nil
         heartbeatPlatform = nil
+        starMixRadioID = nil
         isFMMode = true
         shuffleEnabled = false
         repeatMode = .off
@@ -4260,11 +4283,14 @@ final class PlayerService {
         case .off:
             if userInitiated {
                 FeedbackCenter.shared.show(String(localized: "已经是最后一首了"), kind: .info)
-            } else if heartbeatPlatform == .tx {
+            } else if heartbeatPlatform == .tx || starMixRadioID != nil {
                 // QQ 心动听完续拉（fix170）：队列尾拉下一
                 // 批官方沉浸刷歌流继续播，不受自动续播
-                // 开关影响；取流失败如实停播。
-                beginHandoffBackgroundTask(reason: "心动续拉取歌")
+                // 开关影响；取流失败如实停播。QQ 歌手漫
+                // 游 Star Mix（fix171）同口径续拉电台下
+                // 一批。
+                beginHandoffBackgroundTask(
+                    reason: starMixRadioID != nil ? "歌手漫游续拉取歌" : "心动续拉取歌")
                 autoPlayFetchTask?.cancel()
                 let token = userPlayBeganToken
                 autoPlayFetchTask = Task { [weak self] in
@@ -4340,8 +4366,9 @@ final class PlayerService {
     /// handoff never waits on the network. One retry max.
     private func prefetchAutoPlayIfNeeded() {
         // QQ 心动（fix170）在队尾两首内预拉下一批
-        // 沉浸刷歌流，不等播完才取流。
-        let heartbeatRefill = heartbeatPlatform == .tx
+        // 沉浸刷歌流，不等播完才取流；QQ 歌手漫游
+        // Star Mix（fix171）同口径预拉电台下一批。
+        let heartbeatRefill = heartbeatPlatform == .tx || starMixRadioID != nil
         guard (autoPlayEnabled && autoPlayAvailable) || heartbeatRefill,
               repeatMode == .off,
               !isFMMode, currentIndex >= 0,
@@ -4366,13 +4393,24 @@ final class PlayerService {
         // 被取消时，本批过期——不 append、不弹失败
         // 提示、不重试。
         let token = userPlayBeganToken
-        guard let seed = autoPlaySeedTrack,
-              let platform = Self.autoPlayPlatform(for: seed) else { return 0 }
+        // Star Mix 续拉判定前置于种子平台（fix171 复
+        // 核 S4）：用户向队尾追加异平台曲后种子平台
+        // 漂移也不绕过电台续拉。
+        let starMixID = starMixRadioID
+        guard let seed = autoPlaySeedTrack else { return 0 }
+        let platform = Self.autoPlayPlatform(for: seed)
+            ?? (starMixID != nil ? LXCatalogPlatform.tx : nil)
+        guard let platform else { return 0 }
         let existing = Set(activeQueue.map(\.playbackKey))
         var fetched: [Track] = []
         var failureReason: String?
         for attempt in 0..<2 {
             do {
+                if let starMixID {
+                    fetched = try await LXCatalogService.qqRadioTracks(id: starMixID)
+                    failureReason = nil
+                    break
+                }
                 switch platform {
                 case .wy:
                     var seedID: Int? = seed.id > 0 ? seed.id : nil
@@ -4422,7 +4460,11 @@ final class PlayerService {
             .filter { !existing.contains($0.playbackKey) }
         let batch = Array(fresh.prefix(15))
         guard !batch.isEmpty else {
-            if heartbeatPlatform == .tx {
+            if starMixRadioID != nil {
+                FeedbackCenter.shared.show(
+                    failureReason.map { "歌手漫游续拉取歌失败：\($0)" } ?? "歌手漫游暂时没有新的歌曲",
+                    kind: .failure)
+            } else if heartbeatPlatform == .tx {
                 FeedbackCenter.shared.show(
                     failureReason.map { "心动续拉取歌失败：\($0)" } ?? "心动模式暂时没有新的歌曲",
                     kind: .failure)
@@ -6713,6 +6755,13 @@ final class PlayerService {
             switch context.kind {
             case .playlist:
                 guard let providerID = context.providerID else { return nil }
+                // QQ 歌手漫游 Star Mix 重载（fix171）：
+                // "radio:<id>" 拉电台新一批歌曲。
+                if providerID.hasPrefix("radio:") {
+                    let tracks = try await LXCatalogService.qqRadioTracks(
+                        id: String(providerID.dropFirst("radio:".count)))
+                    return (tracks, .none)
+                }
                 let detail = try await LXCatalogService.playlistDetail(
                     source: platform, id: providerID)
                 return (detail.tracks, .none)

@@ -1649,11 +1649,13 @@ struct DiscoverView: View {
         }
     }
 
-    // MARK: - 官方各平台音乐动态
+    // MARK: - 音乐动态
 
-    /// 动态条目：网易云/QQ 官方新专辑/新歌混合流（#121 定版，
-    /// 取代本周热议大卡）。数据全部来自各平台官方接口，
-    /// 取不到的平台不出现、不编造。
+    /// 动态条目：当前登录平台官方新专辑/新歌流（#121
+    /// 定版，取代本周热议大卡；fix171 改版：标题与
+    /// 平台标识、数据均跟随当前登录平台，不再双平
+    /// 台混合）。数据全部来自该平台官方接口，取不
+    /// 到不出现、不编造。
     private struct MusicDynamicItem: Identifiable {
         enum Kind {
             case album
@@ -1686,8 +1688,17 @@ struct DiscoverView: View {
     @State private var dynamics: [MusicDynamicItem] = []
     @State private var dynamicsLoaded = false
 
+    /// 动态归属平台（fix171）：跟随当前登录平台——
+    /// QQ 平台显示 QQ 标识与 QQ 动态，其余（网易
+    /// 云模式/网易云平台/搜索源平台）显示网易云。
+    /// 两平台数据仍一并加载，切平台即时切换展示，
+    /// 不串数据。
+    private var dynamicsPlatform: LXCatalogPlatform {
+        home.activePlatform == .tx ? .tx : .wy
+    }
+
     private var filteredDynamics: [MusicDynamicItem] {
-        dynamics.filter { item in
+        dynamics.filter { $0.platform == dynamicsPlatform }.filter { item in
             switch item.menu {
             case .netEaseAlbum(let album):
                 return !notInterested.isAlbumFiltered(platform: .wy, id: String(album.id))
@@ -1702,14 +1713,13 @@ struct DiscoverView: View {
 
     private var dynamicsSection: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            // build130：动态区为网易云/QQ 双平台混合流，
-            // 标题前并排两枚平台字形标明双源（其余分区
-            // 跟随当前平台一枚）。
-            HomeSectionHeader(title: "官方音乐动态", platforms: [.wy, .tx])
+            // fix171：标题「音乐动态」，平台标识跟随
+            // 当前登录平台一枚，数据同平台切换。
+            HomeSectionHeader(title: "音乐动态", platforms: [dynamicsPlatform])
             if !dynamicsLoaded {
                 HStack(spacing: Theme.Spacing.md) {
                     ProgressView()
-                    Text("正在获取各平台动态")
+                    Text("正在获取动态")
                         .font(AppFont.font(size: 13))
                         .foregroundStyle(.secondary)
                 }
@@ -1721,9 +1731,9 @@ struct DiscoverView: View {
                 .padding(.leading, Theme.Layout.contentInset)
                 .padding(.vertical, Theme.Spacing.xs)
             } else if filteredDynamics.isEmpty {
-                Text(!LXCatalogPlatform.wy.isPluginAvailable && !LXCatalogPlatform.tx.isPluginAvailable
-                    ? "启用网易云/QQ 插件后显示官方动态"
-                    : "暂时没有获取到各平台的新歌与新专辑动态")
+                Text(!dynamicsPlatform.isPluginAvailable
+                    ? "启用\(dynamicsPlatform.displayName)插件后显示动态"
+                    : "暂时没有获取到新歌与新专辑动态")
                     .font(AppFont.font(size: 13))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1978,8 +1988,8 @@ struct DiscoverView: View {
         let resolvedWY = resolved(wyItems, platform: .wy, succeeded: wySucceeded)
         let resolvedTX = resolved(txItems, platform: .tx, succeeded: txSucceeded)
 
-        // 两平台轮转混合：每轮各平台取一条，卡上平台标识
-        // 区分来源。
+        // 两平台数据一并落地（fix171）：展示层按当前
+        // 登录平台过滤，切平台即时切换、不串数据。
         var merged: [MusicDynamicItem] = []
         var queues = [resolvedWY, resolvedTX]
         while merged.count < 24 {
@@ -2002,7 +2012,10 @@ struct DiscoverView: View {
                 dynamicsLoaded = true
                 return
             }
-            // 全平台本轮无数据：保留旧动态，不闪空态。
+            // 全平台本轮无数据：保留旧动态，不闪空态；
+            // 已禁用插件平台的旧条目不保留（fix171 复
+            // 核 S6，与 resolved 口径一致）。
+            dynamics = dynamics.filter { $0.platform.isPluginAvailable }
             dynamicsLoaded = true
             if force {
                 FeedbackCenter.shared.show("动态刷新失败，已保留原动态", kind: .failure)
@@ -2022,7 +2035,9 @@ struct DiscoverView: View {
         // 张（1024 档单张约 4.2MB，12 张约 50MB
         // 解码需求）；横滑时 prefetchDynamicsWindow
         // 逐卡补后续 4 张，首屏观感不变。
-        ImageCache.prefetch(urls: merged.prefix(4).compactMap { $0.coverURL?.resizedImageURL(1024) },
+        // 首批预取只取当前展示平台（fix171 复核 S6），
+        // 不预取隐藏平台封面。
+        ImageCache.prefetch(urls: filteredDynamics.prefix(4).compactMap { $0.coverURL?.resizedImageURL(1024) },
                             maxPixelSize: 1024)
     }
 

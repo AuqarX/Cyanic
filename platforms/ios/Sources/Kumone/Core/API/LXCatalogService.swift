@@ -3926,6 +3926,140 @@ extension LXCatalogService {
         throw LXCatalogError.platformUnavailable
     }
 
+    // MARK: - 推荐页第二页模式卡（fix171）
+
+    /// 「相似艺人」卡数据（网易云，fix171）：种子为
+    /// 用户喜欢的艺人（插件关注歌手，缺失时红心歌
+    /// 曲歌手兜底），相似艺人走插件
+    /// catalog@1/getSimilarArtists。无种子或无相似
+    /// 结果返回 nil，卡片隐藏、不编数据。
+    struct LXSimilarArtistCardData: Sendable {
+        var seedName: String
+        var seedAvatarURL: URL?
+        var seedID: String
+        var similars: [LXSimilarArtist]
+    }
+
+    static func similarArtistCardData() async -> LXSimilarArtistCardData? {
+        guard let plugin = await pluginPlatform(for: .wy) else { return nil }
+        let bridge = await pluginBridge(plugin)
+        var seeds: [(id: String, name: String, avatar: URL?)] = []
+        if let followed = try? await plugin.followedArtists() {
+            seeds = followed.compactMap { summary in
+                let native = bridge.artistNativeID(summary.id)
+                guard !native.isEmpty, !summary.name.isEmpty else { return nil }
+                return (native, summary.name, summary.picUrl?.resizedImageURL(512))
+            }
+        }
+        if seeds.isEmpty {
+            let likedIDs = Array(AccountStore.shared.likedTrackIDs.prefix(24))
+            if !likedIDs.isEmpty,
+               let details = try? await songDetails(ids: likedIDs) {
+                var seen = Set<String>()
+                for track in details {
+                    for artist in track.artists {
+                        let native = artist.providerID
+                            ?? (artist.id > 0 ? bridge.artistNativeID(artist.id) : "")
+                        guard !native.isEmpty, !artist.name.isEmpty,
+                              seen.insert(native).inserted else { continue }
+                        seeds.append((native, artist.name,
+                                      artist.picUrl.flatMap { URL(string: $0) }))
+                    }
+                }
+            }
+        }
+        for seed in seeds.prefix(3) {
+            let similars = await similarArtists(source: .wy, artistID: seed.id)
+            guard !similars.isEmpty else { continue }
+            logSection(.wy, page: "推荐页", section: "相似艺人卡",
+                       endpoint: "插件 catalog@1/getSimilarArtists（种子：\(seed.name)）",
+                       count: similars.count)
+            return LXSimilarArtistCardData(
+                seedName: seed.name, seedAvatarURL: seed.avatar,
+                seedID: seed.id, similars: similars)
+        }
+        logSection(.wy, page: "推荐页", section: "相似艺人卡",
+                   endpoint: "插件 catalog@1/getSimilarArtists（无种子或无相似结果，卡隐藏）",
+                   count: 0)
+        return nil
+    }
+
+    /// 「相似艺人」漫游队列：种子艺人热门曲与相似
+    /// 艺人热门曲交错（种子在前轮转），去重截 40 首。
+    static func similarArtistRoamTracks(
+        card: LXSimilarArtistCardData
+    ) async -> [Track] {
+        var buckets: [[Track]] = []
+        if let seedTracks = try? await artistTracks(source: .wy, id: card.seedID) {
+            buckets.append(Array(seedTracks.prefix(12)))
+        }
+        for similar in card.similars.prefix(3) {
+            if let tracks = try? await artistTracks(source: .wy, id: similar.artistID) {
+                buckets.append(Array(tracks.prefix(8)))
+            }
+        }
+        var result: [Track] = []
+        var seen = Set<String>()
+        var index = 0
+        while result.count < 40 {
+            var progressed = false
+            for bucket in buckets where index < bucket.count {
+                progressed = true
+                let track = bucket[index]
+                if seen.insert(track.playbackKey).inserted {
+                    result.append(track)
+                }
+            }
+            if !progressed { break }
+            index += 1
+        }
+        return result
+    }
+
+    /// QQ 电台条目（fix171「歌手漫游 Star Mix」）：
+    /// 插件 coda.home@1 radios 槽（pf.radiosvr
+    /// GetRadiolist），id 为电台原生 id。
+    struct LXRadioSummary: Sendable {
+        var id: String
+        var title: String
+        var coverURL: URL?
+    }
+
+    static func qqRadios() async -> [LXRadioSummary] {
+        guard let plugin = await pluginPlatform(for: .tx) else { return [] }
+        do {
+            let bridge = await pluginBridge(plugin)
+            let feed = try await plugin.homeFeed(refresh: false)
+            guard case .playlists(let summaries)? = feed["radios"] else { return [] }
+            let radios = summaries.compactMap { summary -> LXRadioSummary? in
+                let native = bridge.playlistNativeID(summary.id)
+                guard !native.isEmpty, !summary.name.isEmpty else { return nil }
+                return LXRadioSummary(
+                    id: native, title: summary.name,
+                    coverURL: summary.coverURL?.resizedImageURL(1024))
+            }
+            logSection(.tx, page: "推荐页", section: "歌手漫游电台",
+                       endpoint: "插件 coda.home@1/getHomeFeed radios（pf.radiosvr/GetRadiolist）",
+                       count: radios.count)
+            return radios
+        } catch is CancellationError {
+            return []
+        } catch {
+            logPluginFailure(platform: .tx, surface: "qqRadios", error: error)
+            return []
+        }
+    }
+
+    /// 电台歌曲（pf.radiosvr/GetRadiosonglist，经插
+    /// 件 playlistDetail 的电台路径）。
+    static func qqRadioTracks(id: String) async throws -> [Track] {
+        let detail = try await playlistDetail(source: .tx, id: id)
+        logSection(.tx, page: "推荐页", section: "歌手漫游电台",
+                   endpoint: "插件 catalog@1/getPlaylistDetail 电台路径（pf.radiosvr/GetRadiosonglist）",
+                   count: detail.tracks.count)
+        return detail.tracks
+    }
+
     static func hotSongs(platform: LXCatalogPlatform = .wy,
                          limit: Int = 30, offset: Int = 0) async throws -> [Track] {
         try await hotSongs(limit: limit, offset: offset)

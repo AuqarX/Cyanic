@@ -2469,6 +2469,16 @@ struct HomeView: View {
     @State private var lxShelfPlaylists: [LXPlaylistSummary] = []
     /// 上次心动种子：心动播放中再点心动卡换种子时避开同一颗。
     @State private var lastHeartbeatSeed: Int?
+    /// 顶部模式卡分页（fix171）：第一页三卡（每日/
+    /// 心动/漫游），第二页随登录平台两卡（网易云
+    /// 相似艺人+相似歌曲、QQ 歌手漫游+在听）。
+    @State private var heroPage: Int? = 0
+    @State private var similarArtistCard: LXCatalogService.LXSimilarArtistCardData?
+    @State private var similarArtistSettled = false
+    @State private var starMixCard: StarMixCardData?
+    @State private var starMixSettled = false
+    @State private var listeningCard: ListeningCardData?
+    @State private var listeningSettled = false
 
     private var player: PlayerService { PlayerService.shared }
 
@@ -2937,7 +2947,57 @@ struct HomeView: View {
         // 全宽不变；三卡区在滚动内容内排版，加高只向下
         // 延伸，不盖大标题、不压下方板块。
         let dailyHeight = rowHeight + 40
-        return VStack(spacing: gap) {
+        let pageHeight = dailyHeight + gap + rowHeight
+        // 横向滑动分页（fix171）：第一页三卡，第二页
+        // 随登录平台两卡，带页指示；第二页不适用时
+        // 只有一页、无指示点。
+        return VStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 0) {
+                    heroPageOne(gap: gap, heartbeatWidth: heartbeatWidth,
+                                rowHeight: rowHeight, dailyHeight: dailyHeight)
+                        .containerRelativeFrame(.horizontal)
+                        .id(0)
+                    if pageTwoAvailable {
+                        heroPageTwo(height: pageHeight, gap: gap)
+                            .containerRelativeFrame(.horizontal)
+                            .id(1)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.paging)
+            .scrollPosition(id: $heroPage)
+            .frame(height: pageHeight)
+            if pageTwoAvailable {
+                HStack(spacing: 6) {
+                    ForEach(0..<2, id: \.self) { index in
+                        Circle()
+                            .fill((heroPage ?? 0) == index
+                                  ? Color.primary : Color.primary.opacity(0.25))
+                            .frame(width: 6, height: 6)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, Theme.Spacing.sm)
+        .task(id: pageTwoKey) {
+            await loadPageTwoCards()
+        }
+        .onChange(of: model.activePlatform) { _, _ in
+            heroPage = 0
+        }
+        .onChange(of: pageTwoAvailable) { _, available in
+            // 第二页消失时页码归零（fix171 复核 S2），
+            // 避免 scrollPosition 指向已消失的 id 后
+            // 再出现时跳页。
+            if !available { heroPage = 0 }
+        }
+    }
+
+    private func heroPageOne(gap: CGFloat, heartbeatWidth: CGFloat,
+                             rowHeight: CGFloat, dailyHeight: CGFloat) -> some View {
+        VStack(spacing: gap) {
             dailyHeroCard(height: dailyHeight)
             HStack(alignment: .top, spacing: gap) {
                 heartbeatHeroCard(height: rowHeight)
@@ -2946,7 +3006,431 @@ struct HomeView: View {
             }
         }
         .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.vertical, Theme.Spacing.sm)
+    }
+
+    // MARK: - 第二页模式卡（fix171）
+
+    private struct StarMixCardData {
+        var radio: LXCatalogService.LXRadioSummary
+        var tracks: [Track]
+    }
+
+    private struct ListeningCardData {
+        var chartID: String
+        var chartName: String
+        var tracks: [Track]
+    }
+
+    /// 第二页归属平台：随当前登录平台（网易云登录
+    /// → 相似艺人+相似歌曲；QQ 登录 → 歌手漫游+
+    /// 在听），不串数据。
+    private var pageTwoPlatform: LXCatalogPlatform? {
+        if isNetEaseHome {
+            return account.isLoggedIn ? .wy : nil
+        }
+        if model.activePlatform == .tx, QQMusicSessionStore.shared.isLoggedIn {
+            return .tx
+        }
+        return nil
+    }
+
+    private var pageTwoAvailable: Bool {
+        guard let platform = pageTwoPlatform else { return false }
+        switch platform {
+        case .wy:
+            return !(similarArtistSettled && similarArtistCard == nil
+                     && similarSongsTracks.isEmpty)
+        case .tx:
+            return !(starMixSettled && starMixCard == nil
+                     && listeningSettled && listeningCard == nil)
+        default:
+            return false
+        }
+    }
+
+    private var pageTwoKey: String {
+        "\(pageTwoPlatform?.rawValue ?? "-")|\(model.refreshGeneration)"
+            + "|\(model.lxToplists.first?.id ?? "-")|\(pluginManager.isBootstrapped)"
+    }
+
+    /// 相似歌曲卡曲目：喜爱推荐 simiSong 轮换批次
+    /// （recommendTracks），缺失时红心相似批次兜底。
+    private var similarSongsTracks: [Track] {
+        let pool = model.recommendTracks.isEmpty
+            ? model.likedSimilarTracks : model.recommendTracks
+        return notInterested.filterTracks(pool)
+    }
+
+    private var listeningChart: LXPlaylistSummary? {
+        // 只认 QQ 热歌榜（fix171 复核 S1）：平台切换
+        // 瞬态 lxToplists 可能残留他平台榜单，无热歌
+        // 榜时卡隐藏，不拿别的榜冒充「大家都在听的
+        // 热歌」。
+        model.lxToplists.first { $0.source == .tx && $0.name.contains("热歌") }
+    }
+
+    private func loadPageTwoCards() async {
+        guard let platform = pageTwoPlatform else { return }
+        switch platform {
+        case .wy:
+            // 切平台清对侧卡片状态（fix171 复核 S2），
+            // 回切时不闪旧平台数据。
+            starMixCard = nil
+            listeningCard = nil
+            similarArtistSettled = false
+            let card = await LXCatalogService.similarArtistCardData()
+            guard !Task.isCancelled else { return }
+            similarArtistCard = card
+            similarArtistSettled = true
+        case .tx:
+            similarArtistCard = nil
+            starMixSettled = false
+            listeningSettled = false
+            let radios = await LXCatalogService.qqRadios()
+            guard !Task.isCancelled else { return }
+            if let radio = radios.first(where: { $0.title.contains("歌手") }) ?? radios.first {
+                let tracks = (try? await LXCatalogService.qqRadioTracks(id: radio.id)) ?? []
+                guard !Task.isCancelled else { return }
+                starMixCard = tracks.isEmpty
+                    ? nil : StarMixCardData(radio: radio, tracks: tracks)
+            } else {
+                starMixCard = nil
+            }
+            starMixSettled = true
+            if let chart = listeningChart {
+                let chartID = chart.id.hasPrefix("top:")
+                    ? String(chart.id.dropFirst(4)) : chart.id
+                let detail = try? await LXCatalogService.toplistDetail(
+                    source: .tx, id: chartID)
+                guard !Task.isCancelled else { return }
+                let tracks = detail?.tracks ?? model.lxChartPreviews[chart.id] ?? []
+                listeningCard = tracks.isEmpty
+                    ? nil : ListeningCardData(
+                        chartID: chart.id, chartName: chart.name, tracks: tracks)
+            } else {
+                listeningCard = nil
+            }
+            listeningSettled = true
+        default:
+            break
+        }
+    }
+
+    private func heroPageTwo(height: CGFloat, gap: CGFloat) -> some View {
+        HStack(alignment: .top, spacing: gap) {
+            if pageTwoPlatform == .wy {
+                if similarArtistCard != nil || !similarArtistSettled {
+                    similarArtistCardView(height: height)
+                }
+                if !similarSongsTracks.isEmpty {
+                    similarSongsCardView(height: height)
+                }
+            } else if pageTwoPlatform == .tx {
+                if starMixCard != nil || !starMixSettled {
+                    starMixCardView(height: height)
+                }
+                if listeningCard != nil || !listeningSettled {
+                    listeningCardView(height: height)
+                }
+            }
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .frame(height: height)
+    }
+
+    // MARK: 第二页卡片视图
+
+    /// 第二页卡通用骨架：标题左上、文案左下（fix171
+    /// 定版），平台标识右上；文字走 ModeCardFont。
+    private func pageTwoCardChrome<Artwork: View>(
+        platform: LXCatalogPlatform,
+        topLines: [(String, CGFloat)],
+        bottomText: String,
+        bottomTrailingPadding: CGFloat = 58,
+        background: Color,
+        @ViewBuilder artwork: @escaping (CGSize) -> Artwork
+    ) -> some View {
+        GeometryReader { geometry in
+            ZStack(alignment: .bottomLeading) {
+                background
+                artwork(geometry.size)
+                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                    ForEach(Array(topLines.enumerated()), id: \.offset) { _, line in
+                        Text(ModeCardFont.attributed(line.0, size: line.1))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                }
+                .transaction { $0.animation = nil }
+                .padding(.leading, Theme.Spacing.xxl)
+                .padding(.trailing, 58)
+                .padding(.top, Theme.Spacing.xl)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                Text(ModeCardFont.attributed(bottomText, size: 12.5))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .lineLimit(1)
+                    .transaction { $0.animation = nil }
+                    .padding(.leading, Theme.Spacing.xxl)
+                    .padding(.trailing, bottomTrailingPadding)
+                    .padding(.bottom, Theme.Spacing.xl)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                PlatformGlyph(platform: platform, size: 18)
+                    .foregroundStyle(.white)
+                    .padding(Theme.Spacing.xl)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous)
+                    .strokeBorder(.white.opacity(0.12), lineWidth: 0.5)
+            )
+            .contentShape(Rectangle())
+            .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+        }
+    }
+
+    private func circleAvatar(url: URL?, diameter: CGFloat) -> some View {
+        ZStack {
+            Circle().fill(.white.opacity(0.22))
+            if let url {
+                CachedAsyncImage(url: url, maxPixelSize: 512)
+                    .frame(width: diameter, height: diameter)
+                    .clipShape(Circle())
+            } else {
+                Image(systemName: "person.fill")
+                    .font(.system(size: diameter * 0.4))
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+        }
+        .frame(width: diameter, height: diameter)
+    }
+
+    private func stackedCover(url: URL?, size: CGFloat, opacity: Double) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(.white.opacity(0.18))
+            if let url {
+                CachedAsyncImage(url: url, maxPixelSize: 512)
+                    .frame(width: size, height: size)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+        }
+        .frame(width: size, height: size)
+        .opacity(opacity)
+    }
+
+    private func similarArtistCardView(height: CGFloat) -> some View {
+        Button {
+            playSimilarArtistRoam()
+        } label: {
+            pageTwoCardChrome(
+                platform: .wy,
+                topLines: [("相似艺人", 20)],
+                bottomText: "从你喜欢的艺人听起",
+                background: Color(red: 0.66, green: 0.72, blue: 0.70)
+            ) { size in
+                let center = min(size.width * 0.56, size.height * 0.34)
+                let side = center * 0.62
+                ZStack {
+                    circleAvatar(
+                        url: similarArtistCard?.similars.first
+                            .flatMap { $0.avatarURL.flatMap { URL(string: $0) } },
+                        diameter: side)
+                        .offset(x: -size.width * 0.36)
+                    circleAvatar(
+                        url: similarArtistCard?.similars.dropFirst().first
+                            .flatMap { $0.avatarURL.flatMap { URL(string: $0) } },
+                        diameter: side)
+                        .offset(x: size.width * 0.36)
+                    circleAvatar(
+                        url: similarArtistCard?.seedAvatarURL
+                            ?? similarArtistCard?.similars.first
+                                .flatMap { $0.avatarURL.flatMap { URL(string: $0) } },
+                        diameter: center)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .offset(y: -size.height * 0.06)
+            }
+        }
+        .buttonStyle(.interactiveCard)
+        // 数据未落定时占位卡不可点（fix171 复核 S3），
+        // 不静默吞点按。
+        .disabled(similarArtistCard == nil)
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+    }
+
+    private func similarSongsCardView(height: CGFloat) -> some View {
+        Button {
+            playSimilarSongs()
+        } label: {
+            pageTwoCardChrome(
+                platform: .wy,
+                topLines: [("相似歌曲", 20)],
+                bottomText: "从你喜欢的歌听起",
+                background: Color(red: 0.23, green: 0.14, blue: 0.13)
+            ) { size in
+                let cover = size.width * 0.5
+                ZStack {
+                    stackedCover(
+                        url: similarSongsTracks.dropFirst().first?.album.picUrl?.resizedImageURL(512),
+                        size: cover * 0.92, opacity: 0.35)
+                        .offset(x: -size.width * 0.18)
+                        .rotationEffect(.degrees(-4))
+                    stackedCover(
+                        url: similarSongsTracks.dropFirst(2).first?.album.picUrl?.resizedImageURL(512),
+                        size: cover * 0.92, opacity: 0.35)
+                        .offset(x: size.width * 0.18)
+                        .rotationEffect(.degrees(4))
+                    stackedCover(
+                        url: similarSongsTracks.first?.album.picUrl?.resizedImageURL(512),
+                        size: cover, opacity: 1)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .offset(y: -size.height * 0.06)
+            }
+        }
+        .buttonStyle(.interactiveCard)
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+    }
+
+    private var starMixCurrentLine: String {
+        guard let card = starMixCard else { return "" }
+        if player.starMixRadioID == card.radio.id, let track = player.currentTrack {
+            return "\(track.name)-\(track.artists.first?.name ?? "")"
+        }
+        guard let track = card.tracks.first else { return card.radio.title }
+        return "\(track.name)-\(track.artists.first?.name ?? "")"
+    }
+
+    private func starMixCardView(height: CGFloat) -> some View {
+        Button {
+            playStarMix()
+        } label: {
+            ZStack(alignment: .bottomTrailing) {
+                pageTwoCardChrome(
+                    platform: .tx,
+                    topLines: [("Star Mix", 23), ("歌手漫游", 14.5)],
+                    bottomText: starMixCurrentLine,
+                    bottomTrailingPadding: 72,
+                    background: Color(red: 0.30, green: 0.28, blue: 0.30)
+                ) { size in
+                    ZStack {
+                        if let url = starMixCard?.radio.coverURL
+                            ?? starMixCard?.tracks.first?.album.picUrl?.resizedImageURL(1024) {
+                            CachedAsyncImage(url: url, maxPixelSize: 1024)
+                                .frame(width: size.width, height: size.height)
+                                .clipped()
+                        }
+                        LinearGradient(
+                            colors: [.black.opacity(0.45), .clear],
+                            startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.4))
+                        LinearGradient(
+                            colors: [.clear, .black.opacity(0.55)],
+                            startPoint: UnitPoint(x: 0.5, y: 0.55), endPoint: .bottom)
+                    }
+                    .frame(width: size.width, height: size.height)
+                }
+                Circle()
+                    .fill(.white)
+                    .frame(width: 44, height: 44)
+                    .overlay(
+                        Image(systemName: player.starMixRadioID == starMixCard?.radio.id
+                              && player.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.black)
+                    )
+                    .padding(.trailing, Theme.Spacing.xl)
+                    .padding(.bottom, Theme.Spacing.xl)
+            }
+        }
+        .buttonStyle(.interactiveCard)
+        .disabled(starMixCard == nil)
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+    }
+
+    private func listeningCardView(height: CGFloat) -> some View {
+        Button {
+            playListening()
+        } label: {
+            pageTwoCardChrome(
+                platform: .tx,
+                topLines: [("Listening", 23), ("在听", 14.5)],
+                bottomText: "大家都在听的热歌",
+                background: Color(red: 0.49, green: 0.49, blue: 0.49)
+            ) { size in
+                let cover = size.width * 0.6
+                ZStack {
+                    stackedCover(
+                        url: listeningCard?.tracks.dropFirst(2).first?.album.picUrl?.resizedImageURL(512),
+                        size: cover, opacity: 0.85)
+                        .offset(x: size.width * 0.22)
+                        .rotationEffect(.degrees(8))
+                    stackedCover(
+                        url: listeningCard?.tracks.dropFirst().first?.album.picUrl?.resizedImageURL(512),
+                        size: cover, opacity: 0.95)
+                        .offset(x: size.width * 0.11)
+                        .rotationEffect(.degrees(4))
+                    stackedCover(
+                        url: listeningCard?.tracks.first?.album.picUrl?.resizedImageURL(512),
+                        size: cover, opacity: 1)
+                        .offset(x: -size.width * 0.06)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .offset(y: -size.height * 0.04)
+            }
+        }
+        .buttonStyle(.interactiveCard)
+        .disabled(listeningCard == nil)
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+    }
+
+    // MARK: 第二页卡片播放
+
+    private func playSimilarArtistRoam() {
+        guard let card = similarArtistCard else { return }
+        Task {
+            let tracks = await LXCatalogService.similarArtistRoamTracks(card: card)
+            guard !tracks.isEmpty else {
+                FeedbackCenter.shared.show(
+                    String(localized: "相似艺人暂时没有可播放的歌曲"), kind: .failure)
+                return
+            }
+            player.play(tracks: tracks, source: .artist(Int(card.seedID) ?? 0),
+                        context: nil)
+        }
+    }
+
+    private func playSimilarSongs() {
+        let tracks = similarSongsTracks
+        guard !tracks.isEmpty else {
+            FeedbackCenter.shared.show(
+                String(localized: "相似歌曲暂时没有可播放的歌曲"), kind: .failure)
+            return
+        }
+        player.play(tracks: tracks, source: .none, context: nil)
+    }
+
+    private func playStarMix() {
+        guard let card = starMixCard else { return }
+        if player.starMixRadioID == card.radio.id {
+            player.togglePlayPause()
+            return
+        }
+        player.play(tracks: card.tracks, source: .none,
+                    context: .qqStarMix(radioID: card.radio.id, name: "歌手漫游"))
+    }
+
+    private func playListening() {
+        guard let card = listeningCard else { return }
+        player.play(tracks: card.tracks, source: .none,
+                    context: .lxPlaylist(platform: .tx, id: card.chartID,
+                                         name: card.chartName))
     }
 
     /// 每日卡左上第二行日期（fix170）：沿现有卡片
