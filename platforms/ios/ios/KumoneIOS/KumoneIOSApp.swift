@@ -10,6 +10,11 @@ struct MoumusicIOSApp: App {
     var body: some Scene {
         WindowGroup {
             IOSMainWindow()
+                .onOpenURL { url in
+                    // 桌面小组件本体点按深链（fix187）：直达播放页。
+                    guard url.scheme == "cyanic", url.host == "nowplaying" else { return }
+                    HomeWidgetPlaybackBridge.openNowPlayingPage()
+                }
         }
     }
 }

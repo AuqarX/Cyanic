@@ -29,6 +29,17 @@
     <true/>
     <key>NSSupportsLiveActivitiesFrequentUpdates</key>
     <true/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>xiaxia.Auqarx.cyanic</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>cyanic</string>
+            </array>
+        </dict>
+    </array>
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array>
         <string>xiaxia.Auqarx.cyanic.provider-refresh</string>

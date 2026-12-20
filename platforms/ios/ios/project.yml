@@ -24,6 +24,7 @@ targets:
           - "Assets.xcassets/dev-*.imageset"
           - "Assets.xcassets/airpods-*.imageset"
           - "Assets.xcassets/earpods-*.imageset"
+      - path: SharedWidget
     configFiles:
       Debug: Config/Debug.xcconfig
       Release: Config/Release.xcconfig
@@ -48,6 +49,7 @@ targets:
         excludes:
           - Info.plist
           - "*.entitlements"
+      - path: SharedWidget
     configFiles:
       Debug: Config/Widget.xcconfig
       Release: Config/Widget.xcconfig
@@ -65,6 +67,7 @@ targets:
         CODE_SIGN_IDENTITY: ""
         SKIP_INSTALL: YES
         APPLICATION_EXTENSION_API_ONLY: YES
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) WIDGET_EXTENSION"
   KumoneIOSUITests:
     type: bundle.ui-testing
     platform: iOS

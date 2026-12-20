@@ -238,6 +238,12 @@ final class PlayerService {
             }
 #endif
             updateSystemLyric()
+#if os(iOS)
+            HomeWidgetStatePublisher.shared.publish(
+                track: currentTrack, isPlaying: isPlaying, duration: duration,
+                elapsed: livePlaybackTime, artworkData: lyricArtworkData,
+                next: naturalNextTrack, reanchor: true)
+#endif
         }
     }
     private(set) var isBuffering = false {
@@ -2330,6 +2336,12 @@ final class PlayerService {
         refreshSystemLyricSurfaces()
         #endif
         restartLyricSampling()
+#if os(iOS)
+            HomeWidgetStatePublisher.shared.publish(
+                track: currentTrack, isPlaying: isPlaying, duration: duration,
+                elapsed: livePlaybackTime, artworkData: lyricArtworkData,
+                next: naturalNextTrack, reanchor: true)
+#endif
     }
 
     private var isInBackground: Bool {
@@ -2355,6 +2367,9 @@ final class PlayerService {
     private var backendHasItem: Bool {
         autoMixEngine.hasCurrentItem
     }
+
+    /// 小组件命令桥读的内部访问口（fix187）：引擎是否已加载曲目。
+    var hasLoadedBackendItem: Bool { backendHasItem }
 
     /// Whether the chain is audibly advancing right now.
     private var backendIsAudiblyPlaying: Bool {
@@ -2696,6 +2711,12 @@ final class PlayerService {
         lyricsNotificationController.update(
             song: song, lyrics: lines, highlightedID: highlightedID,
             isPlaying: isPlaying, settings: AppSettings.shared)
+#if os(iOS)
+            HomeWidgetStatePublisher.shared.publish(
+                track: currentTrack, isPlaying: isPlaying, duration: duration,
+                elapsed: livePlaybackTime, artworkData: lyricArtworkData,
+                next: naturalNextTrack, reanchor: false)
+#endif
     }
 
     /// Forces a Live Activity / notification refresh (artwork arrived,
@@ -2713,6 +2734,13 @@ final class PlayerService {
         guard lyricArtworkKey != track.playbackKey else { return }
         lyricArtworkKey = track.playbackKey
         lyricArtworkData = nil
+#if os(iOS)
+            HomeWidgetStatePublisher.shared.publish(
+                track: currentTrack, isPlaying: isPlaying, duration: duration,
+                elapsed: livePlaybackTime, artworkData: lyricArtworkData,
+                next: naturalNextTrack, reanchor: true)
+#endif
+
         Task { [weak self] in
             guard let url = track.album.picUrl?.resizedImageURL(256),
                   let image = await ImageCache.shared.image(for: url),
@@ -6047,6 +6075,13 @@ final class PlayerService {
         // kill during source resolution would restore the old track's
         // position file against this track's queue entry.
         persistPosition(progress)
+#if os(iOS)
+        // 切歌同步点：新曲目立即发布到桌面小组件（封面未到先占位）。
+        HomeWidgetStatePublisher.shared.publish(
+            track: currentTrack, isPlaying: isPlaying, duration: duration,
+            elapsed: progress, artworkData: nil,
+            next: naturalNextTrack, reanchor: true)
+#endif
         #if os(iOS)
         // Per-track energy accounting in the background: the
         // counters since the last snapshot describe the
@@ -7296,6 +7331,12 @@ final class PlayerService {
         defer {
             launchRestoreSettled = true
             StartupTiming.mark("续播状态恢复完成")
+#if os(iOS)
+            HomeWidgetStatePublisher.shared.publish(
+                track: currentTrack, isPlaying: isPlaying, duration: duration,
+                elapsed: livePlaybackTime, artworkData: lyricArtworkData,
+                next: naturalNextTrack, reanchor: true)
+#endif
         }
         guard !isPlaying, !backendHasItem else { return }
         if let current = currentTrack, launchSnapshotKey != current.playbackKey {
