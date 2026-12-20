@@ -1336,8 +1336,15 @@ enum LXCatalogService {
         // 无能力时插件对全部/推荐回推荐池冒充
         // 广场（fix176 同源问题），不得见非空就
         // 走插件——无能力直接宿主供数。
-        let pluginCapable = platform != .tx
-            || (await qqBrowseCategoryCapable())
+        // await 不能进 || 的 autoclosure（fix183）：
+        // 先求值到局部量，非 QQ 不查插件能力。
+        let qqCategoryCapable: Bool
+        if platform == .tx {
+            qqCategoryCapable = await qqBrowseCategoryCapable()
+        } else {
+            qqCategoryCapable = false
+        }
+        let pluginCapable = platform != .tx || qqCategoryCapable
         if pluginCapable {
             do {
                 let bridge = await pluginBridge(plugin)
