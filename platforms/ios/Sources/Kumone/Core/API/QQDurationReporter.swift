@@ -1737,6 +1737,19 @@ final class QQDurationReporter {
         let cookieHeader: String
     }
 
+    /// Force one credential renewal pass before a retry
+    /// (fix185): `freshCookie` runs the plugin's
+    /// `auth@1.refreshSession` through `prepareSession`,
+    /// so the `credentials()` re-read after this call
+    /// sees the renewed session instead of the rejected
+    /// one. The call sites in `latestComments` and
+    /// `hotComments` (fix184) named this helper before
+    /// it existed; the renewal itself is the same one
+    /// `credentials()` performs on every read.
+    private func refreshCredentialsForReport() async {
+        _ = await QQMusicSessionStore.shared.freshCookie()
+    }
+
     private func credentials() async -> QQCredentials? {
         guard let cookie = await QQMusicSessionStore.shared.freshCookie(),
               !cookie.isEmpty else { return nil }
