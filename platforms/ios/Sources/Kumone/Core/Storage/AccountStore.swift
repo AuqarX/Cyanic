@@ -32,6 +32,54 @@ final class AccountStore {
     /// least once this session; distinguishes "likes nothing"
     /// from "not loaded yet" for index reconciliation.
     @ObservationIgnored private(set) var likedIDsLoaded = false
+    /// 红心 ID 落地等待者（fix181）：资料先行恢复下
+    /// bootstrap 在资料落地即返回、资料库在后台续拉，
+    /// 依赖红心 ID 的冷启动消费者（喜爱推荐种子）须
+    /// 等资料库真正落地再判定「无红心」，不得把
+    /// 「还没拉到」当「没有」。等待在拉取成功（true）
+    /// 或本轮拉取结束未成功（false：失败/限流/登出/
+    /// 无会话）时恢复，调用方据此走重试而非合法清零。
+    @ObservationIgnored private var likedIDsWaiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+
+    /// 等红心 ID 本会话首次拉取落定；已落地立即返回
+    /// true。返回 false 表示本轮拉取未成功落地，
+    /// likedTrackIDs 仍不可作「无红心」判据。有界
+    /// 等待：插件队列异常卡死时超时按未落地恢复，
+    /// 调用方走重试链，不无限占位。注册时若无在途
+    /// 拉取则主动起一轮（fix181 复核必挂 1）：冷
+    /// 启动拉取可能在等待者注册前已快速失败，只
+    /// 挂等待不拉取会等满超时且重试永远拉不到。
+    /// 超时只恢复自己的等待者（必挂 2），不误伤
+    /// 后续注册的新等待者。
+    func awaitLikedIDsLoaded(timeout: Duration = .seconds(25)) async -> Bool {
+        if likedIDsLoaded { return true }
+        if libraryRefreshTask == nil {
+            Task { @MainActor [weak self] in
+                await self?.refreshLibrary(force: true)
+            }
+        }
+        let waiterID = UUID()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: timeout)
+            guard let self else { return }
+            self.resumeLikedIDsWaiter(id: waiterID, loaded: self.likedIDsLoaded)
+        }
+        return await withCheckedContinuation { continuation in
+            likedIDsWaiters.append((id: waiterID, continuation: continuation))
+        }
+    }
+
+    private func resumeLikedIDsWaiters(loaded: Bool) {
+        let waiters = likedIDsWaiters
+        likedIDsWaiters = []
+        for waiter in waiters { waiter.continuation.resume(returning: loaded) }
+    }
+
+    private func resumeLikedIDsWaiter(id: UUID, loaded: Bool) {
+        guard let index = likedIDsWaiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = likedIDsWaiters.remove(at: index)
+        waiter.continuation.resume(returning: loaded)
+    }
     var userPlaylists: [PlaylistSummary] = []
     var likedAlbums: [AlbumSummary] = []
     var likedArtists: [ArtistSummary] = []
@@ -256,6 +304,7 @@ final class AccountStore {
         membershipLevel = nil
         membershipIconURL = nil
             ListeningSyncStore.shared.markSignedOut()
+            resumeLikedIDsWaiters(loaded: false)
             return
         }
         await performBootstrapPlugin(plugin)
@@ -285,7 +334,15 @@ final class AccountStore {
         membershipLevel = nil
         membershipIconURL = nil
             ListeningSyncStore.shared.markSignedOut()
+            resumeLikedIDsWaiters(loaded: false)
             return
+        }
+        // 换号/换供应方（fix181）：旧账号的红心落地
+        // 标记不得沿用，新账号资料库落地前等待者
+        // 继续等新一轮拉取。
+        if let lastBootstrapFingerprint,
+           lastBootstrapFingerprint != currentBootstrapFingerprint {
+            likedIDsLoaded = false
         }
         profile = plugin.sessionProfile
         if profile == nil {
@@ -301,6 +358,7 @@ final class AccountStore {
             pluginMembership = nil
         membershipLevel = nil
         membershipIconURL = nil
+            resumeLikedIDsWaiters(loaded: false)
             return
         }
         let account = pluginSavedAccount(plugin)
@@ -393,14 +451,20 @@ final class AccountStore {
     func refreshLibrary(force: Bool = false) async {
         if let inFlight = libraryRefreshTask {
             await inFlight.value
+            // 单飞完成窗口补恢复（fix181 复核必挂 1）：
+            // 在途任务可能在等待者注册前已走完恢复
+            // 点，汇合返回前按当前落地状态再恢复一次。
+            resumeLikedIDsWaiters(loaded: likedIDsLoaded)
             return
         }
         if let until = libraryRateLimitUntil, Date() < until {
             scheduleLibraryTrailingRefresh(at: until)
+            resumeLikedIDsWaiters(loaded: likedIDsLoaded)
             return
         }
         if !force, let last = lastLibraryRefreshAt,
            Date().timeIntervalSince(last) < Self.libraryRefreshMinInterval {
+            resumeLikedIDsWaiters(loaded: likedIDsLoaded)
             return
         }
         // force 的 2 秒硬下限（fix166）：登录采纳链上
@@ -438,7 +502,10 @@ final class AccountStore {
     }
 
     private func performRefreshLibrary() async {
-        guard let plugin = pluginPlatform else { return }
+        guard let plugin = pluginPlatform else {
+            resumeLikedIDsWaiters(loaded: false)
+            return
+        }
         await performRefreshLibraryPlugin(plugin)
     }
 
@@ -456,7 +523,10 @@ final class AccountStore {
     /// the retryable sync error; a rate-limit answer opens
     /// the cooldown with one trailing retry.
     private func performRefreshLibraryPlugin(_ plugin: ScriptPlatform) async {
-        guard plugin.hasSession, profile != nil else { return }
+        guard plugin.hasSession, profile != nil else {
+            resumeLikedIDsWaiters(loaded: false)
+            return
+        }
         let started = Date()
         lastPlaylistSyncError = nil
         do {
@@ -470,11 +540,15 @@ final class AccountStore {
             let fetchedLiked = try await liked
             likedTrackIDs = Set(fetchedLiked.map(\.id))
             likedIDsLoaded = true
+            resumeLikedIDsWaiters(loaded: true)
             lastPlaylistSyncAt = .now
             lastLibraryRefreshAt = Date()
             Task { await syncImportedPlaylistCopies() }
         } catch {
-            if error is CancellationError { return }
+            if error is CancellationError {
+                resumeLikedIDsWaiters(loaded: false)
+                return
+            }
             if Self.isRateLimitError(error) {
                 // Rate-limited: keep the stale library, open a
                 // cooldown, and retry once after it.
@@ -486,8 +560,10 @@ final class AccountStore {
                     message: "网易云刷新被限流，冷却后重试",
                     detail: "operation=refreshLibrary error=\(error.localizedDescription)",
                     runCategory: .network)
+                resumeLikedIDsWaiters(loaded: false)
                 return
             }
+            resumeLikedIDsWaiters(loaded: false)
             logPluginFailure("refreshLibrary", error)
             lastPlaylistSyncError = "云端歌单暂时无法获取，稍后可重试。"
         }
@@ -500,13 +576,17 @@ final class AccountStore {
         guard hasAuthCookie else {
             profile = nil
             ListeningSyncStore.shared.markSignedOut()
+            resumeLikedIDsWaiters(loaded: false)
             return
         }
         if profile == nil {
             await bootstrap()
             return
         }
-        guard let plugin = pluginPlatform else { return }
+        guard let plugin = pluginPlatform else {
+            resumeLikedIDsWaiters(loaded: false)
+            return
+        }
         _ = await plugin.refreshSessionProfile()
         if let refreshed = await plugin.enrichedSessionProfile() ?? plugin.sessionProfile {
             profile = refreshed
@@ -694,6 +774,7 @@ final class AccountStore {
         profile = nil
         likedTrackIDs = []
         likedIDsLoaded = false
+        resumeLikedIDsWaiters(loaded: false)
         userPlaylists = []
         likedAlbums = []
         likedArtists = []

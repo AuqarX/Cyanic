@@ -201,6 +201,10 @@ final class HomeViewModel {
         backfillTask = nil
         silentRetryTask?.cancel()
         silentRetryTask = nil
+        likedRetryTask?.cancel()
+        likedRetryTask = nil
+        likedRetryCount = 0
+        likedSimilarFailed = false
         resumeAllLXToplistsWaiters()
         activeRequest = request
         activeMode = request.mode
@@ -228,6 +232,34 @@ final class HomeViewModel {
     /// 完整性判定据此区分「快照缺补充区」与「补充区
     /// 合法为空」，后者不重复补拉。
     @ObservationIgnored private var deferredSettledRequest: LoadRequest?
+    /// 「根据你喜爱的歌曲推荐」本轮拉取结局（fix181）：
+    /// landed 已有内容上屏；legitEmpty 输入合法为空
+    /// （红心已落地且为空/无红心种子），分区不出现；
+    /// starved 输入适用却没取到（红心 ID 未落地、
+    /// 插件会话未就绪、相似接口空返回），不得当
+    /// 合法为空落定——保占位自动重试，耗尽落失败
+    /// 态给重试入口。冷启动资料先行恢复下红心 ID
+    /// 在后台续拉，旧口径把「还没拉到」当「没有」
+    /// 清空分区并标记补充区已落定，整段会话不再
+    /// 补拉（真机：冷启动喜爱推荐空态）。
+    private enum LikedFetchOutcome {
+        case landed
+        case legitEmpty
+        case starved
+    }
+
+    /// 喜爱推荐自动重试耗尽后的失败态（fix181）：
+    /// 板块显示重试入口，不落整页空态文案。
+    var likedSimilarFailed = false
+    @ObservationIgnored private var likedRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var likedRetryCount = 0
+    /// LX 喜爱推荐本轮轮换代次（fix181）：失败态
+    /// 手动重试沿同一代次重跑，不换批。
+    @ObservationIgnored private var lxLikedRotation = 0
+    /// 网易喜爱推荐本轮轮换代次（fix181）：拉取在
+    /// 种子账本落定前 starved 时 likedSimilarRotation
+    /// 尚未更新，手动重试沿本轮代次重跑。
+    @ObservationIgnored private var likedRotation = 0
     /// 首屏核心分区上屏后，后台并行补齐下方分区的任务。
     /// 新一轮加载开始时取消，代次守卫兜底防旧数据落地。
     @ObservationIgnored private var deferredExtrasTask: Task<Void, Never>?
@@ -863,7 +895,11 @@ final class HomeViewModel {
             let hasSeeds = FavoritesStore.shared.tracks.contains {
                 ($0.source ?? "") == request.platform.rawValue
             }
-            if hasSeeds, snapshot.lxLikedSimilarTracks.isEmpty { return true }
+            // 本地收藏未解码完时种子读数不可信
+            // （fix181）：按缺补充区补拉，拉取侧再以
+            // isLoaded 判定合法为空或重试。
+            if hasSeeds || !FavoritesStore.shared.isLoaded,
+               snapshot.lxLikedSimilarTracks.isEmpty { return true }
         }
         let platform = Self.personalPlatform(mode: request.mode,
                                              platform: request.platform)
@@ -1053,6 +1089,12 @@ final class HomeViewModel {
         deferredExtrasTask = nil
         backfillTask?.cancel()
         backfillTask = nil
+        // 新一轮加载接管喜爱推荐重试链（fix181）：
+        // 旧重试取消、计数与失败态清零，本轮重新判定。
+        likedRetryTask?.cancel()
+        likedRetryTask = nil
+        likedRetryCount = 0
+        likedSimilarFailed = false
         resumeAllLXToplistsWaiters()
         activeRequest = request
 
@@ -1572,8 +1614,15 @@ final class HomeViewModel {
             await work()
             guard let self, generation == self.loadGeneration else { return }
             // 补充区本轮已完整跑过（fix170）：TTL 完整性
-            // 判定据此放行合法为空的分区。
-            self.deferredSettledRequest = self.activeRequest
+            // 判定据此放行合法为空的分区。喜爱推荐仍
+            // 在重试链或已落失败态时不标记落定
+            // （fix181）：TTL 补拉判定继续认它缺补充
+            // 区，切回首页仍可补拉，不被本轮空返回
+            // 永久放行。
+            if !self.pendingSections.contains(.likedSimilar),
+               !self.likedSimilarFailed {
+                self.deferredSettledRequest = self.activeRequest
+            }
             self.surfacePartialFailureIfNeeded()
             if self.pendingSections.isEmpty {
                 self.saveSnapshot()
@@ -1705,9 +1754,120 @@ final class HomeViewModel {
     }
 
     private func loadLikedSimilarIfLoggedIn(loggedIn: Bool, rotation: Int, generation: Int) async {
-        defer { removePending(.likedSimilar, generation: generation) }
-        guard loggedIn else { return }
-        await loadLikedSimilarTracks(rotation: rotation, generation: generation)
+        guard loggedIn else {
+            removePending(.likedSimilar, generation: generation)
+            return
+        }
+        likedRotation = rotation
+        let outcome = await loadLikedSimilarTracks(rotation: rotation, generation: generation)
+        settleLikedOutcome(outcome, generation: generation) { [weak self] in
+            guard let self else { return .starved }
+            return await self.loadLikedSimilarTracks(
+                rotation: rotation, generation: generation)
+        }
+    }
+
+    /// 喜爱推荐拉取结局结算（fix181）：landed 与
+    /// legitEmpty 正常落定；starved 不落定——保
+    /// pending 占位排自动重试（2s、5s 共两轮），
+    /// 耗尽落失败态由板块给重试入口。重试落地后
+    /// 补存快照并标记补充区落定。
+    private func settleLikedOutcome(
+        _ outcome: LikedFetchOutcome, generation: Int,
+        retry: @escaping @MainActor () async -> LikedFetchOutcome
+    ) {
+        guard generation == loadGeneration else { return }
+        switch outcome {
+        case .landed, .legitEmpty:
+            likedSimilarFailed = false
+            likedRetryCount = 0
+            likedRetryTask = nil
+            removePending(.likedSimilar, generation: generation)
+            if deferredExtrasTask == nil {
+                // 重试落地补存快照（fix181 复核必挂
+                // 4）：removePending 后再存，合法为空
+                // 的清零真正落盘，不让磁盘旧曲目下次
+                // 冷启动复活又被 TTL 抑制纠正。
+                saveSnapshot()
+                deferredSettledRequest = activeRequest
+            }
+        case .starved:
+            scheduleLikedRetry(generation: generation, retry: retry)
+        }
+    }
+
+    private func scheduleLikedRetry(
+        generation: Int,
+        retry: @escaping @MainActor () async -> LikedFetchOutcome
+    ) {
+        guard generation == loadGeneration else { return }
+        guard likedRetryCount < 2 else {
+            likedSimilarFailed = true
+            likedRetryTask = nil
+            removePending(.likedSimilar, generation: generation)
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "推荐加载",
+                message: "喜爱推荐重试耗尽·落失败态",
+                detail: "generation=\(generation)", runCategory: .interface)
+            return
+        }
+        likedRetryCount += 1
+        let delay: Duration = likedRetryCount == 1 ? .seconds(2) : .seconds(5)
+        pendingSections.insert(.likedSimilar)
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "推荐加载",
+            message: "喜爱推荐未落地·排定重试",
+            detail: "attempt=\(likedRetryCount) delaySec=\(likedRetryCount == 1 ? 2 : 5)",
+            runCategory: .interface)
+        likedRetryTask?.cancel()
+        likedRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled,
+                  generation == self.loadGeneration else { return }
+            let outcome = await retry()
+            guard generation == self.loadGeneration else { return }
+            self.settleLikedOutcome(outcome, generation: generation, retry: retry)
+        }
+    }
+
+    /// 喜爱推荐失败态重试入口（fix181）：清失败态
+    /// 与计数，按当前平台重跑一轮拉取并重新进入
+    /// 自动重试链；pending 占位在拉取期间顶住。
+    func retryLikedSimilar() {
+        guard likedSimilarFailed else { return }
+        likedSimilarFailed = false
+        likedRetryCount = 0
+        let generation = loadGeneration
+        pendingSections.insert(.likedSimilar)
+        likedRetryTask?.cancel()
+        likedRetryTask = Task { @MainActor [weak self] in
+            guard let self, generation == self.loadGeneration else { return }
+            let outcome: LikedFetchOutcome
+            if self.activeMode == .netease || self.activePlatform == .wy {
+                let rotation = self.likedRotation
+                outcome = await self.loadLikedSimilarTracks(
+                    rotation: rotation, generation: generation)
+                guard generation == self.loadGeneration else { return }
+                self.settleLikedOutcome(outcome, generation: generation) { [weak self] in
+                    guard let self else { return .starved }
+                    return await self.loadLikedSimilarTracks(
+                        rotation: rotation, generation: generation)
+                }
+            } else {
+                let platform = self.activePlatform
+                let rotation = self.lxLikedRotation
+                outcome = await self.loadLXLikedSimilar(
+                    platform: platform, rotation: rotation,
+                    generation: generation)
+                guard generation == self.loadGeneration else { return }
+                self.settleLikedOutcome(outcome, generation: generation) { [weak self] in
+                    guard let self else { return .starved }
+                    return await self.loadLXLikedSimilar(
+                        platform: platform, rotation: rotation,
+                        generation: generation)
+                }
+            }
+        }
     }
 
     /// LX 网易平台的实时推荐歌曲：官方热歌榜窗口轮换（offset 推进），
@@ -1922,7 +2082,7 @@ final class HomeViewModel {
                                           generation: generation)
         }
         async let albumsArtists: Void = staggered(600) { await self.loadLXAlbumsAndArtists(platform: platform, rotation: rotation, generation: generation) }
-        async let likedSimilar: Void = staggered(900) { await self.loadLXLikedSimilar(platform: platform, rotation: rotation, generation: generation) }
+        async let likedSimilar: Void = staggered(900) { await self.loadLXLikedSimilarSettled(platform: platform, rotation: rotation, generation: generation) }
         // 每日推荐随平台绑定（fix170）：QQ 平台拉 QQ
         // 官方每日 30 首（登录门为 QQ 会话），其余
         // LX 平台无官方每日推荐、不进 pending。
@@ -2103,15 +2263,32 @@ final class HomeViewModel {
 
     /// 红心相似推荐：本地红心歌曲（该平台）的歌手种子搜索汇总，
     /// 刷新时轮换种子与搜索页码（见 LXCatalogService）。
+    private func loadLXLikedSimilarSettled(platform: LXCatalogPlatform, rotation: Int,
+                                           generation: Int) async {
+        let outcome = await loadLXLikedSimilar(
+            platform: platform, rotation: rotation, generation: generation)
+        settleLikedOutcome(outcome, generation: generation) { [weak self] in
+            guard let self else { return .starved }
+            return await self.loadLXLikedSimilar(
+                platform: platform, rotation: rotation, generation: generation)
+        }
+    }
+
     private func loadLXLikedSimilar(platform: LXCatalogPlatform, rotation: Int,
-                                    generation: Int) async {
-        defer { removePending(.likedSimilar, generation: generation) }
+                                    generation: Int) async -> LikedFetchOutcome {
         let seeds = FavoritesStore.shared.tracks.filter { ($0.source ?? "") == platform.rawValue }
+        if seeds.isEmpty, !FavoritesStore.shared.isLoaded {
+            // 本地收藏仍在后台解码（fix181）：读到的
+            // 空种子不可作「无红心」判据，走重试链
+            // 等解码落地（QQ 冷启动同口径）。
+            return .starved
+        }
         let tracks = seeds.isEmpty
             ? []
             : await LXCatalogService.likedSimilarTracks(
                 platform: platform, seeds: seeds, generation: rotation)
-        guard generation == loadGeneration else { return }
+        guard generation == loadGeneration else { return .starved }
+        lxLikedRotation = rotation
         // 推荐理由只写能如实归属的：与某首本地红心种子同歌手时
         // 写「因为你红心了《种子》」，归属不了的不写。
         var reasons: [String: String] = [:]
@@ -2127,10 +2304,17 @@ final class HomeViewModel {
             // 有种子却取到空：保留旧推荐（#123）；种子为空
             // 是合法清零，正常赋值为空。
             refreshPartialFailure = true
-        } else {
-            lxLikedSimilarTracks = NotInterestedStore.shared.filterTracks(tracks)
-            likedSimilarSeedNames = reasons
+            return .landed
         }
+        if tracks.isEmpty, !seeds.isEmpty {
+            // 有种子却取到空且无旧内容可保（fix181）：
+            // 插件会话未就绪/接口空返回都落这里，不当
+            // 合法为空落定，走自动重试链。
+            return .starved
+        }
+        lxLikedSimilarTracks = NotInterestedStore.shared.filterTracks(tracks)
+        likedSimilarSeedNames = reasons
+        return seeds.isEmpty ? .legitEmpty : .landed
     }
 
     private static func derivedArtists(from tracks: [Track], platform: LXCatalogPlatform) -> [LXCatalogService.LXArtistSummary] {
@@ -2206,8 +2390,23 @@ final class HomeViewModel {
     /// 12 首且还有未用种子时，轮换下一窗种子补齐；
     /// 全部列表页可继续加载更多。没有红心歌曲时
     /// 保持空，分区不出现。
-    private func loadLikedSimilarTracks(rotation: Int, generation: Int) async {
-        let liked = AccountStore.shared.likedTrackIDs
+    private func loadLikedSimilarTracks(rotation: Int, generation: Int) async -> LikedFetchOutcome {
+        var liked = AccountStore.shared.likedTrackIDs
+        if !AccountStore.shared.likedIDsLoaded {
+            // 资料先行恢复（fix168）下 bootstrap 在
+            // 资料落地即返回、红心 ID 在后台续拉
+            // （fix181）：等资料库真正落地再判定，
+            // 不把「还没拉到」当「没有红心」清零
+            // 分区。换号后旧账号红心仍在内存、落地
+            // 标记已重置（复核必挂 3）：只要未落地
+            // 就等，未成功落地一律走重试链，不拿
+            // 旧账号种子拉取落定、不清旧内容、不标
+            // 耗尽。
+            let loaded = await AccountStore.shared.awaitLikedIDsLoaded()
+            guard generation == loadGeneration else { return .starved }
+            guard loaded else { return .starved }
+            liked = AccountStore.shared.likedTrackIDs
+        }
         guard !liked.isEmpty else {
             likedSimilarTracks = []
             likedSimilarSeedNames = [:]
@@ -2216,7 +2415,7 @@ final class HomeViewModel {
             likedSimilarSeedOrder = []
             likedSimilarPreviousShownIDs = []
             likedSimilarExhausted = true
-            return
+            return .legitEmpty
         }
         // 种子顺序（fix167）：种子池先按刷新代次轮换，
         // 再把最近 3 批用过的种子沉到队尾——连续下拉
@@ -2240,7 +2439,7 @@ final class HomeViewModel {
             cursor += seeds.count
             let batch = await fetchLikedSimilarBatch(
                 seeds: seeds, rotation: rotation, liked: liked, excluding: shown)
-            guard generation == loadGeneration else { return }
+            guard generation == loadGeneration else { return .starved }
             for item in batch {
                 shown.insert(item.track.id)
                 if previousShown.contains(item.track.id) {
@@ -2270,6 +2469,18 @@ final class HomeViewModel {
             // 不在此报失败态（fix166）。种子未产出内容，
             // 不记入最近批次，静默重试仍优先未用种子。
             refreshPartialFailure = true
+        } else if merged.isEmpty {
+            // 有红心却取到空且无旧内容可保（fix181）：
+            // 不落定、不记种子账本，走自动重试链；
+            // 诊断行照常落（count=0 可对照）。
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "网易云推荐",
+                message: "推荐·根据喜爱推荐·种子轮换",
+                detail: "rotation=\(rotation) pool=\(pool.count) seeds=\(usedSeeds.map { String($0) }.joined(separator: ",")) newTracks=0 reserveFilled=0",
+                runCategory: .network, importance: .debug)
+            LXCatalogService.logSection(.wy, page: "推荐", section: "根据喜爱推荐",
+                endpoint: "/api/v1/discovery/simiSong(offset=0)", count: 0)
+            return .starved
         } else {
             // 账本只在成功发布时落定（fix167 复核
             // 建议 3）：失败保旧时种子顺序/游标/已
@@ -2290,6 +2501,7 @@ final class HomeViewModel {
             runCategory: .network, importance: .debug)
         LXCatalogService.logSection(.wy, page: "推荐", section: "根据喜爱推荐",
             endpoint: "/api/v1/discovery/simiSong(offset=0)", count: merged.count)
+        return .landed
     }
 
     /// 记录最近批次种子（fix167）：保序去重后取
@@ -2768,6 +2980,11 @@ struct HomeView: View {
         } else if likedSectionPending {
             likedSectionPlaceholder
                 .padding(.top, Theme.Spacing.xxl)
+        } else if model.likedSimilarFailed, likedSectionApplicable {
+            // 自动重试耗尽（fix181）：板块给重试入口，
+            // 不整段消失、不落整页空态文案。
+            likedSectionFailure
+                .padding(.top, Theme.Spacing.xxl)
         }
 
         // 「你的专属推荐歌单」（fix170）：账号个性化
@@ -2803,6 +3020,7 @@ struct HomeView: View {
         if likedSimilarDisplayTracks.isEmpty, !hasRecommendPlaylists, followedEmptyAndSettled,
            personalDisplayPlaylists.isEmpty,
            !likedSectionPending, !playlistsSectionPending, !personalSectionPending,
+           !model.likedSimilarFailed,
            model.homeSettled {
             EmptyStateView(icon: "music.note.list", title: "暂无推荐内容，下拉刷新")
                 .frame(minHeight: 260)
@@ -2934,6 +3152,30 @@ struct HomeView: View {
                 .padding(.horizontal, Theme.Layout.contentInset)
             Color.clear.frame(height: 8)
         }
+        }
+    }
+
+    /// 喜爱推荐失败态（fix181）：与占位同高顶住
+    /// 位置，给明确重试入口；点按后回占位重跑。
+    private var likedSectionFailure: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            HomeSectionHeader(title: "根据你喜爱的歌曲推荐", platforms: [model.activePlatform])
+            VStack(spacing: Theme.Spacing.sm) {
+                Image(systemName: "exclamationmark.triangle")
+                    .foregroundStyle(.secondary)
+                Text("推荐暂时没加载出来")
+                    .font(AppFont.font(.subheadline))
+                    .foregroundStyle(.secondary)
+                Button("重试") {
+                    model.retryLikedSimilar()
+                }
+                .font(AppFont.font(.subheadline, weight: .semibold))
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 196)
+            .cyanStaticSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+            .padding(.horizontal, Theme.Layout.contentInset)
+            Color.clear.frame(height: 8)
         }
     }
 
