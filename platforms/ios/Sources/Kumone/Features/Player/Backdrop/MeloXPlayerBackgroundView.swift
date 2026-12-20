@@ -22,6 +22,11 @@ struct MeloXPlayerBackgroundView: View, Equatable {
     @Environment(\.accessibilityReduceMotion)
     private var accessibilityReduceMotion
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.scenePhase) private var scenePhase
+
+    /// Melisma 流体音乐响应频谱观察状态（fix174）：
+    /// 与 Apple Music 背景同口径引用计数启停。
+    @State private var isObservingAudioSpectrum = false
 
     let artworkImage: PlatformImage?
     let artworkKey: String?
@@ -124,6 +129,66 @@ struct MeloXPlayerBackgroundView: View, Equatable {
         .task(id: paletteTaskID) {
             await loadFlowingLightPalette()
         }
+        // Melisma 流体音乐响应（fix174）：频谱观察仅在
+        // 流体样式、音乐响应开、播放中、前台且非减少
+        // 动态时开启，消失即停（能耗口径与 Apple Music
+        // 背景一致）。
+        .onChange(of: melismaNeedsAudioSpectrum, initial: true) {
+            _, needsSpectrum in
+            updateAudioSpectrumObservation(needsSpectrum)
+        }
+        .onDisappear {
+            updateAudioSpectrumObservation(false)
+        }
+    }
+
+    /// 流体音乐响应是否需要频谱观察（fix174）。
+    private var melismaNeedsAudioSpectrum: Bool {
+        settings.playerBackgroundStyle == .melismaFluid
+            && settings.playerBackgroundAudioResponseEnabled
+            && isPlaying
+            && !accessibilityReduceMotion
+            && scenePhase == .active
+    }
+
+    /// 流体逐帧电平源（fix174）：此前只设
+    /// audioReactivity 灵敏度、从未喂电平，音乐响应
+    /// 恒为零。provider 逐帧读播放链三频段频谱快照
+    /// （原子读、无分配），映射到 Melisma 四频段；
+    /// 频谱观察启停由 melismaNeedsAudioSpectrum 管。
+    private var melismaAudioEnergyProvider:
+        (@MainActor () -> BackdropAudioEnergy)?
+    {
+        guard settings.playerBackgroundAudioResponseEnabled,
+              !accessibilityReduceMotion else {
+            return nil
+        }
+        let store = PlayerService.shared.meloPlayerStore
+        return {
+            let spectrum = store.currentAudioSpectrum
+            return BackdropAudioEnergy(
+                bass: spectrum.low,
+                lowMid: spectrum.mid,
+                midHigh: (spectrum.mid + spectrum.high) / 2,
+                presence: spectrum.high
+            )
+        }
+    }
+
+    private func updateAudioSpectrumObservation(
+        _ shouldObserve: Bool
+    ) {
+        guard shouldObserve != isObservingAudioSpectrum else {
+            return
+        }
+        isObservingAudioSpectrum = shouldObserve
+        if shouldObserve {
+            PlayerService.shared.meloPlayerStore
+                .beginAudioSpectrumObservation()
+        } else {
+            PlayerService.shared.meloPlayerStore
+                .endAudioSpectrumObservation()
+        }
     }
 
     @ViewBuilder
@@ -185,7 +250,8 @@ struct MeloXPlayerBackgroundView: View, Equatable {
             MelismaBackdropView(
                 artwork: artworkCGImage,
                 configuration: melismaBackdropConfiguration,
-                isPlaying: isPlaying
+                isPlaying: isPlaying,
+                audioEnergyProvider: melismaAudioEnergyProvider
             )
             .frame(
                 width: size.width,

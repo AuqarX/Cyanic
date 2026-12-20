@@ -30,6 +30,16 @@ enum MelismaFormatsBridge {
         ) as? Bool ?? true
     }
 
+    /// 对唱说话人推断开关的非隔离读取（与 AppSettings 的
+    /// `melismaSpeakerDuetInferenceEnabled` 同键同默认，
+    /// fix174）：开启时无 TTML agent 声明的歌词按
+    /// 「男：/女：」式说话人前缀推断对唱声部。
+    nonisolated static var speakerDuetInferencePreference: Bool {
+        UserDefaults.standard.object(
+            forKey: "cyanic.melismaSpeakerDuetInferenceEnabled"
+        ) as? Bool ?? true
+    }
+
     /// 修复管线配置：结构修复全开；清洗开双语折叠与间奏
     /// 截断，制作信息清洗跟随设置；纯音乐占位只检测不
     /// 清空（Cyanic 纯音乐判定在取词层，见 LyricSourceMerger
@@ -59,9 +69,17 @@ enum MelismaFormatsBridge {
             $0.isEmpty ? nil : $0
         }
         // 括号背景推断：行内（…）段拆为背景行（独立
-        // 整行括号不拆）；说话人对唱推断保持关闭
-        // （对唱由 TTML agent 权威给出，不猜）。
+        // 整行括号不拆）。
         clean.inferBracketBackground = true
+        // 对唱推断（fix174 全量接入，用户定版「都接
+        // 过来」）：说话人前缀推断要求全文 ≥2 个不同
+        // 非制作信息说话人标签才生效，TTML 已声明
+        // agent 的文档不被覆盖（原行 agent 在回写时
+        // 优先保留，见 agent(for:)）；整行括号对唱
+        // 推断与背景推断同开。推断总开关跟随设置。
+        let inferDuet = speakerDuetInferencePreference
+        clean.inferSpeakerDuet = inferDuet
+        clean.inferBracketDuet = inferDuet
         return LyricsPipelineConfiguration(
             parse: LyricsParseOptions(),
             repair: repair,
@@ -185,6 +203,18 @@ enum MelismaFormatsBridge {
            let original,
            abs(original.time - main.range.start) < 0.001 {
             syllables = original.syllables
+        } else if let original,
+                  convertedSyllables.count == original.syllables.count,
+                  convertedSyllables.allSatisfy({ $0.ruby.isEmpty }),
+                  original.syllables.contains(where: { !$0.ruby.isEmpty }) {
+            // 管线重建词时注音可能被丢弃（fix174）：
+            // 音节数未变时按下标从原行恢复 Ruby，
+            // 注音时间随音节平移量同步并钳制在
+            // 音节区间内，防重定时后注音错位。
+            syllables = restoredRubySyllables(
+                converted: convertedSyllables,
+                original: original.syllables
+            )
         } else {
             syllables = convertedSyllables
         }
@@ -234,6 +264,33 @@ enum MelismaFormatsBridge {
         )
     }
 
+    /// Ruby 恢复（fix174）：管线重建词丢弃注音时，
+    /// 按下标从原音节恢复，注音时间随音节平移并
+    /// 钳制在音节区间内。
+    private static func restoredRubySyllables(
+        converted: [LyricSyllable],
+        original: [LyricSyllable]
+    ) -> [LyricSyllable] {
+        zip(converted, original).map { converted, source in
+            var merged = converted
+            let shift = converted.startTime - source.startTime
+            merged.ruby = source.ruby.map { ruby in
+                LyricRubySyllable(
+                    text: ruby.text,
+                    startTime: min(
+                        max(ruby.startTime + shift, converted.startTime),
+                        converted.endTime
+                    ),
+                    endTime: min(
+                        max(ruby.endTime + shift, converted.startTime),
+                        converted.endTime
+                    )
+                )
+            }
+            return merged
+        }
+    }
+
     private static func originalLine(
         for line: MelismaKit.LyricLine,
         in originals: [LyricLine]
@@ -260,7 +317,16 @@ enum MelismaFormatsBridge {
             return LyricSyllable(
                 text: word.text,
                 startTime: word.range.start,
-                endTime: word.range.end ?? word.range.start
+                endTime: word.range.end ?? word.range.start,
+                // Ruby 注音随词回写（fix174）：此前在桥
+                // 处被丢弃，Melisma 渲染永远拿不到注音。
+                ruby: word.ruby.map {
+                    LyricRubySyllable(
+                        text: $0.text,
+                        startTime: $0.range.start,
+                        endTime: $0.range.end ?? $0.range.start
+                    )
+                }
             )
         }
         return syllables
@@ -351,6 +417,12 @@ enum MelismaFormatsBridge {
             displayName = declaredName
         } else if line.agent.isEmpty {
             displayName = line.isDuet ? "合唱" : "歌手"
+        } else if line.agent.hasPrefix("v"),
+                  line.agent.dropFirst().allSatisfy(\.isNumber),
+                  line.agent.count > 1 {
+            // 推断/无声明名的 v1、v2 标识不直接露给
+            // 界面（fix174）：显示为「歌手 N」。
+            displayName = "歌手 \(line.agent.dropFirst())"
         } else {
             displayName = line.agent
         }
@@ -382,11 +454,25 @@ enum MelismaFormatsBridge {
                 : .afterPrimary
         let position: LyricBackgroundVocalsPosition =
             original?.backgroundVocal?.position ?? inferredPosition
+        // 背景行 Ruby 恢复与主行同口径（fix174）。
+        let convertedSyllables = cyanicSyllables(from: background)
+        let backgroundSyllables: [LyricSyllable]
+        if let originalSyllables = original?.backgroundVocal?.syllables,
+           convertedSyllables.count == originalSyllables.count,
+           convertedSyllables.allSatisfy({ $0.ruby.isEmpty }),
+           originalSyllables.contains(where: { !$0.ruby.isEmpty }) {
+            backgroundSyllables = restoredRubySyllables(
+                converted: convertedSyllables,
+                original: originalSyllables
+            )
+        } else {
+            backgroundSyllables = convertedSyllables
+        }
         return LyricBackgroundVocal(
             time: background.range.start,
             duration: background.range.duration,
             text: background.text,
-            syllables: cyanicSyllables(from: background),
+            syllables: backgroundSyllables,
             translation: layerText(
                 in: background.translations,
                 preferredLanguage: "zh-Hans"

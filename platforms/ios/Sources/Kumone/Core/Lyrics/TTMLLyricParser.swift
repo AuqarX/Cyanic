@@ -231,16 +231,42 @@ nonisolated enum TTMLLyricParser {
                   span.localName == "span",
                   !span.hasRole("x-translation"),
                   !span.hasRole("x-roman"),
-                  !span.hasRole("x-bg"),
-                  let start = parseTime(span.attribute("begin")),
-                  let end = parseTime(span.attribute("end")),
+                  !span.hasRole("x-bg") else {
+                continue
+            }
+            // Ruby containers may carry timing only on
+            // their base/text children (fix174): fall
+            // back to the descendant timing envelope.
+            let descendantRange = timedDescendantRange(of: span)
+            guard let start = parseTime(span.attribute("begin"))
+                    ?? descendantRange?.start,
+                  let end = parseTime(span.attribute("end"))
+                    ?? descendantRange?.end,
                   end >= start else {
                 continue
             }
 
-            var text = span.text(
-                excludingRoles: ["x-translation", "x-roman", "x-bg"]
+            // Ruby container spans (tts:ruby="container")
+            // carry base text and annotation separately
+            // (fix174): base becomes the syllable text,
+            // annotation syllables keep their own timing
+            // (falling back to the container range).
+            // Ruby nested inside a plain timed span is
+            // collected the same way; `text()` already
+            // excludes ruby annotation text.
+            let ruby = rubySyllables(
+                in: span,
+                fallbackStart: start,
+                fallbackEnd: end
             )
+            var text: String
+            if span.rubyRole == "container" {
+                text = rubyBaseText(in: span)
+            } else {
+                text = span.text(
+                    excludingRoles: ["x-translation", "x-roman", "x-bg"]
+                )
+            }
             if index + 1 < contents.count,
                case .text(let separator) = contents[index + 1],
                !separator.contains("\n"),
@@ -252,11 +278,105 @@ nonisolated enum TTMLLyricParser {
                 LyricSyllable(
                     text: text,
                     startTime: start,
-                    endTime: end
+                    endTime: end,
+                    ruby: ruby
                 )
             )
         }
         return result
+    }
+
+    /// Roles whose subtrees never contribute ruby or
+    /// timing to the main syllable (fix174 review):
+    /// background vocals and auxiliary tracks carry
+    /// their own syllables elsewhere.
+    private static let rubyExcludedRoles: Set<String> = [
+        "x-translation", "x-roman", "x-bg"
+    ]
+
+    /// Depth-first walk that does not descend into
+    /// ruby-excluded subtrees.
+    private static func walkRubyScope(
+        _ node: TTMLNode,
+        visit: (TTMLNode) -> Bool
+    ) {
+        guard visit(node) else { return }
+        for child in node.children {
+            if rubyExcludedRoles.contains(where: child.hasRole) {
+                continue
+            }
+            walkRubyScope(child, visit: visit)
+        }
+    }
+
+    /// Base text of a ruby container: outermost
+    /// `tts:ruby="base"` nodes only, so nested
+    /// containers are not double-counted.
+    private static func rubyBaseText(in span: TTMLNode) -> String {
+        var parts: [String] = []
+        walkRubyScope(span) { node in
+            if node.rubyRole == "base" {
+                parts.append(node.text())
+                return false
+            }
+            return true
+        }
+        return parts.joined()
+    }
+
+    /// Timing envelope of a span's timed descendants
+    /// (ruby base/text children), for containers that
+    /// carry no begin/end of their own.
+    private static func timedDescendantRange(
+        of span: TTMLNode
+    ) -> (start: TimeInterval, end: TimeInterval)? {
+        guard span.rubyRole == "container" else { return nil }
+        var start: TimeInterval?
+        var end: TimeInterval?
+        walkRubyScope(span) { node in
+            if let begin = parseTime(node.attribute("begin")) {
+                start = min(start ?? begin, begin)
+            }
+            if let nodeEnd = parseTime(node.attribute("end")) {
+                end = max(end ?? nodeEnd, nodeEnd)
+            }
+            return true
+        }
+        guard let start, let end, end >= start else { return nil }
+        return (start, end)
+    }
+
+    /// Ruby annotation syllables under a timed span:
+    /// every `tts:ruby="text"` descendant (outside
+    /// excluded subtrees) with its own timing when
+    /// authored, else the span range.
+    private static func rubySyllables(
+        in span: TTMLNode,
+        fallbackStart: TimeInterval,
+        fallbackEnd: TimeInterval
+    ) -> [LyricRubySyllable] {
+        var nodes: [TTMLNode] = []
+        walkRubyScope(span) { node in
+            if node.rubyRole == "text" {
+                nodes.append(node)
+                return false
+            }
+            return true
+        }
+        return nodes.compactMap { node in
+            // plainText, not text(): text() hides ruby
+            // annotation by design.
+            let text = node.plainText
+            guard !text.isEmpty else { return nil }
+            let start = parseTime(node.attribute("begin")) ?? fallbackStart
+            let end = parseTime(node.attribute("end")) ?? fallbackEnd
+            guard end >= start else { return nil }
+            return LyricRubySyllable(
+                text: text,
+                startTime: start,
+                endTime: end
+            )
+        }
     }
 
     private static func preferredRoleText(

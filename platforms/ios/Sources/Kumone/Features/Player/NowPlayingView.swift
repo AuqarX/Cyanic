@@ -107,6 +107,11 @@ struct NowPlayingView: View {
     /// （fullScreenCover + navigationTransition(.zoom)），
     /// 背景仍恒不透明。
     @State var showLyricsOnMobile = false
+    /// 舞台生效判定用的布局状态（fix174）：横屏手机
+    /// 版式与宽屏双栏版式下歌词列常驻可见，舞台须
+    /// 同样生效；由 playerContent 按当前尺寸同步。
+    @State var stagePhoneLandscape = false
+    @State var stageWideLyricsLayout = false
     /// MelismaStage 歌词区帧（歌词页占位经偏好键上报）。
     @State var stageLyricsFrameValue = StageLyricsFrameValue()
     /// 舞台模式歌词分享呈现（普通模式由歌词页自理）。
@@ -206,7 +211,7 @@ struct NowPlayingView: View {
         #endif
     }
 
-    /// 单画布舞台生效条件：iOS 非嵌入、歌词态、舞台
+    /// 单画布舞台生效条件：iOS、歌词列可见、舞台
     /// 开关开、Melisma 渲染器开、Apple Music 歌词样式。
     /// 壁纸同步到播放页时不生效（#131 背景优先级：
     /// 壁纸 > 播放器背景，舞台属背景层不得绕过）。
@@ -214,8 +219,7 @@ struct NowPlayingView: View {
     /// internal：歌词列扩展（PlayerLyricsColumn）同判。
     var melismaStageActive: Bool {
         #if os(iOS)
-        !embedded
-            && showLyricsOnMobile
+        stageLyricsColumnVisible
             && appSettings.melismaStageEnabled
             && appSettings.usesMelismaRenderer
             && appSettings.lyricsStyle == .appleMusic
@@ -224,6 +228,29 @@ struct NowPlayingView: View {
         false
         #endif
     }
+
+    #if os(iOS)
+    /// 舞台的歌词列可见判定（fix174 舞台横屏补齐）：
+    /// 竖屏歌词态、手机横屏歌词列、宽屏双栏歌词列
+    /// 任一可见即舞台生效。此前只认竖屏歌词态，
+    /// 横屏与 iPad 双栏下舞台恒不生效。嵌入右栏
+    /// （功能栏未收起）时舞台画布原点不在屏幕原点、
+    /// 全局帧对不上，保持不生效；嵌入但占满整窗
+    /// 时与全屏同口径生效。队列打开时歌词列被队列
+    /// 替代，舞台随之停（避免旧帧残留）。
+    private var stageLyricsColumnVisible: Bool {
+        (!embedded || fillsWindow)
+            && ((!stagePhoneLandscape
+                    && !stageWideLyricsLayout
+                    && showLyricsOnMobile
+                    && !showQueueOnMobile)
+                || (stagePhoneLandscape
+                    && landscapeShowsLyrics
+                    && hasLyricsColumn
+                    && !showQueueOnMobile)
+                || (stageWideLyricsLayout && hasLyricsColumn))
+    }
+    #endif
 
     /// 布局分支（拆出 body 防类型检查超时，行为不变）。
     @ViewBuilder
@@ -290,6 +317,11 @@ struct NowPlayingView: View {
     private func playerContent(size: CGSize) -> some View {
         let isCompact = size.width < 720
         let phoneLandscape = isPhoneLandscape(size: size)
+        // 宽屏双栏版式（fix174 舞台判定）：与
+        // layoutContent 的 wide 分支同条件。
+        let wideLyricsLayout = !phoneLandscape
+            && !isCompact
+            && !(embedded && !fillsWindow)
         ZStack {
             // 背景恒不透明（#104）：旧玻璃形变层
             // （ultraThinMaterial 承接层）已删——展开
@@ -306,6 +338,16 @@ struct NowPlayingView: View {
         // Pin to the screen width so an intrinsically-wide child can never
         // stretch the ZStack and push the corner overlays off-screen.
         .frame(width: size.width, height: size.height)
+        // 舞台布局状态同步（fix174）：背景层与歌词列
+        // 同读这两项判定舞台，旋转后一帧内对齐。
+        .onChange(of: phoneLandscape, initial: true) {
+            _, value in
+            stagePhoneLandscape = value
+        }
+        .onChange(of: wideLyricsLayout, initial: true) {
+            _, value in
+            stageWideLyricsLayout = value
+        }
         .onPreferenceChange(StageLyricsFrameKey.self) { value in
             if value != stageLyricsFrameValue {
                 stageLyricsFrameValue = value

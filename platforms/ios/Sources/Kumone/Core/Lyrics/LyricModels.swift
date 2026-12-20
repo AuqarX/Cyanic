@@ -1,9 +1,24 @@
 import Foundation
 
+/// Ruby (furigana) annotation syllable attached to a lyric
+/// syllable, mirroring MelismaModel's `RubySyllable`
+/// (fix174: MelismaKit completion — ruby data now flows
+/// through the Cyanic model instead of being dropped at
+/// the format bridge).
+nonisolated struct LyricRubySyllable: Hashable, Sendable {
+    let text: String
+    let startTime: TimeInterval
+    let endTime: TimeInterval
+}
+
 nonisolated struct LyricSyllable: Identifiable, Hashable, Sendable {
     let text: String
     let startTime: TimeInterval
     let endTime: TimeInterval
+    /// Ruby annotation syllables for this syllable (empty
+    /// when the source carries none). Defaulted so every
+    /// existing construction site stays source-compatible.
+    var ruby: [LyricRubySyllable] = []
 
     var id: String {
         "\(startTime)-\(endTime)-\(text)"

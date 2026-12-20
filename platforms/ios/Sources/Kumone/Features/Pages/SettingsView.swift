@@ -769,8 +769,9 @@ struct SettingsView: View {
 
     /// MelismaKit 播放控件与舞台（2026-12-18 全量接入）：
     /// 弹簧控件开关、触觉档位、弹簧时长/回弹、单画布
-    /// 舞台开关。舞台仅在 MelismaKit 渲染器开启且处于
-    /// 歌词态时生效。
+    /// 舞台开关。舞台在 MelismaKit 渲染器开启且歌词列
+    /// 可见时生效（竖屏歌词态、横屏歌词列与宽屏双栏，
+    /// fix174 补齐横屏）。
     private var melismaControlsGroup: some View {
         settingsGroupCard("Melisma 播放控件") {
             melismaControlsControls
@@ -826,7 +827,7 @@ struct SettingsView: View {
 #if os(iOS)
         Toggle("单画布舞台", isOn: $appSettings.melismaStageEnabled)
             .settingFeedback(of: appSettings.melismaStageEnabled, name: "单画布舞台")
-        Text("流体背景与歌词在同一 Metal 画布合成。仅在 MelismaKit 歌词渲染开启且播放页处于歌词态时生效；背景参数跟随上方背景设置。")
+        Text("流体背景与歌词在同一 Metal 画布合成。MelismaKit 歌词渲染开启且歌词列可见时生效（竖屏歌词态、横屏歌词列与宽屏双栏）；背景参数跟随上方背景设置，音乐响应随播放电平驱动。")
             .font(AppFont.font(.caption))
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)

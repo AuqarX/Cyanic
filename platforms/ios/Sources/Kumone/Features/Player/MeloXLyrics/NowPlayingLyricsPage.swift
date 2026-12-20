@@ -253,7 +253,9 @@ struct NowPlayingLyricsPage: View {
             tapToSeek: settings.lyricsTapToSeek,
             refreshRate: effectiveLyricsRefreshRate,
             scenePhase: scenePhase,
-            stageEnabled: stageActive
+            stageEnabled: stageActive,
+            obscenityFilter: settings.melismaObscenityFilter,
+            importedFontVersion: AppFont.version
         )
     }
 
@@ -331,6 +333,11 @@ private struct MelismaSettingsSnapshot: Equatable {
     /// 单画布舞台开关：参与 Equatable，切换即重跑
     /// 内容视图在表面/舞台占位间切换。
     let stageEnabled: Bool
+    /// 敏感词过滤档位（fix174）：surface 消费，变化即重建 config。
+    let obscenityFilter: MelismaObscenityFilterSetting
+    /// 导入字体版本（fix174）：字体导入/移除后重建 config，
+    /// 使 Melisma 字族映射立即生效。
+    let importedFontVersion: Int
 }
 
 /// Isolates the MelismaKit surface, viewport mask, and additive blend mode from

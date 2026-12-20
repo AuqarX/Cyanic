@@ -1269,7 +1269,14 @@
 "ui.settings.lyrics.content.amll_source" = "AMLL TTML 歌词";
 "ui.settings.lyrics.content.default_source" = "默认歌词来源";
 "ui.settings.lyrics.content.duet_layout" = "双人歌词分列显示";
-"ui.settings.lyrics.content.duet_layout.footer" = "根据歌词中的演唱者标记，将不同演唱者分别靠左、靠右显示；合唱保持靠左。";
+"ui.settings.lyrics.content.duet_layout.footer" = "根据歌词中的演唱者标记，将不同演唱者分别靠左、靠右显示；合唱保持靠左。无演唱者标记时，可按「男：/女：」等说话人前缀推断对唱声部。";
+"ui.settings.lyrics.content.duet_inference" = "对唱说话人推断";
+"ui.settings.lyrics.content.section.content_filter" = "内容过滤";
+"ui.settings.lyrics.content.obscenity_filter" = "敏感词过滤";
+"ui.settings.lyrics.content.obscenity_filter.footer" = "由 MelismaKit 渲染器按档位遮罩歌词中的敏感词；关闭时原样显示。";
+"ui.settings.melisma_obscenity.disabled" = "关闭";
+"ui.settings.melisma_obscenity.partial" = "部分遮罩";
+"ui.settings.melisma_obscenity.full" = "完全遮罩";
 "ui.settings.lyrics.content.glow_effect" = "逐字歌词光效";
 "ui.settings.lyrics.content.glow_intensity" = "逐字光效强度";
 "ui.settings.lyrics.content.glow_long_tones_only" = "仅长音显示辉光";

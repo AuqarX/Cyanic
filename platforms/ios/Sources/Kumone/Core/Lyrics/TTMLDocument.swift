@@ -59,8 +59,34 @@ nonisolated final class TTMLNode {
         return result
     }
 
+    /// Ruby role from the TTML styling attribute
+    /// (`tts:ruby` = container / base / text), matched by
+    /// attribute local name like `attribute(_:)`.
+    var rubyRole: String? {
+        attribute("ruby")
+    }
+
+    /// Raw descendant text with no role/ruby exclusion:
+    /// the parser reads ruby annotation text through
+    /// this, since `text()` deliberately hides it.
+    var plainText: String {
+        contents.map { content in
+            switch content {
+            case .text(let text): text
+            case .child(let child): child.plainText
+            }
+        }.joined()
+    }
+
     func text(excludingRoles excludedRoles: Set<String> = []) -> String {
         if excludedRoles.contains(where: hasRole) {
+            return ""
+        }
+        // Ruby annotation text is never main lyric text
+        // (fix174): keep it out of every text extraction
+        // so line text and timed spans carry base text
+        // only; the parser reads ruby separately.
+        if rubyRole == "text" {
             return ""
         }
         return contents.map { content in

@@ -337,6 +337,17 @@ struct MelismaSurfaceUpdater {
         config.behavior.interaction.showsTapHighlight = true
         config.typography.fontSize = max(20, (settings.effectiveAppleMusicLyricsPrimaryFontSize * 0.92).rounded())
         config.typography.fontWeight = profile != nil ? MelismaKit.LyricsFontWeight.bold : Self.melismaFontWeight(for: settings.lyricsFontWeight)
+        // 导入字体真全局覆盖（fix174）：AppFont 为
+        // Melisma 预留的 importedFamilyName 此前无人
+        // 调用，导入字体时 Melisma 歌词仍走系统字体。
+        // 主行/副行/背景行同族，拉丁与 CJK 同喂导入
+        // 族（导入字体缺字形时 Core Text 自动回退）。
+        if let importedFamily = AppFont.importedFamilyName {
+            config.typography.fontFamily = importedFamily
+            config.typography.cjkFontFamily = importedFamily
+            config.typography.secondaryFontFamily = importedFamily
+            config.typography.backgroundFontFamily = importedFamily
+        }
         // 0.5.2 的 translationFontWeight 0.55 按 css = 400 + w * 500 换算。
         config.typography.secondaryFontWeight = .css(675)
         // Match Apple Music's ~15pt interlude dots (rendered diameter is
@@ -418,7 +429,17 @@ struct MelismaSurfaceUpdater {
             : 0
         config.content.showsTranslation = settings.lyricsTranslationEnabled
         config.content.showsRomanization = settings.lyricsRomanizationEnabled
+        // Ruby 注音与罗马音同属注音层显隐（fix174）：
+        // 跟随罗马音开关，与内置渲染器口径一致。
+        config.content.showsRuby = settings.lyricsRomanizationEnabled
         config.content.preferredTranslationLanguage = "zh-Hans"
+        // 敏感词过滤（fix174）：设置档位直映射
+        // Melisma 的 obscenityFilter。
+        config.content.obscenityFilter = switch settings.melismaObscenityFilter {
+        case .disabled: .disabled
+        case .partial: .partial
+        case .full: .full
+        }
         config.effects.forcesLineTiming = !settings.lyricsWordByWord
         config.motion.isSpringEnabled = !reduceMotion
         config.effects.isInactiveRowScaleEnabled = !reduceMotion
@@ -688,6 +709,31 @@ struct MelismaStageSurface {
         }
         if view.isPlaying != isPlaying {
             view.isPlaying = isPlaying
+        }
+        // 音乐响应电平（fix174）：舞台此前只设
+        // audioReactivity 灵敏度、从未喂电平，响应
+        // 恒为零。provider 逐帧读播放链三频段频谱
+        // 快照（原子读、无分配），映射到 Melisma
+        // 四频段；频谱观察的启停由舞台背景视图的
+        // 生命周期管理。仅在 nil 态变化时赋值，
+        // 避免每次更新重挂 willRenderFrame。
+        let wantsEnergy = settings.playerBackgroundAudioResponseEnabled
+        if wantsEnergy != (view.audioEnergyProvider != nil) {
+            if wantsEnergy {
+                let store = player
+                view.audioEnergyProvider = {
+                    let spectrum = store.currentAudioSpectrum
+                    return BackdropAudioEnergy(
+                        bass: spectrum.low,
+                        lowMid: spectrum.mid,
+                        midHigh: (spectrum.mid + spectrum.high) / 2,
+                        presence: spectrum.high
+                    )
+                }
+            } else {
+                view.audioEnergyProvider = nil
+                view.audioEnergy = .zero
+            }
         }
         updater.update(
             view.lyricsView,

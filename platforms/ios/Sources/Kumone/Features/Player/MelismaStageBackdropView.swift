@@ -10,6 +10,13 @@ import SwiftUI
 #if os(iOS)
 struct MelismaStageBackdropView: View {
     @Environment(AppSettings.self) private var settings
+    @Environment(\.accessibilityReduceMotion)
+    private var accessibilityReduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    /// 舞台音乐响应频谱观察状态（fix174）：与流体
+    /// 背景同口径引用计数启停。
+    @State private var isObservingAudioSpectrum = false
 
     /// 刷新率注入与 MeloXLyricsHost 同口径：用户设置
     /// 经低电量/热状态封顶后注入舞台歌词表面（舞台在
@@ -62,6 +69,17 @@ struct MelismaStageBackdropView: View {
     var body: some View {
         let player = PlayerService.shared
         let lyrics = player.lyricsStore.lyrics
+        // 舞台音乐响应频谱观察（fix174）：仅在舞台
+        // 表面真实呈现、音乐响应开、播放中、前台且
+        // 非减少动态时开启；电平 provider 由舞台
+        // 表面逐帧采样，观察停时快照归零。
+        let needsAudioSpectrum =
+            settings.playerBackgroundAudioResponseEnabled
+            && player.isPlaying
+            && !accessibilityReduceMotion
+            && scenePhase == .active
+            && !lyrics.isEmpty
+            && lyricsFrame != .zero
         ZStack {
             Color.black
             // 歌词区帧未量测（零帧）时先走现行背景，
@@ -111,6 +129,29 @@ struct MelismaStageBackdropView: View {
             )
         ) { _ in
             thermalState = ProcessInfo.processInfo.thermalState
+        }
+        .onChange(of: needsAudioSpectrum, initial: true) {
+            _, needsSpectrum in
+            updateAudioSpectrumObservation(needsSpectrum)
+        }
+        .onDisappear {
+            updateAudioSpectrumObservation(false)
+        }
+    }
+
+    private func updateAudioSpectrumObservation(
+        _ shouldObserve: Bool
+    ) {
+        guard shouldObserve != isObservingAudioSpectrum else {
+            return
+        }
+        isObservingAudioSpectrum = shouldObserve
+        if shouldObserve {
+            PlayerService.shared.meloPlayerStore
+                .beginAudioSpectrumObservation()
+        } else {
+            PlayerService.shared.meloPlayerStore
+                .endAudioSpectrumObservation()
         }
     }
 }

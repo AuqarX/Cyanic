@@ -180,6 +180,37 @@ struct LyricsContentSettingsView: View {
                     of: settings.lyricsDuetLayoutEnabled,
                     name: L10n.string("ui.settings.lyrics.content.duet_layout")
                 )
+
+                // 对唱说话人推断（fix174）：无 TTML
+                // agent 标记时按说话人前缀推断声部，
+                // 修复管线读取此开关。
+                Toggle(
+                    "ui.settings.lyrics.content.duet_inference",
+                    isOn: $settings.melismaSpeakerDuetInferenceEnabled
+                )
+                .settingFeedback(
+                    of: settings.melismaSpeakerDuetInferenceEnabled,
+                    name: L10n.string("ui.settings.lyrics.content.duet_inference")
+                )
+            }
+
+            MeloXSettingsCard(
+                title: "ui.settings.lyrics.content.section.content_filter",
+                footerText: L10n.string("ui.settings.lyrics.content.obscenity_filter.footer")
+            ) {
+                // 敏感词过滤（fix174）：Melisma 渲染器
+                // 按档位遮罩，设置直映射 obscenityFilter。
+                Picker(
+                    "ui.settings.lyrics.content.obscenity_filter",
+                    selection: $settings.melismaObscenityFilter
+                ) {
+                    ForEach(MelismaObscenityFilterSetting.allCases) { filter in
+                        Text(filter.title).tag(filter)
+                    }
+                }
+                .settingFeedback(of: settings.melismaObscenityFilter) { filter in
+                    "\(L10n.string("ui.settings.lyrics.content.obscenity_filter"))：\(filter.title)"
+                }
             }
 
             MeloXSettingsCard(

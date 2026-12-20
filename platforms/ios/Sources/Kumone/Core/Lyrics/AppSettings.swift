@@ -141,6 +141,12 @@ final class AppSettings {
     static let defaultMelismaFormatsRepairEnabled = true
     static let defaultMelismaStripCreditLines = true
     static let defaultMelismaStageEnabled = false
+    // fix174 MelismaKit 补齐：对唱说话人推断默认开
+    // （≥2 个说话人标签才生效）；敏感词过滤默认关
+    // （Melisma 渲染器专属，开启后按档位遮罩）。
+    static let defaultMelismaSpeakerDuetInferenceEnabled = true
+    static let defaultMelismaObscenityFilter: MelismaObscenityFilterSetting =
+        .disabled
 
     private enum Key {
         static let appleMusicLyricsInterfaceAutoHideDelay =
@@ -278,6 +284,10 @@ final class AppSettings {
         static let melismaStripCreditLines =
             "cyanic.melismaStripCreditLines"
         static let melismaStageEnabled = "cyanic.melismaStageEnabled"
+        static let melismaSpeakerDuetInferenceEnabled =
+            "cyanic.melismaSpeakerDuetInferenceEnabled"
+        static let melismaObscenityFilter =
+            "cyanic.melismaObscenityFilter"
     }
 
     var systemFavoriteCommandEnabled: Bool {
@@ -484,6 +494,28 @@ final class AppSettings {
             defaults.set(
                 melismaStageEnabled,
                 forKey: Key.melismaStageEnabled
+            )
+        }
+    }
+
+    /// 对唱说话人推断（fix174）：无 TTML agent 声明的
+    /// 歌词按说话人前缀推断对唱声部，修复管线读取。
+    var melismaSpeakerDuetInferenceEnabled: Bool {
+        didSet {
+            defaults.set(
+                melismaSpeakerDuetInferenceEnabled,
+                forKey: Key.melismaSpeakerDuetInferenceEnabled
+            )
+        }
+    }
+
+    /// 敏感词过滤档位（fix174）：Melisma 渲染器按
+    /// 档位遮罩歌词中的敏感词。
+    var melismaObscenityFilter: MelismaObscenityFilterSetting {
+        didSet {
+            defaults.set(
+                melismaObscenityFilter.rawValue,
+                forKey: Key.melismaObscenityFilter
             )
         }
     }
@@ -1134,6 +1166,12 @@ final class AppSettings {
         melismaStageEnabled = defaults.object(
             forKey: Key.melismaStageEnabled
         ) as? Bool ?? Self.defaultMelismaStageEnabled
+        melismaSpeakerDuetInferenceEnabled = defaults.object(
+            forKey: Key.melismaSpeakerDuetInferenceEnabled
+        ) as? Bool ?? Self.defaultMelismaSpeakerDuetInferenceEnabled
+        melismaObscenityFilter = MelismaObscenityFilterSetting(
+            rawValue: defaults.string(forKey: Key.melismaObscenityFilter) ?? ""
+        ) ?? Self.defaultMelismaObscenityFilter
         // Retired style raw values fall back to .appleMusic via the
         // nil-coalescing below.
         let storedLyricsStyle = defaults.string(forKey: Key.lyricsStyle) ?? ""
@@ -1580,6 +1618,9 @@ final class AppSettings {
             Self.defaultMelismaFormatsRepairEnabled
         melismaStripCreditLines = Self.defaultMelismaStripCreditLines
         melismaStageEnabled = Self.defaultMelismaStageEnabled
+        melismaSpeakerDuetInferenceEnabled =
+            Self.defaultMelismaSpeakerDuetInferenceEnabled
+        melismaObscenityFilter = Self.defaultMelismaObscenityFilter
         lyricsStyle = .appleMusic
         lyricsInterlude.reset()
         appleMusicLyricsInterfaceAutoHideDelay =
@@ -1751,6 +1792,27 @@ enum MelismaControlHaptics: String, CaseIterable, Identifiable {
             L10n.string("ui.settings.melisma_controls.haptics.medium")
         case .selection:
             L10n.string("ui.settings.melisma_controls.haptics.selection")
+        }
+    }
+}
+
+/// Melisma 敏感词过滤档位（设置面镜像
+/// `LyricsObscenityFilter`，fix174）。
+enum MelismaObscenityFilterSetting: String, CaseIterable, Identifiable {
+    case disabled
+    case partial
+    case full
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .disabled:
+            L10n.string("ui.settings.melisma_obscenity.disabled")
+        case .partial:
+            L10n.string("ui.settings.melisma_obscenity.partial")
+        case .full:
+            L10n.string("ui.settings.melisma_obscenity.full")
         }
     }
 }
