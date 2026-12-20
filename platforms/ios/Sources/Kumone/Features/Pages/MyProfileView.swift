@@ -79,15 +79,23 @@ struct MyProfileView: View {
     /// 关时回到系统底色与常规深浅配色。
     private var immersiveEnabled: Bool { settings.profileImmersiveBackground }
 
+    /// 沉浸背板实际明暗（fix180）：App 深色模式下
+    /// 背景强制取封面渐变色压暗，前景恒按深色背板
+    /// 判定，不让浅色封面把整页翻回浅色；App 浅色
+    /// 模式保持原有按封面明暗自适应。
+    private var effectiveBackdropIsLight: Bool {
+        immersiveEnabled && colorScheme != .dark && immersiveIsLight
+    }
+
     /// 沉浸背景有效配色（拆出 body 表达式防类型检查超时）。
     private var effectiveColorScheme: ColorScheme {
-        immersiveEnabled ? (immersiveIsLight ? .light : .dark) : colorScheme
+        immersiveEnabled ? (effectiveBackdropIsLight ? .light : .dark) : colorScheme
     }
 
     /// 沉浸背景有效墨色（与 effectiveColorScheme 同源判定）。
     private var effectiveDetailInk: Color {
         immersiveEnabled
-            ? (immersiveIsLight ? .black : .white)
+            ? (effectiveBackdropIsLight ? .black : .white)
             : (colorScheme == .light ? .black : .white)
     }
 
@@ -96,7 +104,8 @@ struct MyProfileView: View {
         if immersiveEnabled {
             MyProfileImmersiveBackground(
                 fallbackAvatarURL: currentPlatformAvatarURL,
-                isLight: $backdrop.isLight)
+                isLight: $backdrop.isLight,
+                forcesDarkBackdrop: colorScheme == .dark)
         }
     }
 
@@ -128,13 +137,14 @@ struct MyProfileView: View {
         // 状态栏下），与详情页同语言；背景层自成子树观察
         // 播放直读，切歌只重绘背景层。前景自适应走
         // colorScheme 环境翻转（.primary/.secondary、玻璃
-        // 材质、平台字形 .primary 全部随之切换），判定
-        // 来自 ArtworkPalette 对封面的真实平均亮度；
-        // 渐变遮罩（融合背景自带）保底线对比。
+        // 材质、平台字形 .primary 全部随之切换）。App
+        // 浅色时判定来自 ArtworkPalette 对封面的真实平均
+        // 亮度；App 深色时背景取同一封面渐变色压暗一层
+        // 并恒用深色前景（fix180），切换瞬间不闪白。
         .background { immersiveBackground }
         .environment(\.colorScheme, effectiveColorScheme)
         .environment(\.detailInk, effectiveDetailInk)
-        .gatedAnimation(Theme.Animation.smooth, value: immersiveIsLight)
+        .gatedAnimation(Theme.Animation.smooth, value: effectiveBackdropIsLight)
         .gatedAnimation(Theme.Animation.smooth, value: immersiveEnabled)
         // task id 纳入网易云 uid（#137 A19）：冷启动时
         // profile 未就绪先不拉官方数据，uid
@@ -201,7 +211,7 @@ struct MyProfileView: View {
             ThemeRevealButton()
                 .environment(\.colorScheme, colorScheme)
                 .foregroundStyle(immersiveEnabled
-                                 ? (immersiveIsLight ? Color.black : Color.white)
+                                 ? effectiveDetailInk
                                  : Color.primary)
                 .font(AppFont.font(size: 16, weight: .semibold))
                 .frame(width: 40, height: 44)
@@ -1520,27 +1530,35 @@ final class ProfileBackdropLightState {
 /// 「我的」页全屏沉浸背景（#123）：以当前歌曲封面为整页
 /// 背景，复用详情页融合背景（封面模糊铺满 + 取色渐变 +
 /// 融合罩，种子图先画、主图分档解码 1024）。背景层自成
-/// 子树直读播放状态：切歌只重绘背景，内容层不陪跑；
-/// 明暗判定来自 ArtworkPalette 对封面小图的真实平均
-/// 亮度（brightness > 0.60 为浅），经 isLight 回报页面
-/// 翻转前景色。无当前歌曲时回退当前平台头像，头像也
-/// 没有时融合背景自带中性渐变兜底。
+/// 子树直读播放状态：切歌只重绘背景，内容层不陪跑。
+/// App 浅色时明暗判定来自 ArtworkPalette 对封面小图的
+/// 真实平均亮度（brightness > 0.60 为浅），经 isLight
+/// 回报页面翻转前景色；App 深色时 forcesDarkBackdrop
+/// 让融合背景取封面渐变色压暗一层并回报深色（fix180）。
+/// 无当前歌曲时回退当前平台头像，头像也没有时融合背景
+/// 自带中性渐变兜底。
 private struct MyProfileImmersiveBackground: View {
     let fallbackAvatarURL: URL?
     @Binding var isLight: Bool
+    let forcesDarkBackdrop: Bool
     private var player = PlayerService.shared
     private var imageURL: URL? {
         player.currentTrack?.album.picUrl?.resizedImageURL(1024) ?? fallbackAvatarURL
     }
 
-    init(fallbackAvatarURL: URL?, isLight: Binding<Bool>) {
+    init(fallbackAvatarURL: URL?, isLight: Binding<Bool>, forcesDarkBackdrop: Bool) {
         self.fallbackAvatarURL = fallbackAvatarURL
         self._isLight = isLight
+        self.forcesDarkBackdrop = forcesDarkBackdrop
     }
 
     var body: some View {
-        ArtistFusedBackground(imageURL: imageURL, isLight: $isLight)
+        ArtistFusedBackground(
+            imageURL: imageURL,
+            isLight: $isLight,
+            forcesDarkBackdrop: forcesDarkBackdrop)
             .gatedAnimation(Theme.Animation.emphasis, value: imageURL)
+            .gatedAnimation(Theme.Animation.emphasis, value: forcesDarkBackdrop)
     }
 }
 

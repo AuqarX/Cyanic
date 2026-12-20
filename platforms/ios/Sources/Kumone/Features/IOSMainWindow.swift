@@ -1718,6 +1718,16 @@ private struct MiniPlayerAccessoryView: View {
         selectedTab == .profile && appearanceMirror.profileImmersiveBackground
     }
 
+    /// 「我的」页背板实际明暗（fix180）：App 深色时
+    /// 背景已强制压暗，迷你栏恒按深色背板判定，
+    /// 不读浅色封面留下的旧浅色信号；App 浅色时
+    /// 保持原有封面明暗自适应。
+    private var profileBackdropIsLight: Bool {
+        profileBackdropActive
+            && resolvedColorScheme != .dark
+            && profileBackdrop.isLight
+    }
+
     private var miniPlayerColorScheme: ColorScheme {
         if let detailIsLight = detailBackdrop.topIsLight {
             return detailIsLight ? .light : .dark
@@ -1726,7 +1736,7 @@ private struct MiniPlayerAccessoryView: View {
             return reportIsLight ? .light : .dark
         }
         return profileBackdropActive
-            ? (profileBackdrop.isLight ? .light : .dark)
+            ? (profileBackdropIsLight ? .light : .dark)
             : resolvedColorScheme
     }
 
@@ -1738,7 +1748,7 @@ private struct MiniPlayerAccessoryView: View {
             return reportIsLight ? .black : .white
         }
         return profileBackdropActive
-            ? (profileBackdrop.isLight ? .black : .white)
+            ? (profileBackdropIsLight ? .black : .white)
             : .primary
     }
 

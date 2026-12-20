@@ -379,19 +379,40 @@ extension View {
 /// 色，首帧即封面色调；封面变化时 task 重新播种，
 /// 背景与前景墨色同帧切换、不出两态不一致）。
 /// 无封面时回退调色板渐变。网易版与 LX 版（QQ
-/// 等）都走这里，入口不同、背景规则一致；「我的」
-/// 页沉浸背景不走本组件、不受影响。
+/// 等）都走这里，入口不同、背景规则一致。「我的」
+/// 页在深色模式下可要求强制深色背板：仍取封面
+/// 色相与饱和度生成渐变，但亮度压入深色区间并
+/// 加深压罩，同时回报深色前景；详情页默认不启用。
 struct ArtistFusedBackground: View {
     let imageURL: URL?
     /// 背景明暗回报给页面：浅色封面为 true，
     /// 页面据此切 colorScheme 与 detailInk。
     @Binding var isLight: Bool
+    /// 深色模式专用压暗（fix180，仅「我的」页传入）：
+    /// 封面本身再浅也只生成深色渐变与深色压罩，
+    /// 避免深色模式切入「我的」页时整页闪白。
+    let forcesDarkBackdrop: Bool
 
     @State private var colors: ArtworkColors = .fallback
+    /// colors 当前对应的图片 URL：深浅切换只改
+    /// forcesDarkBackdrop 时不重置调色板，避免种子
+    /// 未驻留时短暂去饱和（fix180 复核建议）。
+    @State private var paletteImageURL: URL?
 
-    init(imageURL: URL?, isLight: Binding<Bool> = .constant(false)) {
+    init(
+        imageURL: URL?,
+        isLight: Binding<Bool> = .constant(false),
+        forcesDarkBackdrop: Bool = false
+    ) {
         self.imageURL = imageURL
         self._isLight = isLight
+        self.forcesDarkBackdrop = forcesDarkBackdrop
+    }
+
+    /// 实际参与渐变、压罩与前景回报的明暗。强制
+    /// 深色时不看封面原始亮度，首帧即为深色背板。
+    private var effectiveIsLight: Bool {
+        forcesDarkBackdrop ? false : colors.isLight
     }
 
     /// 无封面（或封面未到）时的回退渐变：全页一条
@@ -400,7 +421,7 @@ struct ArtistFusedBackground: View {
     private var gradientStops: [Gradient.Stop] {
         let h = colors.hue
         let sat = colors.saturation
-        if colors.isLight {
+        if effectiveIsLight {
             let top = min(max(colors.brightness, 0.72), 0.94)
             return [
                 .init(color: Color(hue: h, saturation: sat * 0.9, brightness: top), location: 0),
@@ -410,11 +431,44 @@ struct ArtistFusedBackground: View {
         }
         // 深色/中等亮度封面：顶部封顶压到 0.44，下半部再压深一档，
         // 保证白色小字（元数据、歌名副行）在整页都够对比度。
-        let top = min(max(colors.brightness, 0.28), 0.44)
+        // 「我的」页深色模式强制压暗时，浅色封面的原始亮度先
+        // 映射到 0.24–0.36，再由下方深色压罩继续压暗；色相
+        // 与饱和度仍来自封面，不退化成无色黑底。
+        let top = forcesDarkBackdrop
+            ? min(max(colors.brightness * 0.42, 0.24), 0.36)
+            : min(max(colors.brightness, 0.28), 0.44)
+        let topSaturation = forcesDarkBackdrop
+            ? min(sat * 0.95, 0.82)
+            : min(sat * 1.1, 0.9)
+        let middleSaturation = sat * (forcesDarkBackdrop ? 0.78 : 0.8)
+        let bottomSaturation = sat * (forcesDarkBackdrop ? 0.58 : 0.55)
+        let middleBrightness = top * (forcesDarkBackdrop ? 0.72 : 0.68)
+        let bottomBrightness = top * (forcesDarkBackdrop ? 0.48 : 0.42)
         return [
-            .init(color: Color(hue: h, saturation: min(sat * 1.1, 0.9), brightness: top), location: 0),
-            .init(color: Color(hue: h, saturation: sat * 0.8, brightness: top * 0.68), location: 0.5),
-            .init(color: Color(hue: h, saturation: sat * 0.55, brightness: top * 0.42), location: 1)
+            .init(color: Color(hue: h, saturation: topSaturation, brightness: top), location: 0),
+            .init(color: Color(hue: h, saturation: middleSaturation, brightness: middleBrightness), location: 0.5),
+            .init(color: Color(hue: h, saturation: bottomSaturation, brightness: bottomBrightness), location: 1)
+        ]
+    }
+
+    /// 可读性压罩。强制深色时比普通深色封面再深
+    /// 一层，浅色封面图本身也不会把背板顶回近白。
+    private var scrimStops: [Gradient.Stop] {
+        if effectiveIsLight {
+            return [
+                .init(color: .white.opacity(0.40), location: 0),
+                .init(color: .white.opacity(0.58), location: 1)
+            ]
+        }
+        if forcesDarkBackdrop {
+            return [
+                .init(color: .black.opacity(0.60), location: 0),
+                .init(color: .black.opacity(0.74), location: 1)
+            ]
+        }
+        return [
+            .init(color: .black.opacity(0.36), location: 0),
+            .init(color: .black.opacity(0.56), location: 1)
         ]
     }
 
@@ -463,7 +517,8 @@ struct ArtistFusedBackground: View {
                         .blur(radius: 15)
                         .drawingGroup()
                         .scaleEffect(12 * 1.3)
-                        .saturation(1.15)
+                        .brightness(forcesDarkBackdrop ? -0.12 : 0)
+                        .saturation(forcesDarkBackdrop ? 1.05 : 1.15)
                 }
 
                 // 可读性压罩：浅色封面罩白、深色封面罩
@@ -471,11 +526,7 @@ struct ArtistFusedBackground: View {
                 // 据、歌名副行）都有足够对比度；不产
                 // 生任何横向分界。
                 LinearGradient(
-                    stops: colors.isLight
-                        ? [.init(color: .white.opacity(0.40), location: 0),
-                           .init(color: .white.opacity(0.58), location: 1)]
-                        : [.init(color: .black.opacity(0.36), location: 0),
-                           .init(color: .black.opacity(0.56), location: 1)],
+                    stops: scrimStops,
                     startPoint: .top,
                     endPoint: .bottom
                 )
@@ -489,16 +540,35 @@ struct ArtistFusedBackground: View {
         .allowsHitTesting(false)
         .gatedAnimation(Theme.Animation.emphasis, value: colors)
         .gatedAnimation(Theme.Animation.emphasis, value: isLight)
-        .task(id: imageURL) {
-            colors = .fallback
-            isLight = false
-            guard let imageURL else { return }
+        .gatedAnimation(Theme.Animation.emphasis, value: forcesDarkBackdrop)
+        .onChange(of: forcesDarkBackdrop) { _, forcesDark in
+            // App 深浅切换同帧同步回报值（下方 task 也会
+            // 因 id 变化重跑取色，但回报先行一步，页面与
+            // 迷你栏不残留上一外观的浅色前景判定）。
+            isLight = forcesDark ? false : colors.isLight
+        }
+        // task id 纳入 forcesDarkBackdrop：App 深浅切换时
+        // 取消旧取色任务重跑，旧任务 await 后不会用切换前
+        // 捕获的压暗值覆盖 onChange 刚同步的回报值。
+        .task(id: "\(imageURL?.absoluteString ?? "none")-\(forcesDarkBackdrop)") {
+            // 仅图片变化时重置调色板；深浅切换时 colors
+            // 仍是当前封面的取色，直接按新压暗口径重算
+            // 渐变，不短暂去饱和。
+            if paletteImageURL != imageURL {
+                colors = .fallback
+            }
+            isLight = forcesDarkBackdrop ? false : colors.isLight
+            guard let imageURL else {
+                paletteImageURL = nil
+                return
+            }
             // 已驻留变体先行取色：转场首帧背景即封面色调，
             // 不先灰后彩（#123 zoom 口径）。
             if let seed = ImageCache.shared.cachedImageVariant(for: imageURL) {
                 let palette = ArtworkPalette.extract(from: seed, cacheKey: imageURL.absoluteString)
                 colors = palette
-                isLight = palette.isLight
+                paletteImageURL = imageURL
+                isLight = forcesDarkBackdrop ? false : palette.isLight
             }
             guard let image = await ImageCache.shared.image(for: imageURL),
                   !Task.isCancelled else { return }
@@ -506,7 +576,8 @@ struct ArtistFusedBackground: View {
             // 动画由视图层 gatedAnimation 驱动（Reduce
             // Motion 开时近瞬时），此处只赋值。
             colors = palette
-            isLight = palette.isLight
+            paletteImageURL = imageURL
+            isLight = forcesDarkBackdrop ? false : palette.isLight
         }
     }
 }
