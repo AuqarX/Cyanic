@@ -655,8 +655,8 @@ final class QQDurationReporter {
                 method: "GetHomepageHeader",
                 param: ["uin": target.uin, "IsQueryTabDetail": 1],
                 cred: cred)
-            guard let header else { continue }
-            let info = (header["Info"] as? [String: Any]) ?? header
+            guard let fetchedHeader = header else { continue }
+            let info = (fetchedHeader["Info"] as? [String: Any]) ?? fetchedHeader
             let hasCounts = Self.intValue(info["FollowNum"]) != nil
                 || Self.intValue(info["FansNum"]) != nil
             let hasProfile = (info["BaseInfo"] as? [String: Any]) != nil
