@@ -200,12 +200,62 @@ private struct GatedAnimationModifier<V: Equatable>: ViewModifier {
     }
 }
 
+/// tab 切换过渡门控（fix176）：过渡进行中暂停非
+/// 必要主线程/合成争抢——图片预取延后、播放进度
+/// 发布放宽、玻璃面降级材质。由主窗口在过渡开始
+/// /结束时置位；等待方有界（最长约 600ms）防卡死。
+@MainActor
+final class TabTransitionGate {
+    static let shared = TabTransitionGate()
+
+    /// 引用计数（复核建议）：begin/end 必须配平，
+    /// 快速连点只在过渡真正起止时各记一次，计数
+    /// 不会因重复 begin 泄漏或因多余 end 误关。
+    private var beginCount = 0
+
+    var isActive: Bool { beginCount > 0 }
+
+    func begin() {
+        beginCount += 1
+    }
+
+    func end() {
+        beginCount = max(0, beginCount - 1)
+    }
+
+    /// 等待过渡结束（有界）：取消或超时即返回，
+    /// 调用方照常执行，不饿死预取。
+    func waitUntilIdle() async {
+        var waited = 0
+        while isActive, waited < 600 {
+            try? await Task.sleep(for: .milliseconds(40))
+            if Task.isCancelled { return }
+            waited += 40
+        }
+    }
+}
+
+/// tab 过渡进行中标记（fix176）：玻璃修饰符据此
+/// 在过渡期降级为静态材质，避免整页移动时玻璃
+/// 背板逐帧重渲染；过渡结束恢复玻璃。
+private struct TabTransitionActiveKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var tabTransitionActive: Bool {
+        get { self[TabTransitionActiveKey.self] }
+        set { self[TabTransitionActiveKey.self] = newValue }
+    }
+}
+
 /// Glass background; "关闭液态模式" swaps it for a plain material.
 private struct CompatGlassModifier: ViewModifier {
     let interactive: Bool
     let flattenOnWallpaper: Bool
     let shape: AnyShape
     @AppStorage(AppAppearanceKeys.disableLiquid) private var disableLiquid = false
+    @Environment(\.tabTransitionActive) private var tabTransitionActive
     #if os(iOS)
     private var wallpaper = BackgroundImageStore.shared
     /// Flat tint only while the static wallpaper is the
@@ -230,36 +280,62 @@ private struct CompatGlassModifier: ViewModifier {
     @ViewBuilder
 
     func body(content: Content) -> some View {
-        if flatTint {
-            #if os(iOS)
-            content.background(Color.clear, in: shape)
-            #else
-            content
-            #endif
-        } else if disableLiquid {
-            content.background(Theme.Glass.staticMaterial, in: shape)
-        } else {
-            glass(content)
-        }
+        // 结构恒定（复核建议）：背景材质层与
+        // glassEffect 修饰符常驻，只切参数——降级
+        // 时材质不透明度 1 + Glass.identity，正常
+        // 时材质透明 + 常规玻璃。旧版在两种修饰符
+        // 链之间分支切换，过渡起止两帧整页玻璃面
+        // 结构重建、反成掉帧源。过渡期与关闭液态
+        // 同口径降级静态材质：整页移动时玻璃背板
+        // （模糊+折射）逐帧重渲染是切换掉帧主因
+        // 之一（fix176）。
+        let downgraded = disableLiquid || tabTransitionActive
+        stableGlass(content, downgraded: downgraded)
     }
 
     @ViewBuilder
-    private func glass(_ self_: Content) -> some View {
-        let self__ = self_
+    private func stableGlass(_ content: Content, downgraded: Bool) -> some View {
         #if os(macOS)
         if #available(macOS 26.0, *) {
-            self__.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+            content
+                .background {
+                    shape.fill(Theme.Glass.staticMaterial)
+                        .opacity(downgraded && !flatTint ? 1 : 0)
+                }
+                .glassEffect(
+                    downgraded || flatTint
+                        ? Glass.identity
+                        : (interactive ? Glass.regular.interactive() : Glass.regular),
+                    in: shape)
         } else {
-            self__.background(Theme.Glass.staticMaterial, in: shape)
+            content.background {
+                shape.fill(Theme.Glass.staticMaterial)
+                    .opacity(flatTint ? 0 : 1)
+            }
         }
         #elseif os(iOS)
         if #available(iOS 26.0, *) {
-            self__.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+            content
+                .background {
+                    shape.fill(Theme.Glass.staticMaterial)
+                        .opacity(downgraded && !flatTint ? 1 : 0)
+                }
+                .glassEffect(
+                    downgraded || flatTint
+                        ? Glass.identity
+                        : (interactive ? Glass.regular.interactive() : Glass.regular),
+                    in: shape)
         } else {
-            self__.background(Theme.Glass.staticMaterial, in: shape)
+            content.background {
+                shape.fill(Theme.Glass.staticMaterial)
+                    .opacity(flatTint ? 0 : 1)
+            }
         }
         #else
-        self__.background(Theme.Glass.staticMaterial, in: shape)
+        content.background {
+            shape.fill(Theme.Glass.staticMaterial)
+                .opacity(flatTint ? 0 : 1)
+        }
         #endif
     }
 }

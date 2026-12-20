@@ -509,6 +509,10 @@ actor ImageCache {
         }
         guard !pending.isEmpty else { return }
         Task.detached(priority: .utility) {
+            // tab 过渡期延后预取解码（fix176）：预取是
+            // 离屏暖机，不与切换动画抢主线程与解码
+            // 带宽；可见图加载（image(for:)）不经此门。
+            await TabTransitionGate.shared.waitUntilIdle()
             await withTaskGroup(of: Void.self) { group in
                 var iterator = pending.makeIterator()
                 func enqueueNext() {

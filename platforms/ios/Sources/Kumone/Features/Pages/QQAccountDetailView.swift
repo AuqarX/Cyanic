@@ -52,6 +52,61 @@ struct QQAccountDetailView: View {
 
     private var loggedIn: Bool { qqMusic.isLoggedIn }
 
+    /// Official SoundPower level text (fix176): the
+    /// official title wins, level 0 (S0) renders like
+    /// any other tier, and the plugin level only fills
+    /// in when the official read returned no level.
+    private var officialLevelText: String? {
+        if let name = qqMusic.officialLevelName, !name.isEmpty {
+            return name
+        }
+        if let level = qqMusic.officialLevel {
+            return "Lv.\(level)"
+        }
+        return qqMusic.level > 0 ? "Lv.\(qqMusic.level)" : nil
+    }
+
+    /// Header cumulative stat (fix176): whole hours at
+    /// an hour or more, minutes below that, seconds
+    /// under a minute — a real total never renders
+    /// as "0小时"/"0分钟" (review fix).
+    private var totalStat: (value: Int?, suffix: String?) {
+        guard let total = qqMusic.officialTotalSeconds else {
+            return (nil, nil)
+        }
+        if total >= 3_600 {
+            return (total / 3_600, "小时")
+        }
+        if total >= 60 {
+            return (total / 60, "分钟")
+        }
+        return (total, "秒")
+    }
+
+    /// Weekly rank row value (fix176): this week's top
+    /// track with its count; the weekly report count
+    /// stands in when the rank leg returned no rows.
+    private var rankSummaryText: String? {
+        if let title = qqMusic.officialRankTopTitle, !title.isEmpty {
+            if let count = qqMusic.officialRankTopCount {
+                return "\(title) · \(count)次"
+            }
+            return title
+        }
+        if let count = qqMusic.officialReportWeekCount {
+            return "本周 \(count) 首"
+        }
+        return nil
+    }
+
+    /// Weekly report row value (fix176): this week's
+    /// official listening duration.
+    private var reportSummaryText: String? {
+        qqMusic.officialReportWeekSeconds.map {
+            "本周 \(Self.durationText($0))"
+        }
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -130,8 +185,8 @@ struct QQAccountDetailView: View {
                                 .font(AppFont.font(size: 19, weight: .bold))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
-                            if qqMusic.level > 0 {
-                                Text("Lv.\(qqMusic.level)")
+                            if let levelText = officialLevelText {
+                                Text(levelText)
                                     .font(AppFont.font(size: 11, weight: .bold))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, Theme.Spacing.sm)
@@ -166,8 +221,8 @@ struct QQAccountDetailView: View {
                     }
                     statCell(
                         label: "听歌时长",
-                        value: qqMusic.officialTotalSeconds.map { $0 / 3_600 },
-                        suffix: "小时") {
+                        value: totalStat.value,
+                        suffix: totalStat.suffix) {
                         withAnimation { proxy.scrollTo("listening", anchor: .top) }
                     }
                     statCell(label: "今日有效", value: qqMusic.officialTodaySeconds.map { $0 / 60 }, suffix: "分钟") {
@@ -238,19 +293,19 @@ struct QQAccountDetailView: View {
                 Divider().padding(.leading, Theme.Spacing.xxl)
                 listeningRow(
                     icon: "waveform.path.ecg", title: "音响力等级",
-                    value: qqMusic.level > 0 ? "Lv.\(qqMusic.level)" : nil)
+                    value: officialLevelText)
                 Divider().padding(.leading, Theme.Spacing.xxl)
                 NavigationLink(value: Destination.listeningRank(.tx)) {
                     listeningRowContent(
                         icon: "chart.bar.fill", title: "听歌排行",
-                        value: nil, showsChevron: true)
+                        value: rankSummaryText, showsChevron: true)
                 }
                 .buttonStyle(.plain)
                 Divider().padding(.leading, Theme.Spacing.xxl)
                 NavigationLink(value: Destination.listeningReport) {
                     listeningRowContent(
                         icon: "doc.text.fill", title: "听歌报告",
-                        value: nil, showsChevron: true)
+                        value: reportSummaryText, showsChevron: true)
                 }
                 .buttonStyle(.plain)
             }
@@ -279,6 +334,7 @@ struct QQAccountDetailView: View {
             Text(value ?? "—")
                 .font(AppFont.font(.body, weight: .semibold, design: .rounded))
                 .foregroundStyle(value == nil ? .secondary : .primary)
+                .lineLimit(1)
             if showsChevron {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 12, weight: .semibold))

@@ -967,7 +967,8 @@ enum LXCatalogService {
     /// 各平台推荐歌单的官方端点名（日志用）。
     private static func songlistEndpoint(_ platform: LXCatalogPlatform) -> String {
         switch platform {
-        case .wy, .tx: return "插件 coda.browse@1/getRecommendedPlaylists"
+        case .wy: return "插件 recommendations@1/getRecommendedCollections"
+        case .tx: return "插件 coda.browse@1/getCategoryPlaylists(全部)"
         case .kg, .kw, .aggregate: return "-"
         }
     }
@@ -1110,10 +1111,12 @@ enum LXCatalogService {
                     ? rotatedWindow(mapped, start: (safePage - 1) * 12, take: limit)
                     : mapped
             case .tx:
-                if safePage == 1, !preferNewest {
-                    let items = try await plugin.recommendedPlaylists(limit: limit)
-                    return items.map { lxPlaylistSummary($0, bridge: bridge, platform: platform) }
-                }
+                // 货架走广场公共池（fix176）：此前第 1 页
+                // 用 getRecommendedCollections，与 QQ
+                // 专属推荐同源整批，展示层去重把专属
+                // 滤空。广场「全部」与专属数据源独立；
+                // 插件无分类能力时其兜底仍回推荐池，
+                // 由展示层专属优先口径兜住。
                 let result = try await plugin.categoryPlaylists(
                     category: "全部", order: preferNewest ? "new" : "hot",
                     limit: limit, offset: (safePage - 1) * limit)

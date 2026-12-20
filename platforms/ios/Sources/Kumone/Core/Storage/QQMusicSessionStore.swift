@@ -50,6 +50,17 @@ final class QQMusicSessionStore {
     /// （fix170，SoundPower）：取不到为 nil，不编数。
     private(set) var officialTodaySeconds: Int?
     private(set) var officialTotalSeconds: Int?
+    /// Official SoundPower level/title (fix176): kept
+    /// optional apart from `level` so a real level 0
+    /// (S0) renders instead of reading as missing.
+    private(set) var officialLevel: Int?
+    private(set) var officialLevelName: String?
+    /// Weekly rank/report summaries (fix176) for the
+    /// account-page rows; nil renders "—".
+    private(set) var officialRankTopTitle: String?
+    private(set) var officialRankTopCount: Int?
+    private(set) var officialReportWeekSeconds: Int?
+    private(set) var officialReportWeekCount: Int?
     /// Official homepage background image (fix173 header
     /// read); nil when the header did not carry one.
     private(set) var officialBackgroundURL: String?
@@ -405,6 +416,12 @@ final class QQMusicSessionStore {
         listenSongs = nil
         officialTodaySeconds = nil
         officialTotalSeconds = nil
+        officialLevel = nil
+        officialLevelName = nil
+        officialRankTopTitle = nil
+        officialRankTopCount = nil
+        officialReportWeekSeconds = nil
+        officialReportWeekCount = nil
         officialBackgroundURL = nil
     }
 
@@ -461,6 +478,12 @@ final class QQMusicSessionStore {
                             ?? (profile.flatMap { $0.listenSongs > 0 ? $0.listenSongs : nil }))
             officialTodaySeconds = official?.todaySeconds
             officialTotalSeconds = official?.totalDurationSeconds
+            officialLevel = official?.level
+            officialLevelName = official?.levelName
+            officialRankTopTitle = official?.rankTopTitle
+            officialRankTopCount = official?.rankTopCount
+            officialReportWeekSeconds = official?.reportWeekSeconds
+            officialReportWeekCount = official?.reportWeekCount
             // 来源标注区分计数与资料（fix173）：官方
             // 读侧只回资料（昵称/头像/背景）而计数全
             // 靠插件兜底时，不冒充官方计数来源。
@@ -482,6 +505,12 @@ final class QQMusicSessionStore {
             // 不残留旧值（fix170 复核 S9）。
             officialTodaySeconds = nil
             officialTotalSeconds = nil
+            officialLevel = nil
+            officialLevelName = nil
+            officialRankTopTitle = nil
+            officialRankTopCount = nil
+            officialReportWeekSeconds = nil
+            officialReportWeekCount = nil
             guard applySessionProfileCounts(profile, plugin: plugin) else { return }
             logCountsOutcome(source: statisticsFailed
                 ? "插件资料兜底（官方统计调用失败）"

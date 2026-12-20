@@ -80,6 +80,12 @@ private enum FullScreenPopGesture {
         )
         pan.delegate = coordinator
         pan.maximumNumberOfTouches = 1
+        // 触摸立即投递给内容（fix176 详情滚动治理）：
+        // pan 的 delaysTouchesBegan 默认会扣住
+        // touchesBegan 直到手势判定，按钮高亮与行
+        // 点按随之迟滞；关掉后点按即时响应，滚动
+        // 由同时识别口径保障（见 Coordinator）。
+        pan.delaysTouchesBegan = false
         navigationController.view.addGestureRecognizer(pan)
         // 全屏 pan 已覆盖左边缘，关掉系统边缘手势避免双驱动；再让它
         // 必须等全屏 pan 失败才生效，防 SwiftUI 重新启用时双驱动转场。
@@ -109,15 +115,27 @@ private enum FullScreenPopGesture {
             guard navigationController.viewControllers.count > 1,
                   navigationController.transitionCoordinator == nil else { return false }
 
-            // 横向意图明确才接管：向右且横向占主导，竖滑留给滚动。
-            // 快速拖动看速度；慢速拖动瞬时速度可能接近 0，
-            // 退而看已累积位移的方向（G12：慢速侧滑不被
-            // 滚动先接管）。两路都要求向右。
+            // 横向意图明确才接管：向右且横向明显占优
+            // （> 纵向 1.5 倍，与曲目行左滑的方向锁定
+            // 同口径，fix176），竖滑与斜向起手一律
+            // 留给滚动——旧 1.0 倍口径下斜向纵滑起手
+            // 的瞬时横向速度偶超纵向即被 pop 抢走，
+            // 滚动整段失效、表现为滑动不灵敏。快速
+            // 拖动看速度；慢速拖动瞬时速度可能接近
+            // 0，退而看已累积位移的方向（G12：慢速
+            // 侧滑不被滚动先接管）。两路都要求向右。
+            // 左边缘起手例外（复核建议）：起手点在
+            // 左缘 28pt 内时返回意图明确，阈值回
+            // 1.0 倍，斜向边缘侧滑仍可达；主区斜向
+            // 起手继续让给滚动。
             let velocity = pan.velocity(in: navigationController.view)
             let translation = pan.translation(in: navigationController.view)
-            let velocityDominant = velocity.x > 0 && abs(velocity.x) > abs(velocity.y)
+            let startX = pan.location(in: navigationController.view).x - translation.x
+            let dominance: CGFloat = startX < 28 ? 1.0 : 1.5
+            let velocityDominant = velocity.x > 0
+                && abs(velocity.x) > abs(velocity.y) * dominance
             let translationDominant = translation.x > 4
-                && abs(translation.x) > abs(translation.y)
+                && abs(translation.x) > abs(translation.y) * dominance
             guard velocityDominant || translationDominant else { return false }
 
             let location = pan.location(in: navigationController.view)
@@ -138,12 +156,32 @@ private enum FullScreenPopGesture {
                 }
                 current = view.superview
             }
+            // pop 确定接管：取消命中链上纵向滚动的
+            // pan（开关一次即取消在途手势），转场
+            // 期间滚动不再与页面位移打架（fix176
+            // 同时识别口径的配套收尾）。
+            current = hitView
+            while let view = current, view != navigationController.view {
+                if let scrollView = view as? UIScrollView {
+                    scrollView.panGestureRecognizer.isEnabled = false
+                    scrollView.panGestureRecognizer.isEnabled = true
+                    break
+                }
+                current = view.superview
+            }
             return true
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            false
+            // 与滚动 pan 同时识别（fix176）：滚动起手
+            // 不再等 pop 仲裁失败才开始，任意位置
+            // 起手纵滑即时跟手；pop 是否接管仍由
+            // shouldBegin 的横向占优判定决定，接管时
+            // 取消滚动 pan（见上）。其余手势（系统
+            // 边缘 pop 等）保持互斥，防双驱动转场。
+            otherGestureRecognizer.view is UIScrollView
+                && otherGestureRecognizer is UIPanGestureRecognizer
         }
     }
 }

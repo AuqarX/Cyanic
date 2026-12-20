@@ -43,6 +43,10 @@ struct QQReportSegment: Sendable {
 /// field, never to an invented number.
 struct QQOfficialCounts: Sendable {
     var level: Int?
+    /// Official SoundPower title for the level (fix176):
+    /// level 0 is the real S0 tier, so the title — not a
+    /// `> 0` test — decides whether a level renders.
+    var levelName: String?
     var follows: Int?
     var fans: Int?
     /// QQ's official listening metric is duration, not a
@@ -53,15 +57,27 @@ struct QQOfficialCounts: Sendable {
     var todaySeconds: Int?
     var totalDurationSeconds: Int?
     var powerValue: Int?
+    /// Weekly listening-rank summary (fix176): the top
+    /// track of `ListenReportSvr.GetRank` (type 2) and
+    /// its listen count, for the account-page row.
+    var rankTopTitle: String?
+    var rankTopCount: Int?
+    /// Weekly listening-report summary (fix176):
+    /// `ListenReportSvr.GetBar` (type 2) seconds and
+    /// listen count for the current week.
+    var reportWeekSeconds: Int?
+    var reportWeekCount: Int?
     var nickname: String?
     var avatarURL: String?
     var backgroundURL: String?
     var encryptedID: String?
 
     var hasAnyField: Bool {
-        level != nil || follows != nil || fans != nil
+        level != nil || levelName != nil || follows != nil || fans != nil
             || listenSongs != nil || todaySeconds != nil
             || totalDurationSeconds != nil || powerValue != nil
+            || rankTopTitle != nil || rankTopCount != nil
+            || reportWeekSeconds != nil || reportWeekCount != nil
             || nickname != nil || avatarURL != nil
             || backgroundURL != nil
     }
@@ -691,13 +707,22 @@ final class QQDurationReporter {
             param: [:], cred: cred)
         if let levelPage {
             counts.todaySeconds = Self.intValue(levelPage["todayLT"])
-            if let power = levelPage["powerInfo"] as? [String: Any] {
+            // Wire name is `powerInfo` (fix176 field audit:
+            // `todayLT` already proved the camelCase wire
+            // names); `spInfo`/`power_info` stay as
+            // defensive variants, and the nested key list
+            // is logged so a miss names its own shape.
+            let power = (levelPage["powerInfo"] as? [String: Any])
+                ?? (levelPage["spInfo"] as? [String: Any])
+                ?? (levelPage["power_info"] as? [String: Any])
+            if let power {
                 counts.level = Self.intValue(power["level"])
+                counts.levelName = Self.stringValue(power["name"])
                 counts.powerValue = Self.intValue(power["value"])
                     ?? Self.intValue(power["currentValue"])
             }
             logRead("QueryLevelDetailPage 字段命中",
-                    "todayLT=\(counts.todaySeconds.map(String.init) ?? "无") level=\(counts.level.map(String.init) ?? "无") 键=\(Self.keyNames(levelPage))")
+                    "todayLT=\(counts.todaySeconds.map(String.init) ?? "无") level=\(counts.level.map(String.init) ?? "无") 称号=\(counts.levelName ?? "无") power键=\(power.map { Self.keyNames($0) } ?? "无powerInfo") 键=\(Self.keyNames(levelPage))")
         }
         let rule = await readCall(
             module: "music.soundPower.SoundPowerSvr",
@@ -707,16 +732,23 @@ final class QQDurationReporter {
             // currentDuration is the settled valid listening
             // duration in minutes (same unit as needDuration
             // in the rule table); converted to seconds here
-            // and sanity-checked against todayLT below.
-            if let minutes = Self.intValue(rule["currentDuration"]), minutes >= 0 {
+            // and sanity-checked against todayLT below. A
+            // zero beside a positive today figure means the
+            // acceleration ledger has not settled for this
+            // account, so the report-sum fallback below
+            // takes over instead of publishing zero.
+            let rawDuration = Self.intValue(rule["currentDuration"])
+                ?? Self.intValue(rule["current_duration"])
+            if let minutes = rawDuration, minutes > 0 {
                 counts.totalDurationSeconds = minutes * 60
             }
             if counts.level == nil {
                 counts.level = Self.intValue(rule["level"])
             }
             logRead("QueryHugevipLevelRule 字段命中",
-                    "currentDuration=\(Self.intValue(rule["currentDuration"]).map(String.init) ?? "无") 键=\(Self.keyNames(rule))")
+                    "currentDuration=\(rawDuration.map(String.init) ?? "无") 键=\(Self.keyNames(rule))")
         }
+        var unitCorrected = false
         if let total = counts.totalDurationSeconds, let today = counts.todaySeconds,
            total > 0, today > total {
             // Unit guard: a cumulative total below today's
@@ -724,7 +756,65 @@ final class QQDurationReporter {
             // value as seconds rather than publish a total
             // smaller than today.
             counts.totalDurationSeconds = total / 60
+            unitCorrected = true
             logRead("累计时长单位校正", "currentDuration 按秒口径（今日 \(today) > 累计 \(total)）")
+        }
+        // Weekly rank/report summaries (fix176): the same
+        // ListenReportSvr the plugin's listening-rank page
+        // reads, host-direct so the account rows carry a
+        // value instead of a bare chevron. Type 2 is the
+        // current week (Mon–today); `uin` empty means self.
+        let rankPage = await readCall(
+            module: "music.individuation.ListenReportSvr",
+            method: "GetRank",
+            param: ["type": 2, "uin": "", "version": "v2", "token": ""],
+            cred: cred)
+        if let rankPage {
+            let rows = (rankPage["rank"] as? [Any]) ?? []
+            if let first = rows.first as? [String: Any] {
+                counts.rankTopCount = Self.intValue(first["listenCnt"])
+                if let track = first["track"] as? [String: Any] {
+                    counts.rankTopTitle = Self.stringValue(track["name"])
+                        ?? Self.stringValue(track["title"])
+                        ?? Self.stringValue(track["songname"])
+                        ?? Self.stringValue(track["songName"])
+                    logRead("GetRank 字段命中",
+                            "榜首=\(counts.rankTopTitle ?? "无") 次数=\(counts.rankTopCount.map(String.init) ?? "无") 条数=\(rows.count) track键=\(Self.keyNames(track))")
+                } else {
+                    logRead("GetRank 字段命中",
+                            "条数=\(rows.count) 首行键=\(Self.keyNames(first))")
+                }
+            } else {
+                logRead("GetRank 字段命中", "条数=\(rows.count) 键=\(Self.keyNames(rankPage))")
+            }
+        }
+        let weekBar = await readCall(
+            module: "music.individuation.ListenReportSvr",
+            method: "GetBar",
+            param: ["type": 2, "optionType": 1, "token": "", "uin": "", "version": "v2"],
+            cred: cred)
+        if let weekBar {
+            let listenTime = (weekBar["listenTime"] as? [String: Any]) ?? [:]
+            counts.reportWeekSeconds = Self.intValue(listenTime["listenTimeSec"])
+            counts.reportWeekCount = Self.intValue(listenTime["listenCnt"])
+            logRead("GetBar本周 字段命中",
+                    "listenTimeSec=\(counts.reportWeekSeconds.map(String.init) ?? "无") listenCnt=\(counts.reportWeekCount.map(String.init) ?? "无") listenTime键=\(Self.keyNames(listenTime)) 键=\(Self.keyNames(weekBar))")
+        }
+        if counts.totalDurationSeconds == nil || unitCorrected {
+            // Cumulative fallback (fix176): sum the official
+            // yearly report seconds over the years the
+            // report service itself lists as available.
+            // This is the listening-report ledger (the
+            // figure behind 音乐时光机's cumulative hours),
+            // used when the SoundPower acceleration ledger
+            // returned nothing usable — or only a
+            // unit-corrected figure that may still sit
+            // below today's seconds (review fix: take
+            // the larger of the two ledgers then).
+            if let reportTotal = await readReportCumulativeSeconds(cred: cred) {
+                counts.totalDurationSeconds = max(
+                    counts.totalDurationSeconds ?? 0, reportTotal)
+            }
         }
         if counts.follows == nil || counts.fans == nil {
             // Relation lists take the encrypted uin as
@@ -736,7 +826,7 @@ final class QQDurationReporter {
             if counts.fans == nil { counts.fans = relations.fans }
         }
         logRead("官方读侧结果",
-                "关注=\(counts.follows.map(String.init) ?? "—") 粉丝=\(counts.fans.map(String.init) ?? "—") 今日=\(counts.todaySeconds.map(String.init) ?? "—") 累计=\(counts.totalDurationSeconds.map(String.init) ?? "—") 等级=\(counts.level.map(String.init) ?? "—")")
+                "关注=\(counts.follows.map(String.init) ?? "—") 粉丝=\(counts.fans.map(String.init) ?? "—") 今日=\(counts.todaySeconds.map(String.init) ?? "—") 累计=\(counts.totalDurationSeconds.map(String.init) ?? "—") 等级=\(counts.level.map(String.init) ?? "—") 称号=\(counts.levelName ?? "—") 排行榜首=\(counts.rankTopTitle ?? "—") 本周报告秒=\(counts.reportWeekSeconds.map(String.init) ?? "—")")
         return counts.hasAnyField ? counts : nil
     }
 
@@ -793,6 +883,71 @@ final class QQDurationReporter {
             method: "QueryLevelDetailPage",
             param: [:], cred: cred) else { return nil }
         return Self.intValue(data["todayLT"])
+    }
+
+    /// Lifetime listening seconds from the official
+    /// yearly reports (fix176 cumulative fallback): the
+    /// year report (`GetBar` type 4) lists its available
+    /// years; each year's `listenTimeSec` is that year's
+    /// settled total, so the sum is the report-ledger
+    /// cumulative. Years are read sequentially and
+    /// capped; any year that fails is skipped and named
+    /// in the log, and a zero sum publishes nothing.
+    private func readReportCumulativeSeconds(cred: QQCredentials) async -> Int? {
+        let yearBar = await readCall(
+            module: "music.individuation.ListenReportSvr",
+            method: "GetBar",
+            param: ["type": 4, "optionType": 1, "token": "", "uin": "", "version": "v2"],
+            cred: cred)
+        guard let yearBar else { return nil }
+        let rawYears = (yearBar["availableDates"] as? [Any]) ?? []
+        var years: [String] = []
+        for raw in rawYears {
+            // 年份条目取前四位数字（条目可能是纯年份
+            // 或年月日串，年报 date 参数只认 YYYY）。
+            guard let text = Self.stringValue(raw),
+                  text.count >= 4,
+                  Int(text.prefix(4)) != nil else { continue }
+            let year = String(text.prefix(4))
+            if !years.contains(year) { years.append(year) }
+        }
+        years.sort()
+        if years.count > 20 { years = Array(years.suffix(20)) }
+        let defaultYearSeconds = Self.intValue(
+            ((yearBar["listenTime"] as? [String: Any]) ?? [:])["listenTimeSec"])
+        logRead("GetBar年报 字段命中",
+                "availableDates=\(years.joined(separator: ",")) 默认年秒=\(defaultYearSeconds.map(String.init) ?? "无") 键=\(Self.keyNames(yearBar))")
+        guard !years.isEmpty else { return nil }
+        // 单年秒数钳制到日历上限（闰年全年秒数），
+        // 服务端异常大值不溢出求和（复核建议）。
+        let yearSecondsCap = 366 * 24 * 3_600
+        var total = 0
+        var settledYears: [String] = []
+        var failedYears: [String] = []
+        for year in years {
+            if Task.isCancelled { return nil }
+            let bar = await readCall(
+                module: "music.individuation.ListenReportSvr",
+                method: "GetBar",
+                param: ["type": 4, "date": year, "optionType": 1,
+                        "token": "", "uin": "", "version": "v2"],
+                cred: cred)
+            guard let bar else {
+                failedYears.append(year)
+                continue
+            }
+            let listenTime = (bar["listenTime"] as? [String: Any]) ?? [:]
+            if let seconds = Self.intValue(listenTime["listenTimeSec"]), seconds >= 0 {
+                let clamped = min(seconds, yearSecondsCap)
+                total += clamped
+                settledYears.append("\(year)=\(clamped)")
+            } else {
+                failedYears.append(year)
+            }
+        }
+        logRead("累计时长报告汇总",
+                "年份秒数=\(settledYears.joined(separator: ",")) 失败年=\(failedYears.joined(separator: ",")) 合计=\(total)")
+        return total > 0 ? total : nil
     }
 
     // MARK: - Relation lists (fix173)

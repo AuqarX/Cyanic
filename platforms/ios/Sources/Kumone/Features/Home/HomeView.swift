@@ -871,6 +871,31 @@ final class HomeViewModel {
            await LXCatalogService.hasPluginSession(platform: platform) {
             return true
         }
+        // 旧快照同池判定（fix176 复核建议）：fix176
+        // 前落盘的快照推荐池带每日推荐打头、与专属
+        // 整批重叠，展示层货架让位后只剩专属一区；
+        // 识别为需补拉，核心重拉以独立池替换旧池，
+        // 不等 TTL 过期。
+        let personalKeys = Set(snapshot.personalPlaylists
+            .filter { $0.source == platform }.map(\.compositeKey))
+        if !personalKeys.isEmpty {
+            if platform == .wy {
+                let personalIDs = Set(snapshot.personalPlaylists
+                    .filter { $0.source == .wy }.map(\.id))
+                if !snapshot.recommendPlaylists.isEmpty,
+                   snapshot.recommendPlaylists.allSatisfy({
+                       personalIDs.contains(String($0.id))
+                   }) {
+                    return true
+                }
+            } else {
+                let shelf = snapshot.lxHotPlaylists + snapshot.lxRecommendPlaylists
+                if !shelf.isEmpty,
+                   shelf.allSatisfy({ personalKeys.contains($0.compositeKey) }) {
+                    return true
+                }
+            }
+        }
         return false
     }
 
@@ -1612,6 +1637,20 @@ final class HomeViewModel {
                         platform: $0.source, id: $0.id)
             }, by: \.compositeKey),
             personalPlaylists.filter { $0.source == platform })
+        // 拉到后为何没渲染的判据（fix176）：拉取数、
+        // 落地数与货架重叠数同行落日志，真机可直接
+        // 对照（旧口径重叠=拉取数时专属被整批滤空）。
+        let shelfIDs: Set<String> = platform == .wy
+            ? Set(recommendPlaylists.map { String($0.id) })
+                .union(radarPlaylists.map { String($0.id) })
+            : Set(lxRecommendPlaylists.map(\.id))
+                .union(lxHotPlaylists.map(\.id))
+        let overlap = personalPlaylists.filter { shelfIDs.contains($0.id) }.count
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "推荐加载",
+            message: "专属推荐歌单落地",
+            detail: "platform=\(platform.rawValue) 拉取=\(result.playlists.count) 落地=\(personalPlaylists.count) 与货架重叠=\(overlap) 有会话=\(result.hasSession)",
+            runCategory: .interface)
     }
 
     /// 每日推荐卡封面（fix170 平台绑定）：按当前平台
@@ -2404,25 +2443,27 @@ final class HomeViewModel {
         return result
     }
 
-    /// 推荐歌单：登录时官方每日推荐歌单（recommend/resource，
-    /// 按天更新）打头 + 官方推荐歌单池（personalized）；刷新时
-    /// personalized 取 100 张大池子绕缓存并按代次窗口轮换，
-    /// 不再每次都是同一批前 30 张。
+    /// 推荐歌单：官方推荐歌单池（personalized）单源。
+    /// 每日推荐歌单（recommend/resource）是「你的专属
+    /// 推荐歌单」的数据源（fix176）：此前本函数把
+    /// recommend/resource 打头并入本池，展示层再按
+    /// 货架去重专属，20 张每日歌单被整批滤空、专属
+    /// 板块消失。两分区数据源自此独立：专属走
+    /// getDailyCollections，本池走 personalized。
+    /// 刷新时取 100 张大池子绕缓存并按代次窗口轮换，
+    /// 不再每次都是同一批前 30 张。`loggedIn` 保留
+    /// 调用口径，池本身登录与否同源。
     private func fetchRecommendPlaylists(loggedIn: Bool, variety: Bool, rotation: Int) async -> [PlaylistSummary] {
         let poolLimit = variety ? 100 : 30
         if loggedIn {
-            async let recommend = try? LXCatalogService.recommendResource(platform: .wy)
-            async let personalized = try? LXCatalogService.personalizedPlaylists(
-                platform: .wy, limit: poolLimit, bypassCache: variety)
-            let head = await recommend ?? []
-            let pool = await personalized ?? []
-            let tail = variety
+            let pool = (try? await LXCatalogService.personalizedPlaylists(
+                platform: .wy, limit: poolLimit, bypassCache: variety)) ?? []
+            let windowed = variety
                 ? LXCatalogService.rotatedWindow(pool, start: rotation * 12, take: 30)
                 : pool
-            var seen = Set<Int>()
-            let merged = (head + tail).filter { seen.insert($0.id).inserted }
+            let merged = Self.dedupedByID(windowed)
             LXCatalogService.logSection(.wy, page: "推荐", section: "推荐歌单",
-                endpoint: "/api/v1/discovery/recommend/resource+/api/personalized/playlist",
+                endpoint: "/api/personalized/playlist",
                 count: merged.count)
             return merged
         }
@@ -2799,19 +2840,30 @@ struct HomeView: View {
     }
 
     /// 专属板块展示数据（fix170，fix173 改跟随当前
-    /// 平台）：只展示当前平台条目，与推荐歌单货架
-    /// 重复的条目剔除（网易按 id、LX 按 compositeKey），
-    /// 同一歌单不在两板块双卡。
+    /// 平台，fix176 改专属优先）：只展示当前平台
+    /// 条目，专属数据全量出数；与货架的偶发重叠由
+    /// 货架侧剔除（filteredRecommendPlaylists /
+    /// refreshLXShelfPlaylists），不再反向滤空专属
+    /// ——两源同批时旧口径把专属整批滤没。雷达是
+    /// 货架的策展头卡（至多数张），专属侧仍避开
+    /// 雷达 id，避免同卡双现且不会滤空专属。
     private var personalDisplayPlaylists: [LXPlaylistSummary] {
-        let shelfWYIDs = Set(filteredRecommendPlaylists.map { String($0.id) })
-            .union(filteredRadarPlaylists.map { String($0.id) })
-        let shelfLXKeys = Set(lxShelfPlaylists.map(\.compositeKey))
+        let radarIDs = Set(filteredRadarPlaylists.map { String($0.id) })
         return model.personalPlaylists.filter { playlist in
             playlist.source == model.personalPlatform
                 && !notInterested.isPlaylistFiltered(platform: playlist.source, id: playlist.id)
-                && !shelfLXKeys.contains(playlist.compositeKey)
-                && !(playlist.source == .wy && shelfWYIDs.contains(playlist.id))
+                && !(playlist.source == .wy && radarIDs.contains(playlist.id))
         }
+    }
+
+    /// 专属条目的网易云 id 集（fix176 货架避让用）。
+    private var personalWYIDs: Set<String> {
+        Set(personalDisplayPlaylists.filter { $0.source == .wy }.map(\.id))
+    }
+
+    /// 专属条目的 compositeKey 集（fix176 货架避让用）。
+    private var personalCompositeKeys: Set<String> {
+        Set(personalDisplayPlaylists.map(\.compositeKey))
     }
 
     private var personalSectionPending: Bool {
@@ -2927,9 +2979,18 @@ struct HomeView: View {
     }
 
     private var filteredRecommendPlaylists: [PlaylistSummary] {
-        model.recommendPlaylists.filter {
+        let base = model.recommendPlaylists.filter {
             !notInterested.isPlaylistFiltered(platform: .wy, id: String($0.id))
         }
+        // 专属优先（fix176，复核建议）：与专属重叠
+        // 的条目在货架侧剔除；整批重叠（旧快照同
+        // 池或插件每日能力回退同源）时货架让位
+        // 隐藏，不再保留原货架与专属整批重复——
+        // 独立池补拉由 snapshotNeedsDeferredLoad
+        // 的同池判定触发。
+        let personalIDs = personalWYIDs
+        guard !personalIDs.isEmpty else { return base }
+        return base.filter { !personalIDs.contains(String($0.id)) }
     }
 
     private var hasRecommendPlaylists: Bool {
@@ -2940,19 +3001,31 @@ struct HomeView: View {
     }
 
     private var lxShelfCacheKey: String {
+        // 专属落地也要重算货架避让（fix176）：专属
+        // compositeKey 并入缓存键。
         model.lxHotPlaylists.map(\.id).joined(separator: ",")
             + "|" + model.lxRecommendPlaylists.map(\.id).joined(separator: ",")
+            + "|" + model.personalPlaylists.map(\.compositeKey).joined(separator: ",")
     }
 
     private func refreshLXShelfPlaylists() {
         var seen = Set<String>()
-        lxShelfPlaylists = Array((model.lxHotPlaylists + model.lxRecommendPlaylists)
+        let base = (model.lxHotPlaylists + model.lxRecommendPlaylists)
             .filter { seen.insert($0.id).inserted }
             .filter {
                 !NotInterestedStore.shared.isPlaylistFiltered(
                     platform: $0.source, id: $0.id)
             }
-            .prefix(16))
+        // 专属优先（fix176，复核建议）：货架剔除与
+        // 专属重叠的条目；插件无分类能力、货架退回
+        // 同源整批重叠时货架让位隐藏，不与专属整
+        // 批重复（专属仍全量出数，独立池补拉由
+        // 快照同池判定触发）。
+        let personalKeys = personalCompositeKeys
+        let trimmed = personalKeys.isEmpty
+            ? base
+            : base.filter { !personalKeys.contains($0.compositeKey) }
+        lxShelfPlaylists = Array(trimmed.prefix(16))
     }
 
     // MARK: - 三卡片
@@ -4764,18 +4837,28 @@ struct HomePlaylistsAllView: View {
     }
 
     private var visibleRecommendPlaylists: [PlaylistSummary] {
-        model.recommendPlaylists.filter {
+        let base = model.recommendPlaylists.filter {
             !notInterested.isPlaylistFiltered(platform: .wy, id: String($0.id))
         }
+        // 与首页货架同口径（fix176，复核建议）：专属
+        // 优先，查看全部页同样避让专属条目，整批
+        // 重叠时让位隐藏不重复。
+        let personalIDs = Set(model.personalPlaylists
+            .filter { $0.source == .wy }.map(\.id))
+        guard !personalIDs.isEmpty else { return base }
+        return base.filter { !personalIDs.contains(String($0.id)) }
     }
 
     private var lxPlaylists: [LXPlaylistSummary] {
         var seen = Set<String>()
-        return (model.lxHotPlaylists + model.lxRecommendPlaylists)
+        let base = (model.lxHotPlaylists + model.lxRecommendPlaylists)
             .filter { seen.insert($0.id).inserted }
             .filter {
                 !notInterested.isPlaylistFiltered(platform: $0.source, id: $0.id)
             }
+        let personalKeys = Set(model.personalPlaylists.map(\.compositeKey))
+        guard !personalKeys.isEmpty else { return base }
+        return base.filter { !personalKeys.contains($0.compositeKey) }
     }
 
     private var hasPlaylists: Bool {

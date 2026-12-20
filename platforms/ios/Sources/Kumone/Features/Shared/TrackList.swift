@@ -767,6 +767,23 @@ private struct TrackSwipeReveal<Content: View>: View {
     }
 }
 
+/// 滚动阶段上报（fix176）：把外层 ScrollView 的
+/// 阶段变化写回绑定，渐进生长据此在滚动中暂停。
+/// 旧系统无滚动阶段 API 时恒报静止（生长照旧）。
+private struct TrackScrollPhaseModifier: ViewModifier {
+    @Binding var isIdle: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            content.onScrollPhaseChange { _, phase in
+                isIdle = phase == .idle
+            }
+        } else {
+            content
+        }
+    }
+}
+
 // MARK: - Playing indicator
 
 /// The four bars beside the row that's playing.
@@ -1260,6 +1277,21 @@ struct TrackListView: View {
     @State private var showBatchDownload = false
     #endif
     @State private var visibleCount = 0
+    /// 滚动是否静止（fix176 详情滚动治理）：渐进
+    /// 生长在滚动中暂停，倍增重算与预取不与滚动
+    /// 起手抢主线程；触底哨兵扩张不受此限。
+    @State private var scrollIsIdle = true
+    /// 行出现时刻（复核建议）：onScrollPhaseChange
+    /// 挂在 ScrollView 内容上时个别 SDK 只对
+    /// ScrollView 本体上报，阶段信号可能恒静止；
+    /// 行 onAppear 是与滚动绑定的可靠信号，生长
+    /// 循环以「最近 180ms 内有行出现」作第二重
+    /// 暂停判据。引用型持有，写入不触发重算。
+    private final class RowAppearClock {
+        var last = Date.distantPast
+    }
+
+    @State private var rowAppearClock = RowAppearClock()
 
     private struct RowRef: Identifiable {
         let offset: Int
@@ -1707,6 +1739,7 @@ struct TrackListView: View {
                     // 快速滚动每秒数百次 URL 变换与
                     // 缓存过滤挤占主线程。
                     if index % 16 == 0 {
+                        rowAppearClock.last = Date()
                         prefetchCovers(from: index + 1, count: 32)
                     }
                 }
@@ -1753,6 +1786,17 @@ struct TrackListView: View {
             while visibleCount < tracks.count {
                 try? await Task.sleep(for: .milliseconds(60))
                 if Task.isCancelled { return }
+                // 滚动中暂停倍增（fix176）：进页即滑
+                // 时生长重算与滚动帧叠加是起手迟滞
+                // 的来源之一；滚动停稳后下一轮继续，
+                // 快速甩动触底仍由哨兵即时扩张。判据
+                // 双重（复核建议）：滚动阶段非静止，
+                // 或最近 180ms 内有行出现（阶段信号
+                // 不上报时行出现兜底）。
+                if !scrollIsIdle
+                    || Date().timeIntervalSince(rowAppearClock.last) < 0.18 {
+                    continue
+                }
                 visibleCount = min(tracks.count,
                                    max(visibleCount * 2, visibleCount + progressiveBatchSize))
                 // 内存治理 fix166：增长预取只覆盖首屏
@@ -1766,6 +1810,7 @@ struct TrackListView: View {
                 }
             }
         }
+        .modifier(TrackScrollPhaseModifier(isIdle: $scrollIsIdle))
         #if os(iOS)
         .sheet(isPresented: $showBatchDownload) {
             DownloadOptionsSheet(tracks: tracks)

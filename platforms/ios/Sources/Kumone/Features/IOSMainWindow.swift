@@ -60,26 +60,37 @@ public struct IOSMainWindow: View {
     private var showNowPlayingAnchor: Bool { player.showNowPlaying }
 
     @State private var selectedTab: IOSTab = .home
-    /// tab 切换过渡（fix173，用户 2026-12-20 16:45
-    /// 定版，参考视频逐帧量测）：内容交叉滑动——
-    /// 离开页向退出侧滑移并淡出，进入页自进入侧
-    /// 滑入并淡入，方向按 tab 序（序高者自右入、
-    /// 序低者自左入）；量测值：进入页起始位移约
-    /// 屏宽 45%（约 180pt）、总时长约 0.30s、减速
-    /// 曲线（首帧步长最大、随后指数收敛）。底栏与
-    /// 迷你栏不动（系统 TabView 层）。实现为两段：
-    /// 离开页先行 50ms 滑出淡出，随后提交选中、
-    /// 进入页弹簧滑入；全程只改 offset/opacity 渲染
-    /// 变换，不重建页面、不触发数据重拉，滚动位置
-    /// 与页面状态由 TabView 原生保留。动画有限时长、
-    /// 结束即停，无常驻能耗；减动效时直接切换。
-    @State private var activeOutgoingTab: IOSTab?
+    /// tab 切换过渡（fix173 定版、fix176 优化）：内容
+    /// 交叉滑动——离开页向退出侧滑移并淡出，进入页
+    /// 自进入侧滑入，方向按 tab 序（序高者自右入、
+    /// 序低者自左入）；量测值：位移约屏宽 45%（约
+    /// 180pt）、时长约 0.30s。fix173 两段式（离开页
+    /// 先行 50ms、再提交选中）真机掉帧：用户录屏
+    /// 逐帧量测每次切换在提交点有 1 帧静止（两段
+    /// 之间的死帧），进入段速度非单调（提交帧的
+    /// 换页布局+整页组透明度合成+图片预取解码同
+    /// 帧争抢）。fix176 改快照交叉滑动：点选瞬间
+    /// 截取离开页快照（单纹理变换）、同帧提交选
+    /// 中，进入页只做 offset 变换（无整页组透明
+    /// 度），两页同临界阻尼弹簧（response 0.32、
+    /// dampingFraction 1.0）同步滑动；过渡期经
+    /// TabTransitionGate 暂停图片预取与进度发布、
+    /// 玻璃面降级材质（见 Theme 的 tabTransitionActive）。
+    /// 底栏与迷你栏不动（系统 TabView 层）；滚动
+    /// 位置与页面状态由 TabView 原生保留；动画有
+    /// 限时长、结束即停；减动效时直接切换。iPad
+    /// 双栏无快照叠层宿主时退化为进入页单滑（同
+    /// 样同帧提交、无死帧）。
     @State private var activeIncomingTab: IOSTab?
-    @State private var outgoingOffset: CGFloat = 0
-    @State private var outgoingOpacity: Double = 1
     @State private var incomingOffset: CGFloat = 0
-    @State private var incomingOpacity: Double = 1
+    @State private var transitionInFlight = false
+    @State private var outgoingSnapshot: UIView?
+    @State private var outgoingSnapshotFrame: CGRect = .zero
+    @State private var snapshotOffset: CGFloat = 0
+    @State private var snapshotEndOffset: CGFloat = 0
+    @State private var snapshotOpacity: Double = 1
     @State private var tabTransitionTask: Task<Void, Never>?
+    @State private var snapshotRegistry = TabSnapshotRegistry()
     /// iPad 双栏：右侧默认常驻播放页，点左侧功能项才换成对应页面。
     @State private var padPlayerActive = true
     /// 左侧功能栏折叠后完全隐藏，播放页占满整窗（可随时展开）。
@@ -462,6 +473,10 @@ public struct IOSMainWindow: View {
         // 并收起常驻播放页，与侧栏搜索项一致。
         .background { openSearchRequest }
         .background { openLibraryRequest }
+        // iPad 双栏同样吃过渡期玻璃降级（复核建议）：
+        // 程序化切页经 requestTab 时双栏玻璃面同
+        // 口径降级，不只手机 TabView。
+        .environment(\.tabTransitionActive, transitionInFlight)
         .overlay(alignment: .topLeading) {
             if padSidebarCollapsed {
                 PadSidebarToggleButton(collapsed: $padSidebarCollapsed,
@@ -652,6 +667,9 @@ public struct IOSMainWindow: View {
         // 下滚收缩由 tabBarMinimizeBehavior 接管。部署目标
         // iOS 26.0，这套 API 恒可用，不再保留自定义 dock。
         iOS26TabInterface
+        .background { TabSnapshotHostAnchor(registry: snapshotRegistry) }
+        .overlay(alignment: .topLeading) { outgoingSnapshotOverlay }
+        .environment(\.tabTransitionActive, transitionInFlight)
         .background { openSearchRequest }
         .background { openLibraryRequest }
     }
@@ -664,12 +682,11 @@ public struct IOSMainWindow: View {
             get: { selectedTab },
             set: { newValue in
                 if newValue == selectedTab {
-                    // 过渡未提交的窗口内点回当前 tab：
-                    // 先取消在途过渡停在当前页，不回根
-                    // （fix173 复核：否则守卫误杀回切、
-                    // 最终仍落到目标 tab）。
-                    if tabTransitionTask != nil {
-                        cancelTabTransition()
+                    // 过渡在途时点当前 tab：滑到终点
+                    // 收尾停在当前页，不回根；无过渡时
+                    // 照常回根。
+                    if transitionInFlight {
+                        finishTabTransition(settle: true)
                     } else {
                         popToRoot(newValue)
                     }
@@ -700,110 +717,129 @@ public struct IOSMainWindow: View {
     private var tabTransitionDistance: CGFloat { 180 }
 
     private func tabOffset(for tab: IOSTab) -> CGFloat {
-        if tab == activeOutgoingTab { return outgoingOffset }
         if tab == activeIncomingTab { return incomingOffset }
         return 0
     }
 
-    private func tabOpacity(for tab: IOSTab) -> Double {
-        if tab == activeOutgoingTab { return outgoingOpacity }
-        if tab == activeIncomingTab { return incomingOpacity }
-        return 1
-    }
-
-    /// 切 tab 请求（底栏点选与程序化切换共用）：
-    /// 离开页先行滑出淡出 50ms 后提交选中，进入页
-    /// 弹簧滑入淡入；快速连点时取消在途段并以当前
-    /// 渲染位置为新离开页起点（不跳帧、不闪烁）。
-    /// 减动效或同 tab 时不走过渡（同 tab 由调用方
-    /// 回根）。选中提交延迟 50ms，底栏选中形变随
-    /// 提交走系统动画，与内容滑动基本同步。
+    /// 切 tab 请求（底栏点选与程序化切换共用，
+    /// fix176 快照交叉滑动）：点选瞬间截取离开页
+    /// 快照、同帧提交选中，进入页与快照同临界阻
+    /// 尼弹簧同步滑动（快照淡出、进入页无组透明
+    /// 度）；快速连点时取消在途段并以当前显示页
+    /// 重新截快照。减动效或同 tab 时不走过渡（同
+    /// tab 由调用方回根/收尾）。
     private func requestTab(_ newValue: IOSTab) {
         if newValue == selectedTab {
-            // 程序化切回当前 tab 且有在途过渡：取消
-            // 过渡停在当前页（与底栏点回同处理）。
-            if tabTransitionTask != nil {
-                cancelTabTransition()
+            // 程序化切回当前 tab 且过渡在途：滑到
+            // 终点收尾停在当前页（与底栏点回同处理）。
+            if transitionInFlight {
+                finishTabTransition(settle: true)
             }
             return
         }
         if newValue != .search { lastPrimaryTab = newValue }
         tabTransitionTask?.cancel()
         guard !reduceMotion else {
-            activeOutgoingTab = nil
-            activeIncomingTab = nil
-            outgoingOffset = 0
-            outgoingOpacity = 1
-            incomingOffset = 0
-            incomingOpacity = 1
+            finishTabTransition()
             selectedTab = newValue
             return
         }
         let from = selectedTab
         let direction: CGFloat = tabOrder(newValue) >= tabOrder(from) ? 1 : -1
-        // 上一段进入动画未走完就再次切换：当前页的
-        // 渲染位置即其进入位移，离开段以此为起点。
-        if activeIncomingTab == from {
-            outgoingOffset = incomingOffset
-            outgoingOpacity = incomingOpacity
+        // 先截离开页快照再提交选中：快照为单纹理，
+        // 滑动与淡出只走合成层变换，不再让离开页
+        // 整页参与逐帧合成。无叠层宿主（iPad 双栏）
+        // 时快照为 nil，退化为进入页单滑。快速连点
+        // 时旧叠层由 registry 在截取瞬间同步隐藏
+        // （复核建议：只置状态为 nil 时 SwiftUI 更新
+        // 未必已落到 UIKit 层，旧快照会被摄入新
+        // 快照），截完恢复、随即被新快照换入。
+        if let captured = snapshotRegistry.snapshot(for: from) {
+            outgoingSnapshot = captured.view
+            outgoingSnapshotFrame = captured.frame
+            snapshotOffset = 0
+            snapshotOpacity = 1
         } else {
-            outgoingOffset = 0
-            outgoingOpacity = 1
+            outgoingSnapshot = nil
         }
-        activeIncomingTab = nil
-        activeOutgoingTab = from
-        withAnimation(.easeOut(duration: 0.12)) {
-            outgoingOffset = -direction * tabTransitionDistance
-            outgoingOpacity = 0.25
+        snapshotEndOffset = -direction * tabTransitionDistance
+        // 门控只在过渡真正起止时各记一次（复核
+        // 建议）：快速连点不重复 begin，收尾只
+        // end 一次，计数配平。
+        if !transitionInFlight {
+            TabTransitionGate.shared.begin()
+        }
+        transitionInFlight = true
+        activeIncomingTab = newValue
+        incomingOffset = direction * tabTransitionDistance
+        selectedTab = newValue
+        withAnimation(.spring(response: 0.32, dampingFraction: 1.0)) {
+            incomingOffset = 0
+            snapshotOffset = snapshotEndOffset
+            snapshotOpacity = 0
         }
         tabTransitionTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(50))
+            try? await Task.sleep(for: .milliseconds(380))
             guard !Task.isCancelled else { return }
-            activeOutgoingTab = nil
-            outgoingOffset = 0
-            outgoingOpacity = 1
-            activeIncomingTab = newValue
-            incomingOffset = direction * tabTransitionDistance
-            incomingOpacity = 0.25
-            selectedTab = newValue
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.92)) {
-                incomingOffset = 0
-                incomingOpacity = 1
-            }
-            try? await Task.sleep(for: .milliseconds(400))
-            guard !Task.isCancelled else { return }
-            activeIncomingTab = nil
+            finishTabTransition()
         }
     }
 
-    /// 取消在途 tab 过渡并停在当前选中页：离开/
-    /// 进入段都滑回原位，标记保留到动画结束再清
-    /// （避免 offset 来源切换跳帧）；减动效直接复位。
-    private func cancelTabTransition() {
+    /// 过渡收尾：撤快照、位移归零、释放过渡门控
+    /// （图片预取与进度发布恢复）。自然结束
+    /// （settle=false）时动画已在终点，直接落定；
+    /// 被同 tab 点选打断（settle=true）时先同弹簧
+    /// 滑到终点再撤快照，避免位移与快照同帧跳变。
+    private func finishTabTransition(settle: Bool = false) {
         tabTransitionTask?.cancel()
         tabTransitionTask = nil
-        if reduceMotion {
-            activeOutgoingTab = nil
-            activeIncomingTab = nil
-            outgoingOffset = 0
-            outgoingOpacity = 1
-            incomingOffset = 0
-            incomingOpacity = 1
+        guard settle, transitionInFlight, !reduceMotion else {
+            clearTabTransitionState()
             return
         }
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.92)) {
-            outgoingOffset = 0
-            outgoingOpacity = 1
+        withAnimation(.spring(response: 0.32, dampingFraction: 1.0)) {
             incomingOffset = 0
-            incomingOpacity = 1
+            snapshotOffset = snapshotEndOffset
+            snapshotOpacity = 0
         }
-        let outgoing = activeOutgoingTab
-        let incoming = activeIncomingTab
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(400))
-            guard tabTransitionTask == nil else { return }
-            if activeOutgoingTab == outgoing { activeOutgoingTab = nil }
-            if activeIncomingTab == incoming { activeIncomingTab = nil }
+        tabTransitionTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(380))
+            guard !Task.isCancelled else { return }
+            clearTabTransitionState()
+        }
+    }
+
+    private func clearTabTransitionState() {
+        tabTransitionTask?.cancel()
+        tabTransitionTask = nil
+        outgoingSnapshot = nil
+        snapshotOffset = 0
+        snapshotEndOffset = 0
+        snapshotOpacity = 1
+        incomingOffset = 0
+        activeIncomingTab = nil
+        // 与 requestTab 的 begin 配对（复核建议）：
+        // 只有真正结束一段在途过渡才 end。
+        if transitionInFlight {
+            TabTransitionGate.shared.end()
+        }
+        transitionInFlight = false
+    }
+
+    /// 离开页快照叠层：与离开页栈同框，滑动淡出
+    /// 覆盖进入页；不拦截命中——过渡期点按与
+    /// 滑动直接落进入页（复核建议：进入页不再
+    /// 关命中，首触不被 380ms 窗口吞掉）。
+    @ViewBuilder
+    private var outgoingSnapshotOverlay: some View {
+        if let snapshot = outgoingSnapshot {
+            TabSnapshotView(snapshot: snapshot, registry: snapshotRegistry)
+                .frame(width: outgoingSnapshotFrame.width,
+                       height: outgoingSnapshotFrame.height)
+                .offset(x: outgoingSnapshotFrame.minX + snapshotOffset,
+                        y: outgoingSnapshotFrame.minY)
+                .opacity(snapshotOpacity)
+                .allowsHitTesting(false)
         }
     }
 
@@ -1064,16 +1100,19 @@ public struct IOSMainWindow: View {
                     .tint(Theme.accent)
             }
             .environment(\.detailTopBarInset, proxy.safeAreaInsets.top)
-            // tab 切换过渡（fix173）：整栈（根页+已 push
-            // 详情页）随过渡位移/淡入淡出；仅渲染变换，
-            // 不重建视图、不触发重拉、滚动位置保留。
-            // 离开页在滑出段关命中，避免点到正在退出的
-            // 页面；底栏与迷你栏在 TabView 层不受影响。
+            // 快照锚点：登记本栈的 UIKit 宿主视图，
+            // 切 tab 时据此截取离开页快照（fix176）。
+            .background { TabSnapshotAnchor(tab: tab, registry: snapshotRegistry) }
+            // tab 切换过渡（fix176）：进入页整栈（根页
+            // +已 push 详情页）只做 offset 渲染变换滑
+            // 入（无整页组透明度，合成成本只剩图层
+            // 变换与玻璃背板，玻璃另经 tabTransitionActive
+            // 降级材质）；离开页由快照叠层滑出淡出。
+            // 不重建视图、不触发重拉、滚动位置保留；
+            // 过渡期进入页保持命中（复核建议：关命中
+            // 会吞掉切换后首触），快照叠层本身不
+            // 拦截；底栏与迷你栏在 TabView 层不受影响。
             .offset(x: tabOffset(for: tab))
-            .opacity(tabOpacity(for: tab))
-            // 离开页仅在过渡任务在途时关命中；取消
-            // 过渡滑回期间（任务已清）当前页可点。
-            .allowsHitTesting(activeOutgoingTab != tab || tabTransitionTask == nil)
         }
         // 导航栏背景走系统默认：顶部透明、滚动时系统毛玻璃，
         // 大标题折叠后的小标题由系统放在导航栏行，天然避开灵动岛。
@@ -1776,6 +1815,209 @@ private struct SoftScrollEdgeModifier: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+// MARK: - tab 过渡快照（fix176）
+
+/// 离开页快照登记表：每个 tab 栈登记一个 UIKit
+/// 锚点视图（与栈同框），切 tab 时截取窗口快照
+/// 并裁剪到锚点框，作为离开页的单纹理替身滑出
+/// 淡出；叠层宿主锚点提供裁剪框的坐标换算基准。
+/// 快照走 window.snapshotView（GPU 图层拷贝），
+/// 成本一次、远低于离开页整页逐帧合成。
+@MainActor
+private final class TabSnapshotRegistry {
+    /// 弱引用锚点（复核建议）：栈拆除后旧锚点
+    /// 不滞留，dismantle 时再显式注销。
+    private struct WeakAnchor {
+        weak var view: UIView?
+    }
+
+    private var anchors: [IOSTab: WeakAnchor] = [:]
+    private weak var overlayHost: UIView?
+    /// 在途快照叠层容器：快速连点重截时同步
+    /// 隐藏再拍，避免旧快照被摄入新快照。
+    private weak var overlayView: UIView?
+
+    func registerAnchor(_ view: UIView, for tab: IOSTab) {
+        anchors[tab] = WeakAnchor(view: view)
+    }
+
+    func unregisterAnchor(_ view: UIView, for tab: IOSTab) {
+        if anchors[tab]?.view === view {
+            anchors[tab] = nil
+        }
+    }
+
+    func registerHost(_ view: UIView) {
+        overlayHost = view
+    }
+
+    func unregisterHost(_ view: UIView) {
+        if overlayHost === view {
+            overlayHost = nil
+        }
+    }
+
+    func registerOverlay(_ view: UIView) {
+        overlayView = view
+    }
+
+    func unregisterOverlay(_ view: UIView) {
+        if overlayView === view {
+            overlayView = nil
+        }
+    }
+
+    /// 截取指定 tab 当前显示内容的快照：窗口快照
+    /// 裁剪到该栈锚点框（状态栏/底栏/迷你栏在框
+    /// 外不入镜）。无宿主（iPad 双栏）、锚点不在
+    /// 窗口或锚点处于隐藏层级（非当前显示栈）时
+    /// 返回 nil，调用方退化为进入页单滑。
+    func snapshot(for tab: IOSTab) -> (view: UIView, frame: CGRect)? {
+        guard let host = overlayHost,
+              let anchor = anchors[tab]?.view,
+              let window = anchor.window
+        else { return nil }
+        var probe: UIView? = anchor
+        while let current = probe {
+            if current.isHidden || current.alpha < 0.01 {
+                return nil
+            }
+            probe = current.superview
+        }
+        let frameInWindow = anchor.convert(anchor.bounds, to: window)
+        guard frameInWindow.width > 0, frameInWindow.height > 0 else { return nil }
+        let overlay = overlayView
+        let overlayWasHidden = overlay?.isHidden ?? true
+        overlay?.isHidden = true
+        let windowSnapshot = window.snapshotView(afterScreenUpdates: true)
+        overlay?.isHidden = overlayWasHidden
+        guard let windowSnapshot else { return nil }
+        let container = UIView(frame: frameInWindow)
+        container.clipsToBounds = true
+        container.isUserInteractionEnabled = false
+        windowSnapshot.frame = CGRect(
+            x: -frameInWindow.minX,
+            y: -frameInWindow.minY,
+            width: window.bounds.width,
+            height: window.bounds.height
+        )
+        container.addSubview(windowSnapshot)
+        return (container, window.convert(frameInWindow, to: host))
+    }
+}
+
+/// tab 栈快照锚点：透明、关命中，仅登记宿主视图。
+private struct TabSnapshotAnchor: UIViewRepresentable {
+    let tab: IOSTab
+    let registry: TabSnapshotRegistry
+
+    final class Coordinator {
+        let registry: TabSnapshotRegistry
+        var tab: IOSTab
+
+        init(registry: TabSnapshotRegistry, tab: IOSTab) {
+            self.registry = registry
+            self.tab = tab
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(registry: registry, tab: tab)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        registry.registerAnchor(view, for: tab)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.tab = tab
+        registry.registerAnchor(uiView, for: tab)
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.registry.unregisterAnchor(uiView, for: coordinator.tab)
+    }
+}
+
+/// 快照叠层宿主锚点：与叠层同框，登记坐标基准。
+private struct TabSnapshotHostAnchor: UIViewRepresentable {
+    let registry: TabSnapshotRegistry
+
+    final class Coordinator {
+        let registry: TabSnapshotRegistry
+
+        init(registry: TabSnapshotRegistry) {
+            self.registry = registry
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(registry: registry)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        registry.registerHost(view)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        registry.registerHost(uiView)
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.registry.unregisterHost(uiView)
+    }
+}
+
+/// 快照叠层视图：承载 registry 截取的裁剪快照
+/// 容器；新快照到来时换入（旧快照随容器释放）。
+/// 容器向 registry 登记自身，快速连点重截时
+/// 由 registry 同步隐藏（复核建议）。
+private struct TabSnapshotView: UIViewRepresentable {
+    let snapshot: UIView
+    let registry: TabSnapshotRegistry
+
+    final class Coordinator {
+        let registry: TabSnapshotRegistry
+
+        init(registry: TabSnapshotRegistry) {
+            self.registry = registry
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(registry: registry)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView()
+        container.isUserInteractionEnabled = false
+        container.clipsToBounds = true
+        registry.registerOverlay(container)
+        return container
+    }
+
+    func updateUIView(_ container: UIView, context: Context) {
+        registry.registerOverlay(container)
+        guard container.subviews.first != snapshot else { return }
+        container.subviews.forEach { $0.removeFromSuperview() }
+        snapshot.frame = container.bounds
+        snapshot.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        container.addSubview(snapshot)
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.registry.unregisterOverlay(uiView)
     }
 }
 

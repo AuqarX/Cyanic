@@ -3317,8 +3317,11 @@ final class PlayerService {
         let suppressEndedPublish = chainPlaybackEnded && !isPlaying
         // 后台把进度发布门放宽到约 0.5 Hz（与 2 s tick 对齐）：
         // 锁屏进度由系统按锚点外推，不依赖发布频率；前台
-        // 保持 0.45 的细腻度。
-        if !suppressEndedPublish, abs(displayPosition - progress) > (isInBackground ? 1.9 : 0.45) {
+        // 保持 0.45 的细腻度。tab 过渡期（fix176）同后台
+        // 口径放宽：0.35s 动画内进度推进不足 1.9 不发布，
+        // 过渡结束下一 tick 按累计差补发，迷你栏与播放页
+        // 不陪跑重算。
+        if !suppressEndedPublish, abs(displayPosition - progress) > (isInBackground || TabTransitionGate.shared.isActive ? 1.9 : 0.45) {
             progress = displayPosition
             NowPlayingManager.shared.updateElapsed(
                 nowPlayingAnchorElapsed,
