@@ -420,6 +420,12 @@ struct MyProfileView: View {
             await account.refreshLibrary()
             guard !Task.isCancelled else { return }
             neteasePlaylistsSettled = true
+            // fix212: the account card renders the
+            // membership badge from the host level read;
+            // ask for it here too (guarded, idempotent)
+            // so the card never waits on a detail-page
+            // visit to show the leveled badge.
+            await account.refreshMembershipBadge()
         }
     }
 

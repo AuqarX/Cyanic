@@ -388,6 +388,14 @@ final class AccountStore {
             await library
             guard isCurrent() else { return }
             self.pluginMembership = await membership
+            // fix212: the badge-level read must ride the
+            // bootstrap landing — ensureVIPInfo() is
+            // guarded on pluginMembership == nil, so once
+            // this task sets it, nothing else ever asked
+            // for the level and the account card kept the
+            // generic tier badge.
+            guard isCurrent() else { return }
+            await self.refreshMembershipBadge()
             // Listening-record readback stays staggered
             // behind the library landing (fix166 intent).
             self.scheduleListeningSyncRefresh(uid: uid)
