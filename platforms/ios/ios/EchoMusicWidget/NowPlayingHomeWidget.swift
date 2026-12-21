@@ -68,23 +68,39 @@ struct NowPlayingProvider: TimelineProvider {
                      completion: @escaping (Timeline<NowPlayingEntry>) -> Void) {
         NowPlayingWidgetStore.noteBatteryWidgetRefresh()
         let entry = loadEntry()
-        // fix201：单 entry 自走——进度条/时间文本/弧形进度
-        // 全部由 timerInterval 系统驱动（见 progressBar 与
-        // ArcProgressStyle），不再逐秒排 entry。fix192 的
-        // 逐秒 entry 每秒整视图重渲染（封面模糊重算），
-        // 与 timerInterval 双驱动致跑秒卡顿跳秒（用户
-        // 2026-12-21 10:38 实测）。播放中 policy 定在曲终
-        // 时刻重读（切歌/暂停/seek 由 app 侧签名变化主动
-        // reloadTimelines，不靠本 policy）；状态已过期
-        // （曲终已过而 app 未发布新状态）时 60 秒后重读
-        // 兜底。非播放态维持 15 分钟兜底重读。
-        if let state = entry.state, state.isPlaying, state.duration > 0 {
-            let now = Date()
-            let end = state.virtualStartDate.addingTimeInterval(state.duration)
-            let policy: TimelineReloadPolicy = end > now
-                ? .after(end)
-                : .after(now.addingTimeInterval(60))
-            completion(Timeline(entries: [entry], policy: policy))
+        // fix201：进度条/时间文本/弧形进度全部由
+        // timerInterval 系统驱动（见 progressBar 与
+        // ArcProgressStyle），不再逐秒排 entry（逐秒 entry
+        // 每秒整视图重渲染与 timerInterval 双驱动致跑秒
+        // 卡顿跳秒）。fix221：自走以状态新鲜度为门——
+        // App 被划掉后台后心跳停止，旧单 entry 会按
+        // timerInterval 一路自走到曲终、进度假跑（用户
+        // 2026-12-21 23:21 实测）。时域收紧到新鲜度截止
+        // 时刻：预置一枚截止时刻的暂停 entry（进度冻结
+        // 在截止投影位置），policy 同刻重读；App 存活时
+        // 心跳已推进 updatedEpoch，重读续上自走；App 已
+        // 死时 loadEntry 已把状态冻结为暂停渲染，落下方
+        // 15 分钟兜底（App 重启发布即主动 reload，不等
+        // 兜底）。切歌/暂停/seek 仍由 app 侧签名变化主动
+        // reloadTimelines，不靠本 policy。
+        if let state = entry.state, state.isPlaying {
+            let deadline = state.freshnessDeadline
+            if deadline > entry.date.addingTimeInterval(5) {
+                let pausedEntry = NowPlayingEntry(
+                    date: deadline,
+                    state: state.frozenPaused(at: deadline),
+                    artworkData: entry.artworkData,
+                    prefersDarkForeground: entry.prefersDarkForeground)
+                completion(Timeline(entries: [entry, pausedEntry],
+                                    policy: .after(deadline)))
+            } else {
+                // 新鲜但截止已临近（曲终宽限刚过、心跳仍
+                // 在窗内）：30 秒后重读再判，不预置暂停
+                // entry 免误闪。
+                completion(Timeline(
+                    entries: [entry],
+                    policy: .after(entry.date.addingTimeInterval(30))))
+            }
             return
         }
         let policy: TimelineReloadPolicy = .after(Date().addingTimeInterval(900))
@@ -92,13 +108,23 @@ struct NowPlayingProvider: TimelineProvider {
     }
 
     private func loadEntry() -> NowPlayingEntry {
-        let state = NowPlayingWidgetStore.loadState()
+        let rawState = NowPlayingWidgetStore.loadState()
         NowPlayingWidgetStore.writeProbe(
-            state: state,
+            state: rawState,
             families: NowPlayingHomeWidget.familiesProbeText)
         let artworkData = NowPlayingWidgetStore.loadArtworkData()
+        let now = Date()
+        // fix221：过期状态（App 已被划掉后台、心跳停止）
+        // 冻结为暂停渲染——进度停在最后心跳时刻的投影
+        // 位置、播放键显示播放字形，不再按 timerInterval
+        // 假跑。探针写原始状态，日志可核判定。
+        let state: NowPlayingWidgetState? = rawState.map { loaded -> NowPlayingWidgetState in
+            loaded.isStale(at: now)
+                ? loaded.frozenPaused(at: loaded.updatedDate)
+                : loaded
+        }
         return NowPlayingEntry(
-            date: Date(),
+            date: now,
             state: state,
             artworkData: artworkData,
             prefersDarkForeground: Self.resolvePrefersDarkForeground(

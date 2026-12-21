@@ -33,6 +33,17 @@ final class HomeWidgetStatePublisher {
     private var lastDuration: TimeInterval = 0
     private var routeObserver: NSObjectProtocol?
     private var volumeObservation: NSKeyValueObservation?
+    // fix221：播放中心跳——稳态播放时签名守卫挡住重写，
+    // updatedEpoch 停在起播时刻，App 被划掉后台后小组件
+    // 无从分辨「活着但安静」与「已死」、进度按
+    // timerInterval 假跑到曲终。心跳每 30 秒重锚重写状态
+    // 刷新 updatedEpoch（不触发 timeline 重载，小组件
+    // 按新鲜度截止 policy 自行重读）；周期与扩展侧
+    // NowPlayingWidgetState.heartbeatInterval 同口径，
+    // 两侧须同步修改。
+    private static let heartbeatInterval: TimeInterval = 30
+    private var heartbeatTask: Task<Void, Never>?
+    private var suppressTimelineReloadOnce = false
 
     private init() {
         routeObserver = NotificationCenter.default.addObserver(
@@ -108,6 +119,37 @@ final class HomeWidgetStatePublisher {
                 reanchor: true)
     }
 
+    // MARK: - 播放中心跳（fix221）
+
+    private func startHeartbeatIfNeeded() {
+        guard heartbeatTask == nil else { return }
+        heartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(Self.heartbeatInterval))
+                guard let self, !Task.isCancelled else { return }
+                await self.heartbeatTick()
+            }
+        }
+    }
+
+    private func stopHeartbeat() {
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+    }
+
+    /// 心跳一拍：重锚重写状态刷新 updatedEpoch。写共享区
+    /// 但不 reloadTimelines——小组件 timeline 已按新鲜度
+    /// 截止排好重读，重载只留给真实状态变化（切歌/暂停/
+    /// seek/收藏），心跳不额外唤醒扩展渲染。
+    private func heartbeatTick() {
+        guard lastIsPlaying, lastTrack != nil else {
+            stopHeartbeat()
+            return
+        }
+        suppressTimelineReloadOnce = true
+        republishCached()
+    }
+
     /// 发布当前播放状态。`track` 为 nil 时保留上一份快照
     /// （小组件空态显示上次那首、点按续播）。
     func publish(track: Track?, isPlaying: Bool, duration: TimeInterval,
@@ -115,6 +157,11 @@ final class HomeWidgetStatePublisher {
                  next: Track?, reanchor: Bool) {
         guard let track else { return }
         let now = Date()
+        // fix221：心跳写消费抑制标记（见 heartbeatTick）；
+        // 在此捕获并清零，写失败或签名守卫提前返回都不
+        // 残留到下一次真实发布。
+        let suppressReload = suppressTimelineReloadOnce
+        suppressTimelineReloadOnce = false
         // NaN/无穷会让 JSONSerialization 整包失败：先净化再算签名，
         // 否则一次坏值会让本曲所有发布静默丢失。
         let safeElapsed = elapsed.isFinite ? max(elapsed, 0) : 0
@@ -133,6 +180,13 @@ final class HomeWidgetStatePublisher {
         lastNext = next
         lastArtworkData = artworkData
         lastDuration = effectiveDuration
+        // fix221：心跳随播放态启停（签名守卫之前，暂停
+        // 发布即使签名未变也停心跳）。
+        if isPlaying {
+            startHeartbeatIfNeeded()
+        } else {
+            stopHeartbeat()
+        }
 
         let fingerprint = Self.artworkFingerprint(trackKey: track.playbackKey,
                                                   data: artworkData)
@@ -202,12 +256,20 @@ final class HomeWidgetStatePublisher {
             return
         }
         lastSignature = signature
-        DiagnosticLogStore.shared.append(
-            level: .info,
-            category: "桌面小组件",
-            message: "已发布状态：\(track.name)（\(data.count) 字节，写入 \(writtenTargets) 个候选，group \(Self.groupID)）",
-            runCategory: .playback)
-        WidgetCenter.shared.reloadTimelines(ofKind: Self.widgetKind)
+        // fix221：心跳写不刷发布日志（每 30 秒一条无信息量，
+        // 失败日志不受影响照常出）。
+        if !suppressReload {
+            DiagnosticLogStore.shared.append(
+                level: .info,
+                category: "桌面小组件",
+                message: "已发布状态：\(track.name)（\(data.count) 字节，写入 \(writtenTargets) 个候选，group \(Self.groupID)）",
+                runCategory: .playback)
+        }
+        // fix221：心跳写只刷新共享区新鲜度，不重载
+        // timeline（小组件按新鲜度截止 policy 自行重读）。
+        if !suppressReload {
+            WidgetCenter.shared.reloadTimelines(ofKind: Self.widgetKind)
+        }
     }
 
     /// 状态冗余写入全部候选：defaults 与容器文件双写，

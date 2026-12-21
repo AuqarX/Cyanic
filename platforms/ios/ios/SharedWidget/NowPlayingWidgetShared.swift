@@ -79,6 +79,63 @@ struct NowPlayingWidgetState: Codable, Sendable {
         return min(max(value, 0), duration)
     }
 
+    // MARK: - 状态新鲜度（fix221）
+
+    /// App 播放中心跳刷新周期（秒）：发布器每 30 秒重写
+    /// 状态刷新 updatedEpoch（不触发 timeline 重载）。
+    /// 与 HomeWidgetStatePublisher.heartbeatInterval 同口径，
+    /// 两侧须同步修改。
+    static let heartbeatInterval: TimeInterval = 30
+    /// 新鲜度窗（秒）：播放中状态的 updatedEpoch 距今超过
+    /// 此值即判过期（约 2.5 个心跳周期，容一次漏拍）。
+    static let freshnessWindow: TimeInterval = 75
+    /// 曲终宽限（秒）：投影曲终后 app 应已发布下一首或
+    /// 暂停态，宽限内不判过期。
+    static let endGrace: TimeInterval = 15
+
+    var updatedDate: Date { Date(timeIntervalSince1970: updatedEpoch) }
+
+    /// 新鲜度截止时刻：心跳窗与曲终+宽限取早者。小组件
+    /// timeline 时域收紧到此时刻重读，不再自走到曲终。
+    var freshnessDeadline: Date {
+        var deadline = updatedDate.addingTimeInterval(Self.freshnessWindow)
+        if duration > 0 {
+            deadline = min(deadline,
+                           virtualStartDate.addingTimeInterval(duration + Self.endGrace))
+        }
+        return deadline
+    }
+
+    /// 状态是否已过期（fix221）：App 被划掉后台后心跳停
+    /// 止，updatedEpoch 不再推进；超新鲜度窗判过期。
+    /// 曲终+宽限已过且最近一个心跳周期内无刷新同样判
+    /// 过期（心跳刚刷新时以 app 存活为准，不误判时长
+    /// 元数据略短的流）。非播放态不判过期。
+    func isStale(at now: Date) -> Bool {
+        guard isPlaying else { return false }
+        let age = now.timeIntervalSince(updatedDate)
+        if age > Self.freshnessWindow {
+            return true
+        }
+        if duration > 0, age > Self.heartbeatInterval,
+           now > virtualStartDate.addingTimeInterval(duration + Self.endGrace) {
+            return true
+        }
+        return false
+    }
+
+    /// 冻结为暂停渲染（fix221）：播放态改暂停，进度停在
+    /// `date` 时刻的投影位置（过期判定取最后心跳时刻、
+    /// 预置 entry 取新鲜度截止时刻），播放键随 isPlaying
+    /// 显示播放字形。
+    func frozenPaused(at date: Date) -> NowPlayingWidgetState {
+        var copy = self
+        copy.anchorElapsed = elapsedSeconds(at: date)
+        copy.anchorEpoch = date.timeIntervalSince1970
+        copy.isPlaying = false
+        return copy
+    }
+
     /// 容错解码：fix192 新增字段在旧版状态 JSON 里不存在，
     /// 缺键取默认值，避免升级后首帧整包解码失败落空态。
     init(from decoder: Decoder) throws {
@@ -487,7 +544,10 @@ enum NowPlayingWidgetStore {
     /// 内容未变不重复写。
     static func writeProbe(state: NowPlayingWidgetState?,
                            families: String = "") {
-        let probe = "group=\(groupID) candidates=\(candidateGroupIDs.joined(separator: ",")) title=\(state?.title ?? "nil") terminal=\(terminalState.logName) profilePresent=\(profileDiscovery.profilePresent) profileGroups=\(profileDiscovery.groups.joined(separator: ",")) families=\(families)"
+        // fix221：探针带播放态与新鲜度判定，真机日志可核
+        // 划掉后台后扩展是否落暂停渲染。
+        let staleText = state.map { String($0.isStale(at: Date())) } ?? "nil"
+        let probe = "group=\(groupID) candidates=\(candidateGroupIDs.joined(separator: ",")) title=\(state?.title ?? "nil") playing=\(state?.isPlaying ?? false) stale=\(staleText) terminal=\(terminalState.logName) profilePresent=\(profileDiscovery.profilePresent) profileGroups=\(profileDiscovery.groups.joined(separator: ",")) families=\(families)"
         // 写全部可写候选：扩展与 App 候选集不一致时探针仍可见。
         for id in candidateGroupIDs {
             guard let container = containerURL(for: id) else { continue }
