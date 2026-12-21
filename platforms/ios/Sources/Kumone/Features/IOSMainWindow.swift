@@ -28,9 +28,9 @@ public struct IOSMainWindow: View {
     private var player: PlayerService { PlayerService.shared }
     @AppStorage("moumusic.tabBarMinimize") private var tabBarMinimizes = true
     @AppStorage(AppAppearanceKeys.floatingEffects) private var floatingEffects = false
-    /// 播放页系统 zoom 形变命名空间：迷你栏封面为
-    /// matchedTransitionSource，播放页以 fullScreenCover
-    /// + navigationTransition(.zoom) 自封面缩放呈现。
+    /// 迷你栏封面形变标识（fix206 起 overlay 卡片形
+    /// 变不再使用系统 zoom 的 matchedTransitionSource，
+    /// 标识保留供迷你栏与侧栏的既有参数链）。
     @Namespace private var playerTransitionNamespace
     private let playerTransitionID = "now-playing"
     @Environment(\.colorScheme) private var systemColorScheme
@@ -138,6 +138,56 @@ public struct IOSMainWindow: View {
     /// 屏幕常亮协调器（#131）：根视图 @State 持有单例式实例再
     /// 注入环境，视图重建不丢常亮请求集合。
     @State private var screenAwakeCoordinator = ScreenAwakeCoordinator()
+
+    // MARK: - fix206 overlay 卡片形变转场（路线 B spike）
+
+    /// overlay 卡片是否挂载（形变开始挂载、收起落位后
+    /// 卸载）。意图源仍是 player.showNowPlaying：真→挂
+    /// 载并展开，假→收起动画后卸载。
+    @State private var nowPlayingOverlayMounted = false
+    /// 形变进度模型值（0=迷你栏形态，1=全屏）。动画期
+    /// 由 NowPlayingMorphCard 的 animatableData 插值出
+    /// 逐帧呈现值；拖动期直接写模型值跟手。
+    @State private var nowPlayingProgress: CGFloat = 0
+    @State private var nowPlayingPhase: NowPlayingTransitionPhase = .idle
+    /// accessory 与迷你封面的最新上报帧（全局坐标），
+    /// 形变起手时快照为源帧。底栏常态/滚动收缩两态
+    /// 各报各的实际帧，不做位置推算。
+    @State private var nowPlayingAccessoryFrame: CGRect = .zero
+    @State private var nowPlayingMiniArtworkFrame: CGRect = .zero
+    /// 本次形变的源帧快照（全局坐标）：展开时取最新
+    /// 上报，收起时刷新为当前上报（落位对准当前底栏
+    /// 形态）。
+    @State private var nowPlayingSourceCardFrame: CGRect = .zero
+    @State private var nowPlayingSourceArtworkFrame: CGRect = .zero
+    @State private var nowPlayingSourceIsFallback = false
+    /// 播放页上报的封面目标几何（全局坐标）。
+    @State private var nowPlayingArtworkTarget: NowPlayingArtworkTargetGeometry?
+    /// 形变动画的起始记录：中途反抓时据此求当前视觉
+    /// 进度（贝塞尔曲线求值），不跳变。
+    @State private var nowPlayingAnimationStart: NowPlayingAnimationRecord?
+    @State private var nowPlayingDragStartProgress: CGFloat = 0
+    @State private var nowPlayingDragSamples: [(time: Date, translationY: CGFloat)] = []
+    @State private var nowPlayingExpandTask: Task<Void, Never>?
+    /// 状态栏隐藏延迟标记：卡片长过半程（盖住顶部）
+    /// 后才隐藏，避免形变起手状态栏先闪没。
+    @State private var nowPlayingStatusBarHiddenFlag = false
+    @State private var nowPlayingStatusBarTask: Task<Void, Never>?
+    @State private var nowPlayingFrameProbe = NowPlayingTransitionFrameProbe()
+    /// overlay 单元素封面的图（同步种子 + 高清升级，
+    /// rank：128=1、768=2、1500=3）。
+    @State private var nowPlayingMorphArtwork: (image: PlatformImage, rank: Int, key: String)?
+    /// 复刻迷你栏层的墨色/外观快照（形变起手时按迷你
+    /// 栏同优先级命令式读取，不登记观察）。
+    @State private var nowPlayingReplicaInk: Color = .primary
+    @State private var nowPlayingReplicaScheme: ColorScheme = .dark
+    /// overlay 容器（安全区）全局帧与安全区边距：拖
+    /// 动门几何换算用，容器挂载后由 onGeometryChange
+    /// 更新。播放层按安全区尺寸布局，与原
+    /// fullScreenCover 的安全区口径一致（#103 布局
+    /// 基准不漂移）。
+    @State private var nowPlayingContainerGlobalFrame: CGRect = .zero
+    @State private var nowPlayingContainerInsets: EdgeInsets = EdgeInsets()
 
     public init() {}
 
@@ -439,7 +489,7 @@ public struct IOSMainWindow: View {
     /// iPad 竖屏也用这一套，和手机保持一致。
     @ViewBuilder
     private var phoneStyleRoot: some View {
-        zoomNowPlayingRoot
+        nowPlayingMorphRoot
     }
 
     /// iPad：竖屏同手机；横屏才切到左侧功能栏 + 常驻播放页的双栏版式。
@@ -450,8 +500,8 @@ public struct IOSMainWindow: View {
                 phoneStyleRoot
             } else if geo.size.width < 720 {
                 // Slide Over / 窄分屏放不下两栏，退回单栏并在需要时全屏弹出播放页。
-                // 与手机同走 zoom 呈现（#111）。
-                zoomNowPlayingRoot
+                // 与手机同走 overlay 卡片形变呈现（fix206）。
+                nowPlayingMorphRoot
             } else {
                 padSplitRoot
             }
@@ -554,7 +604,11 @@ public struct IOSMainWindow: View {
     /// 读 clock.isPlaying，只在正在播放时显示，暂停隐藏）。
     @ViewBuilder
     private var dynamicIslandRingOverlay: some View {
-        if player.currentTrack != nil, player.duration > 0, !player.showNowPlaying {
+        // fix206：overlay 形变挂载期间环隐藏（收起动画
+        // 中 showNowPlaying 已翻假，环若按旧条件出现会
+        // 压在卡片顶部；落位卸载后同帧恢复）。
+        if player.currentTrack != nil, player.duration > 0,
+           !player.showNowPlaying, !nowPlayingOverlayMounted {
             // GeometryReader 不加 ignoresSafeArea：加了之后
             // safeAreaInsets 归零、灵动岛判定失效。改为读
             // insets 后用安全区相对坐标定位（环中心在安全区
@@ -562,8 +616,8 @@ public struct IOSMainWindow: View {
             GeometryReader { geo in
                 dynamicIslandRing(geo: geo)
             }
-            // 播放页 zoom 形变两端环淡入淡出，不硬切。
-            .animation(Theme.Animation.standard, value: player.showNowPlaying)
+            // 播放页形变两端环淡入淡出，不硬切。
+            .animation(Theme.Animation.standard, value: nowPlayingOverlayMounted)
         }
     }
 
@@ -631,28 +685,528 @@ public struct IOSMainWindow: View {
         }
     }
 
+    // MARK: - fix206 overlay 卡片形变呈现
+
+    /// 展开/收回走自绘 overlay 卡片形变（路线 B
+    /// spike，替代系统 zoom）：卡片 frame/圆角由
+    /// progress 驱动、从 accessory 上报帧长高到全
+    /// 屏，封面单元素从迷你栏封面位连续到播放页大
+    /// 封面位（轨迹按 Apple Music 量测：展开 0.35s
+    /// 强 ease-out、收起 0.25s）。形变期 accessory
+    /// 内容透明、卡片严丝合缝遮盖（不关 accessory，
+    /// 底栏常态/滚动收缩两态帧都由上报值决定）。
+    /// 播放页真全屏、形变后隐藏状态栏（#103 布局
+    /// 基准口径）。iPad 双栏嵌入不经此呈现。
     @ViewBuilder
-    private var zoomNowPlayingRoot: some View {
-        // 展开/收回走 iOS 系统 zoom 呈现：迷你栏封面
-        // 为 matchedTransitionSource，播放页以
-        // fullScreenCover + navigationTransition(.zoom)
-        // 自封面缩放长成全屏，.resizes 提供下滑跟手收
-        // 回；背景透明让 zoom 形变透出下层页面。播放
-        // 页真全屏、隐藏状态栏（#103 布局基准口径）。
-        // iPad 双栏嵌入不经此呈现（常驻播放页）。
+    private var nowPlayingMorphRoot: some View {
         appContent
-            .fullScreenCover(isPresented: showNowPlayingBinding) {
-                nowPlayingPresentation()
-                    .presentationBackground(.clear)
-                    .presentationContentInteraction(.resizes)
-                    .navigationTransition(
-                        .zoom(
-                            sourceID: playerTransitionID,
-                            in: playerTransitionNamespace
-                        )
-                    )
-                    .statusBarHidden(true)
+            .overlay {
+                if nowPlayingOverlayMounted {
+                    nowPlayingMorphOverlay
+                }
             }
+            .onPreferenceChange(NowPlayingAccessoryFramePreferenceKey.self) { frame in
+                if frame.width > 0, frame.height > 0 {
+                    nowPlayingAccessoryFrame = frame
+                }
+            }
+            .onPreferenceChange(NowPlayingMiniArtworkFramePreferenceKey.self) { frame in
+                if frame.width > 0, frame.height > 0 {
+                    nowPlayingMiniArtworkFrame = frame
+                }
+            }
+            .onPreferenceChange(NowPlayingArtworkTargetPreferenceKey.self) { target in
+                if let target {
+                    nowPlayingArtworkTarget = target
+                    if nowPlayingPhase == .preparing {
+                        startNowPlayingExpandAnimation()
+                    }
+                }
+            }
+            .onChange(of: player.showNowPlaying) { _, show in
+                if show {
+                    beginNowPlayingExpand()
+                } else {
+                    beginNowPlayingCollapse()
+                }
+            }
+            .onAppear {
+                // 意图在根挂载前已为真时补挂载（onChange
+                // 只报变化，不报初值）。
+                if player.showNowPlaying, !nowPlayingOverlayMounted {
+                    beginNowPlayingExpand()
+                }
+            }
+            .statusBarHidden(nowPlayingStatusBarHidden)
+    }
+
+    /// 卡片盖住顶部后隐藏状态栏（展开过半程由延迟
+    /// 标记置真，拖动按实时进度）；收起开始即恢复。
+    private var nowPlayingStatusBarHidden: Bool {
+        guard nowPlayingOverlayMounted else { return false }
+        if nowPlayingPhase == .dragging {
+            return nowPlayingProgress > 0.5
+        }
+        return nowPlayingStatusBarHiddenFlag
+    }
+
+    @ViewBuilder
+    private var nowPlayingMorphOverlay: some View {
+        // 容器不忽略安全区：GeometryReader 的 size 即
+        // 安全区尺寸，播放层以此布局，与原
+        // fullScreenCover 的安全区口径一致；卡片帧以
+        // 容器本地坐标计（全屏帧原点为负安全区边
+        // 距），卡片可画出容器上沿覆盖状态栏区。
+        GeometryReader { geo in
+            let origin = geo.frame(in: .global).origin
+            let insets = geo.safeAreaInsets
+            let fullFrame = CGRect(
+                x: -origin.x,
+                y: -origin.y,
+                width: geo.size.width + insets.leading + insets.trailing,
+                height: geo.size.height + insets.top + insets.bottom
+            )
+            NowPlayingMorphCard(
+                progress: nowPlayingProgress,
+                sourceCardFrame: nowPlayingSourceCardFrame.offsetBy(
+                    dx: -origin.x,
+                    dy: -origin.y
+                ),
+                sourceArtworkFrame: nowPlayingSourceArtworkFrame.offsetBy(
+                    dx: -origin.x,
+                    dy: -origin.y
+                ),
+                target: nowPlayingLocalArtworkTarget(origin: origin),
+                fullFrame: fullFrame,
+                playerFrame: CGRect(origin: .zero, size: geo.size),
+                artworkImage: nowPlayingMorphArtwork?.image,
+                replicaInk: nowPlayingReplicaInk,
+                replicaScheme: nowPlayingReplicaScheme,
+                replicaTitle: player.currentTrack?.name ?? "",
+                replicaArtist: player.currentTrack?.artistNames ?? "",
+                replicaIsPlaying: player.isPlaying,
+                playerInteractive: nowPlayingPhase == .expanded
+            ) {
+                NowPlayingMorphPlayerLayer(
+                    isPresented: showNowPlayingBinding,
+                    player: player,
+                    onGestureLog: { detail in
+                        logWindowBarEvent("播放页手势", detail: detail)
+                    }
+                )
+                .equatable()
+            }
+        }
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .global)
+        } action: { frame in
+            nowPlayingContainerGlobalFrame = frame
+        }
+        .onGeometryChange(for: EdgeInsets.self) { proxy in
+            proxy.safeAreaInsets
+        } action: { insets in
+            nowPlayingContainerInsets = insets
+        }
+        .simultaneousGesture(nowPlayingDragGesture)
+        .task(id: player.currentTrack?.playbackKey) {
+            await refreshNowPlayingMorphArtwork()
+        }
+    }
+
+    /// 容器本地坐标下的源卡片帧与全屏帧（拖动门与
+    /// 跟手换算用；容器未挂载时退化为全局帧）。
+    private var nowPlayingLocalSourceCardFrame: CGRect {
+        let origin = nowPlayingContainerGlobalFrame.origin
+        return nowPlayingSourceCardFrame.offsetBy(dx: -origin.x, dy: -origin.y)
+    }
+
+    private var nowPlayingLocalFullFrame: CGRect {
+        let frame = nowPlayingContainerGlobalFrame
+        let insets = nowPlayingContainerInsets
+        return CGRect(
+            x: -frame.minX,
+            y: -frame.minY,
+            width: frame.width + insets.leading + insets.trailing,
+            height: frame.height + insets.top + insets.bottom
+        )
+    }
+
+    /// 播放页目标几何换算到 overlay 容器本地坐标。
+    private func nowPlayingLocalArtworkTarget(
+        origin: CGPoint
+    ) -> NowPlayingArtworkTargetGeometry? {
+        guard let target = nowPlayingArtworkTarget else { return nil }
+        return NowPlayingArtworkTargetGeometry(
+            layoutFrame: target.layoutFrame.offsetBy(dx: -origin.x, dy: -origin.y),
+            visualFrame: target.visualFrame.offsetBy(dx: -origin.x, dy: -origin.y),
+            visualCornerRadius: target.visualCornerRadius
+        )
+    }
+
+    // MARK: 形变状态机
+
+    private func beginNowPlayingExpand() {
+        if nowPlayingOverlayMounted {
+            // 收起/拖动中途反抓展开：从当前视觉进度
+            // 重新展开，不跳变。
+            if nowPlayingPhase == .collapsing || nowPlayingPhase == .dragging {
+                startNowPlayingExpandAnimation(fromCurrent: true)
+            }
+            return
+        }
+        snapshotNowPlayingSourceFrames()
+        snapshotNowPlayingReplicaInk()
+        seedNowPlayingMorphArtwork()
+        // 清除上一会话的目标几何：等本会话播放页首
+        // 帧上报后再启动展开（超时兜底见下）。
+        nowPlayingArtworkTarget = nil
+        nowPlayingProgress = 0
+        nowPlayingPhase = .preparing
+        nowPlayingOverlayMounted = true
+        logWindowBarEvent(
+            "转场形变",
+            detail: "expand begin card=\(nowPlayingFrameDesc(nowPlayingSourceCardFrame)) art=\(nowPlayingFrameDesc(nowPlayingSourceArtworkFrame)) fallback=\(nowPlayingSourceIsFallback)"
+        )
+        // 目标帧上报超时兜底：播放页首帧布局后即报
+        // 告，150ms 未到则用卡片内估算目标先行展开
+        // （真实目标到达后封面以动画跟随修正）。
+        nowPlayingExpandTask?.cancel()
+        nowPlayingExpandTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, nowPlayingPhase == .preparing else { return }
+            logWindowBarEvent("转场形变", detail: "目标帧超时兜底")
+            startNowPlayingExpandAnimation()
+        }
+    }
+
+    private func startNowPlayingExpandAnimation(fromCurrent: Bool = false) {
+        nowPlayingExpandTask?.cancel()
+        let from = fromCurrent ? currentNowPlayingVisualProgress() : 0
+        nowPlayingPhase = .expanding
+        let duration = reduceMotion ? 0.2 : max(0.12, 0.35 * Double(1 - from))
+        nowPlayingAnimationStart = NowPlayingAnimationRecord(
+            date: Date(),
+            from: from,
+            to: 1,
+            duration: duration,
+            curve: (0.16, 1, 0.3, 1)
+        )
+        nowPlayingFrameProbe.start()
+        if fromCurrent {
+            setNowPlayingProgressWithoutAnimation(from)
+        }
+        nowPlayingStatusBarTask?.cancel()
+        nowPlayingStatusBarTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(Int(duration * 500)))
+            guard !Task.isCancelled,
+                  nowPlayingPhase == .expanding || nowPlayingPhase == .expanded else {
+                return
+            }
+            nowPlayingStatusBarHiddenFlag = true
+        }
+        withAnimation(
+            .timingCurve(0.16, 1, 0.3, 1, duration: duration),
+            completionCriteria: .logicallyComplete
+        ) {
+            nowPlayingProgress = 1
+        } completion: {
+            guard nowPlayingPhase == .expanding else { return }
+            nowPlayingPhase = .expanded
+            nowPlayingStatusBarHiddenFlag = true
+            settleNowPlayingFrameProbe(action: "expand")
+            logWindowBarEvent(
+                "转场形变",
+                detail: "expand done target=\(nowPlayingArtworkTarget.map { nowPlayingFrameDesc($0.visualFrame) } ?? "none")"
+            )
+        }
+    }
+
+    private func beginNowPlayingCollapse() {
+        guard nowPlayingOverlayMounted else { return }
+        if nowPlayingPhase == .preparing {
+            // 尚未开始展开即收回：直接卸载。
+            finishNowPlayingCollapse()
+            return
+        }
+        if nowPlayingPhase == .collapsing {
+            return
+        }
+        // 落位对准当前底栏形态：刷新源帧快照（滚动
+        // 收缩态与展开时可能不同）。
+        snapshotNowPlayingSourceFrames()
+        nowPlayingStatusBarTask?.cancel()
+        nowPlayingStatusBarHiddenFlag = false
+        let from = currentNowPlayingVisualProgress()
+        nowPlayingPhase = .collapsing
+        let duration = reduceMotion ? 0.2 : max(0.1, 0.25 * Double(from))
+        nowPlayingAnimationStart = NowPlayingAnimationRecord(
+            date: Date(),
+            from: from,
+            to: 0,
+            duration: duration,
+            curve: (0.25, 0.9, 0.35, 1)
+        )
+        nowPlayingFrameProbe.start()
+        setNowPlayingProgressWithoutAnimation(from)
+        withAnimation(
+            .timingCurve(0.25, 0.9, 0.35, 1, duration: duration),
+            completionCriteria: .logicallyComplete
+        ) {
+            nowPlayingProgress = 0
+        } completion: {
+            guard nowPlayingPhase == .collapsing else { return }
+            finishNowPlayingCollapse()
+        }
+    }
+
+    private func finishNowPlayingCollapse() {
+        nowPlayingExpandTask?.cancel()
+        nowPlayingStatusBarTask?.cancel()
+        nowPlayingStatusBarHiddenFlag = false
+        nowPlayingOverlayMounted = false
+        nowPlayingPhase = .idle
+        nowPlayingProgress = 0
+        nowPlayingAnimationStart = nil
+        settleNowPlayingFrameProbe(action: "collapse")
+        logWindowBarEvent("转场形变", detail: "collapse done")
+    }
+
+    private func setNowPlayingProgressWithoutAnimation(_ value: CGFloat) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            nowPlayingProgress = value
+        }
+    }
+
+    /// 当前视觉进度：动画期按起始记录求贝塞尔曲线
+    /// 值（反抓不跳变），其余期即模型值。
+    private func currentNowPlayingVisualProgress() -> CGFloat {
+        switch nowPlayingPhase {
+        case .expanding, .collapsing:
+            guard let record = nowPlayingAnimationStart else {
+                return nowPlayingProgress
+            }
+            let elapsed = Date().timeIntervalSince(record.date)
+            let x = min(max(elapsed / record.duration, 0), 1)
+            let y = NowPlayingAnimationRecord.cubicBezierY(x: x, curve: record.curve)
+            return record.from + (record.to - record.from) * CGFloat(y)
+        case .idle, .preparing, .expanded, .dragging:
+            return nowPlayingProgress
+        }
+    }
+
+    private func settleNowPlayingFrameProbe(action: String) {
+        if let summary = nowPlayingFrameProbe.stopAndSummarize() {
+            logWindowBarEvent("转场帧率", detail: "\(action) \(summary)")
+        }
+    }
+
+    // MARK: 源帧与墨色快照
+
+    private func snapshotNowPlayingSourceFrames() {
+        if nowPlayingAccessoryFrame.width > 0,
+           nowPlayingAccessoryFrame.height > 0,
+           nowPlayingMiniArtworkFrame.width > 0,
+           nowPlayingMiniArtworkFrame.height > 0 {
+            nowPlayingSourceCardFrame = nowPlayingAccessoryFrame
+            nowPlayingSourceArtworkFrame = nowPlayingMiniArtworkFrame
+            nowPlayingSourceIsFallback = false
+            return
+        }
+        // 兜底：accessory 未挂载（如搜索未武装时经深
+        // 链打开）时按底部胶囊估算源帧，形变照常
+        // 进行并落诊断（spike 期明示）。
+        let screen = UIScreen.main.bounds
+        let width = max(screen.width - 32, 200)
+        let height: CGFloat = 56
+        let card = CGRect(
+            x: (screen.width - width) / 2,
+            y: screen.height - height - 100,
+            width: width,
+            height: height
+        )
+        nowPlayingSourceCardFrame = card
+        nowPlayingSourceArtworkFrame = CGRect(
+            x: card.minX + 17,
+            y: card.midY - 17,
+            width: 34,
+            height: 34
+        )
+        nowPlayingSourceIsFallback = true
+        logWindowBarEvent(
+            "转场形变",
+            detail: "源帧兜底 accessory=\(nowPlayingFrameDesc(nowPlayingAccessoryFrame)) art=\(nowPlayingFrameDesc(nowPlayingMiniArtworkFrame))"
+        )
+    }
+
+    /// 复刻层墨色快照：与 MiniPlayerAccessoryView
+    /// 同优先级（详情沉浸 > 报告页 > 我的页沉浸 >
+    /// App 外观）。在形变起手时命令式读取信号单例，
+    /// 不在 body 内读、不登记观察。
+    private func snapshotNowPlayingReplicaInk() {
+        if let isLight = DetailBackdropLightState.shared.topIsLight {
+            nowPlayingReplicaInk = isLight ? .black : .white
+            nowPlayingReplicaScheme = isLight ? .light : .dark
+            return
+        }
+        if let isLight = ReportBackdropLightState.shared.topIsLight {
+            nowPlayingReplicaInk = isLight ? .black : .white
+            nowPlayingReplicaScheme = isLight ? .light : .dark
+            return
+        }
+        if selectedTab == .profile,
+           RootAppearanceMirror.shared.profileImmersiveBackground {
+            let isLight = resolvedColorScheme == .light
+            nowPlayingReplicaInk = isLight ? .black : .white
+            nowPlayingReplicaScheme = isLight ? .light : .dark
+            return
+        }
+        nowPlayingReplicaInk = .primary
+        nowPlayingReplicaScheme = resolvedColorScheme
+    }
+
+    // MARK: overlay 封面图
+
+    /// 同步种子：迷你栏 128 变体点按时必然在内存，
+    /// 首帧即真封面（与 NowPlayingView.seedArtwork
+    /// 同链：1500→768→128）。
+    private func seedNowPlayingMorphArtwork() {
+        guard let track = player.currentTrack,
+              let picUrl = track.album.picUrl else {
+            nowPlayingMorphArtwork = nil
+            return
+        }
+        if let image = picUrl.resizedImageURL(1500).flatMap({ ImageCache.shared.cachedImage(for: $0) }) {
+            nowPlayingMorphArtwork = (image, 3, track.playbackKey)
+        } else if let image = picUrl.resizedImageURL(768).flatMap({ ImageCache.shared.cachedImage(for: $0) }) {
+            nowPlayingMorphArtwork = (image, 2, track.playbackKey)
+        } else if let image = picUrl.resizedImageURL(128).flatMap({ ImageCache.shared.cachedImage(for: $0) }) {
+            nowPlayingMorphArtwork = (image, 1, track.playbackKey)
+        } else {
+            nowPlayingMorphArtwork = nil
+        }
+    }
+
+    /// 切歌与高清升级：种子先行，播放页 loadArtwork
+    /// 把 1500 变体入缓存后短轮询升级（有界四档，
+    /// 升满即停）。
+    private func refreshNowPlayingMorphArtwork() async {
+        seedNowPlayingMorphArtwork()
+        let key = player.currentTrack?.playbackKey
+        for delay in [250, 600, 1200, 2500] {
+            if nowPlayingMorphArtwork?.rank == 3 { return }
+            try? await Task.sleep(for: .milliseconds(delay))
+            if Task.isCancelled { return }
+            guard player.currentTrack?.playbackKey == key else { return }
+            seedNowPlayingMorphArtwork()
+        }
+    }
+
+    // MARK: 下滑拖动（跟手、可中断反抓）
+
+    private var nowPlayingDragGesture: some Gesture {
+        DragGesture(minimumDistance: 12)
+            .onChanged { value in
+                handleNowPlayingDragChanged(value)
+            }
+            .onEnded { value in
+                handleNowPlayingDragEnded(value)
+            }
+    }
+
+    private func handleNowPlayingDragChanged(_ value: DragGesture.Value) {
+        guard nowPlayingOverlayMounted else { return }
+        if nowPlayingPhase != .dragging {
+            guard nowPlayingDragGateAllows(value) else { return }
+            nowPlayingPhase = .dragging
+            nowPlayingDragStartProgress = currentNowPlayingVisualProgress()
+            nowPlayingDragSamples = [(value.time, value.translation.height)]
+            nowPlayingFrameProbe.start()
+            setNowPlayingProgressWithoutAnimation(nowPlayingDragStartProgress)
+            logWindowBarEvent(
+                "转场形变",
+                detail: "drag begin p=\(String(format: "%.2f", nowPlayingDragStartProgress))"
+            )
+            return
+        }
+        nowPlayingDragSamples.append((value.time, value.translation.height))
+        if nowPlayingDragSamples.count > 4 {
+            nowPlayingDragSamples.removeFirst(nowPlayingDragSamples.count - 4)
+        }
+        // 1:1 跟手：卡片顶边位移与手指位移相等，
+        // progress 按「源顶边→屏顶」行程换算（容器
+        // 本地坐标）。
+        let travel = max(
+            nowPlayingLocalSourceCardFrame.minY - nowPlayingLocalFullFrame.minY,
+            1
+        )
+        let next = nowPlayingDragStartProgress - value.translation.height / travel
+        nowPlayingProgress = min(max(next, 0), 1)
+    }
+
+    private func handleNowPlayingDragEnded(_ value: DragGesture.Value) {
+        guard nowPlayingPhase == .dragging else { return }
+        nowPlayingDragSamples.append((value.time, value.translation.height))
+        let velocity = nowPlayingDragVelocity()
+        if nowPlayingProgress < 0.65 || velocity > 600 {
+            logWindowBarEvent(
+                "转场形变",
+                detail: "drag end collapse p=\(String(format: "%.2f", nowPlayingProgress)) v=\(Int(velocity))"
+            )
+            if player.showNowPlaying {
+                // 意图翻假，onChange 驱动收起动画。
+                player.showNowPlaying = false
+            } else {
+                beginNowPlayingCollapse()
+            }
+        } else {
+            logWindowBarEvent(
+                "转场形变",
+                detail: "drag end expand p=\(String(format: "%.2f", nowPlayingProgress)) v=\(Int(velocity))"
+            )
+            startNowPlayingExpandAnimation(fromCurrent: true)
+        }
+    }
+
+    /// 拖动接管门：起手须在卡片当前帧内、顶部区
+    /// （封面底边 +30pt 以内；歌词/队列态目标为紧
+    /// 凑帧，门随之收窄到头部区，歌词滚动不误触），
+    /// 且竖直主导向下。进度条/控件区起手不接管。
+    private func nowPlayingDragGateAllows(_ value: DragGesture.Value) -> Bool {
+        let translation = value.translation
+        guard translation.height > 0,
+              abs(translation.height) > abs(translation.width) * 1.2 else {
+            return false
+        }
+        let progress = currentNowPlayingVisualProgress()
+        let source = nowPlayingLocalSourceCardFrame
+        let full = nowPlayingLocalFullFrame
+        let cardTop = source.minY + (full.minY - source.minY) * progress
+        let cardBottom = source.maxY + (full.maxY - source.maxY) * progress
+        let start = value.startLocation
+        guard start.y >= cardTop - 4, start.y <= cardBottom + 4 else {
+            return false
+        }
+        let targetBottom = nowPlayingArtworkTarget.map {
+            $0.visualFrame.maxY - nowPlayingContainerGlobalFrame.minY
+        } ?? 320
+        return start.y <= targetBottom + 30
+    }
+
+    private func nowPlayingDragVelocity() -> CGFloat {
+        guard let first = nowPlayingDragSamples.first,
+              let last = nowPlayingDragSamples.last,
+              last.time > first.time else {
+            return 0
+        }
+        let dt = last.time.timeIntervalSince(first.time)
+        guard dt > 0.01 else { return 0 }
+        return (last.translationY - first.translationY) / CGFloat(dt)
+    }
+
+    private func nowPlayingFrameDesc(_ frame: CGRect) -> String {
+        "(\(Int(frame.minX)),\(Int(frame.minY)),\(Int(frame.width))x\(Int(frame.height)))"
     }
 
     @ViewBuilder
@@ -665,22 +1219,6 @@ public struct IOSMainWindow: View {
         // layout and the pages scroll exactly as they do without a wallpaper.
         tabInterface
             .background(Color(uiColor: .systemBackground).ignoresSafeArea())
-    }
-
-    private func nowPlayingPresentation() -> some View {
-        IOSNowPlayingPresentation(
-            isPresented: showNowPlayingBinding,
-            onGestureLog: { detail in
-                logWindowBarEvent("播放页手势", detail: detail)
-            }
-        ) {
-            // 操作反馈条由窗口级反馈窗口呈现（覆盖播放页
-            // 与其内歌手页），播放页内不再自带 toast 层。
-            NowPlayingView()
-                .environment(player)
-                .environment(AccountStore.shared)
-                .environment(SettingsManager.shared)
-        }
     }
 
     @ViewBuilder
@@ -976,7 +1514,8 @@ public struct IOSMainWindow: View {
             selectedTab: selectedTab,
             resolvedColorScheme: resolvedColorScheme,
             transitionNamespace: playerTransitionNamespace,
-            transitionID: playerTransitionID
+            transitionID: playerTransitionID,
+            contentHidden: nowPlayingOverlayMounted
         ) {
             player.showNowPlaying = true
         }
@@ -1759,6 +2298,10 @@ private struct MiniPlayerAccessoryView: View {
     let resolvedColorScheme: ColorScheme
     let transitionNamespace: Namespace.ID
     let transitionID: String
+    /// fix206：overlay 形变挂载期间内容透明（卡片严
+    /// 丝合缝遮盖同一帧），accessory 本身不关、帧
+    /// 照常上报，落位卸载同帧恢复。
+    let contentHidden: Bool
     let onExpand: () -> Void
 
     /// 当前可见详情页沉浸背景明暗（G6）：详情页在
@@ -1826,12 +2369,14 @@ private struct MiniPlayerAccessoryView: View {
         resolvedColorScheme: ColorScheme,
         transitionNamespace: Namespace.ID,
         transitionID: String,
+        contentHidden: Bool,
         onExpand: @escaping () -> Void
     ) {
         self.selectedTab = selectedTab
         self.resolvedColorScheme = resolvedColorScheme
         self.transitionNamespace = transitionNamespace
         self.transitionID = transitionID
+        self.contentHidden = contentHidden
         self.onExpand = onExpand
     }
 
@@ -1853,6 +2398,21 @@ private struct MiniPlayerAccessoryView: View {
         .tint(Theme.accent)
         .animation(Theme.Animation.smooth, value: miniPlayerInk)
         .animation(Theme.Animation.smooth, value: miniPlayerColorScheme)
+        // fix206：accessory 全局帧上报（形变源帧）。
+        // 外层铺满 accessory 提案区，量到的是系统
+        // 玻璃胶囊帧；底栏常态与滚动收缩两态各报各
+        // 的实际帧。形变期内容透明但帧照常上报。
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: NowPlayingAccessoryFramePreferenceKey.self,
+                    value: proxy.frame(in: .global)
+                )
+            }
+        }
+        .opacity(contentHidden ? 0 : 1)
+        .allowsHitTesting(!contentHidden)
     }
 }
 
@@ -2109,6 +2669,380 @@ private struct TabSnapshotView: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
         coordinator.registry.unregisterOverlay(uiView)
+    }
+}
+
+// MARK: - fix206 overlay 卡片形变转场类型
+
+enum NowPlayingTransitionPhase {
+    case idle
+    case preparing
+    case expanding
+    case expanded
+    case collapsing
+    case dragging
+}
+
+/// 一次形变动画的起始记录：中途反抓时按贝塞尔曲线
+/// 求当前视觉进度，保证抓取瞬间不跳变。
+struct NowPlayingAnimationRecord {
+    let date: Date
+    let from: CGFloat
+    let to: CGFloat
+    let duration: Double
+    let curve: (Double, Double, Double, Double)
+
+    /// 三次贝塞尔缓动求值：给定 x（时间分数）二分
+    /// 解 t 再求 y（进度分数）。
+    static func cubicBezierY(
+        x: Double,
+        curve: (Double, Double, Double, Double)
+    ) -> Double {
+        let (x1, y1, x2, y2) = curve
+        func sampleX(_ t: Double) -> Double {
+            let u = 1 - t
+            return 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t
+        }
+        func sampleY(_ t: Double) -> Double {
+            let u = 1 - t
+            return 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t
+        }
+        var low = 0.0
+        var high = 1.0
+        var t = min(max(x, 0), 1)
+        for _ in 0..<24 {
+            let current = sampleX(t)
+            if abs(current - x) < 0.0001 {
+                break
+            }
+            if current < x {
+                low = t
+            } else {
+                high = t
+            }
+            t = (low + high) / 2
+        }
+        return sampleY(t)
+    }
+}
+
+/// 形变卡片内的播放页层：Equatable 恒等使卡片逐帧
+/// 重算几何时跳过播放页子树重估（帧率约束）；播放
+/// 页内部 @Observable 读数仍独立驱动其更新，切歌/
+/// 播放状态变化不受影响。
+private struct NowPlayingMorphPlayerLayer: View, Equatable {
+    let isPresented: Binding<Bool>
+    let player: PlayerService
+    let onGestureLog: (String) -> Void
+
+    static func == (
+        lhs: NowPlayingMorphPlayerLayer,
+        rhs: NowPlayingMorphPlayerLayer
+    ) -> Bool {
+        true
+    }
+
+    var body: some View {
+        IOSNowPlayingPresentation(
+            isPresented: isPresented,
+            onGestureLog: onGestureLog
+        ) {
+            // 操作反馈条由窗口级反馈窗口呈现（覆盖播放
+            // 页与其内歌手页），播放页内不再自带 toast
+            // 层。封面由 overlay 单元素封面接管
+            // （externalArtwork），本页只留槽位与锚点。
+            NowPlayingView(externalArtwork: true)
+                .environment(player)
+                .environment(AccountStore.shared)
+                .environment(SettingsManager.shared)
+        }
+    }
+}
+
+/// overlay 形变卡片（fix206）：progress 经
+/// animatableData 逐帧插值，body 只做 frame/offset/
+/// scale/opacity 几何计算，满足帧率约束——播放页
+/// 层固定屏幕尺寸只被 offset 与卡片 clip 影响（不
+/// 逐帧重排），封面为单元素固定尺寸图层只做
+/// scale+offset+圆角插值（已解码图层缩放，不重解
+/// 码），背景磨砂为静态材质层与播放页不透明背景
+/// 交叉淡化（不逐帧重算渐变采样），复刻迷你栏层
+/// 固定源尺寸只做透明度淡化。
+private struct NowPlayingMorphCard<Content: View>: View, Animatable {
+    var progress: CGFloat
+    let sourceCardFrame: CGRect
+    let sourceArtworkFrame: CGRect
+    let target: NowPlayingArtworkTargetGeometry?
+    /// 全屏帧（容器本地坐标，原点为负安全区边距）。
+    let fullFrame: CGRect
+    /// 播放层帧（安全区帧，容器本地坐标）：播放页
+    /// 以此尺寸布局，与原 cover 安全区口径一致。
+    let playerFrame: CGRect
+    let artworkImage: PlatformImage?
+    let replicaInk: Color
+    let replicaScheme: ColorScheme
+    let replicaTitle: String
+    let replicaArtist: String
+    let replicaIsPlaying: Bool
+    let playerInteractive: Bool
+    @ViewBuilder let content: () -> Content
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    var body: some View {
+        let p = min(max(progress, 0), 1)
+        let card = cardFrame(p)
+        let radius = sourceCardFrame.height / 2 * (1 - p)
+        let playerOpacity = smoothstep(0.15, 0.55, p)
+        let replicaOpacity = 1 - smoothstep(0.05, 0.3, p)
+        let baseOpacity = 1 - smoothstep(0.5, 0.65, p)
+        let art = artworkGeometry(p)
+
+        ZStack(alignment: .topLeading) {
+            // 磨砂承接层：静态材质，形变前段承接卡片
+            // 不透明度，播放页背景淡入后退出。
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .frame(width: card.width, height: card.height)
+                .opacity(baseOpacity)
+
+            // 播放页层：固定安全区尺寸、屏幕坐标恒定，
+            // 只被卡片 clip 裁出与透明度淡化。
+            content()
+                .frame(width: playerFrame.width, height: playerFrame.height)
+                .offset(
+                    x: playerFrame.minX - card.minX,
+                    y: playerFrame.minY - card.minY
+                )
+                .opacity(playerOpacity)
+                .allowsHitTesting(playerInteractive)
+
+            // 复刻迷你栏层：固定源尺寸贴在源位置，前
+            // 段淡出（起手与 accessory 像素级重合）。
+            if replicaOpacity > 0.001 {
+                replicaLayer
+                    .frame(
+                        width: sourceCardFrame.width,
+                        height: sourceCardFrame.height
+                    )
+                    .offset(
+                        x: sourceCardFrame.minX - card.minX,
+                        y: sourceCardFrame.minY - card.minY
+                    )
+                    .opacity(replicaOpacity)
+                    .allowsHitTesting(false)
+            }
+
+            // 单元素封面：全程唯一可见封面。
+            artworkLayer(art, card: card)
+                .allowsHitTesting(false)
+        }
+        .frame(width: card.width, height: card.height, alignment: .topLeading)
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        // 卡片阴影挂在 clip 之外（起手对齐 accessory
+        // 玻璃阴影，落位全屏时归零）。
+        .shadow(
+            color: .black.opacity(0.18 * Double(1 - p)),
+            radius: 12 * (1 - p),
+            y: 4 * (1 - p)
+        )
+        .position(x: card.midX, y: card.midY)
+    }
+
+    // MARK: 几何
+
+    private func cardFrame(_ p: CGFloat) -> CGRect {
+        CGRect(
+            x: lerp(sourceCardFrame.minX, fullFrame.minX, p),
+            y: lerp(sourceCardFrame.minY, fullFrame.minY, p),
+            width: lerp(sourceCardFrame.width, fullFrame.width, p),
+            height: lerp(sourceCardFrame.height, fullFrame.height, p)
+        )
+    }
+
+    private struct ArtworkMorphGeometry {
+        let layoutSide: CGFloat
+        let scale: CGFloat
+        let center: CGPoint
+        let clipRadius: CGFloat
+        let shadowOpacity: Double
+        let shadowRadius: CGFloat
+        let shadowY: CGFloat
+    }
+
+    private func artworkGeometry(_ p: CGFloat) -> ArtworkMorphGeometry {
+        let resolvedTarget = target ?? fallbackTarget
+        let layoutSide = max(resolvedTarget.layoutFrame.width, 1)
+        let side = lerp(
+            sourceArtworkFrame.width,
+            resolvedTarget.visualFrame.width,
+            p
+        )
+        let scale = side / layoutSide
+        let visualRadius = lerp(
+            Theme.Radius.small,
+            resolvedTarget.visualCornerRadius,
+            p
+        )
+        return ArtworkMorphGeometry(
+            layoutSide: layoutSide,
+            scale: scale,
+            center: CGPoint(
+                x: lerp(
+                    sourceArtworkFrame.midX,
+                    resolvedTarget.visualFrame.midX,
+                    p
+                ),
+                y: lerp(
+                    sourceArtworkFrame.midY,
+                    resolvedTarget.visualFrame.midY,
+                    p
+                )
+            ),
+            clipRadius: visualRadius / max(scale, 0.001),
+            shadowOpacity: Double(lerp(0, 0.35, p)),
+            shadowRadius: lerp(0, 28, p),
+            shadowY: lerp(0, 12, p)
+        )
+    }
+
+    /// 目标帧未到时的估算落位（紧凑布局口径：宽=
+    /// 屏宽×0.853、中心约安全区高 38%）；真实目标
+    /// 到达后封面以动画跟随修正。
+    private var fallbackTarget: NowPlayingArtworkTargetGeometry {
+        let side = min(playerFrame.width * 0.853, playerFrame.height * 0.45)
+        let frame = CGRect(
+            x: playerFrame.midX - side / 2,
+            y: playerFrame.minY + playerFrame.height * 0.38 - side / 2,
+            width: side,
+            height: side
+        )
+        return NowPlayingArtworkTargetGeometry(
+            layoutFrame: frame,
+            visualFrame: frame,
+            visualCornerRadius: Theme.Radius.large
+        )
+    }
+
+    private func artworkLayer(
+        _ art: ArtworkMorphGeometry,
+        card: CGRect
+    ) -> some View {
+        Group {
+            if let artworkImage {
+                Image(platformImage: artworkImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                Rectangle()
+                    .fill(.white.opacity(0.08))
+                    .overlay {
+                        Image(systemName: "music.note")
+                            .font(.system(size: 48, weight: .light))
+                            .foregroundStyle(.white.opacity(0.3))
+                    }
+            }
+        }
+        .frame(width: art.layoutSide, height: art.layoutSide)
+        .clipShape(
+            RoundedRectangle(cornerRadius: art.clipRadius, style: .continuous)
+        )
+        .shadow(
+            color: .black.opacity(art.shadowOpacity),
+            radius: art.shadowRadius,
+            y: art.shadowY
+        )
+        .scaleEffect(art.scale)
+        .position(
+            x: art.center.x - card.minX,
+            y: art.center.y - card.minY
+        )
+        // 展开落位后目标变化（歌词/队列开合、暂停缩
+        // 放）时封面以页面同款弹簧跟随到新目标。
+        .animation(ImmersiveArtworkTransition.animation, value: target)
+    }
+
+    // MARK: 复刻迷你栏层
+
+    /// 与 MiniPlayerBar 同尺寸常量的静态复刻：玻璃胶
+    /// 囊 + 歌名/歌手 + 播放/下一首字形（封面由单
+    /// 元素封面层绘制，此处只留占位）。尺寸常量与
+    /// MiniPlayerBarContent 对齐：展开封面 34/字号
+    /// 14·12/间距 10/尾距 14/播放钮 34/下一首 38；
+    /// inline 封面 32/字号 13·11/间距 8/尾距 10。
+    private var replicaLayer: some View {
+        let isInline = sourceCardFrame.width < 300
+        let spacing: CGFloat = isInline ? 8 : 10
+        let trailing: CGFloat = isInline ? 10 : 14
+        let playWidth: CGFloat = 34
+        let nextWidth: CGFloat = isInline ? 0 : 38
+        let buttonHeight: CGFloat = isInline ? 32 : 34
+        let artLeading = sourceArtworkFrame.minX - sourceCardFrame.minX
+        let artCenterY = sourceArtworkFrame.midY - sourceCardFrame.minY
+        let textLeading = artLeading + sourceArtworkFrame.width + spacing
+        let playMinX = sourceCardFrame.width - trailing
+            - nextWidth - (isInline ? 0 : spacing) - playWidth
+        let textWidth = max(playMinX - spacing - textLeading, 0)
+        let textHeight: CGFloat = isInline ? 31 : 33
+
+        return ZStack(alignment: .topLeading) {
+            Color.clear
+                .glassEffect(
+                    .regular,
+                    in: RoundedRectangle(
+                        cornerRadius: sourceCardFrame.height / 2,
+                        style: .continuous
+                    )
+                )
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: replicaTitle)
+                    .font(AppFont.font(size: isInline ? 13 : 14, weight: .semibold))
+                    .lineLimit(1)
+                Text(verbatim: replicaArtist)
+                    .font(AppFont.font(size: isInline ? 11 : 12, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(replicaInk)
+            .frame(width: textWidth, alignment: .leading)
+            .offset(x: textLeading, y: artCenterY - textHeight / 2)
+
+            Image(systemName: replicaIsPlaying ? "pause.fill" : "play.fill")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(replicaInk)
+                .frame(width: playWidth, height: buttonHeight)
+                .offset(x: playMinX, y: artCenterY - buttonHeight / 2)
+
+            if !isInline {
+                Image(systemName: "forward.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(replicaInk)
+                    .frame(width: nextWidth, height: buttonHeight)
+                    .offset(
+                        x: sourceCardFrame.width - trailing - nextWidth,
+                        y: artCenterY - buttonHeight / 2
+                    )
+            }
+        }
+        .environment(\.colorScheme, replicaScheme)
+    }
+
+    // MARK: 插值工具
+
+    private func lerp(_ from: CGFloat, _ to: CGFloat, _ p: CGFloat) -> CGFloat {
+        from + (to - from) * p
+    }
+
+    private func smoothstep(
+        _ edge0: CGFloat,
+        _ edge1: CGFloat,
+        _ x: CGFloat
+    ) -> Double {
+        let t = min(max((x - edge0) / (edge1 - edge0), 0), 1)
+        return Double(t * t * (3 - 2 * t))
     }
 }
 

@@ -1,3 +1,4 @@
+import QuartzCore
 import SwiftUI
 
 #if os(iOS)
@@ -334,6 +335,161 @@ private struct NowPlayingEdgeDismissInstaller: UIViewRepresentable {
         ) -> Bool {
             true
         }
+    }
+}
+
+#endif
+
+// MARK: - fix206 overlay 卡片形变转场（路线 B spike）
+
+/// 播放页封面的目标几何（全局坐标）：layoutFrame 是封面
+/// 槽位（未计暂停缩放），visualFrame 是计入暂停缩放后
+/// 实际可见的封面帧，visualCornerRadius 是可见帧对应
+/// 的圆角（layout 圆角乘缩放系数）。overlay 的单元素
+/// 封面按 visualFrame 落位，起手/落位零跳变以此为准。
+struct NowPlayingArtworkTargetGeometry: Equatable {
+    var layoutFrame: CGRect
+    var visualFrame: CGRect
+    var visualCornerRadius: CGFloat
+
+    static func == (
+        lhs: NowPlayingArtworkTargetGeometry,
+        rhs: NowPlayingArtworkTargetGeometry
+    ) -> Bool {
+        lhs.layoutFrame == rhs.layoutFrame
+            && lhs.visualFrame == rhs.visualFrame
+            && lhs.visualCornerRadius == rhs.visualCornerRadius
+    }
+}
+
+/// 迷你栏 accessory（tabViewBottomAccessory 内容）的全局
+/// 帧上报。底栏常态与滚动收缩态各报各的实际帧，overlay
+/// 卡片起手直接用上报值，不做位置推算。
+struct NowPlayingAccessoryFramePreferenceKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next.width > 0, next.height > 0 {
+            value = next
+        }
+    }
+}
+
+/// 迷你栏封面位的全局帧上报（形变起手封面帧）。
+struct NowPlayingMiniArtworkFramePreferenceKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next.width > 0, next.height > 0 {
+            value = next
+        }
+    }
+}
+
+/// 播放页大封面的目标几何上报（形变落位封面帧）。
+/// 紧凑布局经锚点换算、宽屏/横屏经封面背景几何，两条
+/// 路共用此键；歌词/队列态锚点高度为 0 时不覆盖上一帧
+/// 有效目标（保留展开态落位，供收起形变使用）。
+struct NowPlayingArtworkTargetPreferenceKey: PreferenceKey {
+    static var defaultValue: NowPlayingArtworkTargetGeometry? = nil
+
+    static func reduce(
+        value: inout NowPlayingArtworkTargetGeometry?,
+        nextValue: () -> NowPlayingArtworkTargetGeometry?
+    ) {
+        if let next = nextValue(),
+           next.visualFrame.width > 0,
+           next.visualFrame.height > 0 {
+            value = next
+        }
+    }
+}
+
+extension CGRect {
+    /// 绕中心缩放后的帧（封面暂停缩放的可见帧换算）。
+    func scaledAroundCenter(by factor: CGFloat) -> CGRect {
+        let scaledWidth = width * factor
+        let scaledHeight = height * factor
+        return CGRect(
+            x: midX - scaledWidth / 2,
+            y: midY - scaledHeight / 2,
+            width: scaledWidth,
+            height: scaledHeight
+        )
+    }
+}
+
+#if os(iOS)
+/// 形变期帧率探针（fix206）：只在形变/拖动期间运行，
+/// 记录相邻帧间隔，结算时一次性经日志落诊断。回调只
+/// 做时间戳减法与计数，不触碰视图树，自身开销可忽略；
+/// 120Hz 下正常帧间隔约 8.33ms，>16.7ms 记为掉帧
+/// （>2× 正常帧时长）。start 在已有会话运行时保留计
+/// 数（拖动→收起动画衔接不丢帧样本），结算后下一次
+/// start 重新计数。display link 挂主 runloop、启停
+/// 均在主线程调用，计数状态只在主线程访问。
+final class NowPlayingTransitionFrameProbe: NSObject {
+    private var displayLink: CADisplayLink?
+    private var lastTimestamp: CFTimeInterval = 0
+    private var frameCount = 0
+    private var droppedCount = 0
+    private var worstIntervalMs: Double = 0
+    private var totalIntervalMs: Double = 0
+    private var intervalCount = 0
+
+    func start() {
+        guard displayLink == nil else { return }
+        lastTimestamp = 0
+        frameCount = 0
+        droppedCount = 0
+        worstIntervalMs = 0
+        totalIntervalMs = 0
+        intervalCount = 0
+        let link = CADisplayLink(
+            target: self,
+            selector: #selector(handleFrame(_:))
+        )
+        link.preferredFrameRateRange = CAFrameRateRange(
+            minimum: 80,
+            maximum: 120,
+            preferred: 120
+        )
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    /// 停止并返回结算文案（帧数/最差间隔/掉帧次数/平均
+    /// fps）；无有效采样时返回 nil，调用方不落日志。
+    func stopAndSummarize() -> String? {
+        stop()
+        guard intervalCount > 0 else { return nil }
+        let averageMs = totalIntervalMs / Double(intervalCount)
+        let averageFPS = averageMs > 0 ? 1000.0 / averageMs : 0
+        return "frames=\(frameCount) worst=\(String(format: "%.1f", worstIntervalMs))ms dropped=\(droppedCount) avgFPS=\(String(format: "%.1f", averageFPS))"
+    }
+
+    private func stop() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @objc private func handleFrame(_ link: CADisplayLink) {
+        let timestamp = link.timestamp
+        frameCount += 1
+        if lastTimestamp > 0 {
+            let intervalMs = (timestamp - lastTimestamp) * 1000
+            intervalCount += 1
+            totalIntervalMs += intervalMs
+            if intervalMs > worstIntervalMs {
+                worstIntervalMs = intervalMs
+            }
+            if intervalMs > 16.7 {
+                droppedCount += 1
+            }
+        }
+        lastTimestamp = timestamp
     }
 }
 

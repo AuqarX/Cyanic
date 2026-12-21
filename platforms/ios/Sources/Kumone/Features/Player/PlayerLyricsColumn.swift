@@ -219,12 +219,45 @@ extension NowPlayingView {
                         ? size.width / 2
                         : compactFrame.midX
 
-                    immersiveArtworkSurface(isExpanded: showsExpandedArtwork)
-                        .frame(width: targetFrame.width, height: targetFrame.height)
-                        .position(x: targetCenterX, y: targetFrame.midY)
-                        // 沉浸封面（zoom 形变源为迷你栏
-                        // 封面，系统缩放本页呈现）。
-                        .accessibilityIdentifier("immersiveArtwork")
+                    // fix206：目标几何上报给 overlay 形变。
+                    // 布局帧与下方封面面同口径（帧宽高 +
+                    // 目标中心），换算到全局坐标；可见帧
+                    // 按暂停缩放（展开态 0.733）绕中心
+                    // 换算。歌词/队列态目标为紧凑帧，
+                    // overlay 封面随之缩到歌名行左侧。
+                    let layoutFrame = CGRect(
+                        x: targetCenterX - targetFrame.width / 2,
+                        y: targetFrame.minY,
+                        width: targetFrame.width,
+                        height: targetFrame.height
+                    )
+                    let pauseScale: CGFloat = showsExpandedArtwork
+                        && !player.isPlaying
+                        && appSettings.shrinksPausedArtwork ? 0.733 : 1
+                    let proxyOrigin = proxy.frame(in: .global).origin
+                    let globalLayoutFrame = layoutFrame.offsetBy(
+                        dx: proxyOrigin.x,
+                        dy: proxyOrigin.y
+                    )
+                    Color.clear.preference(
+                        key: NowPlayingArtworkTargetPreferenceKey.self,
+                        value: NowPlayingArtworkTargetGeometry(
+                            layoutFrame: globalLayoutFrame,
+                            visualFrame: globalLayoutFrame.scaledAroundCenter(by: pauseScale),
+                            visualCornerRadius: (showsExpandedArtwork
+                                ? Theme.Radius.large
+                                : Theme.Radius.standard) * pauseScale
+                        )
+                    )
+
+                    if !externalArtwork {
+                        immersiveArtworkSurface(isExpanded: showsExpandedArtwork)
+                            .frame(width: targetFrame.width, height: targetFrame.height)
+                            .position(x: targetCenterX, y: targetFrame.midY)
+                            // 沉浸封面（zoom 形变源为迷你栏
+                            // 封面，系统缩放本页呈现）。
+                            .accessibilityIdentifier("immersiveArtwork")
+                    }
                 }
             }
             .allowsHitTesting(false)
