@@ -298,6 +298,20 @@ enum PlaybackQueuePlan {
         check(nextDecision(orderCount: 3, currentIndex: 2, repeatMode: .one, shuffleEnabled: true) == .wrap(reshuffle: false))
         check(nextDecision(orderCount: 0, currentIndex: -1, repeatMode: .all, shuffleEnabled: false) == .none)
 
+        // fix194 列表循环续播语义：队尾预取追加后，
+        // 旧队尾的推进决策由 wrap 变 start（新歌接
+        // 在旧队尾之后），回绕只在新队尾发生；随机
+        // +列表循环追加集合保全且新队尾仍 wrap 重洗。
+        var rng5 = SeededGenerator(seed: 11)
+        let extended = appendedOrder(order: [0, 1, 2], base: 3, count: 2, shuffle: false, using: &rng5)
+        check(extended == [0, 1, 2, 3, 4])
+        check(nextDecision(orderCount: extended.count, currentIndex: 2, repeatMode: .all, shuffleEnabled: false) == .start(position: 3))
+        check(nextDecision(orderCount: extended.count, currentIndex: 4, repeatMode: .all, shuffleEnabled: false) == .wrap(reshuffle: false))
+        var rng6 = SeededGenerator(seed: 11)
+        let extendedShuffled = appendedOrder(order: [2, 0, 1], base: 3, count: 2, shuffle: true, using: &rng6)
+        check(extendedShuffled.count == 5 && Set(extendedShuffled) == Set([0, 1, 2, 3, 4]))
+        check(nextDecision(orderCount: extendedShuffled.count, currentIndex: 4, repeatMode: .all, shuffleEnabled: true) == .wrap(reshuffle: true))
+
         return (passed, total)
     }
 

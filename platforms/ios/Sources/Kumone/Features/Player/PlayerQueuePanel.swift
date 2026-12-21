@@ -40,7 +40,7 @@ struct CompactQueueContent: View {
                     Image(systemName: player.repeatMode == .one ? "repeat.1" : "repeat")
                 }
                 modeButton(
-                    label: player.autoPlayEnabled ? "关闭自动续播" : "自动续播",
+                    label: autoPlayLabel,
                     isActive: player.autoPlayEnabled,
                     isEnabled: player.autoPlayAvailable,
                     action: toggleAutoPlayWithBanner
@@ -236,13 +236,20 @@ struct CompactQueueContent: View {
             : (title: "随机播放已关闭", subtitle: "歌曲将按顺序播放。"))
     }
 
+    /// 自动续播胶囊文案（fix194）：单曲循环不续播
+    /// 为明示例外，胶囊标签直接注明。
+    private var autoPlayLabel: String {
+        let base = player.autoPlayEnabled ? "关闭自动续播" : "自动续播"
+        return player.repeatMode == .one ? "\(base)（单曲循环时不续播）" : base
+    }
+
     private func cycleRepeatWithBanner() {
         player.cycleRepeatMode()
         switch player.repeatMode {
         case .all:
-            showModeBanner((title: "循环播放已打开", subtitle: "播放列表将循环播放。"))
+            showModeBanner((title: "循环播放已打开", subtitle: "播放列表将循环播放；自动续播开启时队尾会先追加新歌。"))
         case .one:
-            showModeBanner((title: "单曲循环已打开", subtitle: "当前歌曲将重复播放。"))
+            showModeBanner((title: "单曲循环已打开", subtitle: "当前歌曲将重复播放（单曲循环时不自动续播）。"))
         case .off:
             showModeBanner((title: "循环播放已关闭", subtitle: "播放列表播完后将停止播放。"))
         }
@@ -253,7 +260,7 @@ struct CompactQueueContent: View {
         guard player.autoPlayAvailable else { return }
         player.toggleAutoPlay()
         showModeBanner(player.autoPlayEnabled
-            ? (title: "自动续播已打开", subtitle: "播放列表结束后将继续播放相似歌曲。")
+            ? (title: "自动续播已打开", subtitle: "队列播到末尾时将自动追加相似歌曲继续播放（单曲循环时不续播）。")
             : (title: "自动续播已关闭", subtitle: "播放列表结束后将停止播放。"))
     }
 

@@ -353,6 +353,9 @@ final class PlayerService {
         didSet {
             UserDefaults.standard.set(autoPlayEnabled, forKey: "player.autoPlay")
             if autoPlayEnabled {
+                // 重新开启续播即重置枯竭守卫（fix194）：
+                // 上一轮零新增暂停不带进新一轮。
+                resetAutoPlayDryGuard()
                 prefetchAutoPlayIfNeeded()
             } else {
                 autoPlayFetchTask?.cancel()
@@ -529,6 +532,11 @@ final class PlayerService {
     /// 官方沉浸刷歌流；网易云心动维持种子智能列表
     /// 重载口径。非心动队列为 nil。
     @ObservationIgnored private var heartbeatPlatform: LXCatalogPlatform?
+    /// 网易云心动红心歌单 id（fix194）：队尾续播以
+    /// 队尾曲为种子走 intelligence 列表再生（官方
+    /// 心动滚动语义），不再只靠 simiSong 通用续播
+    /// 枯竭见底。非网易云心动队列为 nil。
+    @ObservationIgnored private var heartbeatPlaylistID: Int?
     /// QQ 歌手漫游 Star Mix 电台 id（fix171）：队尾
     /// 续拉同一电台的下一批歌曲；非 Star Mix 队列
     /// 为 nil。卡片左下「当前曲」以此判归属。
@@ -740,6 +748,11 @@ final class PlayerService {
                      resumeAt: startOffset > 0 ? startOffset : nil,
                      autoAdvance: autoAdvance,
                      transitionEntry: startOffset > 0)
+        // fix194：起播即查队尾预取窗。原挂载点在 AutoMix
+        // drive 尾部（1Hz 节流且多重守卫后），队尾窗在
+        // 起播瞬间命中时不等下一 tick；预取守卫自带
+        // 距离与单飞判定，此处多调一次无副作用。
+        prefetchAutoPlayIfNeeded()
     }
 
     /// Removes queue entries by queue index and remaps every
@@ -3495,6 +3508,15 @@ final class PlayerService {
         } else {
             heartbeatPlatform = nil
         }
+        // fix194：网易云心动记住红心歌单 id，队尾续播
+        // 走 intelligence 再生；其余心动形态（QQ/酷狗/
+        // 酷我）与非心动队列清 nil。
+        if context?.kind == .heartbeat,
+           case .playlist(let playlistID) = source, playlistID > 0 {
+            heartbeatPlaylistID = playlistID
+        } else {
+            heartbeatPlaylistID = nil
+        }
         // QQ 歌手漫游 Star Mix 续拉标记（fix171）：
         // providerID "radio:<id>" 的歌单上下文记电台
         // id，队尾续拉同电台下一批；其余起播清掉。
@@ -3504,9 +3526,8 @@ final class PlayerService {
         } else {
             starMixRadioID = nil
         }
-        starMixDryBatches = 0
-        starMixRefillExhausted = false
-        starMixDryToastShown = false
+        resetAutoPlayDryGuard()
+        autoPlayRotation = 0
         isFMMode = false
         queue = tracks
         self.source = source
@@ -4136,6 +4157,10 @@ final class PlayerService {
             }
         }
         persistState()
+        // fix194：随机开关改变队尾种子与预取窗，重置
+        // 枯竭守卫并立即查预取。
+        resetAutoPlayDryGuard()
+        prefetchAutoPlayIfNeeded()
 #if os(iOS)
         refreshLXPreResolves()
 #endif
@@ -4145,6 +4170,10 @@ final class PlayerService {
         guard !isFMMode else { return }
         repeatMode = repeatMode.next
         pendingCycleOrder = nil
+        // fix194：循环模式切换重置续播枯竭守卫并立即
+        // 查队尾预取窗（单曲循环切走后队尾续播恢复）。
+        resetAutoPlayDryGuard()
+        prefetchAutoPlayIfNeeded()
 #if os(iOS)
         refreshLXPreResolves()
 #endif
@@ -4177,6 +4206,9 @@ final class PlayerService {
         autoPlayFetchTask?.cancel()
         autoPlayFetchTask = nil
         heartbeatPlatform = nil
+        heartbeatPlaylistID = nil
+        resetAutoPlayDryGuard()
+        autoPlayRotation = 0
         starMixRadioID = nil
         isFMMode = true
         shuffleEnabled = false
@@ -4331,33 +4363,24 @@ final class PlayerService {
         case .off:
             if userInitiated {
                 FeedbackCenter.shared.show(String(localized: "已经是最后一首了"), kind: .info)
-            } else if heartbeatPlatform == .tx || starMixRadioID != nil {
-                // QQ 心动听完续拉（fix170）：队列尾拉下一
-                // 批官方沉浸刷歌流继续播，不受自动续播
-                // 开关影响；取流失败如实停播。QQ 歌手漫
-                // 游 Star Mix（fix171）同口径续拉电台下
-                // 一批。
-                beginHandoffBackgroundTask(
-                    reason: starMixRadioID != nil ? "歌手漫游续拉取歌" : "心动续拉取歌")
-                autoPlayFetchTask?.cancel()
-                let token = userPlayBeganToken
-                autoPlayFetchTask = Task { [weak self] in
-                    guard let self else { return }
-                    let appended = await self.fetchAndAppendAutoPlayBatch(fromQueueEnd: true)
-                    guard !Task.isCancelled, token == self.userPlayBeganToken else { return }
-                    self.autoPlayFetchTask = nil
-                    guard self.isPlaying else { return }
-                    if appended > 0, self.currentIndex + 1 < self.effectiveOrder.count {
-                        self.startEffectivePosition(self.currentIndex + 1, autoAdvance: true)
-                    } else {
-                        self.stopAtQueueEnd()
-                    }
+            } else if heartbeatPlatform != nil || starMixRadioID != nil
+                || (autoPlayEnabled && autoPlayAvailable) {
+                // 队尾续播统一入口（fix194）：心动双平台
+                // 与 Star Mix 本身即续播语义，豁免自动
+                // 续播开关（原仅 QQ 心动/Star Mix 豁免，
+                // 网易云心动被开关门挡死）；普通队列走
+                // 开关+可用双门。取歌失败如实停播，原因
+                // 由取歌侧 toast 明示（见 stopAtQueueEnd
+                // 的 .fetchEmpty 口径）。
+                let handoffReason: String
+                if starMixRadioID != nil {
+                    handoffReason = "歌手漫游续拉取歌"
+                } else if heartbeatPlatform != nil {
+                    handoffReason = "心动续拉取歌"
+                } else {
+                    handoffReason = "自动续播取歌"
                 }
-            } else if autoPlayEnabled, autoPlayAvailable {
-                // AutoPlay: fetch the next similar batch and keep
-                // playing; a failed fetch stops with the real
-                // reason instead of retrying forever.
-                beginHandoffBackgroundTask(reason: "自动续播取歌")
+                beginHandoffBackgroundTask(reason: handoffReason)
                 autoPlayFetchTask?.cancel()
                 let token = userPlayBeganToken
                 autoPlayFetchTask = Task { [weak self] in
@@ -4372,11 +4395,14 @@ final class PlayerService {
                     if appended > 0, self.currentIndex + 1 < self.effectiveOrder.count {
                         self.startEffectivePosition(self.currentIndex + 1, autoAdvance: true)
                     } else {
-                        self.stopAtQueueEnd()
+                        self.stopAtQueueEnd(reason: .fetchEmpty)
                     }
                 }
+            } else if !autoPlayEnabled {
+                // fix194：开关关队尾停播给原因，不静默。
+                stopAtQueueEnd(reason: .switchOff)
             } else {
-                stopAtQueueEnd()
+                stopAtQueueEnd(reason: .unavailable)
             }
         case .all, .one:
             // 已由上方 .wrap 决策处理，不会到达。
@@ -4384,10 +4410,32 @@ final class PlayerService {
         }
     }
 
+    /// 队尾停播原因（fix194）：停播必须明示原因，
+    /// 不再静默停。switchOff/unavailable 由停播侧
+    /// toast；fetchEmpty 的具体原因（取歌失败/无新
+    /// 相似歌曲）已由取歌侧 toast，停播侧只记日志
+    /// 不重复弹。
+    private enum AutoPlayStopReason {
+        case switchOff
+        case unavailable
+        case fetchEmpty
+
+        var logDetail: String {
+            switch self {
+            case .switchOff:
+                return "自动续播已关闭，最后一首结束即停播，锁屏状态已同步为暂停。"
+            case .unavailable:
+                return "当前队列没有可用的相似歌曲来源，最后一首结束即停播，锁屏状态已同步为暂停。"
+            case .fetchEmpty:
+                return "续播取歌未取得新歌曲，最后一首结束即停播，锁屏状态已同步为暂停。"
+            }
+        }
+    }
+
     /// Natural queue end with repeat off (and no AutoPlay
     /// batch forthcoming): settle state, lock screen and the
     /// handoff background task together.
-    private func stopAtQueueEnd() {
+    private func stopAtQueueEnd(reason: AutoPlayStopReason = .fetchEmpty) {
         cancelTransition()
         isPlaying = false
         handoffAwaitingFirstAudio = false
@@ -4400,7 +4448,17 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .info, category: "后台衔接",
             message: "队列播完，正常结束",
-            detail: "最后一首结束且未开启列表循环，锁屏状态已同步为暂停。", runCategory: .playback)
+            detail: reason.logDetail, runCategory: .playback)
+        switch reason {
+        case .switchOff:
+            FeedbackCenter.shared.show(
+                String(localized: "自动续播已关闭，播放结束"), kind: .info)
+        case .unavailable:
+            FeedbackCenter.shared.show(
+                String(localized: "当前歌曲没有可用的相似歌曲来源，播放结束"), kind: .info)
+        case .fetchEmpty:
+            break
+        }
         endHandoffBackgroundTask(reason: "队列结束")
     }
 
@@ -4408,31 +4466,45 @@ final class PlayerService {
 
     @ObservationIgnored private var autoPlayFetchTask: Task<Void, Never>?
 
-    /// Star Mix dry-batch guard (fix172 复核 B1): the
-    /// 猜你喜欢 stream has no cursor, so a batch can
-    /// legitimately return only songs already queued.
-    /// Two consecutive zero-new batches suspend prefetch
-    /// refills for this queue instead of re-asking the
-    /// stream every couple of seconds and re-toasting;
-    /// a fresh play (starMixRadioID reassigned) resets.
-    @ObservationIgnored private var starMixDryBatches = 0
-    @ObservationIgnored private var starMixRefillExhausted = false
-    @ObservationIgnored private var starMixDryToastShown = false
+    /// AutoPlay dry-batch guard (fix172 复核 B1 起，
+    /// fix194 推广全部续播路径）：相似歌曲窗口与
+    /// 猜你喜欢流都没有游标，整批可能全是已入队
+    /// 歌曲。连续两批零新增即暂停本队列的预取续
+    /// 拉，不再每 tick 重取、不连弹 toast；队尾终
+    /// 局仍取一次。新起播/模式切换/重开开关重置。
+    @ObservationIgnored private var autoPlayDryBatches = 0
+    @ObservationIgnored private var autoPlayRefillExhausted = false
+    @ObservationIgnored private var autoPlayDryToastShown = false
+    /// 续播取歌轮换计数（fix194）：驱动 simiSong
+    /// offset 与酷狗/酷我搜索页轮换，窗口见底后
+    /// 换窗继续取；成功追加或空批都前进一格。
+    @ObservationIgnored private var autoPlayRotation = 0
+
+    private func resetAutoPlayDryGuard() {
+        autoPlayDryBatches = 0
+        autoPlayRefillExhausted = false
+        autoPlayDryToastShown = false
+    }
 
     /// Prefetch trigger: entering the last two effective
-    /// positions with repeat off fetches the next similar batch
-    /// early, so the queue page shows the continuation and the
-    /// handoff never waits on the network. One retry max.
+    /// positions fetches the next similar batch early, so
+    /// the queue page shows the continuation and the
+    /// handoff never waits on the network. Repeat-all
+    /// included (fix194): the appended batch extends the
+    /// effective order before the wrap decision is taken,
+    /// so the loop wraps at the new tail instead of never
+    /// continuing; repeat-one is the explicit exception.
     private func prefetchAutoPlayIfNeeded() {
-        // QQ 心动（fix170）在队尾两首内预拉下一批
-        // 沉浸刷歌流，不等播完才取流；QQ 歌手漫游
-        // Star Mix（fix171）同口径预拉电台下一批。
-        let heartbeatRefill = heartbeatPlatform == .tx || starMixRadioID != nil
+        // 心动双平台与 Star Mix 在队尾两首内预拉下
+        // 一批（fix170/171 口径，fix194 扩到网易云
+        // 心动），不等播完才取流；心动本身即续播
+        // 语义，豁免自动续播开关。
+        let heartbeatRefill = heartbeatPlatform != nil || starMixRadioID != nil
         guard (autoPlayEnabled && autoPlayAvailable) || heartbeatRefill,
-              repeatMode == .off,
+              repeatMode != .one,
               !isFMMode, currentIndex >= 0,
               effectiveOrder.count - currentIndex <= 2,
-              starMixRadioID == nil || !starMixRefillExhausted,
+              !autoPlayRefillExhausted,
               autoPlayFetchTask == nil else { return }
         autoPlayFetchTask = Task { [weak self] in
             guard let self else { return }
@@ -4441,12 +4513,13 @@ final class PlayerService {
         }
     }
 
-    /// Fetches one similar batch seeded by the queue tail and
-    /// appends it to both orders. Returns how many songs were
-    /// appended. Sources: NetEase official similar songs;
-    /// QQ official recommendation batches with same-artist
-    /// songs first (that catalogue exposes no per-song
-    /// similar endpoint in this app).
+    /// Fetches one similar batch and appends it to both
+    /// orders. Returns how many songs were appended.
+    /// fix194 取数防枯竭：网易云心动走 intelligence
+    /// 再生（队尾种子）；普通网易云多子种子 + offset
+    /// 轮换扩窗；QQ 心动沉浸流空批回退猜你喜欢流；
+    /// 酷狗/酷我搜索页轮换；空批换批重试一次；
+    /// dry 守卫推广全部路径。
     private func fetchAndAppendAutoPlayBatch(
         fromQueueEnd: Bool = false
     ) async -> Int {
@@ -4455,17 +4528,35 @@ final class PlayerService {
         // 被取消时，本批过期——不 append、不弹失败
         // 提示、不重试。
         let token = userPlayBeganToken
-        // Star Mix 续拉判定前置于种子平台（fix171 复
-        // 核 S4）：用户向队尾追加异平台曲后种子平台
-        // 漂移也不绕过电台续拉。
         let starMixID = starMixRadioID
-        guard let seed = autoPlaySeedTrack else { return 0 }
-        let platform = Self.autoPlayPlatform(for: seed)
-            ?? (starMixID != nil ? LXCatalogPlatform.tx : nil)
-        guard let platform else { return 0 }
+        let heartbeat = heartbeatPlatform
+        guard let seed = autoPlaySeedTrack else {
+            logAutoPlayDecision(seed: nil, platform: nil, source: "无种子",
+                                window: 0, fresh: 0, appended: 0)
+            return 0
+        }
+        // 平台判定前置（fix194）：心动/Star Mix 归属
+        // 平台优先于队尾种子平台，用户向队尾追加异
+        // 平台曲后种子平台漂移也不绕过续拉口径
+        // （fix171 Star Mix 口径推广到心动双平台）。
+        let platform: LXCatalogPlatform?
+        if starMixID != nil || heartbeat == .tx {
+            platform = .tx
+        } else if heartbeat == .wy {
+            platform = .wy
+        } else {
+            platform = Self.autoPlayPlatform(for: seed)
+        }
+        guard let platform else {
+            logAutoPlayDecision(seed: seed, platform: nil, source: "无可用平台",
+                                window: 0, fresh: 0, appended: 0)
+            return 0
+        }
         let existing = Set(activeQueue.map(\.playbackKey))
         var fetched: [Track] = []
         var failureReason: String?
+        var fetchSource = ""
+        var windowCount = 0
         for attempt in 0..<2 {
             do {
                 if let starMixID {
@@ -4473,8 +4564,10 @@ final class PlayerService {
                     // 无游标，续拉重复调用并按 songmid 对
                     // 队列去重；存量非 99 电台上下文走旧
                     // 电台路径。
+                    fetchSource = "歌手漫游"
                     if starMixID == "99" {
                         let batch = try await LXCatalogService.qqGuessTracks(first: false)
+                        windowCount = batch.count
                         let queueMids = Set(activeQueue.compactMap {
                             $0.sourceMetadata["songmid"]
                         })
@@ -4493,44 +4586,83 @@ final class PlayerService {
                             runCategory: .network, importance: .debug)
                     } else {
                         fetched = try await LXCatalogService.qqRadioTracks(id: starMixID)
+                        windowCount = fetched.count
                     }
-                    failureReason = nil
-                    break
-                }
-                switch platform {
-                case .wy:
-                    var seedID: Int? = seed.id > 0 ? seed.id : nil
-                    if seedID == nil {
-                        seedID = await LXCatalogService.matchingTrack(seed, on: "wy")?.id
+                } else {
+                    switch platform {
+                    case .wy:
+                        fetched = try await fetchNetEaseAutoPlayTracks(
+                            seed: seed, existing: existing, token: token,
+                            source: &fetchSource, window: &windowCount)
+                    case .tx:
+                        if heartbeat == .tx {
+                            // QQ 心动续拉（fix170）：下一批官方
+                            // 沉浸刷歌流原样续队，不按种子重排；
+                            // fix194：沉浸流去重后零新增时回
+                            // 退猜你喜欢流（同 Star Mix 99 口
+                            // 径按 songmid 去重）再判空。
+                            fetchSource = "沉浸流"
+                            var stream = try await LXCatalogService.immersiveStreamTracks(platform: .tx)
+                            windowCount = stream.count
+                            let streamFresh = stream
+                                .map { $0.normalizedForLXPlayback() }
+                                .filter { !existing.contains($0.playbackKey) }
+                            if streamFresh.isEmpty {
+                                fetchSource = "沉浸流+猜你喜欢"
+                                let guess = try await LXCatalogService.qqGuessTracks(first: false)
+                                windowCount += guess.count
+                                let queueMids = Set(activeQueue.compactMap {
+                                    $0.sourceMetadata["songmid"]
+                                })
+                                var batchSeen = Set<String>()
+                                stream = guess.filter { track in
+                                    guard let mid = track.sourceMetadata["songmid"],
+                                          !mid.isEmpty else { return true }
+                                    return !queueMids.contains(mid)
+                                        && batchSeen.insert(mid).inserted
+                                }
+                            }
+                            fetched = stream
+                        } else {
+                            fetchSource = "推荐"
+                            let batch = try await LXCatalogService.recommendedTracks(platform: platform, limit: 30)
+                            windowCount = batch.count
+                            let seedArtists = Set(seed.artists.map(\.name))
+                            fetched = batch.sorted { lhs, rhs in
+                                let lhsSame = lhs.artists.contains { seedArtists.contains($0.name) }
+                                let rhsSame = rhs.artists.contains { seedArtists.contains($0.name) }
+                                return lhsSame && !rhsSame
+                            }
+                        }
+                    case .kg, .kw:
+                        // Search-only sources: continue with the
+                        // seed artist's catalogue from official
+                        // search (no similarity endpoint exists).
+                        // fix194：搜索页随轮换计数翻页，首页
+                        // 见底后换页继续取。
+                        fetchSource = "歌手搜索"
+                        let artistName = seed.artists.first?.name ?? ""
+                        guard !artistName.isEmpty else { throw AutoPlayFetchError.noSeed }
+                        fetched = try await LXCatalogService.search(
+                            artistName, platform: platform,
+                            page: 1 + autoPlayRotation % 3, limit: 30)
+                        windowCount = fetched.count
+                    case .aggregate:
+                        throw AutoPlayFetchError.noSeed
                     }
-                    guard let seedID else { throw AutoPlayFetchError.noSeed }
-                    fetched = try await LXCatalogService.similarSongs(platform: .wy, id: seedID, limit: 20)
-                case .tx:
-                    if heartbeatPlatform == .tx {
-                        // QQ 心动续拉（fix170）：下一批官方
-                        // 沉浸刷歌流原样续队，不按种子重排。
-                        fetched = try await LXCatalogService.immersiveStreamTracks(platform: .tx)
-                        break
-                    }
-                    let batch = try await LXCatalogService.recommendedTracks(platform: platform, limit: 30)
-                    let seedArtists = Set(seed.artists.map(\.name))
-                    fetched = batch.sorted { lhs, rhs in
-                        let lhsSame = lhs.artists.contains { seedArtists.contains($0.name) }
-                        let rhsSame = rhs.artists.contains { seedArtists.contains($0.name) }
-                        return lhsSame && !rhsSame
-                    }
-                case .kg, .kw:
-                    // Search-only sources: continue with the
-                    // seed artist's catalogue from official
-                    // search (no similarity endpoint exists).
-                    let artistName = seed.artists.first?.name ?? ""
-                    guard !artistName.isEmpty else { throw AutoPlayFetchError.noSeed }
-                    fetched = try await LXCatalogService.search(
-                        artistName, platform: platform, page: 1, limit: 30)
-                case .aggregate:
-                    throw AutoPlayFetchError.noSeed
                 }
                 failureReason = nil
+                // 空批换批重试（fix194）：取到数据但去
+                // 重后零新增时，前进轮换计数换种子/换
+                // 窗再取一次，不直接判枯竭。
+                let attemptFresh = fetched
+                    .map { $0.normalizedForLXPlayback() }
+                    .filter { !existing.contains($0.playbackKey) }
+                if attemptFresh.isEmpty, attempt == 0 {
+                    guard token == userPlayBeganToken, !Task.isCancelled else { return 0 }
+                    autoPlayRotation += 1
+                    continue
+                }
                 break
             } catch {
                 failureReason = error.localizedDescription
@@ -4545,47 +4677,147 @@ final class PlayerService {
             .map { $0.normalizedForLXPlayback() }
             .filter { !existing.contains($0.playbackKey) }
         let batch = Array(fresh.prefix(15))
+        autoPlayRotation += 1
         guard !batch.isEmpty else {
-            if starMixRadioID != nil {
-                // Dry-batch accounting (fix172 复核 B1):
-                // prefetch-triggered empties stay silent;
-                // the toast fires once — when the queue
-                // really ends or the refill suspends
-                // after two consecutive zero-new batches.
-                starMixDryBatches += 1
-                let suspended = starMixDryBatches >= 2
-                if suspended { starMixRefillExhausted = true }
-                DiagnosticLogStore.shared.append(
-                    level: .warning, category: "歌手漫游",
-                    message: "续拉零新增（连续 \(starMixDryBatches) 批）",
-                    detail: suspended
-                        ? "已暂停本队列预拉续拉；重新起播后恢复。"
-                        : "预拉静默等待队尾再取一批。",
-                    runCategory: .playback)
-                if (suspended || fromQueueEnd), !starMixDryToastShown {
-                    starMixDryToastShown = true
+            // dry 记账（fix194 推广全部续播路径）：
+            // 预取空批静默；连续两批零新增暂停预取，
+            // 暂停或队尾终局时 toast 一次明示原因，
+            // 不再每 tick 重取、连弹提示。
+            autoPlayDryBatches += 1
+            let suspended = autoPlayDryBatches >= 2
+            if suspended { autoPlayRefillExhausted = true }
+            logAutoPlayDecision(seed: seed, platform: platform, source: fetchSource,
+                                window: windowCount, fresh: 0, appended: 0)
+            if (suspended || fromQueueEnd), !autoPlayDryToastShown {
+                autoPlayDryToastShown = true
+                if starMixID != nil {
                     FeedbackCenter.shared.show(
                         failureReason.map { "歌手漫游续拉取歌失败：\($0)" } ?? "歌手漫游暂时没有新的歌曲",
                         kind: .failure)
+                } else if heartbeat != nil {
+                    FeedbackCenter.shared.show(
+                        failureReason.map { "心动续拉取歌失败：\($0)" } ?? "心动模式暂时没有新的歌曲",
+                        kind: .failure)
+                } else if let failureReason {
+                    FeedbackCenter.shared.show("自动续播取歌失败：\(failureReason)", kind: .failure)
+                } else {
+                    FeedbackCenter.shared.show("自动续播没有找到新的相似歌曲", kind: .failure)
                 }
-            } else if heartbeatPlatform == .tx {
-                FeedbackCenter.shared.show(
-                    failureReason.map { "心动续拉取歌失败：\($0)" } ?? "心动模式暂时没有新的歌曲",
-                    kind: .failure)
-            } else if let failureReason {
-                FeedbackCenter.shared.show("自动续播取歌失败：\(failureReason)", kind: .failure)
-            } else {
-                FeedbackCenter.shared.show("自动续播没有找到新的相似歌曲", kind: .failure)
             }
             return 0
         }
         appendAutoPlayBatch(batch)
-        if starMixRadioID != nil {
-            starMixDryBatches = 0
-            starMixRefillExhausted = false
-            starMixDryToastShown = false
-        }
+        resetAutoPlayDryGuard()
+        logAutoPlayDecision(seed: seed, platform: platform, source: fetchSource,
+                            window: windowCount, fresh: fresh.count, appended: batch.count)
         return batch.count
+    }
+
+    /// 网易云续播取歌（fix194）：心动队列先以队尾
+    /// 曲为种子走 intelligence 列表再生（官方心动
+    /// 滚动语义），空/失败回退多子种子 simiSong；
+    /// 普通队列多子种子轮换——种子池为生效序尾部
+    /// 最近 5 首平台一致者、队尾优先，逐种子以
+    /// offset 轮换窗累计新增至 10 首或种子耗尽。
+    private func fetchNetEaseAutoPlayTracks(
+        seed: Track, existing: Set<String>, token: Int,
+        source: inout String, window: inout Int
+    ) async throws -> [Track] {
+        if heartbeatPlatform == .wy, let playlistID = heartbeatPlaylistID {
+            source = "intelligence"
+            var seedTrack: Track? = seed.id > 0 ? seed : nil
+            if seedTrack == nil {
+                seedTrack = await LXCatalogService.matchingTrack(seed, on: "wy")
+            }
+            if let seedTrack {
+                let regenerated = (try? await LXCatalogService.intelligenceList(
+                    track: seedTrack, playlistID: playlistID)) ?? []
+                window = regenerated.count
+                let regeneratedFresh = regenerated
+                    .map { $0.normalizedForLXPlayback() }
+                    .filter { !existing.contains($0.playbackKey) }
+                if !regeneratedFresh.isEmpty {
+                    return regenerated
+                }
+            }
+            source = "intelligence+simiSong"
+        } else {
+            source = "simiSong"
+        }
+        let candidates = autoPlaySeedCandidates(platform: .wy)
+        guard !candidates.isEmpty else { throw AutoPlayFetchError.noSeed }
+        var collected: [Track] = []
+        var collectedKeys = Set<String>()
+        var lastError: Error?
+        var anySuccess = false
+        for candidate in candidates {
+            var candidateID: Int? = candidate.id > 0 ? candidate.id : nil
+            if candidateID == nil {
+                candidateID = await LXCatalogService.matchingTrack(candidate, on: "wy")?.id
+            }
+            guard let candidateID else { continue }
+            do {
+                let windowTracks = try await LXCatalogService.similarSongs(
+                    platform: .wy, id: candidateID, limit: 20,
+                    offset: autoPlayRotation * 5)
+                anySuccess = true
+                window += windowTracks.count
+                for track in windowTracks {
+                    let normalized = track.normalizedForLXPlayback()
+                    if !existing.contains(normalized.playbackKey),
+                       collectedKeys.insert(normalized.playbackKey).inserted {
+                        collected.append(track)
+                    }
+                }
+            } catch {
+                lastError = error
+            }
+            guard token == userPlayBeganToken, !Task.isCancelled else {
+                throw CancellationError()
+            }
+            if collected.count >= 10 { break }
+        }
+        if !anySuccess, let lastError { throw lastError }
+        return collected
+    }
+
+    /// 续播种子池（fix194）：生效序尾部最近 5 首
+    /// 中平台一致者，队尾优先，playbackKey 去重。
+    private func autoPlaySeedCandidates(platform: LXCatalogPlatform) -> [Track] {
+        var candidates: [Track] = []
+        var seen = Set<String>()
+        for position in effectiveOrder.reversed().prefix(5) {
+            let track = queue[position]
+            guard Self.autoPlayPlatform(for: track) == platform else { continue }
+            if seen.insert(track.playbackKey).inserted {
+                candidates.append(track)
+            }
+        }
+        return candidates
+    }
+
+    /// 续播判定诊断行（fix194）：每次取歌完成记
+    /// 一行，模式/开关/心动/种子/窗口/新增全量
+    /// 可对账（日志复盘不再靠排除法）。
+    private func logAutoPlayDecision(
+        seed: Track?, platform: LXCatalogPlatform?, source: String,
+        window: Int, fresh: Int, appended: Int
+    ) {
+        let repeatText: String
+        switch repeatMode {
+        case .off: repeatText = "顺序"
+        case .all: repeatText = "列表循环"
+        case .one: repeatText = "单曲循环"
+        }
+        let seedText = seed.map { "\($0.name)#\($0.id)" } ?? "无"
+        let platformText = platform?.rawValue ?? "无"
+        let heartbeatText = heartbeatPlatform?.rawValue ?? "无"
+        let starMixText = starMixRadioID ?? "无"
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "自动续播",
+            message: "续播判定",
+            detail: "模式=\(repeatText) 随机=\(shuffleEnabled ? "开" : "关") 开关=\(autoPlayEnabled ? "开" : "关") 心动平台=\(heartbeatText) StarMix=\(starMixText) 种子平台=\(platformText) 种子=\(seedText) 来源=\(source) 窗口=\(window) 新增=\(fresh) 追加=\(appended) 轮换=\(autoPlayRotation)",
+            runCategory: .playback, importance: .important)
     }
 
     private enum AutoPlayFetchError: LocalizedError {
@@ -7044,6 +7276,15 @@ final class PlayerService {
         var recentContexts: [PlayContext]?
         var recentTracks: [Track]?
         var currentTime: TimeInterval?
+        /// fix194：队列归属标记随状态恢复——此前心动/
+        /// Star Mix 标记只存内存，崩溃重启后恢复的
+        /// 心动队列失去续拉归属（开关门+标记丢失叠
+        /// 加停播）。可选字段保旧状态文件可解码。
+        var sourceKind: String? = nil
+        var sourceID: Int? = nil
+        var heartbeatPlatformRaw: String? = nil
+        var heartbeatPlaylistID: Int? = nil
+        var starMixRadioID: String? = nil
     }
 
     /// Lightweight per-second position record. The full state snapshot
@@ -7185,6 +7426,9 @@ final class PlayerService {
         hasher.combine(currentIndex)
         hasher.combine(repeatMode.rawValue)
         hasher.combine(shuffleEnabled)
+        hasher.combine(heartbeatPlatform?.rawValue)
+        hasher.combine(heartbeatPlaylistID)
+        hasher.combine(starMixRadioID)
         hasher.combine(effectiveOrder)
         hasher.combine(playNextIndices)
         hasher.combine(recentContexts.count)
@@ -7208,6 +7452,15 @@ final class PlayerService {
         if let track = currentTrack {
             persistLastTrackSnapshot(track: track, time: progress)
         }
+        let persistedSource: (kind: String, id: Int)
+        switch source {
+        case .playlist(let id): persistedSource = ("playlist", id)
+        case .album(let id): persistedSource = ("album", id)
+        case .artist(let id): persistedSource = ("artist", id)
+        case .daily: persistedSource = ("daily", 0)
+        case .cloud: persistedSource = ("cloud", 0)
+        case .none: persistedSource = ("none", 0)
+        }
         let state = PersistedState(
             queue: Array(queue.prefix(1000)),
             currentID: currentTrack?.id,
@@ -7219,7 +7472,12 @@ final class PlayerService {
             playNextIndices: playNextIndices,
             recentContexts: recentContexts,
             recentTracks: recentTracks,
-            currentTime: progress
+            currentTime: progress,
+            sourceKind: persistedSource.kind,
+            sourceID: persistedSource.id,
+            heartbeatPlatformRaw: heartbeatPlatform?.rawValue,
+            heartbeatPlaylistID: heartbeatPlaylistID,
+            starMixRadioID: starMixRadioID
         )
         // Encode off the main actor too: the queue can hold 1000 tracks,
         // and encoding it synchronously on the track-change path is a
@@ -7400,6 +7658,21 @@ final class PlayerService {
             recentTracks = Array(seeded.prefix(Self.recentTracksLimit))
         }
         shuffleEnabled = state.shuffle
+        // fix194：恢复队列归属标记（心动/Star Mix 续
+        // 拉归属与来源），重启后的心动队列继续按心
+        // 动语义续播，不再退化为普通队列被开关门挡。
+        switch state.sourceKind {
+        case "playlist": source = .playlist(state.sourceID ?? 0)
+        case "album": source = .album(state.sourceID ?? 0)
+        case "artist": source = .artist(state.sourceID ?? 0)
+        case "daily": source = .daily
+        case "cloud": source = .cloud
+        default: source = .none
+        }
+        heartbeatPlatform = state.heartbeatPlatformRaw
+            .flatMap(LXCatalogPlatform.init(rawValue:))
+        heartbeatPlaylistID = state.heartbeatPlaylistID
+        starMixRadioID = state.starMixRadioID
         pendingCycleOrder = nil
         // Restore the saved effective order when it is still a
         // permutation of the restored queue; older state files
