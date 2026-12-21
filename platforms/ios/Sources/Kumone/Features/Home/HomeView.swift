@@ -204,6 +204,8 @@ final class HomeViewModel {
         likedRetryTask?.cancel()
         likedRetryTask = nil
         likedRetryCount = 0
+        dailyRetryTask?.cancel()
+        dailyRetryTask = nil
         likedSimilarFailed = false
         resumeAllLXToplistsWaiters()
         activeRequest = request
@@ -260,6 +262,11 @@ final class HomeViewModel {
     /// 种子账本落定前 starved 时 likedSimilarRotation
     /// 尚未更新，手动重试沿本轮代次重跑。
     @ObservationIgnored private var likedRotation = 0
+    /// 每日推荐自动重试任务（fix224）：冷启动首轮
+    /// 拉取失败/空返回时排定 2s/5s/12s 三轮重试，
+    /// 与喜爱推荐重试链同口径；新一轮加载入口与
+    /// 无插件空态取消，代次守卫兜底。
+    @ObservationIgnored private var dailyRetryTask: Task<Void, Never>?
     /// 首屏核心分区上屏后，后台并行补齐下方分区的任务。
     /// 新一轮加载开始时取消，代次守卫兜底防旧数据落地。
     @ObservationIgnored private var deferredExtrasTask: Task<Void, Never>?
@@ -670,30 +677,8 @@ final class HomeViewModel {
     /// 大卡全宽用 1024，预取与显示共用同一 resize 路径，
     /// 避免预取了另一档、显示时再解一遍。
     private func prefetchHomeCovers() {
-        // 首屏三卡与每日大卡先行（fix223 F10 分批）：
-        // urgent 车道第一批暖机，其余分组走普通车
-        // 道由预取调度分批排空，首屏瞬间不再多路
-        // 请求+解码同峰。按显示档分组预热：档位与
-        // 各卡/行请求一致，非网易云 URL 无尺寸声
-        // 明时预热不落进 1024 档而请求落空。
-        // 三卡首图预取（fix208）：心动/漫游卡封面
-        // 与轮换池同源（512 档），核心落定即预热，
-        // 不等轮换池网络补齐后视图才起拉。
-        var heroURLs: [URL] = []
-        if let url = likedSimilarTracks.first?.album.picUrl?.resizedImageURL(512) {
-            heroURLs.append(url)
-        }
-        if let url = lxLikedSimilarTracks.first?.album.picUrl?.resizedImageURL(512) {
-            heroURLs.append(url)
-        }
-        if let url = recommendTracks.first?.album.picUrl?.resizedImageURL(512) {
-            heroURLs.append(url)
-        }
-        ImageCache.prefetch(urls: heroURLs, maxPixelSize: 512, urgent: true)
-        if let dailyFirstCover, let url = dailyFirstCover.resizedImageURL(1024) {
-            ImageCache.prefetch(urls: [url], maxPixelSize: 1024, urgent: true)
-        }
-
+        // 按显示档分组预热：档位与各卡/行请求一致，非网易云
+        // URL 无尺寸声明时预热不落进 1024 档而请求落空。
         var cardURLs: [URL] = []
         cardURLs += recommendPlaylists.prefix(12).compactMap { $0.coverURL?.resizedImageURL(480) }
         cardURLs += lxRecommendPlaylists.prefix(12).compactMap { $0.coverURL?.resizedImageURL(480) }
@@ -720,6 +705,25 @@ final class HomeViewModel {
         chartURLs += chartPreviews.values.flatMap { $0 }.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(128) }
         chartURLs += lxChartPreviews.values.flatMap { $0 }.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(128) }
         ImageCache.prefetch(urls: chartURLs, maxPixelSize: 128)
+
+        if let dailyFirstCover, let url = dailyFirstCover.resizedImageURL(1024) {
+            ImageCache.prefetch(urls: [url], maxPixelSize: 1024)
+        }
+
+        // 三卡首图预取（fix208）：心动/漫游卡封面
+        // 与轮换池同源（512 档），核心落定即预热，
+        // 不等轮换池网络补齐后视图才起拉。
+        var heroURLs: [URL] = []
+        if let url = likedSimilarTracks.first?.album.picUrl?.resizedImageURL(512) {
+            heroURLs.append(url)
+        }
+        if let url = lxLikedSimilarTracks.first?.album.picUrl?.resizedImageURL(512) {
+            heroURLs.append(url)
+        }
+        if let url = recommendTracks.first?.album.picUrl?.resizedImageURL(512) {
+            heroURLs.append(url)
+        }
+        ImageCache.prefetch(urls: heroURLs, maxPixelSize: 512)
     }
 
     private func cacheKey(for request: LoadRequest) -> HomeRecommendationCache.Key {
@@ -1113,6 +1117,10 @@ final class HomeViewModel {
         likedRetryTask = nil
         likedRetryCount = 0
         likedSimilarFailed = false
+        // 每日推荐重试链同口径（fix224）：新一轮
+        // 加载接管，旧重试取消、本轮重新判定。
+        dailyRetryTask?.cancel()
+        dailyRetryTask = nil
         resumeAllLXToplistsWaiters()
         activeRequest = request
 
@@ -1730,24 +1738,136 @@ final class HomeViewModel {
     /// 每日曲目与封面先清掉，绝不串显。
     private func loadDailyFirstCover(platform: LXCatalogPlatform, loggedIn: Bool,
                                      variety: Bool, generation: Int) async {
-        defer { removePending(.daily, generation: generation) }
+        dailyRetryTask?.cancel()
+        dailyRetryTask = nil
         if dailyPlatform != platform {
             dailyTracks = []
             dailyFirstCover = nil
             dailyPlatform = platform
         }
-        guard loggedIn else { return }
-        guard let daily = try? await LXCatalogService.dailyRecommendSongs(platform: platform, afresh: variety) else { return }
-        guard generation == loadGeneration else { return }
-        if !daily.isEmpty {
-            dailyFirstCover = daily.first?.album.picUrl
+        guard loggedIn else {
+            removePending(.daily, generation: generation)
+            return
         }
-        dailyTracks = keptIfEmpty(daily, dailyTracks)
+        // 首轮失败/空返回不再静默放弃（fix224）：
+        // 冷启动插件会话恢复与 JS 队列拥塞期首轮
+        // 拉取常抛错或回空，旧口径直接 return 后
+        // 整段会话每日卡无封面、只能手动刷新恢复
+        // （真机：冷启动每日卡封面加载不出来）。
+        // 与喜爱推荐同口径排 2s/5s/12s 三轮自动
+        // 重试，pending 在重试期间保持、落地结算。
+        let daily = try? await LXCatalogService.dailyRecommendSongs(platform: platform, afresh: variety)
+        guard generation == loadGeneration, !Task.isCancelled else {
+            removePending(.daily, generation: generation)
+            return
+        }
+        if let daily, !daily.isEmpty {
+            landDaily(daily, platform: platform, variety: variety, generation: generation)
+            return
+        }
+        scheduleDailyRetry(platform: platform, variety: variety,
+                           generation: generation, attempt: 1)
+    }
+
+    /// 每日推荐落地（fix224）：封面与曲目同帧赋值，
+    /// 数据到达即触发三卡封面预取（不再等补充区
+    /// 全部落定才预热），pending 结算；重试落地时
+    /// 补充区任务已结束则补存快照并落定分区齐段，
+    /// 与喜爱推荐重试落地同口径。
+    private func landDaily(_ daily: [Track], platform: LXCatalogPlatform,
+                           variety: Bool, generation: Int) {
+        guard generation == loadGeneration else { return }
+        dailyFirstCover = daily.first?.album.picUrl
+        dailyTracks = daily
         LXCatalogService.logSection(platform, page: "推荐", section: "每日推荐",
             endpoint: platform == .tx
                 ? "插件 recommendations@1/getDailySongs（QQ 每日 30 首）"
                 : "/api/v3/discovery/recommend/songs(afresh=\(variety ? 1 : 0))",
             count: daily.count)
+        prefetchArrivedHeroCovers()
+        removePending(.daily, generation: generation)
+        if deferredExtrasTask == nil {
+            saveSnapshot()
+            deferredSettledRequest = activeRequest
+            finishSectionsIfSettled(generation: generation)
+        }
+    }
+
+    /// 每日推荐自动重试（fix224）：2s/5s/12s 三轮，
+    /// 每轮执行时复核代次与平台登录态（会话中途
+    /// 退出即结算 pending 停止）；耗尽保留现有
+    /// 快照封面与曲目、落诊断行，不落失败态。
+    private func scheduleDailyRetry(platform: LXCatalogPlatform, variety: Bool,
+                                    generation: Int, attempt: Int) {
+        guard generation == loadGeneration else { return }
+        let delays: [Duration] = [.seconds(2), .seconds(5), .seconds(12)]
+        guard attempt <= delays.count else {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "推荐加载",
+                message: "每日推荐重试耗尽·保留现有封面",
+                detail: "platform=\(platform.rawValue) generation=\(generation)",
+                runCategory: .interface)
+            removePending(.daily, generation: generation)
+            if deferredExtrasTask == nil {
+                saveSnapshot()
+                finishSectionsIfSettled(generation: generation)
+            }
+            return
+        }
+        let delaySeconds = [2, 5, 12][attempt - 1]
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "推荐加载",
+            message: "每日推荐未落地·排定重试",
+            detail: "platform=\(platform.rawValue) attempt=\(attempt) delaySec=\(delaySeconds)",
+            runCategory: .interface)
+        dailyRetryTask?.cancel()
+        dailyRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delays[attempt - 1])
+            guard let self, !Task.isCancelled,
+                  generation == self.loadGeneration else { return }
+            let stillLoggedIn = platform == .tx
+                ? QQMusicSessionStore.shared.isLoggedIn
+                : AccountStore.shared.isLoggedIn
+            guard stillLoggedIn, self.dailyPlatform == platform else {
+                self.removePending(.daily, generation: generation)
+                return
+            }
+            let daily = try? await LXCatalogService.dailyRecommendSongs(platform: platform, afresh: variety)
+            guard generation == self.loadGeneration, !Task.isCancelled else { return }
+            if let daily, !daily.isEmpty {
+                self.landDaily(daily, platform: platform, variety: variety, generation: generation)
+            } else {
+                self.scheduleDailyRetry(platform: platform, variety: variety,
+                                        generation: generation, attempt: attempt + 1)
+            }
+        }
+    }
+
+    /// 三卡与喜爱行封面到达即预取（fix224）：每日/
+    /// 喜爱数据落地时立即预热对应显示档（每日大卡
+    /// 1024、喜爱行 160、心动/漫游首图 512），不
+    /// 等补充区全部落定后 prefetchHomeCovers 才
+    /// 触发；档位与 prefetchHomeCovers 同口径，
+    /// 预取与显示共用同一 resize 路径。
+    private func prefetchArrivedHeroCovers() {
+        if let dailyFirstCover, let url = dailyFirstCover.resizedImageURL(1024) {
+            ImageCache.prefetch(urls: [url], maxPixelSize: 1024)
+        }
+        var trackURLs: [URL] = []
+        trackURLs += likedSimilarTracks.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(160) }
+        trackURLs += lxLikedSimilarTracks.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(160) }
+        ImageCache.prefetch(urls: trackURLs, maxPixelSize: 160)
+        var heroURLs: [URL] = []
+        if let url = likedSimilarTracks.first?.album.picUrl?.resizedImageURL(512) {
+            heroURLs.append(url)
+        }
+        if let url = lxLikedSimilarTracks.first?.album.picUrl?.resizedImageURL(512) {
+            heroURLs.append(url)
+        }
+        if let url = recommendTracks.first?.album.picUrl?.resizedImageURL(512) {
+            heroURLs.append(url)
+        }
+        ImageCache.prefetch(urls: heroURLs, maxPixelSize: 512)
     }
 
     /// Full daily-recommend set for hero-card playback: returns the
@@ -1764,6 +1884,7 @@ final class HomeViewModel {
         if !fetched.isEmpty {
             dailyTracks = fetched
             dailyFirstCover = fetched.first?.album.picUrl
+            prefetchArrivedHeroCovers()
         }
         return fetched
     }
@@ -1804,6 +1925,9 @@ final class HomeViewModel {
             likedSimilarFailed = false
             likedRetryCount = 0
             likedRetryTask = nil
+            // 喜爱数据到达即预热行封面与心动首图
+            // （fix224），不等补充区全部落定。
+            prefetchArrivedHeroCovers()
             removePending(.likedSimilar, generation: generation)
             if deferredExtrasTask == nil {
                 // 重试落地补存快照（fix181 复核必挂
@@ -4370,13 +4494,6 @@ private struct HomeFollowedArtistsSection: View {
     private var player: PlayerService { PlayerService.shared }
 
     @State private var officialFollowedArtists: [OfficialCollectionsService.ArtistItem] = []
-    /// 官方关注上次落定键（fix223 F12）：.task(id:)
-    /// 在 homeLoaded 翻转时重跑，同平台同登录态
-    /// 30 秒内已落定则跳过重复拉取；登录态翻转
-    /// 键即变化、登录回来照常补拉；菜单关注变更
-    /// 走 forceFresh 绕过。
-    @State private var lastOfficialLoadKey: String?
-    @State private var lastOfficialLoadAt: Date?
     /// 首轮派生是否完成（#123）：完成前以等高占位顶
     /// 位，完成且无关注时板块收起。
     @State private var followedSettled = false
@@ -4478,54 +4595,33 @@ private struct HomeFollowedArtistsSection: View {
         }
     }
 
-    /// 关注歌手头像窗口预取（#137，fix223 F10
-    /// 窗口收至 12）：当前格之后 12 个头像提前
-    /// 进缓存，横滑到下一屏不闪块。
+    /// 关注歌手头像窗口预取（#137）：当前格之后 16 个
+    /// 头像提前进缓存，横滑到下一屏不闪块。
     private func prefetchFollowedAvatars(from index: Int) {
-        let window = followedEntries.dropFirst(index + 1).prefix(12)
+        let window = followedEntries.dropFirst(index + 1).prefix(16)
         let urls = window.compactMap { $0.avatarURL?.resizedImageURL(256) }
-        ImageCache.prefetch(urls: urls, maxPixelSize: 256, urgent: true)
+        ImageCache.prefetch(urls: urls, maxPixelSize: 256)
     }
 
     /// 关注歌手长按菜单（歌手菜单统一轮）：内容与歌手
     /// 详情 ••• 一致，关注状态现读本地优先快照。
-    /// 菜单关注变更后强制新拉（fix223 F12），不吃
-    /// 在途合并的变更前结果。
     private func followedArtistMenuModel(_ entry: FollowedArtistEntry) -> ArtistMenuModel {
         FollowedArtistEntry.menuModel(entry: entry, platform: platform) {
-            await loadOfficialFollowedArtists(forceFresh: true)
+            await loadOfficialFollowedArtists()
         }
     }
 
-    private func loadOfficialFollowedArtists(forceFresh: Bool = false) async {
+    private func loadOfficialFollowedArtists() async {
         let platform = platform
-        let loadKey = "\(platform.rawValue)|\(OfficialCollectionsService.isLoggedIn(platform))"
-        if !forceFresh,
-           loadKey == lastOfficialLoadKey,
-           let lastOfficialLoadAt,
-           Date().timeIntervalSince(lastOfficialLoadAt) < 30 {
-            followedSettled = true
-            return
-        }
         guard OfficialCollectionsService.hasOfficialAccount(platform),
               OfficialCollectionsService.isLoggedIn(platform) else {
             if !officialFollowedArtists.isEmpty { officialFollowedArtists = [] }
-            lastOfficialLoadKey = loadKey
-            lastOfficialLoadAt = Date()
             followedSettled = true
             return
         }
-        let loaded = try? await OfficialCollectionsService.loadCollections(
-            platform: platform, forceFresh: forceFresh)
+        let loaded = try? await OfficialCollectionsService.loadCollections(platform: platform)
         guard self.platform == platform else { return }
         officialFollowedArtists = loaded?.artists ?? []
-        // 仅成功落定才记跳过键：失败不记，下一次
-        // .task 重跑仍可重试（并发重试由服务层
-        // 在途合并兜底）。
-        if loaded != nil {
-            lastOfficialLoadKey = loadKey
-            lastOfficialLoadAt = Date()
-        }
         followedSettled = true
     }
 
@@ -4684,12 +4780,17 @@ struct HeroPlayCard: View {
     /// 更新；nil 不显示（其余卡面不变）。
     var captionTitle: String? = nil
     var captionSubtitle: String? = nil
+    /// 封面自恢复计数（fix224）：自恢复拉取成功后
+    /// 递增，CachedAsyncImage 以新身份重建、init
+    /// 同步种子内存命中直接上屏（无占位闪烁）。
+    @State private var coverRecoveryNonce = 0
 
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .bottomLeading) {
                 if let coverURL {
                     CachedAsyncImage(url: coverURL, maxPixelSize: 1024)
+                        .id("\(coverURL.absoluteString)#\(coverRecoveryNonce)")
                         .frame(width: geometry.size.width, height: geometry.size.height)
                         .clipped()
                 } else {
@@ -4800,6 +4901,32 @@ struct HeroPlayCard: View {
             .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
         }
         .frame(height: height)
+        // 封面自恢复（fix224）：CachedAsyncImage 的
+        // 加载任务单发失败后身份不变、视图不重现
+        // 即永不重试（冷启动网络拥塞期真机复现：
+        // 每日卡封面一直不出、手动刷新才出）。卡
+        // 面自带有界恢复环：3s/10s/30s/90s/240s
+        // 逐轮先查内存（视图任务已上屏即退出），
+        // 未命中则主动拉取，成功后递增计数重建
+        // 图片视图拾取内存图；coverURL 变化或视图
+        // 消失即取消。正常路径首轮即内存命中退出，
+        // 不增加请求（与在途拉取合并同键）。
+        .task(id: coverURL) {
+            guard let coverURL else { return }
+            let delays: [Duration] = [.seconds(3), .seconds(10), .seconds(30), .seconds(90), .seconds(240)]
+            for delay in delays {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled else { return }
+                if ImageCache.shared.cachedImage(for: coverURL, maxPixelSize: 1024) != nil {
+                    return
+                }
+                if await ImageCache.shared.image(for: coverURL, maxPixelSize: 1024) != nil {
+                    guard !Task.isCancelled else { return }
+                    coverRecoveryNonce += 1
+                    return
+                }
+            }
+        }
     }
 }
 
@@ -5461,7 +5588,7 @@ struct FollowedArtistsAllView: View {
                     ForEach(cachedEntries) { entry in
                         FollowedArtistRow(entry: entry, menuModel: { entry in
                             FollowedArtistEntry.menuModel(entry: entry, platform: platform) {
-                                await loadOfficial(forceFresh: true)
+                                await loadOfficial()
                             }
                         })
                         .equatable()
@@ -5476,7 +5603,7 @@ struct FollowedArtistsAllView: View {
                     .frame(maxWidth: .infinity, minHeight: 300)
                 } else if loadFailed {
                     ErrorStateView(message: "关注歌手读取失败，请检查网络后重试") {
-                        Task { await loadOfficial(forceFresh: true) }
+                        Task { await loadOfficial() }
                     }
                     .frame(minHeight: 300)
                 } else {
@@ -5509,7 +5636,7 @@ struct FollowedArtistsAllView: View {
             recentNames: player.recentArtistNames)
     }
 
-    private func loadOfficial(forceFresh: Bool = false) async {
+    private func loadOfficial() async {
         loadFailed = false
         if cachedEntries.isEmpty { settled = false }
         refreshEntries()
@@ -5520,8 +5647,7 @@ struct FollowedArtistsAllView: View {
             settled = true
             return
         }
-        let loaded = try? await OfficialCollectionsService.loadCollections(
-            platform: platform, forceFresh: forceFresh)
+        let loaded = try? await OfficialCollectionsService.loadCollections(platform: platform)
         guard !Task.isCancelled else { return }
         loadFailed = loaded == nil
         officialFollowedArtists = loaded?.artists ?? []
