@@ -37,6 +37,13 @@ final class NowPlayingManager {
     /// real cover in atomically. Cancelled by any track or
     /// generation change.
     private var backgroundUpgradeTask: Task<Void, Never>?
+    /// Pending next-track cover prefetch (fix202): held
+    /// back 2 s after each scheduling so an AutoMix
+    /// reorder landing inside the window replaces the
+    /// target before any cover work starts, instead of
+    /// paying a full prefetch for a track that will not
+    /// play next.
+    private var prefetchDebounceTask: Task<Void, Never>?
 
     /// Foreground return: generate the dynamic cover a background
     /// handoff had to defer. No-op when nothing is pending, the
@@ -604,7 +611,8 @@ final class NowPlayingManager {
             scheduleBackgroundRealCoverUpgrade(track: track, image: image,
                                                generation: generation,
                                                deliveredRealNames: resolved.realVariantNames,
-                                               deliveredQQRealNames: resolved.qqRealVariantNames)
+                                               deliveredQQRealNames: resolved.qqRealVariantNames,
+                                               deliveredCoveredNames: resolved.realVariantNames.union(syntheticNames))
         } else if foregroundNow, !appInForeground, realIncomplete {
             artworkTask = Task { [weak self] in
                 await self?.applyAnimatedArtwork(image: image, track: track, generation: generation)
@@ -623,7 +631,8 @@ final class NowPlayingManager {
             scheduleBackgroundRealCoverUpgrade(track: track, image: image,
                                                generation: generation,
                                                deliveredRealNames: resolved.realVariantNames,
-                                               deliveredQQRealNames: resolved.qqRealVariantNames)
+                                               deliveredQQRealNames: resolved.qqRealVariantNames,
+                                               deliveredCoveredNames: resolved.realVariantNames.union(syntheticNames))
         }
         scheduleNextTrackPrefetch()
     }
@@ -649,6 +658,7 @@ final class NowPlayingManager {
                                                     generation: UUID,
                                                     deliveredRealNames: Set<String>,
                                                     deliveredQQRealNames: Set<String>,
+                                                    deliveredCoveredNames: Set<String> = [],
                                                     attempt: Int = 1) {
         guard #available(iOS 26.0, *) else { return }
         guard DynamicCoverResolver.hasRealCoverIdentity(for: track) else { return }
@@ -673,7 +683,7 @@ final class NowPlayingManager {
         DiagnosticLogStore.shared.append(
             level: .info, category: "动态封面",
             message: "后台真封面补跑已排程（\(failureTag)，第 \(attempt)/3 次）",
-            detail: "歌曲：\(track.name)\n已交付真变体：\(deliveredRealNames.isEmpty ? "无" : deliveredRealNames.sorted().joined(separator: "、"))（其中 QQ：\(deliveredQQRealNames.isEmpty ? "无" : deliveredQQRealNames.sorted().joined(separator: "、"))），\(Int(delay)) 秒后播放稳定时补跑真解析（含 QQ 跨平台匹配）", runCategory: .background)
+            detail: "歌曲：\(track.name)\n已交付真变体：\(deliveredRealNames.isEmpty ? "无" : deliveredRealNames.sorted().joined(separator: "、"))（其中 QQ：\(deliveredQQRealNames.isEmpty ? "无" : deliveredQQRealNames.sorted().joined(separator: "、"))），\(Int(delay)) 秒后播放稳定时补跑\(deliveredCoveredNames.isEmpty ? "真解析（含 QQ 跨平台匹配）" : "（已交付变体 \(deliveredCoveredNames.sorted().joined(separator: "、")) 保留，只补真变体导出、不重跑合成）")", runCategory: .background)
         backgroundUpgradeTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard let self, !Task.isCancelled,
@@ -694,6 +704,7 @@ final class NowPlayingManager {
                                                             generation: generation,
                                                             deliveredRealNames: deliveredRealNames,
                                                             deliveredQQRealNames: deliveredQQRealNames,
+                                                            deliveredCoveredNames: deliveredCoveredNames,
                                                             attempt: attempt + 1)
                 }
                 return
@@ -712,7 +723,8 @@ final class NowPlayingManager {
                 for: track,
                 fallbackImage: image,
                 lowResolution: SettingsManager.shared.lockScreenAnimatedArtworkLowResolution,
-                cacheOnly: false
+                cacheOnly: false,
+                deliveredCoveredNames: deliveredCoveredNames
             )
             guard !Task.isCancelled,
                   self.artworkGeneration == generation,
@@ -772,6 +784,7 @@ final class NowPlayingManager {
                                                         generation: generation,
                                                         deliveredRealNames: currentRealNames,
                                                         deliveredQQRealNames: currentQQRealNames,
+                                                        deliveredCoveredNames: deliveredCoveredNames.union(currentRealNames),
                                                         attempt: attempt + 1)
             } else if !qqStillOwed, !realStillMissing,
                       self.pendingDynamicArtwork?.generation == generation {
@@ -809,6 +822,23 @@ final class NowPlayingManager {
         publishNowPlayingInfo()
     }
 
+    /// The AutoMix order pick replaced the next track
+    /// (fix202): cancel any in-flight cover prefetch for
+    /// the displaced track and re-schedule against the
+    /// new next track. The re-schedule goes through the
+    /// same 2 s debounce, so a burst of reorders starts
+    /// cover work only once the order settles.
+    func noteNextTrackOrderChanged() {
+        prefetchDebounceTask?.cancel()
+        prefetchDebounceTask = nil
+        DynamicCoverResolver.cancelPrefetch()
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "动态封面",
+            message: "智能顺序重排：已取消在飞的下一首封面预取",
+            detail: "重排后 2 秒防抖再按新下一首预取，避免为不会播放的曲目合成封面", runCategory: .background)
+        scheduleNextTrackPrefetch()
+    }
+
     /// Warms the next track's dynamic cover while the current one
     /// plays, so a track change delivers from cache. Runs only
     /// with the dynamic switch on; the resolver keeps just the
@@ -819,21 +849,29 @@ final class NowPlayingManager {
               let next = player?.naturalNextTrack,
               next.playbackKey != currentTrack?.playbackKey else { return }
         let generation = artworkGeneration
+        let nextKey = next.playbackKey
         let lowResolution = SettingsManager.shared.lockScreenAnimatedArtworkLowResolution
-        Task { [weak self] in
-            // 下一首预拉切歌后立即开始（fix170）：原
-            // 后台延后到最后 30 秒的口径在短曲/快切时
-            // 来不及备好，切歌后仍现拉。预拉走 utility
-            // 优先级、PrefetchCoordinator 只保留最新
-            // 一首、代次变化即取消，突发面有界。
+        // fix202 防抖：顺序未定稿时不急着开工。每次调度
+        // 取消上一笔待发预取并等 2 秒，窗内重排/切歌
+        // 都会让待发任务作废；2 秒后下一首仍是同一首
+        // 才真正预取。fix170 的「切歌后立即预拉」只延后
+        // 2 秒，相对整曲时长与 30 秒封面预算可忽略，
+        // 换来重排不再作废整笔合成（实证：26 秒合成
+        // 完成 1.3 秒后被重排换掉）。
+        prefetchDebounceTask?.cancel()
+        prefetchDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
             guard let self, !Task.isCancelled,
-                  self.artworkGeneration == generation else { return }
+                  self.artworkGeneration == generation,
+                  self.player?.naturalNextTrack?.playbackKey == nextKey,
+                  self.currentTrack?.playbackKey != nextKey else { return }
             var fetched: UIImage?
             if let url = next.album.picUrl?.resizedImageURL(Self.lockScreenArtworkPixelSize) {
                 fetched = await ImageCache.shared.image(for: url, maxPixelSize: Self.lockScreenArtworkPixelSize)
             }
             guard !Task.isCancelled,
-                  self.artworkGeneration == generation else { return }
+                  self.artworkGeneration == generation,
+                  self.player?.naturalNextTrack?.playbackKey == nextKey else { return }
             // F1: the prefetch runs the real-cover resolve
             // here (utility priority, generation-cancelled)
             // instead of deferring every uncached next

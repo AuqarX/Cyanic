@@ -194,9 +194,20 @@ enum DynamicCoverResolver {
     ///   process for CPU overuse; a cache miss now falls to the
     ///   static cover and the foreground return re-delivers
     ///   through the existing upgrade path.
+    /// - Parameter deliveredCoveredNames: shapes the lock
+    ///   screen already shows (real or synthetic) from an
+    ///   earlier delivery of this play. The F1 upgrade chain
+    ///   passes them so a re-export round renders synthetic
+    ///   loops only for shapes still uncovered — re-rendering
+    ///   a delivered synthetic (or one a delivered real shape
+    ///   makes unnecessary) every 25/70/150 s round was pure
+    ///   background CPU (fix202: 《修炼爱情》 two rounds
+    ///   burned 25 s + 16 s of synthesis for a cover that
+    ///   never changed).
     static func artworks(for track: Track, fallbackImage: UIImage,
                          lowResolution: Bool, cacheOnly: Bool = false,
-                         deferSynthetic: Bool = false) async -> Resolution {
+                         deferSynthetic: Bool = false,
+                         deliveredCoveredNames: Set<String> = []) async -> Resolution {
         ensureStoresLoaded()
         EnergyDiagnostics.shared.noteDynamicCoverResolution()
         let started = Date()
@@ -224,13 +235,17 @@ enum DynamicCoverResolver {
         // 真封面顶替——纯 CPU/发热。预取改为真动态腿
         // 先行、只对缺失变体串行合成；交付路径保持
         // fix170 并行（首屏时延优先）。
+        // fix202: shapes already covered on the lock screen
+        // (delivered real or synthetic) need no synthetic
+        // render this round; only uncovered shapes render.
+        let syntheticSpecs = specs.filter { !deliveredCoveredNames.contains($0.name) }
         let syntheticTask: Task<(artworks: [String: MPMediaItemAnimatedArtwork], ms: Int), Never>? =
-            deferSynthetic ? nil : Task {
+            (deferSynthetic || syntheticSpecs.isEmpty) ? nil : Task {
                 await runAtUtilityPriority {
                     let fillStart = Date()
                     let filled = await syntheticArtworks(
                         for: box.image, key: track.playbackKey,
-                        specs: specs, lowResolution: lowResolution,
+                        specs: syntheticSpecs, lowResolution: lowResolution,
                         serializeVariants: cacheOnly,
                         background: cacheOnly, highPriority: true,
                         deadline: min(coverDeadline, fillStart.addingTimeInterval(cacheOnly ? 10 : 25)))
@@ -267,14 +282,19 @@ enum DynamicCoverResolver {
         // only (see the cacheOnly note above, fix193): a miss
         // falls to the static cover instead of rendering.
         let synthetic: (artworks: [String: MPMediaItemAnimatedArtwork], ms: Int)
-        if let syntheticTask {
+        if syntheticSpecs.isEmpty {
+            // Every shape is already covered on the lock
+            // screen: this round only re-exports real
+            // variants (fix202 F1 dedup).
+            synthetic = (artworks: [:], ms: 0)
+        } else if let syntheticTask {
             synthetic = await withTaskCancellationHandler {
                 await syntheticTask.value
             } onCancel: {
                 syntheticTask.cancel()
             }
         } else {
-            let missingSpecs = specs.filter { merged[$0.infoKey] == nil }
+            let missingSpecs = syntheticSpecs.filter { merged[$0.infoKey] == nil }
             synthetic = await runAtUtilityPriority {
                 let fillStart = Date()
                 let filled = await syntheticArtworks(
@@ -295,8 +315,13 @@ enum DynamicCoverResolver {
         // 分段耗时（fix173）：真动态解析/下载/导出在
         // prepared.timingText 内，合成腿与发布段单独
         // 计时，预取总耗时可归因到具体腿。
-        let timingText = "\(prepared.timingText)，合成 \(synthetic.ms)ms，发布 \(publishMs)ms，总耗时 \(totalMs)ms"
-        let syntheticNames = specs.filter { !realNames.contains($0.name) && merged[$0.infoKey] != nil }.map(\.name)
+        let retainedNames = deliveredCoveredNames.subtracting(realNames).sorted()
+        let retainedNote = retainedNames.isEmpty ? "" : "（已交付封面保留：\(retainedNames.joined(separator: "、"))，补跑跳过重渲染）"
+        let timingText = "\(prepared.timingText)，合成 \(synthetic.ms)ms\(retainedNote)，发布 \(publishMs)ms，总耗时 \(totalMs)ms"
+        let syntheticNames = specs.filter {
+            !realNames.contains($0.name)
+                && (merged[$0.infoKey] != nil || deliveredCoveredNames.contains($0.name))
+        }.map(\.name)
         logDiag("动态封面裁决", detail: "歌曲：\(track.name)\n真动态封面变体：\(realNames.isEmpty ? "无" : realNames.sorted().joined(separator: "、"))\n其中 QQ 真动态封面变体：\(qqRealNames.isEmpty ? "无" : qqRealNames.sorted().joined(separator: "、"))\n合成动态封面变体：\(syntheticNames.isEmpty ? "无" : syntheticNames.joined(separator: "、"))\n\(timingText)")
         // 分阶段内存采样（fix170）：与切歌采样对照，
         // 归因封面解析/导出对切歌峰值的贡献。
@@ -335,6 +360,17 @@ enum DynamicCoverResolver {
         }
     }
 
+    /// Cancels the in-flight next-track prefetch, if any.
+    /// The AutoMix order pick calls this through
+    /// NowPlayingManager when it replaces the next track:
+    /// cover work for a track that will not play next is
+    /// pure waste (fix202: a 26 s synthetic prefetch for
+    /// 《Fool For You》 finished 1.3 s before a reorder
+    /// replaced it).
+    static func cancelPrefetch() {
+        Task { await prefetchCoordinator.cancelCurrent() }
+    }
+
     private actor PrefetchCoordinator {
         private var current: (key: String, task: Task<Void, Never>)?
 
@@ -342,6 +378,11 @@ enum DynamicCoverResolver {
             if current?.key == key { return }
             current?.task.cancel()
             current = (key, Task { await work() })
+        }
+
+        func cancelCurrent() {
+            current?.task.cancel()
+            current = nil
         }
     }
 
@@ -1256,6 +1297,23 @@ enum DynamicCoverResolver {
                 return (held == "tx" ? 0 : 1) > identity.priority
             }
         }
+        // fix202 F1 dedup: an identity whose real cover was
+        // already located (source descriptor stored) and
+        // whose downloaded source file is still stashed
+        // re-exports from the stash instead of re-running
+        // the whole cross-platform resolution (QQ text
+        // match / VID query / NetEase URL query + download)
+        // every upgrade round. The stash exists only while
+        // an export is still owed — a successful export
+        // deletes it and the cache floor takes over, a bad
+        // source deletes it and the live query path resumes.
+        var locatedByIndex: [Int: [VariantSource]] = [:]
+        for (index, identity) in liveIdentities.enumerated() {
+            if let located = locatedSources(for: identity, specs: specs,
+                                            lowResolution: lowResolution) {
+                locatedByIndex[index] = located
+            }
+        }
         let identityOutcomes = await withTaskGroup(
             of: (Int, (variants: [PreparedVariant], timingText: String)?).self,
             returning: [Int: (variants: [PreparedVariant], timingText: String)].self
@@ -1264,19 +1322,23 @@ enum DynamicCoverResolver {
                 group.addTask {
                     guard !Task.isCancelled else { return (index, nil) }
                     let sources: [VariantSource]
-                    switch identity.sourceKey {
-                    case "wy":
-                        sources = await neteaseSources(for: track, specs: specs,
-                                                       lowResolution: lowResolution,
-                                                       songIDOverride: identity.wySongID)
-                    case "tx":
-                        sources = await qqSources(for: track, specs: specs,
-                                                  lowResolution: lowResolution,
-                                                  songMidOverride: identity.txSongMid,
-                                                  albumMidOverride: identity.txAlbumMid,
-                                                  songIDOverride: identity.txSongID ?? 0)
-                    default:
-                        sources = []
+                    if let located = locatedByIndex[index] {
+                        sources = located
+                    } else {
+                        switch identity.sourceKey {
+                        case "wy":
+                            sources = await neteaseSources(for: track, specs: specs,
+                                                           lowResolution: lowResolution,
+                                                           songIDOverride: identity.wySongID)
+                        case "tx":
+                            sources = await qqSources(for: track, specs: specs,
+                                                      lowResolution: lowResolution,
+                                                      songMidOverride: identity.txSongMid,
+                                                      albumMidOverride: identity.txAlbumMid,
+                                                      songIDOverride: identity.txSongID ?? 0)
+                        default:
+                            sources = []
+                        }
                     }
                     guard !sources.isEmpty, !Task.isCancelled, Date() < resolveDeadline else { return (index, nil) }
                     let outcome = await prepareVariants(sources: sources, trackName: track.name,
@@ -1297,6 +1359,10 @@ enum DynamicCoverResolver {
             guard !Task.isCancelled else { break }
             guard let outcome = identityOutcomes[index] else { continue }
             lastOutcomeText = outcome.timingText
+            if locatedByIndex[index] != nil {
+                notes.append("已定位源复用（\(identity.sourceKey)，跳过跨平台解析与下载，只重导出）")
+                logDiag("动态封面补跑去重", detail: "歌曲：\(track.name)\n\(identity.sourceKey) 真封面此前已定位且源文件在暂存中，本轮跳过跨平台解析与下载，只重导出真变体")
+            }
             var addedNames: [String] = []
             for variant in outcome.variants {
                 // A live variant fills a missing shape, and a
@@ -1336,10 +1402,11 @@ enum DynamicCoverResolver {
             let note = notes.isEmpty ? "" : "，\(notes.joined(separator: "；"))"
             return (merged, "解析 \(resolveMs)ms\(note)，\(lastOutcomeText)")
         }
+        let locatedNote = locatedByIndex.isEmpty ? "" : "，已定位源复用只重导出（\(lastOutcomeText)）"
         if !merged.isEmpty {
-            return (merged, "解析 \(resolveMs)ms（无可用真封面源，交付缓存真变体 \(merged.count) 个）")
+            return (merged, "解析 \(resolveMs)ms（无可用真封面源，交付缓存真变体 \(merged.count) 个）\(locatedNote)")
         }
-        return ([], "解析 \(resolveMs)ms（无可用真封面源）")
+        return ([], "解析 \(resolveMs)ms（无可用真封面源）\(locatedNote)")
     }
 
     // MARK: - Source descriptor cache
@@ -1376,6 +1443,143 @@ enum DynamicCoverResolver {
             }
         default:
             return nil
+        }
+    }
+
+    /// Variant sources rebuilt from a stored source
+    /// descriptor, or nil when the identity has no located
+    /// source with a stashed download (fix202 F1 dedup).
+    /// Mirrors the source construction at the tail of
+    /// `neteaseSources` / `qqSources` exactly — same cache
+    /// keys, labels and fallback VIDs — so an export-only
+    /// round produces byte-identical variants to a full
+    /// re-resolution. The stash gate is what makes this
+    /// safe: the descriptor alone never suppresses a live
+    /// query, only a located source whose export is still
+    /// owed (stash present) takes the shortcut.
+    private static func locatedSources(for identity: CoverIdentity,
+                                       specs: [VariantSpec],
+                                       lowResolution: Bool) -> [VariantSource]? {
+        let suffix = lowResolution ? "lo" : "hi"
+        switch identity.sourceKey {
+        case "wy":
+            guard let songID = identity.wySongID, songID > 0,
+                  let descriptor = sourceDescriptor("dynamicCover.source.netease.v1.\(songID)"),
+                  let pathHash = descriptor["pathHash"] as? String,
+                  let stable = descriptor["stableURL"] as? String,
+                  let url = URL(string: stable),
+                  stashExists(neteaseStashURL(pathHash: pathHash)) else { return nil }
+            return specs.map { spec in
+                VariantSource(
+                    spec: spec,
+                    cacheKey: "netease-dynamic-v3-\(songID)-\(pathHash)-\(spec.name)-\(suffix)",
+                    maxBytes: neteaseMaxBytes,
+                    remote: .netease(songID: songID, url: url),
+                    sourceLabel: "网易云官方动态封面",
+                    extensionFillAllowed: false,
+                    fallbackVID: nil,
+                    fallbackCacheKey: nil,
+                    fallbackLabel: nil)
+            }
+        case "tx":
+            guard let songMid = identity.txSongMid, !songMid.isEmpty,
+                  let descriptor = sourceDescriptor("dynamicCover.source.qq.v1.\(songMid)") else { return nil }
+            let storedPortrait = descriptor["portrait"] as? String
+            let storedSquare = descriptor["square"] as? String
+            guard storedPortrait != nil || storedSquare != nil else { return nil }
+            let stashed = [storedPortrait, storedSquare].compactMap { $0 }
+                .contains { stashExists(qqStashURL(vid: $0)) }
+            guard stashed else { return nil }
+            let portraitVID = storedPortrait ?? storedSquare
+            let squareVID = storedSquare ?? storedPortrait
+            let owner = sanitized((descriptor["albumMid"] as? String) ?? songMid)
+            func label(for vid: String) -> String {
+                vid == storedPortrait ? "QQ 竖版VID" : "QQ 方版VID"
+            }
+            func key(for vid: String, spec: VariantSpec) -> String {
+                "qq-dynamic-v4-\(owner)-\(sanitized(vid))-\(spec.name)-\(suffix)"
+            }
+            return specs.compactMap { spec in
+                let primary = spec.name == "3x4" ? portraitVID : squareVID
+                let alternate = spec.name == "3x4" ? squareVID : portraitVID
+                guard let vid = primary else { return nil }
+                let fallback = (alternate != nil && alternate != vid) ? alternate : nil
+                return VariantSource(
+                    spec: spec,
+                    cacheKey: key(for: vid, spec: spec),
+                    maxBytes: qqMaxBytes,
+                    remote: .qqVID(vid),
+                    sourceLabel: label(for: vid),
+                    extensionFillAllowed: true,
+                    fallbackVID: fallback,
+                    fallbackCacheKey: fallback.map { key(for: $0, spec: spec) },
+                    fallbackLabel: fallback.map { label(for: $0) })
+            }
+        default:
+            return nil
+        }
+    }
+
+    // MARK: - Downloaded-source stash (fix202)
+
+    /// Downloaded real-cover source videos kept across
+    /// resolve rounds while an export is still owed. The
+    /// pre-fix202 shape deleted every download at the end
+    /// of `prepareVariants`, so an export timeout made the
+    /// next F1 round re-download the same file before
+    /// re-exporting it. A stash file lives in its own
+    /// subdirectory (outside the cover cache trim's
+    /// top-level quotas), is deleted once its variants are
+    /// exported or its source proves bad, and is pruned
+    /// after an hour / beyond the newest few files.
+    private static let sourceStashDirectory: URL = cacheDirectory
+        .appendingPathComponent("SourceStash", isDirectory: true)
+    private static let sourceStashMaxFiles = 4
+    private static let sourceStashTTL: TimeInterval = 3600
+
+    private static func neteaseStashURL(pathHash: String) -> URL {
+        sourceStashDirectory.appendingPathComponent("netease-\(pathHash).mp4")
+    }
+
+    private static func qqStashURL(vid: String) -> URL {
+        sourceStashDirectory.appendingPathComponent("qq-\(sanitized(vid)).mp4")
+    }
+
+    private static func stashURL(for attempt: VariantAttempt) -> URL {
+        switch attempt.remote {
+        case .netease(_, let url):
+            return neteaseStashURL(pathHash: sha256Hex(Data(stableURLString(url).utf8)))
+        case .qqVID(let vid):
+            return qqStashURL(vid: vid)
+        }
+    }
+
+    private static func stashExists(_ url: URL) -> Bool {
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        return size > 0
+    }
+
+    private static func pruneSourceStash() {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: sourceStashDirectory,
+                                withIntermediateDirectories: true)
+        guard let files = try? fm.contentsOfDirectory(
+            at: sourceStashDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+        let cutoff = Date().addingTimeInterval(-sourceStashTTL)
+        var fresh: [(url: URL, modified: Date)] = []
+        for file in files where file.pathExtension == "mp4" {
+            let modified = (try? file.resourceValues(
+                forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if modified < cutoff {
+                try? fm.removeItem(at: file)
+            } else {
+                fresh.append((file, modified))
+            }
+        }
+        fresh.sort { $0.modified > $1.modified }
+        for entry in fresh.dropFirst(sourceStashMaxFiles) {
+            try? fm.removeItem(at: entry.url)
         }
     }
 
@@ -1683,8 +1887,15 @@ enum DynamicCoverResolver {
         // so a re-issued signature for the same cover
         // still hits the cache.
         let pathHash = sha256Hex(Data(stableURLString(url).utf8))
+        // fix202: the stable (unsigned) URL rides along so a
+        // later export-only round can rebuild this source
+        // from the descriptor without re-querying; the
+        // stashed download makes the unsigned URL itself
+        // unnecessary on that path (a vanished stash falls
+        // back to the live query next round).
         storeSourceDescriptor("dynamicCover.source.netease.v1.\(songID)",
-                              fields: ["pathHash": pathHash])
+                              fields: ["pathHash": pathHash,
+                                       "stableURL": stableURLString(url)])
         logDiag("网易云真动态封面已定位", detail: "歌曲：\(track.name)（id \(songID)）\n视频主机：\(url.host ?? "未知")，内容标识：\(String(pathHash.prefix(8)))")
         // v3 keys: v2 cropped baked bars before framing;
         // v3 additionally feather-blends the
@@ -1933,6 +2144,16 @@ enum DynamicCoverResolver {
         var downloadMs = 0
         var materializeMs = 0
         var cacheHits = 0
+        // fix202 stash bookkeeping: which works consumed
+        // which stashed source file, and which stashes
+        // proved bad (probe/source-invalid) so the end of
+        // the round can keep only stashes whose export is
+        // still owed.
+        pruneSourceStash()
+        var stashHits = 0
+        var stashConsumers: [URL: Set<Int>] = [:]
+        var stashBadSource: Set<URL> = []
+        var temporaryLocals: [URL] = []
 
         var deadlineTripped = false
         // Two rounds: primary attempts, then fallback attempts for
@@ -1989,15 +2210,36 @@ enum DynamicCoverResolver {
             }
             guard !needsDownload.isEmpty, !Task.isCancelled else { continue }
 
-            // Phase 2 — remote candidates + downloads. Distinct
-            // remotes download concurrently; variants sharing one
-            // remote (a QQ shape serving both) share the single
-            // download.
+            // Phase 2 — stashed sources first, then remote
+            // candidates + downloads (fix202). A work whose
+            // source file is already stashed (located and
+            // downloaded by an earlier round whose export
+            // timed out) skips candidate resolution and the
+            // download entirely; fresh downloads move into
+            // the stash so the next round can reuse them.
+            // Distinct remotes download concurrently;
+            // variants sharing one remote (a QQ shape
+            // serving both) share the single download.
             let downloadStarted = Date()
+            var localByWork: [Int: URL] = [:]
+            var stashByWork: [Int: URL] = [:]
+            var needsRemote: [Int] = []
+            for index in needsDownload {
+                guard let attempt = works[index].attempt else { continue }
+                let stash = stashURL(for: attempt)
+                if stashExists(stash) {
+                    localByWork[index] = stash
+                    stashByWork[index] = stash
+                    stashConsumers[stash, default: []].insert(index)
+                    stashHits += 1
+                } else {
+                    needsRemote.append(index)
+                }
+            }
             var remoteByWork: [Int: String] = [:]
             var candidatesByRemote: [String: (candidates: [URL], remote: VariantSource.Remote, maxBytes: Int64)] = [:]
             await withTaskGroup(of: (Int, String, [URL]).self) { group in
-                for index in needsDownload {
+                for index in needsRemote {
                     guard let attempt = works[index].attempt else { continue }
                     let remote = attempt.remote
                     let maxBytes = works[index].source.maxBytes
@@ -2031,21 +2273,48 @@ enum DynamicCoverResolver {
                     }
                 }
             }
+            for index in needsRemote {
+                guard let remoteKey = remoteByWork[index],
+                      let first = candidatesByRemote[remoteKey]?.candidates.first,
+                      let downloaded = downloads[first],
+                      let attempt = works[index].attempt else { continue }
+                // Move the fresh download into the stash so
+                // a later round re-exports without
+                // re-downloading; a failed move keeps the
+                // temporary file for this round only.
+                let stash = stashURL(for: attempt)
+                if downloaded == stash {
+                    // A sibling work sharing this remote
+                    // already stashed the download.
+                    stashByWork[index] = stash
+                    stashConsumers[stash, default: []].insert(index)
+                } else if stashByWork[index] == nil {
+                    try? fm.createDirectory(at: sourceStashDirectory,
+                                            withIntermediateDirectories: true)
+                    try? fm.removeItem(at: stash)
+                    if (try? fm.moveItem(at: downloaded, to: stash)) != nil {
+                        downloads[first] = stash
+                        stashByWork[index] = stash
+                        stashConsumers[stash, default: []].insert(index)
+                    } else {
+                        temporaryLocals.append(downloaded)
+                    }
+                }
+                localByWork[index] = downloads[first]
+            }
             downloadMs += Int(Date().timeIntervalSince(downloadStarted) * 1000)
             if Date() >= deadline {
                 deadlineTripped = true
                 break
             }
 
-            // Phase 3 — materialize, grouped by downloaded source:
+            // Phase 3 — materialize, grouped by source file:
             // one probe and one decode feed every variant built
             // from that file.
             let materializeStarted = Date()
             var groups: [URL: [Int]] = [:]
             for index in needsDownload {
-                guard let remoteKey = remoteByWork[index],
-                      let first = candidatesByRemote[remoteKey]?.candidates.first,
-                      let local = downloads[first] else {
+                guard let local = localByWork[index] else {
                     works[index].lastFailure = candidatesByRemote[remoteByWork[index] ?? ""]?.candidates.isEmpty == false
                         ? "下载未完成或超过大小上限" : "平台未返回可用视频地址"
                     works[index].attemptIndex += 1
@@ -2105,6 +2374,10 @@ enum DynamicCoverResolver {
                     works[index].lastFailure = "处理被切歌取消"
                 case .sourceInvalid:
                     setFailureCooldown(attempt.cacheKey, long: true)
+                    // The stashed source itself is bad:
+                    // drop it so no later round re-exports
+                    // from it (fix202).
+                    stashBadSource.insert(stashURL(for: attempt))
                     works[index].lastFailure = "源视频本身不合格，已冷却 1 小时"
                 case .validationFailed:
                     // Post-export validation failure is an
@@ -2112,7 +2385,15 @@ enum DynamicCoverResolver {
                     // transient cooldown only (F6).
                     setFailureCooldown(attempt.cacheKey, long: false)
                     works[index].lastFailure = "视频已下载但导出校验未通过，已冷却 1 分钟"
-                case .probeFailed, .exportFailed, .copyFailed:
+                case .probeFailed:
+                    setFailureCooldown(attempt.cacheKey, long: false)
+                    // A source that cannot even be probed
+                    // will fail the same way from the
+                    // stash: drop it and let the next
+                    // round re-download (fix202).
+                    stashBadSource.insert(stashURL(for: attempt))
+                    works[index].lastFailure = "视频已下载但转码未通过，已冷却 1 分钟"
+                case .exportFailed, .copyFailed:
                     setFailureCooldown(attempt.cacheKey, long: false)
                     works[index].lastFailure = "视频已下载但转码未通过，已冷却 1 分钟"
                 case nil:
@@ -2162,8 +2443,24 @@ enum DynamicCoverResolver {
                 sourceKey: sourceKey(for: work.source.remote)))
         }
 
-        for local in downloads.values { try? fm.removeItem(at: local) }
+        for local in temporaryLocals { try? fm.removeItem(at: local) }
+        // Stash lifecycle (fix202): a stash survives only
+        // while an export from it is still owed — delete it
+        // when every consuming work prepared (the exported
+        // variants are cached now) or the source proved
+        // bad; keep it across fused/transient export
+        // failures and cancellations so the next round
+        // re-exports without re-downloading.
+        for (stash, consumers) in stashConsumers {
+            let allPrepared = consumers.allSatisfy { works[$0].prepared != nil }
+            if allPrepared || stashBadSource.contains(stash) {
+                try? fm.removeItem(at: stash)
+            }
+        }
         var timingText = "下载 \(downloadMs)ms，导出 \(materializeMs)ms，缓存命中 \(cacheHits)/\(works.count)"
+        if stashHits > 0 {
+            timingText += "，源文件复用 \(stashHits)（跳过下载）"
+        }
         if deadlineTripped {
             timingText += "，解析超时熔断（已交付部分结果）"
         }

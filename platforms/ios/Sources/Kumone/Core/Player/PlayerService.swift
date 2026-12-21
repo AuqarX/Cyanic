@@ -5616,6 +5616,13 @@ final class PlayerService {
             level: .info, category: "自动过渡",
             message: "智能顺序已调整下一首：《\(queue[winnerIndex].name)》",
             detail: "按与当前曲的过渡兼容度排序（play-next 块不受影响）", runCategory: .playback)
+        // fix202: the next track just changed — cancel any
+        // in-flight cover prefetch for the displaced track
+        // and re-schedule against the new one (debounced
+        // inside NowPlayingManager), instead of paying a
+        // full cover synthesis for a track that will not
+        // play next.
+        NowPlayingManager.shared.noteNextTrackOrderChanged()
     }
 
     // MARK: Album-order detection

@@ -23,6 +23,8 @@ final class HomeWidgetStatePublisher {
     private var anchorDate = Date.distantPast
     private var didLogGroupResolution = false
     private var lastLoggedProbes: [String: String] = [:]
+    // fix202：探针回读节流锚点（见 publish 内节流说明）。
+    private var lastProbeReadDate = Date.distantPast
     // fix192：路由变化时用最近一次发布参数重发（输出胶囊跟随
     // 系统音频路由，不等下一次播放态发布）。
     private var lastTrack: Track?
@@ -152,7 +154,15 @@ final class HomeWidgetStatePublisher {
             String(format: "%.2f", volume)
         ].joined(separator: "|")
         // 探针回读在签名守卫之前：停播后最后一首的探针也能进日志。
-        logExtensionProbeIfChanged()
+        // fix202 节流：原每行歌词的 publish 都遍历全部候选
+        // group 读探针文件（后台同样，约 0.2–0.5Hz 的磁盘
+        // 唤醒）；回读降到至多每 10 秒一次，探针内容变化
+        // 仍会在下一次 publish 的节流窗后进日志，诊断
+        // 语义不变、只晚 ≤10 秒。
+        if now.timeIntervalSince(lastProbeReadDate) >= 10 {
+            lastProbeReadDate = now
+            logExtensionProbeIfChanged()
+        }
         guard signature != lastSignature else { return }
 
         var payload: [String: Any] = [
