@@ -702,6 +702,21 @@ final class HomeViewModel {
         if let dailyFirstCover, let url = dailyFirstCover.resizedImageURL(1024) {
             ImageCache.prefetch(urls: [url], maxPixelSize: 1024)
         }
+
+        // 三卡首图预取（fix208）：心动/漫游卡封面
+        // 与轮换池同源（512 档），核心落定即预热，
+        // 不等轮换池网络补齐后视图才起拉。
+        var heroURLs: [URL] = []
+        if let url = likedSimilarTracks.first?.album.picUrl?.resizedImageURL(512) {
+            heroURLs.append(url)
+        }
+        if let url = lxLikedSimilarTracks.first?.album.picUrl?.resizedImageURL(512) {
+            heroURLs.append(url)
+        }
+        if let url = recommendTracks.first?.album.picUrl?.resizedImageURL(512) {
+            heroURLs.append(url)
+        }
+        ImageCache.prefetch(urls: heroURLs, maxPixelSize: 512)
     }
 
     private func cacheKey(for request: LoadRequest) -> HomeRecommendationCache.Key {
@@ -1661,10 +1676,13 @@ final class HomeViewModel {
     /// 红心相似推荐四路错峰并行，各路落地即赋值上屏。
     private func loadNetEaseDeferredExtras(loggedIn: Bool, variety: Bool, rotation: Int,
                                            generation: Int) async {
+        // 登录态执行时复核（fix208）：与 LX 网易分支
+        // 同口径，冷启动首轮未登录态启动时三路不按
+        // 请求时登录态跳过，会话恢复后本轮直接跑。
         async let previews: Void = staggered(0) { await self.loadChartPreviews(generation: generation) }
-        async let daily: Void = staggered(300) { await self.loadDailyFirstCover(platform: .wy, loggedIn: loggedIn, variety: variety, generation: generation) }
-        async let radar: Void = staggered(600) { await self.loadRadarIfLoggedIn(loggedIn: loggedIn, generation: generation) }
-        async let liked: Void = staggered(900) { await self.loadLikedSimilarIfLoggedIn(loggedIn: loggedIn, rotation: rotation, generation: generation) }
+        async let daily: Void = staggered(300) { await self.loadDailyFirstCover(platform: .wy, loggedIn: loggedIn || AccountStore.shared.isLoggedIn, variety: variety, generation: generation) }
+        async let radar: Void = staggered(600) { await self.loadRadarIfLoggedIn(loggedIn: loggedIn || AccountStore.shared.isLoggedIn, generation: generation) }
+        async let liked: Void = staggered(900) { await self.loadLikedSimilarIfLoggedIn(loggedIn: loggedIn || AccountStore.shared.isLoggedIn, rotation: rotation, generation: generation) }
         async let personal: Void = staggered(1200) { await self.loadPersonalPlaylists(generation: generation) }
         _ = await (previews, daily, radar, liked, personal)
     }
@@ -1769,9 +1787,10 @@ final class HomeViewModel {
 
     /// 喜爱推荐拉取结局结算（fix181）：landed 与
     /// legitEmpty 正常落定；starved 不落定——保
-    /// pending 占位排自动重试（2s、5s 共两轮），
-    /// 耗尽落失败态由板块给重试入口。重试落地后
-    /// 补存快照并标记补充区落定。
+    /// pending 占位排自动重试（fix208 起 2s/5s/
+    /// 12s 共三轮），耗尽落失败态由板块给重试
+    /// 入口，资料库未落地时另挂落地补触发。
+    /// 重试落地后补存快照并标记补充区落定。
     private func settleLikedOutcome(
         _ outcome: LikedFetchOutcome, generation: Int,
         retry: @escaping @MainActor () async -> LikedFetchOutcome
@@ -1801,7 +1820,7 @@ final class HomeViewModel {
         retry: @escaping @MainActor () async -> LikedFetchOutcome
     ) {
         guard generation == loadGeneration else { return }
-        guard likedRetryCount < 2 else {
+        guard likedRetryCount < 3 else {
             likedSimilarFailed = true
             likedRetryTask = nil
             removePending(.likedSimilar, generation: generation)
@@ -1809,15 +1828,37 @@ final class HomeViewModel {
                 level: .info, category: "推荐加载",
                 message: "喜爱推荐重试耗尽·落失败态",
                 detail: "generation=\(generation)", runCategory: .interface)
+            // 资料库落地补触发（fix208）：耗尽时红心
+            // ID 仍未落地（限流冷却 60 秒等长窗口，
+            // 真机日志 17:05 冷启动即此形态）则挂
+            // 有界等待，资料库一落地自动重跑一轮，
+            // 不把恢复留给用户点重试或切 tab。
+            if !AccountStore.shared.likedIDsLoaded {
+                likedRetryTask = Task { @MainActor [weak self] in
+                    let loaded = await AccountStore.shared.awaitLikedIDsLoaded(timeout: .seconds(120))
+                    guard let self, loaded,
+                          generation == self.loadGeneration,
+                          self.likedSimilarFailed else { return }
+                    DiagnosticLogStore.shared.append(
+                        level: .info, category: "推荐加载",
+                        message: "喜爱推荐资料库落地·自动补触发",
+                        detail: "generation=\(generation)", runCategory: .interface)
+                    self.retryLikedSimilar()
+                }
+            }
             return
         }
         likedRetryCount += 1
-        let delay: Duration = likedRetryCount == 1 ? .seconds(2) : .seconds(5)
+        // 三轮退避（fix208）：冷启动插件队列拥塞时
+        // 两轮 2s/5s 窗口不够，第三轮 12s 覆盖
+        // 会话恢复与队列排空的常见时长。
+        let delaySeconds = [2, 5, 12][likedRetryCount - 1]
+        let delay: Duration = .seconds(delaySeconds)
         pendingSections.insert(.likedSimilar)
         DiagnosticLogStore.shared.append(
             level: .info, category: "推荐加载",
             message: "喜爱推荐未落地·排定重试",
-            detail: "attempt=\(likedRetryCount) delaySec=\(likedRetryCount == 1 ? 2 : 5)",
+            detail: "attempt=\(likedRetryCount) delaySec=\(delaySeconds)",
             runCategory: .interface)
         likedRetryTask?.cancel()
         likedRetryTask = Task { @MainActor [weak self] in
@@ -1993,10 +2034,17 @@ final class HomeViewModel {
         // 六路补充（预览/雷达/红心/每日/新碟/歌手）与
         // 歌单/榜单组并行：async let 在组之前启动，组
         // 排空后统一 await，不再等歌单/榜单回来才启动。
+        // 登录态执行时复核（fix208）：冷启动首轮
+        // load 可能在插件会话恢复完成前以未登录态
+        // 启动（bootstrap 先行返回），雷达/每日/喜爱
+        // 三路若按请求时登录态跳过，要等登录态翻转
+        // 触发第二轮才出数（真机日志首轮三路全缺、
+        // 第二轮排队约 11 秒）。错峰闭包执行时读
+        // 实时登录态，会话已恢复即本轮直接跑。
         async let previews: Void = staggered(0) { await self.loadChartPreviews(generation: generation) }
-        async let radar: Void = staggered(300) { await self.loadRadarIfLoggedIn(loggedIn: loggedIn, generation: generation) }
-        async let liked: Void = staggered(600) { await self.loadLikedSimilarIfLoggedIn(loggedIn: loggedIn, rotation: rotation, generation: generation) }
-        async let daily: Void = staggered(900) { await self.loadDailyFirstCover(platform: .wy, loggedIn: loggedIn, variety: variety, generation: generation) }
+        async let radar: Void = staggered(300) { await self.loadRadarIfLoggedIn(loggedIn: loggedIn || AccountStore.shared.isLoggedIn, generation: generation) }
+        async let liked: Void = staggered(600) { await self.loadLikedSimilarIfLoggedIn(loggedIn: loggedIn || AccountStore.shared.isLoggedIn, rotation: rotation, generation: generation) }
+        async let daily: Void = staggered(900) { await self.loadDailyFirstCover(platform: .wy, loggedIn: loggedIn || AccountStore.shared.isLoggedIn, variety: variety, generation: generation) }
         async let albums: Void = staggered(1200) { await self.loadNewAlbumsExtra(variety: variety, rotation: rotation, generation: generation) }
         async let artists: Void = staggered(1500) { await self.loadTopArtistsExtra(variety: variety, rotation: rotation, generation: generation) }
         async let personal: Void = staggered(1800) { await self.loadPersonalPlaylists(generation: generation) }
@@ -2407,7 +2455,58 @@ final class HomeViewModel {
             guard loaded else { return .starved }
             liked = AccountStore.shared.likedTrackIDs
         }
+        if liked.isEmpty {
+            // 假空交叉验证（fix208）：红心 ID 已标记
+            // 落地却为空集时，先与同轮资料库的红心
+            // 歌单曲目数和本地红心对账——插件冷启动
+            // 会话未热时 likedSongs 可成功返回空集，
+            // 直接按「无红心」落定会让分区整段会话
+            // 缺席且快照存空、每次冷启动复现。
+            let likedListCount = AccountStore.shared.userPlaylists
+                .first(where: \.isLikedSongsList)?.trackCount ?? 0
+            if likedListCount > 0 {
+                // 云端红心歌单明示有曲目而 ID 集为空：
+                // 矛盾即假空，强制重拉资料库后重读
+                // 一次；重读仍空则走重试链（重试时已
+                // 过 force 的 2 秒下限，能拿到新拉取）。
+                await AccountStore.shared.refreshLibrary(force: true)
+                guard generation == loadGeneration else { return .starved }
+                liked = AccountStore.shared.likedTrackIDs
+                if liked.isEmpty {
+                    DiagnosticLogStore.shared.append(
+                        level: .info, category: "网易云推荐",
+                        message: "喜爱推荐红心ID假空·重拉仍空走重试",
+                        detail: "likedListCount=\(likedListCount)",
+                        runCategory: .network)
+                    return .starved
+                }
+            }
+            if liked.isEmpty {
+                // 本地红心种子兜底（fix208）：云端 ID
+                // 集为空但本地收藏有网易红心时，以
+                // 本地红心作种子继续取数——本地红心
+                // 本就是用户红心，推荐理由归属如实。
+                let localSeeds = FavoritesStore.shared.tracks.filter {
+                    ($0.source ?? "") == LXCatalogPlatform.wy.rawValue && $0.id > 0
+                }.map(\.id)
+                if !localSeeds.isEmpty {
+                    liked = Set(localSeeds)
+                    DiagnosticLogStore.shared.append(
+                        level: .info, category: "网易云推荐",
+                        message: "喜爱推荐红心ID为空·本地红心种子兜底",
+                        detail: "seeds=\(localSeeds.count) likedListCount=\(likedListCount)",
+                        runCategory: .network)
+                }
+            }
+        }
         guard !liked.isEmpty else {
+            // 合法为空落定行（fix208）：交叉验证全空
+            // 才清零分区，日志留判据供真机对账。
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "网易云推荐",
+                message: "喜爱推荐合法为空·无红心种子",
+                detail: "likedListCount=\(AccountStore.shared.userPlaylists.first(where: \.isLikedSongsList)?.trackCount ?? 0)",
+                runCategory: .network)
             likedSimilarTracks = []
             likedSimilarSeedNames = [:]
             likedSimilarSeedCursor = 0
@@ -3916,7 +4015,12 @@ struct HomeView: View {
                 title: "心动模式",
                 subtitle: heartbeatSubtitle,
                 topLines: ["心动模式"],
-                coverURL: heartbeatCovers.first,
+                // 冷启动首帧封面兜底（fix208）：轮换
+                // 封面池要等 loadRotatingCovers 网络补齐
+                // 才有值，快照喜爱曲目自带封面 URL，
+                // 首帧先用它出图、轮换池落地后替换。
+                coverURL: heartbeatCovers.first
+                    ?? likedSimilarDisplayTracks.first?.album.picUrl?.resizedImageURL(512),
                 fallbackGradient: [Color(red: 0.85, green: 0.19, blue: 0.41),
                                    Color(red: 0.98, green: 0.42, blue: 0.34)],
                 platform: model.activePlatform,
@@ -3936,7 +4040,11 @@ struct HomeView: View {
                 title: "LX 漫游",
                 subtitle: "按首页平台生成漫游队列",
                 topLines: ["LX 漫游"],
-                coverURL: roamCovers.first,
+                // 冷启动首帧封面兜底（fix208）：与心动
+                // 卡同口径，轮换池未落地时先用推荐流
+                // 首曲封面出图。
+                coverURL: roamCovers.first
+                    ?? model.recommendTracks.first?.album.picUrl?.resizedImageURL(512),
                 fallbackGradient: [Color(red: 0.16, green: 0.20, blue: 0.42),
                                    Color(red: 0.36, green: 0.24, blue: 0.62)],
                 platform: model.activePlatform,

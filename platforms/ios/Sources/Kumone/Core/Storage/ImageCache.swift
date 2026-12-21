@@ -595,6 +595,8 @@ actor ImageCache {
     /// 已有数据（任意分辨率）解出 768 档，不走网络。
     /// 锁屏/灵动岛切歌先拿它发布，高清档随后替换，
     /// 无封面窗口从「等网络」缩到「读一次磁盘」。
+    /// fix208 起视图层 CachedAsyncImage 同样先行
+    /// 上屏磁盘小图，精确档随后替换。
     /// 解出的图入内存 768 档，后续同封面请求直接命中。
     func standInImage(for url: URL) async -> PlatformImage? {
         if let hit = cachedImageVariant(for: url) { return hit }
@@ -900,6 +902,19 @@ struct CachedAsyncImage<Placeholder: View>: View {
             if image == nil, let variant = ImageCache.shared.cachedImageVariant(for: url) {
                 revealAnimated = false
                 image = variant
+            }
+            // 磁盘小图先行（fix208）：内存无变体时读
+            // 磁盘已有数据解码小图立即上屏，精确档
+            // 随后替换。image() 对「磁盘有小图但
+            // 分辨率不足档位」会先走网络拉大图才
+            // 返回，冷启动/淘汰后视图层此前整段等
+            // 网络（锁屏面 fix205 已先行，视图层补
+            // 同口径）。
+            if image == nil,
+               let diskStandIn = await ImageCache.shared.standInImage(for: url) {
+                guard !Task.isCancelled else { return }
+                revealAnimated = false
+                image = diskStandIn
             }
             if let cached = await ImageCache.shared.image(for: url, maxPixelSize: maxPixelSize) {
                 guard !Task.isCancelled else { return }
