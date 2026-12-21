@@ -94,27 +94,19 @@ enum NeteaseNCBLReporter {
     /// Sends the `_pld` settle record for one listened segment.
     /// `playedSeconds` is the real audible seconds of the segment,
     /// already capped by the caller at the media duration and the
-    /// daily 24 h ceiling. With `confirmReadback`, a background
-    /// poll then confirms the play in 最近播放 and logs the
-    /// confirmed/unconfirmed outcome without delaying the settle
-    /// chain.
+    /// daily 24 h ceiling. Readback confirmation is the
+    /// caller's to schedule (`confirmReadback` below,
+    /// fix223 B2): the settle chain never waits on it,
+    /// and retry decisions rest on acceptance, which
+    /// the ingest already proved.
     static func reportFinish(
         song: NeteaseNCBLSong,
         playedSeconds: Int,
-        interrupted: Bool,
-        confirmReadback: Bool
+        interrupted: Bool
     ) async -> NeteaseNCBLOutcome {
-        let outcome = await upload(
+        await upload(
             action: "_pld", song: song,
             playedSeconds: playedSeconds, interrupted: interrupted)
-        guard outcome == .accepted, confirmReadback else { return outcome }
-        // Confirmation polls 最近播放 for up to a minute; run it
-        // off the settle chain so the next track's `_plv` (which
-        // awaits this finish task) is never delayed by readback.
-        // The outcome is logged when it lands; retry decisions
-        // rest on acceptance, which the ingest already proved.
-        Task { _ = await confirmInRecentPlays(song: song) }
-        return outcome
     }
 
     // MARK: - Upload
@@ -230,45 +222,112 @@ enum NeteaseNCBLReporter {
 
     // MARK: - Readback confirmation
 
-    /// Polls 最近播放 a few times for the reported song. The
-    /// cumulative-duration total settles minutes to hours later,
-    /// so confirmation here is the recent-play landing; the
-    /// weekly settlement is the account of record for the total.
-    /// The readback rides the existing read-only paths — the
-    /// plugin's recent plays first (a just-played song lands
-    /// there before the weekly ranking), the weekly play
-    /// ranking as a second source; when no readback source
-    /// is available the outcome stays `unconfirmed` —
-    /// sending is unaffected either way.
-    private static func confirmInRecentPlays(song: NeteaseNCBLSong) async -> NeteaseNCBLOutcome {
-        guard let uid = AccountStore.shared.profile?.userId else { return .unconfirmed }
-        for delay in [5.0, 15.0, 40.0, 120.0] {
+    /// Outcome of one batched readback (fix223 B2):
+    /// which songs were seen landed, and whether the
+    /// weekly ranking was fetched and applied to
+    /// `ListeningSyncStore` (the merged replacement
+    /// for the separate `refreshRemoteRecords` fetch).
+    struct ReadbackOutcome: Sendable {
+        var confirmedTrackIDs: Set<Int> = []
+        var appliedWeekly = false
+    }
+
+    /// Batched readback confirmation (fix223 B2).
+    /// Replaces the per-segment four-round poll
+    /// (5/15/40/120 s, each round a recent-plays
+    /// fetch plus a weekly-ranking fetch, plus a
+    /// separate `refreshRemoteRecords` fetch after
+    /// the flush) with two rounds at +5 s / +40 s
+    /// checkpoints shared by every queued song: one
+    /// weekly fetch per round both confirms
+    /// membership and refreshes the account page
+    /// (`applyRemoteRecords`), and the recent-plays
+    /// fetch only runs for songs the weekly ranking
+    /// has not shown yet. Same-track segments merge
+    /// into one entry (caller dedups by trackID).
+    /// `deadline` reads the live background-tail
+    /// budget: a round that would start past it
+    /// ends every remaining song as unconfirmed
+    /// instead of fetching, so the readback tail
+    /// is bounded by the tail assertion; when
+    /// playback resumes the budget lifts (nil) and
+    /// the batch simply continues. Confirmation
+    /// is diagnostic only — acceptance already
+    /// proved ingest, and the weekly settlement
+    /// remains the account of record for the total.
+    static func confirmReadback(
+        songs: [NeteaseNCBLSong],
+        deadline: @MainActor () -> Date?
+    ) async -> ReadbackOutcome {
+        var outcome = ReadbackOutcome()
+        guard !songs.isEmpty else { return outcome }
+        guard let uid = AccountStore.shared.profile?.userId else {
+            for song in songs { logUnconfirmed(song: song) }
+            return outcome
+        }
+        var remaining = songs
+        // Checkpoints at +5 s and +40 s (sleeps 5 + 35).
+        for delay in [5.0, 35.0] {
             do {
                 try await Task.sleep(for: .seconds(delay))
             } catch {
-                return .unconfirmed
+                for song in remaining { logUnconfirmed(song: song) }
+                return outcome
             }
-            guard AccountStore.shared.isLoggedIn else { return .unconfirmed }
+            if let deadline = deadline(), Date() >= deadline {
+                for song in remaining { logUnconfirmed(song: song) }
+                return outcome
+            }
+            guard AccountStore.shared.isLoggedIn else {
+                for song in remaining { logUnconfirmed(song: song) }
+                return outcome
+            }
+            // Weekly ranking first: one fetch confirms
+            // membership and refreshes the account
+            // page (the merged refreshRemoteRecords).
+            if let records = try? await LXCatalogService.playRecords(userID: uid, week: true) {
+                if ListeningSyncStore.shared.applyRemoteRecords(records, uid: uid) {
+                    outcome.appliedWeekly = true
+                }
+                let landed = Set(records.map(\.song.id))
+                remaining = remaining.filter { song in
+                    guard landed.contains(song.trackID) else { return true }
+                    outcome.confirmedTrackIDs.insert(song.trackID)
+                    log(level: .info, message: "NCBL 上报已入账确认",
+                        detail: "trackID=\(song.trackID) 最近播放已出现")
+                    return false
+                }
+            }
+            guard !remaining.isEmpty else { return outcome }
+            // A just-played song lands in recent plays
+            // before the weekly ranking; check there
+            // for the songs still unconfirmed.
             if let platform = PluginManager.shared.platform(for: .netease),
-               let recents = try? await platform.recentSongs(limit: 30),
-               recents.contains(where: { $0.track.id == song.trackID }) {
-                log(level: .info, message: "NCBL 上报已入账确认",
-                    detail: "trackID=\(song.trackID) 最近播放已出现")
-                return .confirmed
+               let recents = try? await platform.recentSongs(limit: 30) {
+                let landed = Set(recents.map(\.track.id))
+                remaining = remaining.filter { song in
+                    guard landed.contains(song.trackID) else { return true }
+                    outcome.confirmedTrackIDs.insert(song.trackID)
+                    log(level: .info, message: "NCBL 上报已入账确认",
+                        detail: "trackID=\(song.trackID) 最近播放已出现")
+                    return false
+                }
             }
-            if let records = try? await LXCatalogService.playRecords(userID: uid, week: true),
-               records.contains(where: { $0.song.id == song.trackID }) {
-                log(level: .info, message: "NCBL 上报已入账确认",
-                    detail: "trackID=\(song.trackID) 最近播放已出现")
-                return .confirmed
-            }
+            guard !remaining.isEmpty else { return outcome }
         }
-        // 终态（build-164）：服务端已接收，回读窗口内未出现属
-        // 延迟入账预期，不再以重要警告刷屏；累计以周结算核对。
+        for song in remaining { logUnconfirmed(song: song) }
+        return outcome
+    }
+
+    /// Unconfirmed terminal line (build-164 wording):
+    /// the ingest accepted the settle, the readback
+    /// window simply has not shown it yet — delayed
+    /// crediting is expected, the weekly settlement
+    /// is the account of record.
+    private static func logUnconfirmed(song: NeteaseNCBLSong) {
         log(level: .info, message: "NCBL 上报已接收，回读未确认（延迟入账待结算核对）",
             detail: "trackID=\(song.trackID) 最近播放暂未出现（终态：已接收）",
             importance: .normal)
-        return .unconfirmed
     }
 
     private static func sessionKindLabel() -> String {

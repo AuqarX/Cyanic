@@ -318,9 +318,45 @@ actor AutoMix017AudioAnalyzer {
         )
     }
 
+    /// Cache-only analysis lookup (fix223 item X3): the
+    /// in-memory full-track cache, then the disk store —
+    /// never a decode. The beat timeline (PlayerStore)
+    /// asks here first so a track AutoMix already
+    /// analyzed (warm-up pair, seam planning) is not
+    /// decoded a second time for the flowing-light
+    /// vignette; `PlaybackBeatTimeline` consumes the
+    /// same beats/downbeats/activations either way.
+    /// A disk hit is promoted into the memory cache with
+    /// the same cap as the fresh path.
+    func cachedAnalysis(
+        forTrackKey trackKey: String
+    ) async -> AutoMix017TrackAnalysis? {
+        if let cached = cachedFullTrackAnalyses[trackKey] {
+            cachedFullTrackOrder.removeAll { $0 == trackKey }
+            cachedFullTrackOrder.append(trackKey)
+            return cached
+        }
+        guard let stored = await AutoMix017AnalysisDiskStore.shared
+            .loadAnalysis(forTrackKey: trackKey) else {
+            return nil
+        }
+        cachedFullTrackAnalyses[trackKey] = stored
+        cachedFullTrackOrder.removeAll { $0 == trackKey }
+        cachedFullTrackOrder.append(trackKey)
+        while cachedFullTrackOrder.count > Self.maximumCachedFullTracks {
+            let evicted = cachedFullTrackOrder.removeFirst()
+            cachedFullTrackAnalyses.removeValue(forKey: evicted)
+        }
+        return stored
+    }
+
     func analyzeFullTrack(
         _ request: AutoMix017AnalysisRequest
     ) async throws -> AutoMix017TrackAnalysis {
+        // fix223 item X1: keep the disk trim away from
+        // the tracks analysis is serving right now.
+        await AutoMix017AnalysisDiskStore.shared
+            .updateProtectedTrackKeys([request.trackKey])
         if let cached = cachedFullTrackAnalyses[request.trackKey] {
             cachedFullTrackOrder.removeAll { $0 == request.trackKey }
             cachedFullTrackOrder.append(request.trackKey)

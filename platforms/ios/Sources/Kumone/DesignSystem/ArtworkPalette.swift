@@ -31,16 +31,39 @@ struct ArtworkColors: Equatable {
 
 enum ArtworkPalette {
     private static var cache: [String: ArtworkColors] = [:]
+    private static var cacheOrder: [String] = []
+
+    /// 条数上限（fix223 item X9）：512 条 LRU。原
+    /// 实现超 200 条整表清空（长时浏览时周期性全
+    /// 失效重算）；现按使用序逐条淘汰最旧，命中刷
+    /// 新序。每条约百字节量级，512 条驻留可忽略，
+    /// 上限只为长时会话封顶。
+    private static let cacheCapacity = 512
 
     @MainActor
     static func extract(from image: PlatformImage, cacheKey: String) -> ArtworkColors {
         if let cached = cache[cacheKey] {
+            cacheOrder.removeAll { $0 == cacheKey }
+            cacheOrder.append(cacheKey)
             return cached
         }
         let colors = compute(from: image)
-        if cache.count > 200 { cache.removeAll() }
         cache[cacheKey] = colors
+        cacheOrder.append(cacheKey)
+        while cacheOrder.count > cacheCapacity {
+            let evicted = cacheOrder.removeFirst()
+            cache[evicted] = nil
+        }
         return colors
+    }
+
+    /// 内存警告回收入口（fix223 item X11）：歌手页
+    /// 背景取色缓存与图片主缓存同口径清空，按需
+    /// 重新提取。
+    @MainActor
+    static func clearCache() {
+        cache.removeAll()
+        cacheOrder.removeAll()
     }
 
     private static func compute(from image: PlatformImage) -> ArtworkColors {

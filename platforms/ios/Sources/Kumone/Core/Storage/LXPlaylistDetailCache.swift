@@ -232,9 +232,17 @@ final class LXPlaylistDetailCache {
         prune()
     }
 
+    /// 总曲目数上限（fix223 item X10）：条数封顶
+    /// 挡不住大歌单——12 条千曲歌单即万余 Track
+    /// 驻留。按总曲目数封顶 4000（约 8 张 500 曲
+    /// 歌单），超限按保存时间淘汰最旧整条；单条
+    /// 超上限时只留该条（当前页正在看的歌单）。
+    private static let maximumTotalTracks = 4_000
+
     /// 条数上限（build130）：TTL 只读时判定不淘汰，
     /// 长时浏览新歌单会驻留全量曲目数组无限累积；
-    /// 保存时清过期并封顶 30 条（最旧先出）。
+    /// 保存时清过期并封顶 12 条（最旧先出），再按
+    /// 总曲目数封顶（fix223 item X10）。
     private func prune() {
         let now = Date()
         entries = entries.filter { now.timeIntervalSince($0.value.savedAt) < ttl }
@@ -243,6 +251,14 @@ final class LXPlaylistDetailCache {
             for entry in oldest.prefix(entries.count - 12) {
                 entries[entry.key] = nil
             }
+        }
+        var totalTracks = entries.values.reduce(0) { $0 + $1.detail.tracks.count }
+        guard totalTracks > Self.maximumTotalTracks, entries.count > 1 else { return }
+        let oldest = entries.sorted { $0.value.savedAt < $1.value.savedAt }
+        for entry in oldest {
+            if totalTracks <= Self.maximumTotalTracks || entries.count <= 1 { break }
+            entries[entry.key] = nil
+            totalTracks -= entry.value.detail.tracks.count
         }
     }
 
@@ -291,10 +307,15 @@ final class NeteasePlaylistDetailCache {
         prune()
     }
 
+    /// 总曲目数上限（fix223 item X10，与 LX 详情
+    /// 缓存同口径）：4000 曲封顶，超限淘汰最旧整条。
+    private static let maximumTotalTracks = 4_000
+
     /// 条数上限（build130 封顶 30，fix166 内存治理
     /// 收至 12）：保存时清过期并封顶 12 条。单条可
     /// 含 522 首曲目表，会话内重进 12 个歌单外走
-    /// 网络重拉，首屏即时上屏口径不变。
+    /// 网络重拉，首屏即时上屏口径不变。再按总曲目
+    /// 数封顶（fix223 item X10）。
     private func prune() {
         let now = Date()
         entries = entries.filter { now.timeIntervalSince($0.value.savedAt) < ttl }
@@ -303,6 +324,14 @@ final class NeteasePlaylistDetailCache {
             for entry in oldest.prefix(entries.count - 12) {
                 entries[entry.key] = nil
             }
+        }
+        var totalTracks = entries.values.reduce(0) { $0 + $1.tracks.count }
+        guard totalTracks > Self.maximumTotalTracks, entries.count > 1 else { return }
+        let oldest = entries.sorted { $0.value.savedAt < $1.value.savedAt }
+        for entry in oldest {
+            if totalTracks <= Self.maximumTotalTracks || entries.count <= 1 { break }
+            entries[entry.key] = nil
+            totalTracks -= entry.value.tracks.count
         }
     }
 
@@ -348,10 +377,15 @@ final class AccountPlaylistTracksCache {
         prune()
     }
 
+    /// 总曲目数上限（fix223 item X10，与 LX 详情
+    /// 缓存同口径）：4000 曲封顶，超限淘汰最旧整条。
+    private static let maximumTotalTracks = 4_000
+
     /// 条数上限（build130 封顶 30，fix166 内存治理
     /// 收至 12）：保存时清过期并封顶 12 条。单条可
     /// 含 522 首曲目表，会话内重进 12 个歌单外走
-    /// 网络重拉，首屏即时上屏口径不变。
+    /// 网络重拉，首屏即时上屏口径不变。再按总曲目
+    /// 数封顶（fix223 item X10）。
     private func prune() {
         let now = Date()
         entries = entries.filter { now.timeIntervalSince($0.value.savedAt) < ttl }
@@ -360,6 +394,14 @@ final class AccountPlaylistTracksCache {
             for entry in oldest.prefix(entries.count - 12) {
                 entries[entry.key] = nil
             }
+        }
+        var totalTracks = entries.values.reduce(0) { $0 + $1.tracks.count }
+        guard totalTracks > Self.maximumTotalTracks, entries.count > 1 else { return }
+        let oldest = entries.sorted { $0.value.savedAt < $1.value.savedAt }
+        for entry in oldest {
+            if totalTracks <= Self.maximumTotalTracks || entries.count <= 1 { break }
+            entries[entry.key] = nil
+            totalTracks -= entry.value.tracks.count
         }
     }
 

@@ -33,15 +33,29 @@ struct LyricsLiveActivityArtworkView: View {
     }
 
     private var decodedImage: Image? {
+        // fix223 item X8: thumbnail decode capped at
+        // the display size (72pt policy size at 3x)
+        // instead of a full-image decode with immediate
+        // caching — the extension process no longer
+        // materializes (or retains) a full-size bitmap
+        // for a 72pt slot. The host already caps the
+        // payload at the same policy size; this bound
+        // also covers payloads from older hosts.
+        let maximumPixelSize =
+            LyricsLiveActivityArtworkPolicy.maximumPixelSize
+            * Int(LyricsLiveActivityArtworkPolicy.imageScale)
         guard let data = state.artworkData,
               let source = CGImageSourceCreateWithData(
                 data as CFData,
                 nil
               ),
-              let image = CGImageSourceCreateImageAtIndex(
+              let image = CGImageSourceCreateThumbnailAtIndex(
                 source,
                 0,
                 [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maximumPixelSize,
                     kCGImageSourceShouldCacheImmediately: true
                 ] as CFDictionary
               )

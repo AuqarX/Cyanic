@@ -670,8 +670,30 @@ final class HomeViewModel {
     /// 大卡全宽用 1024，预取与显示共用同一 resize 路径，
     /// 避免预取了另一档、显示时再解一遍。
     private func prefetchHomeCovers() {
-        // 按显示档分组预热：档位与各卡/行请求一致，非网易云
-        // URL 无尺寸声明时预热不落进 1024 档而请求落空。
+        // 首屏三卡与每日大卡先行（fix223 F10 分批）：
+        // urgent 车道第一批暖机，其余分组走普通车
+        // 道由预取调度分批排空，首屏瞬间不再多路
+        // 请求+解码同峰。按显示档分组预热：档位与
+        // 各卡/行请求一致，非网易云 URL 无尺寸声
+        // 明时预热不落进 1024 档而请求落空。
+        // 三卡首图预取（fix208）：心动/漫游卡封面
+        // 与轮换池同源（512 档），核心落定即预热，
+        // 不等轮换池网络补齐后视图才起拉。
+        var heroURLs: [URL] = []
+        if let url = likedSimilarTracks.first?.album.picUrl?.resizedImageURL(512) {
+            heroURLs.append(url)
+        }
+        if let url = lxLikedSimilarTracks.first?.album.picUrl?.resizedImageURL(512) {
+            heroURLs.append(url)
+        }
+        if let url = recommendTracks.first?.album.picUrl?.resizedImageURL(512) {
+            heroURLs.append(url)
+        }
+        ImageCache.prefetch(urls: heroURLs, maxPixelSize: 512, urgent: true)
+        if let dailyFirstCover, let url = dailyFirstCover.resizedImageURL(1024) {
+            ImageCache.prefetch(urls: [url], maxPixelSize: 1024, urgent: true)
+        }
+
         var cardURLs: [URL] = []
         cardURLs += recommendPlaylists.prefix(12).compactMap { $0.coverURL?.resizedImageURL(480) }
         cardURLs += lxRecommendPlaylists.prefix(12).compactMap { $0.coverURL?.resizedImageURL(480) }
@@ -698,25 +720,6 @@ final class HomeViewModel {
         chartURLs += chartPreviews.values.flatMap { $0 }.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(128) }
         chartURLs += lxChartPreviews.values.flatMap { $0 }.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(128) }
         ImageCache.prefetch(urls: chartURLs, maxPixelSize: 128)
-
-        if let dailyFirstCover, let url = dailyFirstCover.resizedImageURL(1024) {
-            ImageCache.prefetch(urls: [url], maxPixelSize: 1024)
-        }
-
-        // 三卡首图预取（fix208）：心动/漫游卡封面
-        // 与轮换池同源（512 档），核心落定即预热，
-        // 不等轮换池网络补齐后视图才起拉。
-        var heroURLs: [URL] = []
-        if let url = likedSimilarTracks.first?.album.picUrl?.resizedImageURL(512) {
-            heroURLs.append(url)
-        }
-        if let url = lxLikedSimilarTracks.first?.album.picUrl?.resizedImageURL(512) {
-            heroURLs.append(url)
-        }
-        if let url = recommendTracks.first?.album.picUrl?.resizedImageURL(512) {
-            heroURLs.append(url)
-        }
-        ImageCache.prefetch(urls: heroURLs, maxPixelSize: 512)
     }
 
     private func cacheKey(for request: LoadRequest) -> HomeRecommendationCache.Key {
@@ -4367,6 +4370,13 @@ private struct HomeFollowedArtistsSection: View {
     private var player: PlayerService { PlayerService.shared }
 
     @State private var officialFollowedArtists: [OfficialCollectionsService.ArtistItem] = []
+    /// 官方关注上次落定键（fix223 F12）：.task(id:)
+    /// 在 homeLoaded 翻转时重跑，同平台同登录态
+    /// 30 秒内已落定则跳过重复拉取；登录态翻转
+    /// 键即变化、登录回来照常补拉；菜单关注变更
+    /// 走 forceFresh 绕过。
+    @State private var lastOfficialLoadKey: String?
+    @State private var lastOfficialLoadAt: Date?
     /// 首轮派生是否完成（#123）：完成前以等高占位顶
     /// 位，完成且无关注时板块收起。
     @State private var followedSettled = false
@@ -4468,33 +4478,54 @@ private struct HomeFollowedArtistsSection: View {
         }
     }
 
-    /// 关注歌手头像窗口预取（#137）：当前格之后 16 个
-    /// 头像提前进缓存，横滑到下一屏不闪块。
+    /// 关注歌手头像窗口预取（#137，fix223 F10
+    /// 窗口收至 12）：当前格之后 12 个头像提前
+    /// 进缓存，横滑到下一屏不闪块。
     private func prefetchFollowedAvatars(from index: Int) {
-        let window = followedEntries.dropFirst(index + 1).prefix(16)
+        let window = followedEntries.dropFirst(index + 1).prefix(12)
         let urls = window.compactMap { $0.avatarURL?.resizedImageURL(256) }
-        ImageCache.prefetch(urls: urls, maxPixelSize: 256)
+        ImageCache.prefetch(urls: urls, maxPixelSize: 256, urgent: true)
     }
 
     /// 关注歌手长按菜单（歌手菜单统一轮）：内容与歌手
     /// 详情 ••• 一致，关注状态现读本地优先快照。
+    /// 菜单关注变更后强制新拉（fix223 F12），不吃
+    /// 在途合并的变更前结果。
     private func followedArtistMenuModel(_ entry: FollowedArtistEntry) -> ArtistMenuModel {
         FollowedArtistEntry.menuModel(entry: entry, platform: platform) {
-            await loadOfficialFollowedArtists()
+            await loadOfficialFollowedArtists(forceFresh: true)
         }
     }
 
-    private func loadOfficialFollowedArtists() async {
+    private func loadOfficialFollowedArtists(forceFresh: Bool = false) async {
         let platform = platform
-        guard OfficialCollectionsService.hasOfficialAccount(platform),
-              OfficialCollectionsService.isLoggedIn(platform) else {
-            if !officialFollowedArtists.isEmpty { officialFollowedArtists = [] }
+        let loadKey = "\(platform.rawValue)|\(OfficialCollectionsService.isLoggedIn(platform))"
+        if !forceFresh,
+           loadKey == lastOfficialLoadKey,
+           let lastOfficialLoadAt,
+           Date().timeIntervalSince(lastOfficialLoadAt) < 30 {
             followedSettled = true
             return
         }
-        let loaded = try? await OfficialCollectionsService.loadCollections(platform: platform)
+        guard OfficialCollectionsService.hasOfficialAccount(platform),
+              OfficialCollectionsService.isLoggedIn(platform) else {
+            if !officialFollowedArtists.isEmpty { officialFollowedArtists = [] }
+            lastOfficialLoadKey = loadKey
+            lastOfficialLoadAt = Date()
+            followedSettled = true
+            return
+        }
+        let loaded = try? await OfficialCollectionsService.loadCollections(
+            platform: platform, forceFresh: forceFresh)
         guard self.platform == platform else { return }
         officialFollowedArtists = loaded?.artists ?? []
+        // 仅成功落定才记跳过键：失败不记，下一次
+        // .task 重跑仍可重试（并发重试由服务层
+        // 在途合并兜底）。
+        if loaded != nil {
+            lastOfficialLoadKey = loadKey
+            lastOfficialLoadAt = Date()
+        }
         followedSettled = true
     }
 
@@ -5430,7 +5461,7 @@ struct FollowedArtistsAllView: View {
                     ForEach(cachedEntries) { entry in
                         FollowedArtistRow(entry: entry, menuModel: { entry in
                             FollowedArtistEntry.menuModel(entry: entry, platform: platform) {
-                                await loadOfficial()
+                                await loadOfficial(forceFresh: true)
                             }
                         })
                         .equatable()
@@ -5445,7 +5476,7 @@ struct FollowedArtistsAllView: View {
                     .frame(maxWidth: .infinity, minHeight: 300)
                 } else if loadFailed {
                     ErrorStateView(message: "关注歌手读取失败，请检查网络后重试") {
-                        Task { await loadOfficial() }
+                        Task { await loadOfficial(forceFresh: true) }
                     }
                     .frame(minHeight: 300)
                 } else {
@@ -5478,7 +5509,7 @@ struct FollowedArtistsAllView: View {
             recentNames: player.recentArtistNames)
     }
 
-    private func loadOfficial() async {
+    private func loadOfficial(forceFresh: Bool = false) async {
         loadFailed = false
         if cachedEntries.isEmpty { settled = false }
         refreshEntries()
@@ -5489,7 +5520,8 @@ struct FollowedArtistsAllView: View {
             settled = true
             return
         }
-        let loaded = try? await OfficialCollectionsService.loadCollections(platform: platform)
+        let loaded = try? await OfficialCollectionsService.loadCollections(
+            platform: platform, forceFresh: forceFresh)
         guard !Task.isCancelled else { return }
         loadFailed = loaded == nil
         officialFollowedArtists = loaded?.artists ?? []

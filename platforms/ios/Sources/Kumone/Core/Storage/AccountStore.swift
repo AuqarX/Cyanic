@@ -988,6 +988,28 @@ final class ListeningSyncStore {
         }
     }
 
+    /// Applies weekly-ranking records fetched by the
+    /// NCBL readback (fix223 B2 merge): the readback
+    /// and `refreshRemoteRecords` read the same
+    /// plugin weekly ranking, so one fetch now serves
+    /// both — the readback checks membership for
+    /// confirmation and hands the records here for
+    /// the account page instead of a second fetch.
+    /// Same uid generation guard as
+    /// `refreshRemoteRecords`: records fetched for an
+    /// account no longer signed in land nothing.
+    /// Returns false when the guard rejected them.
+    @discardableResult
+    func applyRemoteRecords(_ records: [PlayRecordItem], uid: Int) -> Bool {
+        guard AccountStore.shared.isLoggedIn,
+              AccountStore.shared.profile?.userId == uid else { return false }
+        markAuthenticated()
+        recentTracks = records.map { $0.song.normalizedForLXPlayback() }
+        remotePlayCount = records.reduce(0) { $0 + max(0, $1.playCount) }
+        remoteRecordsError = nil
+        return true
+    }
+
     func record(seconds: Int) {
         guard seconds > 0 else { return }
         guard AccountStore.shared.isLoggedIn else {

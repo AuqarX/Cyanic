@@ -156,8 +156,15 @@ final class QQDurationReporter {
         var isTrial: Bool
         var attempted: Bool
         var queuedAt: Date
+        /// Retry backoff state (fix223 B3, mirroring
+        /// `PendingFavoriteSyncStore`); optional so
+        /// queues persisted before backoff existed
+        /// still decode.
+        var attemptCount: Int?
+        var nextAttemptAt: Date?
 
-        init(segment: QQReportSegment, attempted: Bool, queuedAt: Date) {
+        init(segment: QQReportSegment, attempted: Bool, queuedAt: Date,
+             attemptCount: Int? = nil, nextAttemptAt: Date? = nil) {
             songMid = segment.song.songMid
             numericID = segment.song.numericID
             title = segment.song.title
@@ -172,6 +179,8 @@ final class QQDurationReporter {
             isTrial = segment.isTrial
             self.attempted = attempted
             self.queuedAt = queuedAt
+            self.attemptCount = attemptCount
+            self.nextAttemptAt = nextAttemptAt
         }
 
         var segment: QQReportSegment {
@@ -195,6 +204,28 @@ final class QQDurationReporter {
     private var persistedPending: [PersistedSegment] = []
 
     private static let pendingDefaultsKey = "qq.pendingReportSegments.v1"
+
+    /// Pending-segment retry backoff (fix223 B3,
+    /// mirroring `PendingFavoriteSyncStore`):
+    /// 60 s × 2^n capped at 30 minutes, at most
+    /// 3 due segments attempted per flush round.
+    /// Backoff never drops accounting: a
+    /// pre-send failure stays persisted and
+    /// retries when due, and the attempted-marker
+    /// discipline (never resend a report that may
+    /// have landed) is unchanged.
+    private static let retryBackoffBase: TimeInterval = 60
+    private static let retryBackoffCap: TimeInterval = 30 * 60
+    private static let flushRoundLimit = 3
+
+    /// Last known today-seconds (fix223 B4
+    /// baseline/readback merge): the readback's
+    /// fresh reads seed the next segment's
+    /// baseline, so the steady state skips the
+    /// separate pre-send baseline fetch. Keyed
+    /// by the Shanghai report day; a stale or
+    /// previous-day value never serves.
+    private var cachedTodaySeconds: (value: Int, dayKey: String, fetchedAt: Date)?
 
     private func loadPendingIfNeeded() {
         guard !pendingLoaded else { return }
@@ -272,43 +303,69 @@ final class QQDurationReporter {
         let outcome = await sendSegment(segment)
         persistedPending.removeAll { $0.id == marker.id }
         if case .preSendFailed(let reason) = outcome {
-            queuePending(segment)
+            queuePending(segment, attemptCount: 1)
             log(.info, "QQ 上报待补",
-                "歌曲《\(segment.song.title)》\(segment.seconds) 秒待补报：\(reason)")
+                "歌曲《\(segment.song.title)》\(segment.seconds) 秒待补报：\(reason)（第 1 次失败，60 秒后重试）")
         } else {
             persistPending()
         }
     }
 
+    /// Attempts due pending segments (fix223 B3):
+    /// segments inside their backoff window are
+    /// skipped untouched, and one round attempts
+    /// at most `flushRoundLimit` segments. The
+    /// old shape drained and re-sent the whole
+    /// queue on every segment, so a pre-send
+    /// failure day re-ran session/identity/vkey
+    /// prelude requests for every queued segment
+    /// per track. Attempted-marker discipline is
+    /// unchanged: the marker persists before the
+    /// send, and only a pre-send failure requeues
+    /// (with the next backoff step).
     private func flushPendingSegments(deadline: Date?) async {
-        guard !pendingSegments.isEmpty else { return }
-        let queued = pendingSegments
-        pendingSegments = []
-        persistedPending = []
-        persistPending()
-        for segment in queued {
-            if let deadline, Date() >= deadline {
-                queuePending(segment)
-                continue
-            }
-            let marker = PersistedSegment(
-                segment: segment, attempted: true, queuedAt: Date())
-            persistedPending.append(marker)
+        loadPendingIfNeeded()
+        let now = Date()
+        let due = persistedPending.filter {
+            !$0.attempted && ($0.nextAttemptAt ?? .distantPast) <= now
+        }
+        let round = Array(due.prefix(Self.flushRoundLimit))
+        let backoffSkipped = persistedPending.filter { !$0.attempted }.count - due.count
+        let roundSkipped = due.count - round.count
+        if backoffSkipped > 0 || roundSkipped > 0 {
+            log(.info, "QQ 待补报退避跳过",
+                "本轮尝试 \(round.count) 段，退避中跳过 \(backoffSkipped) 段，超单轮上限顺延 \(roundSkipped) 段")
+        }
+        for entry in round {
+            if let deadline, Date() >= deadline { break }
+            guard let index = persistedPending.firstIndex(
+                where: { $0.id == entry.id }) else { continue }
+            let segment = persistedPending[index].segment
+            let attempts = (persistedPending[index].attemptCount ?? 0) + 1
+            persistedPending[index].attempted = true
             persistPending()
             let outcome = await sendSegment(segment)
-            persistedPending.removeAll { $0.id == marker.id }
+            persistedPending.removeAll { $0.id == entry.id }
             if case .preSendFailed = outcome {
-                queuePending(segment)
+                queuePending(segment, attemptCount: attempts)
             } else {
                 persistPending()
             }
         }
+        pendingSegments = persistedPending
+            .filter { !$0.attempted }
+            .map(\.segment)
     }
 
-    private func queuePending(_ segment: QQReportSegment) {
+    private func queuePending(_ segment: QQReportSegment, attemptCount: Int) {
+        let delay = min(
+            Self.retryBackoffBase * pow(2, Double(max(0, attemptCount - 1))),
+            Self.retryBackoffCap)
         pendingSegments.append(segment)
         persistedPending.append(PersistedSegment(
-            segment: segment, attempted: false, queuedAt: Date()))
+            segment: segment, attempted: false, queuedAt: Date(),
+            attemptCount: attemptCount,
+            nextAttemptAt: Date().addingTimeInterval(delay)))
         // fix222 item 16: the cap bounds storage, not
         // accounting — 100 segments with a 7-day
         // expiry instead of silently dropping at 20.
@@ -379,7 +436,14 @@ final class QQDurationReporter {
             return .skipped("无真实 vkey")
         }
 
-        let baselineToday = await readTodaySeconds(cred: cred)
+        // fix223 B4: baseline from the readback-
+        // seeded cache when fresh (same report
+        // day, under 30 minutes old); todayLT is
+        // monotonic within the day, so a cached
+        // post-send value is a valid pre-send
+        // baseline for the next segment and the
+        // increment test keeps its meaning.
+        let baselineToday = await baselineTodaySeconds(cred: cred)
         let outcome = await sendDurationReport(
             cred: cred, session: session, songMid: identity.songMid,
             numericID: identity.numericID, seconds: seconds,
@@ -731,7 +795,11 @@ final class QQDurationReporter {
     ) {
         Task { [weak self] in
             guard let self else { return }
-            for delay in [5, 15, 40] {
+            // fix223 B4: two rounds at +5 s / +40 s
+            // checkpoints (sleeps 5 + 35), aligned
+            // with the NCBL readback; every fresh
+            // read also reseeds the baseline cache.
+            for delay in [5, 35] {
                 try? await Task.sleep(for: .seconds(delay))
                 guard let baselineToday else {
                     if let today = await self.readTodaySeconds(cred: cred) {
@@ -1072,7 +1140,27 @@ final class QQDurationReporter {
             module: "music.soundPower.SoundPowerSvr",
             method: "QueryLevelDetailPage",
             param: [:], cred: cred) else { return nil }
-        return Self.intValue(data["todayLT"])
+        let value = Self.intValue(data["todayLT"])
+        if let value {
+            cachedTodaySeconds = (value, Self.dailyDateKey(), Date())
+        }
+        return value
+    }
+
+    /// Pre-send baseline (fix223 B4): the cached
+    /// today-seconds when it is from this report
+    /// day and under 30 minutes old, else a fresh
+    /// read (which reseeds the cache). Saves one
+    /// SoundPower request per segment in the
+    /// steady state; the readback rounds still
+    /// read fresh values for the increment test.
+    private func baselineTodaySeconds(cred: QQCredentials) async -> Int? {
+        if let cached = cachedTodaySeconds,
+           cached.dayKey == Self.dailyDateKey(),
+           Date().timeIntervalSince(cached.fetchedAt) < 30 * 60 {
+            return cached.value
+        }
+        return await readTodaySeconds(cred: cred)
     }
 
     /// Lifetime listening seconds from the official
@@ -1665,13 +1753,21 @@ final class QQDurationReporter {
             songMid = ""
         }
         if songMid.isEmpty, let numericID {
-            songMid = try await resolveSongMid(numericID: numericID, cred: cred)
+            // fix223 B4: reverse-hit the persisted
+            // songMid→numericID map before paying a
+            // network reverse lookup.
+            if let cachedMid = cachedSongMid(numericID: numericID) {
+                songMid = cachedMid
+            } else {
+                songMid = try await resolveSongMid(numericID: numericID, cred: cred)
+                cacheNumericID(numericID, songMid: songMid)
+            }
         }
         guard !songMid.isEmpty else {
             throw QQReportError(detail: "歌曲缺少 songmid")
         }
         if mediaMid == nil {
-            mediaMid = mediaMidCache[songMid]
+            mediaMid = cachedMediaMid(songMid: songMid)
         }
         if let numericID, numericID > 0, mediaMid != nil {
             return (songMid, numericID, mediaMid)
@@ -1711,7 +1807,7 @@ final class QQDurationReporter {
         }
         if mediaMid == nil {
             mediaMid = Self.mediaMid(fromTrackInfo: trackInfo)
-            if let mediaMid { mediaMidCache[songMid] = mediaMid }
+            if let mediaMid { cacheMediaMid(mediaMid, songMid: songMid) }
         }
         guard let resolved = Self.intValue(trackInfo["id"]) ?? knownNumeric,
               resolved > 0 else {
@@ -1721,7 +1817,38 @@ final class QQDurationReporter {
         return (songMid, resolved, mediaMid)
     }
 
+    /// mediaMid by songMid (fix223 B4): persisted
+    /// like the numericID map so a relaunch does
+    /// not re-pay the detail fetch per song; the
+    /// in-memory map fronts it within a session.
     private var mediaMidCache: [String: String] = [:]
+
+    private func cachedMediaMid(songMid: String) -> String? {
+        if let cached = mediaMidCache[songMid] { return cached }
+        let map = UserDefaults.standard.dictionary(forKey: "qq.reportMediaMids") ?? [:]
+        guard let value = map[songMid] as? String, !value.isEmpty else { return nil }
+        mediaMidCache[songMid] = value
+        return value
+    }
+
+    private func cacheMediaMid(_ mediaMid: String, songMid: String) {
+        mediaMidCache[songMid] = mediaMid
+        let defaults = UserDefaults.standard
+        var map = defaults.dictionary(forKey: "qq.reportMediaMids") ?? [:]
+        map[songMid] = mediaMid
+        if map.count > 200 {
+            map = Dictionary(uniqueKeysWithValues: Array(map.prefix(200)))
+        }
+        defaults.set(map, forKey: "qq.reportMediaMids")
+    }
+
+    private func cachedSongMid(numericID: Int) -> String? {
+        let map = UserDefaults.standard.dictionary(forKey: "qq.reportSongIDs") ?? [:]
+        for (mid, value) in map {
+            if (value as? NSNumber)?.intValue == numericID { return mid }
+        }
+        return nil
+    }
 
     private static func mediaMid(fromTrackInfo trackInfo: [String: Any]) -> String? {
         if let file = trackInfo["file"] as? [String: Any] {
@@ -1766,6 +1893,20 @@ final class QQDurationReporter {
         if let cached = vkeyCache[cacheKey],
            Date().timeIntervalSince(cached.fetchedAt) < 15 * 60 {
             return cached.vkey
+        }
+        // fix223 B4: bound the per-songMid vkey
+        // cache — expired entries and the failure
+        // cooldowns prune on access so a long
+        // session cannot grow them without bound.
+        if vkeyCache.count > 64 {
+            vkeyCache = vkeyCache.filter {
+                Date().timeIntervalSince($0.value.fetchedAt) < 15 * 60
+            }
+        }
+        if vkeyFailureCooldownUntil.count > 64 {
+            vkeyFailureCooldownUntil = vkeyFailureCooldownUntil.filter {
+                $0.value > Date()
+            }
         }
         if let until = vkeyFailureCooldownUntil[cacheKey], until > Date() {
             log(.info, "QQ vkey 补取冷却中",

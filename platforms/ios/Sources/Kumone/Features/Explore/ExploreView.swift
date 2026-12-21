@@ -441,6 +441,25 @@ final class DiscoverViewModel {
     @ObservationIgnored private var rotationByKey: [String: RotationState] = [:]
     @ObservationIgnored private var cache: [String: [Item]] = [:]
     @ObservationIgnored private var trackCache: [String: [Track]] = [:]
+    /// 缓存键上限（fix223 item X9）：键空间为
+    /// 平台×分类×排序，会话内有界但长时浏览多
+    /// 平台多分类仍可累积全量榜单数组；四表共用
+    /// 同一键序，超限时整键淘汰最旧（当前键豁免）。
+    @ObservationIgnored private var cacheKeyOrder: [String] = []
+    private static let cacheKeyCapacity = 24
+
+    private func noteCacheKey(_ key: String) {
+        cacheKeyOrder.removeAll { $0 == key }
+        cacheKeyOrder.append(key)
+        while cacheKeyOrder.count > Self.cacheKeyCapacity {
+            let evicted = cacheKeyOrder.removeFirst()
+            if evicted == key { continue }
+            cache[evicted] = nil
+            trackCache[evicted] = nil
+            paginationByKey[evicted] = nil
+            rotationByKey[evicted] = nil
+        }
+    }
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var requestGeneration = 0
     /// 正在执行的 load 的 generation：.task 与 loadTask 两条入口
@@ -815,6 +834,7 @@ final class DiscoverViewModel {
                         == newItems.map(\.id)
                 if preservesDeepPages {
                     cache[key] = loadedBaseItems
+                    noteCacheKey(key)
                     paginationByKey[key] = pagination
                     items = displayItems(from: loadedBaseItems, category: requested)
                     loadedKey = key
@@ -826,6 +846,7 @@ final class DiscoverViewModel {
                 // 缓存存基础序（build131），展示序落地时派生。
                 if !newItems.isEmpty || !newTracks.isEmpty {
                     cache[key] = newItems
+                    noteCacheKey(key)
                     trackCache[key] = newTracks
                     paginationByKey[key] = result.pagination
                 }
@@ -1284,6 +1305,7 @@ final class DiscoverViewModel {
                 loadedBaseItems = mergedBase
                 items = displayItems(from: mergedBase, category: targetCategory)
                 cache[key] = mergedBase
+                noteCacheKey(key)
                 paginationByKey[key] = pagination
                 isLoadingMore = false
                 LXCatalogService.logSection(platform, page: "发现",
@@ -1979,7 +2001,7 @@ struct DiscoverView: View {
     private func prefetchDynamicsWindow(from index: Int) {
         let window = filteredDynamics.dropFirst(index + 1).prefix(4)
         let urls = window.compactMap { $0.coverURL?.resizedImageURL(1024) }
-        ImageCache.prefetch(urls: urls, maxPixelSize: 1024)
+        ImageCache.prefetch(urls: urls, maxPixelSize: 1024, urgent: true)
     }
 
     @ViewBuilder
@@ -2503,15 +2525,15 @@ struct DiscoverView: View {
         if isNetEaseCharts {
             let urls = filteredNewAlbums.dropFirst(index + 1).prefix(12)
                 .compactMap { $0.picUrl?.resizedImageURL(480) }
-            ImageCache.prefetch(urls: urls, maxPixelSize: 480)
+            ImageCache.prefetch(urls: urls, maxPixelSize: 480, urgent: true)
         } else if !filteredLXNewAlbums.isEmpty {
             let urls = filteredLXNewAlbums.dropFirst(index + 1).prefix(12)
                 .compactMap { $0.coverURL?.resizedImageURL(480) }
-            ImageCache.prefetch(urls: urls, maxPixelSize: 480)
+            ImageCache.prefetch(urls: urls, maxPixelSize: 480, urgent: true)
         } else {
             let urls = filteredLXNewSongs.dropFirst(index + 1).prefix(12)
                 .compactMap { $0.album.picUrl?.resizedImageURL(480) }
-            ImageCache.prefetch(urls: urls, maxPixelSize: 480)
+            ImageCache.prefetch(urls: urls, maxPixelSize: 480, urgent: true)
         }
     }
 
@@ -2794,18 +2816,20 @@ struct DiscoverView: View {
     }
 
     private func prefetchPlazaCovers() {
-        // 首屏两屏量（build130）：网格双列，一屏约
-        // 8 张，预取 24 张覆盖首屏加下一屏。按展示
-        // 口径（过滤后）取，与网格下标同源。
-        ImageCache.prefetch(urls: filteredPlazaItems.prefix(24).compactMap(\.coverURL), maxPixelSize: 512)
+        // 首屏一屏半量（build130，fix223 F10 24→12）：
+        // 网格双列，一屏约 8 张，预取 12 张覆盖首屏
+        // 加半屏，后续靠滚动窗口接续。按展示口径
+        // （过滤后）取，与网格下标同源。
+        ImageCache.prefetch(urls: filteredPlazaItems.prefix(12).compactMap(\.coverURL), maxPixelSize: 512)
     }
 
-    /// 滚动窗口预取（#137）：每格出现时把后续 24 张
-    /// 封面提前进缓存（图片管线自带并发上限、在途
-    /// 合并与内存跳过），中段快速下滑也不白块。
+    /// 滚动窗口预取（#137，fix223 F10 窗口 24→12）：
+    /// 每格出现时把后续 12 张封面提前进缓存（图
+    /// 片管线自带并发上限、在途合并与内存跳过），
+    /// 走 urgent 车道，中段快速下滑也不白块。
     private func prefetchPlazaCovers(from index: Int) {
-        let upcoming = filteredPlazaItems.dropFirst(index + 1).prefix(24)
-        ImageCache.prefetch(urls: upcoming.compactMap(\.coverURL), maxPixelSize: 512)
+        let upcoming = filteredPlazaItems.dropFirst(index + 1).prefix(12)
+        ImageCache.prefetch(urls: upcoming.compactMap(\.coverURL), maxPixelSize: 512, urgent: true)
     }
 
     // MARK: - 热门歌手
@@ -2863,11 +2887,11 @@ struct DiscoverView: View {
         if isNetEaseCharts {
             let urls = home.topArtists.dropFirst(index + 1).prefix(12)
                 .compactMap { $0.picUrl?.resizedImageURL(256) }
-            ImageCache.prefetch(urls: urls, maxPixelSize: 256)
+            ImageCache.prefetch(urls: urls, maxPixelSize: 256, urgent: true)
         } else {
             let urls = home.lxHotArtists.dropFirst(index + 1).prefix(12)
                 .compactMap { $0.avatarURL?.resizedImageURL(256) }
-            ImageCache.prefetch(urls: urls, maxPixelSize: 256)
+            ImageCache.prefetch(urls: urls, maxPixelSize: 256, urgent: true)
         }
     }
 

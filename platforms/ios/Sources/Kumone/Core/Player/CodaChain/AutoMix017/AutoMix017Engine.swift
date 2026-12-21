@@ -330,10 +330,18 @@ final class AutoMix017Engine {
     /// pass while the deck is not playing).
     private func clockDelay() -> TimeInterval {
         guard activeDeck.state == .playing else {
-            // Loading (or passing through a pre-play
-            // state with autoplay intent): recheck
-            // soon; nothing is due yet.
-            return backgroundBeatAligned ? WakeBeatGrid.delayToNextBeat() : 0.25
+            // fix223 item X2: not playing (loading, or a
+            // deck-side stall with playback still wanted)
+            // — recheck at 1 s, not 0.25 s. Nothing can
+            // be due while the deck is not playing (a
+            // prepared start is position-based), and the
+            // state-change binding restarts the clock the
+            // moment the deck reports `.playing`, so the
+            // 1 s recheck never delays a seam. A plain
+            // pause stops the clock outright in
+            // `pause()`; this branch only covers the
+            // wanted-but-not-yet-playing window.
+            return backgroundBeatAligned ? WakeBeatGrid.delayToNextBeat() : 1.0
         }
         guard let until = controller.secondsUntilPreparedStart else {
             return backgroundBeatAligned ? WakeBeatGrid.delayToNextBeat() : 1.0
@@ -353,6 +361,21 @@ final class AutoMix017Engine {
         for (index, deck) in decks.enumerated() {
             deck.onStateChanged = { [weak self, weak deck] in
                 guard let self, let deck, self.isActive(deck) else { return }
+                // fix223 item X2: a deck that reaches
+                // `.playing` without a play()/load() call
+                // (stall recovery, rate restore) revives
+                // the hand-over clock immediately instead
+                // of waiting out the 1 s not-playing
+                // recheck. `startClock` is a no-op while
+                // the clock already runs, and the tight
+                // 20 ms seam poll takes over from the
+                // first playing tick, so seam timing is
+                // unchanged.
+                if deck.state == .playing, self.wantsPlayback {
+                    self.startClock()
+                    self.controller.startIfNeeded(
+                        wantsPlayback: self.wantsPlayback)
+                }
                 self.onStateChanged?()
             }
             deck.onSeekCompleted = { [weak self, weak deck] in

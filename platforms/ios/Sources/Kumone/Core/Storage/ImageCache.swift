@@ -246,6 +246,94 @@ final class MemoryByteLedger: @unchecked Sendable {
     }
 }
 
+/// 预取队列条目（fix223 F10）：URL + 请求档 +
+/// 归一身份键（跨批去重）。
+private struct PrefetchItem: Sendable {
+    let url: URL
+    let maxPixelSize: Int?
+    let identity: String
+}
+
+/// 全局预取调度（fix223 F10）：单 worker 双车道
+/// （urgent 滚动窗口优先于 normal 首屏批量），
+/// 每批 12 张、批内并发 4、批间 60ms 让行；
+/// 队列内按身份去重，worker 排空后自停、下一
+/// 次入队重启。tab 过渡期 worker 先等过渡结束
+/// （fix176 口径保留在 worker 启动处）。
+private final class PrefetchScheduler: @unchecked Sendable {
+    static let shared = PrefetchScheduler()
+
+    private let lock = NSLock()
+    private var urgentQueue: [PrefetchItem] = []
+    private var normalQueue: [PrefetchItem] = []
+    private var queuedIdentities: Set<String> = []
+    private var workerActive = false
+
+    func enqueue(_ items: [PrefetchItem], urgent: Bool) {
+        lock.lock()
+        for item in items where queuedIdentities.insert(item.identity).inserted {
+            if urgent {
+                urgentQueue.append(item)
+            } else {
+                normalQueue.append(item)
+            }
+        }
+        let shouldStart = !workerActive
+            && (!urgentQueue.isEmpty || !normalQueue.isEmpty)
+        if shouldStart {
+            workerActive = true
+        }
+        lock.unlock()
+        guard shouldStart else { return }
+        Task.detached(priority: .utility) {
+            await TabTransitionGate.shared.waitUntilIdle()
+            await self.runWorker()
+        }
+    }
+
+    private func takeBatch() -> [PrefetchItem]? {
+        lock.lock()
+        defer { lock.unlock() }
+        let batch: [PrefetchItem]
+        if !urgentQueue.isEmpty {
+            batch = Array(urgentQueue.prefix(12))
+            urgentQueue.removeFirst(batch.count)
+        } else if !normalQueue.isEmpty {
+            batch = Array(normalQueue.prefix(12))
+            normalQueue.removeFirst(batch.count)
+        } else {
+            workerActive = false
+            return nil
+        }
+        for item in batch {
+            queuedIdentities.remove(item.identity)
+        }
+        return batch
+    }
+
+    private func runWorker() async {
+        while let batch = takeBatch() {
+            await withTaskGroup(of: Void.self) { group in
+                var iterator = batch.makeIterator()
+                func enqueueNext() {
+                    guard let item = iterator.next() else { return }
+                    group.addTask {
+                        _ = await ImageCache.shared.image(
+                            for: item.url,
+                            maxPixelSize: item.maxPixelSize
+                        )
+                    }
+                }
+                for _ in 0..<min(4, batch.count) { enqueueNext() }
+                for await _ in group { enqueueNext() }
+            }
+            // 批间让行：把连接与解码带宽还给可见
+            // 加载与滚动帧，下一批 60ms 后再起。
+            try? await Task.sleep(for: .milliseconds(60))
+        }
+    }
+}
+
 /// Two-tier (memory + disk) image cache with in-flight request coalescing.
 actor ImageCache {
     static let shared = ImageCache()
@@ -263,7 +351,16 @@ actor ImageCache {
     private nonisolated(unsafe) let colorStore = DominantColorStore()
     private nonisolated(unsafe) let keyMemo = CacheKeyMemo()
     private let diskURL: URL
-    private var inflight: [String: Task<(image: PlatformImage?, fetchedLongEdge: Int?, storedLongEdge: Int), Never>] = [:]
+    private var inflight: [String: Task<(image: PlatformImage?, fetchedLongEdge: Int?, storedLongEdge: Int, networkFailed: Bool), Never>] = [:]
+    /// 失败负缓存（fix223 B12）：网络获取失败
+    /// （传输失败/非 2xx/解码失败）的 diskKey
+    /// 记 5 分钟冷却，冷却期内只走磁盘小图
+    /// 回退、不再发网络请求，坏封面在列表
+    /// 滚动中不再逐次重拉。成功获取即清冷却；
+    /// 取消不记（切歌取消不是源缺陷）。会话
+    /// 内有效，条数封顶 1024（满时先清过期）。
+    private var failureCooldownUntil: [String: Date] = [:]
+    private static let failureCooldownTTL: TimeInterval = 5 * 60
     /// 已确认原图即小于请求档的键：磁盘数据就是最大
     /// 分辨率，不再为凑档位重复拉网络（会话内有效）。
     private var maxedDiskKeys: Set<String> = []
@@ -407,11 +504,39 @@ actor ImageCache {
         if let existing = inflight[inflightKey] {
             return await existing.value.image
         }
+        // fix223 B12: inside the failure cooldown
+        // the network leg is skipped entirely; the
+        // disk fallbacks below still serve a
+        // smaller stored image when one exists.
+        let skipNetwork = failureCooldownUntil[diskKey].map { $0 > Date() } ?? false
+        // 大档复用（fix223 F9）：同封面已有更大档
+        // 位图驻留内存时，降采样复用给小档，不回
+        // 磁盘重解（同封面多档各解一次是浏览段重
+        // 复解码与淘汰重解的来源）。驻留图实际长
+        // 边已不大于请求档时直接复用原图、不另占
+        // 一份内存账。降采样失败回落磁盘/网络路。
+        if let larger = largerResidentImage(diskKey: diskKey, bucket: bucket) {
+            if larger.longEdge <= bucket {
+                byteLedger.touch(memoryKey: larger.memoryKey)
+                return larger.image
+            }
+            let downsampleTask = Task.detached(priority: .userInitiated) { () -> (image: PlatformImage?, fetchedLongEdge: Int?, storedLongEdge: Int) in
+                (Self.downsampled(larger.image, maxPixelSize: bucket), nil, larger.longEdge)
+            }
+            inflight[inflightKey] = downsampleTask
+            let downsampled = await downsampleTask.value
+            inflight[inflightKey] = nil
+            if let image = downsampled.image {
+                storeInMemory(image, memoryKey: key, diskKey: diskKey, bucket: bucket)
+                return image
+            }
+        }
+
         // Detached: disk reads and bitmap decoding must not serialise on this actor, and the
         // image is decoded here so scrolling never pays for decompression on the main thread.
         let acceptStored = maxedDiskKeys.contains(diskKey)
         let legacyKey = Self.legacyCacheKey(for: url)
-        let task = Task.detached(priority: .userInitiated) { [diskURL, colorStore] () -> (image: PlatformImage?, fetchedLongEdge: Int?, storedLongEdge: Int) in
+        let task = Task.detached(priority: .userInitiated) { [diskURL, colorStore] () -> (image: PlatformImage?, fetchedLongEdge: Int?, storedLongEdge: Int, networkFailed: Bool) in
             let fileURL = diskURL.appendingPathComponent(diskKey)
             var storedData: Data?
             var storedLongEdge = 0
@@ -422,7 +547,7 @@ actor ImageCache {
                    let image = Self.decoded(data: data, maxPixelSize: bucket) {
                     Self.touchDiskFile(fileURL)
                     Self.storeDominantColor(of: image, diskKey: diskKey, store: colorStore)
-                    return (image, nil, storedLongEdge)
+                    return (image, nil, storedLongEdge, false)
                 }
             }
             // 旧版全 URL 键遗留文件：分辨率足够则迁移到
@@ -438,7 +563,7 @@ actor ImageCache {
                     try? data.write(to: fileURL, options: .atomic)
                     try? FileManager.default.removeItem(at: legacyURL)
                     Self.storeDominantColor(of: image, diskKey: diskKey, store: colorStore)
-                    return (image, nil, legacyLongEdge)
+                    return (image, nil, legacyLongEdge, false)
                 }
             }
             let fallbackLongEdge = max(storedLongEdge, legacyLongEdge)
@@ -449,7 +574,9 @@ actor ImageCache {
             // 已并入旧总计数，不再叠加 noteNetwork*）。
             // 只加计数，不改获取与重试逻辑。
             let fetchedResponse: (Data, URLResponse)?
-            if let fetchTimeout {
+            if skipNetwork {
+                fetchedResponse = nil
+            } else if let fetchTimeout {
                 var request = URLRequest(url: url)
                 request.timeoutInterval = fetchTimeout
                 fetchedResponse = try? await URLSession.shared.data(for: request)
@@ -471,32 +598,53 @@ actor ImageCache {
                     }
                 }
                 Self.storeDominantColor(of: image, diskKey: diskKey, store: colorStore)
-                return (image, fetchedLongEdge, fallbackLongEdge)
+                return (image, fetchedLongEdge, fallbackLongEdge, false)
             }
             // fix222 面 C：封面获取失败分桶（传输失败 /
             // 非 2xx / 解码失败同记 failed，字节按实际
-            // 收到记）。
-            if let (data, _) = fetchedResponse {
-                BatteryUsageStore.shared.recordNetwork(
-                    bucket: .cover, bytesIn: Int64(data.count), bytesOut: 0, failed: true)
-            } else {
-                BatteryUsageStore.shared.recordNetwork(
-                    bucket: .cover, bytesIn: 0, bytesOut: 0, failed: true)
+            // 收到记）。冷却跳过时无请求发出、不记
+            // 分桶（fix223 B12）。
+            let networkFailed = !skipNetwork && !Task.isCancelled
+            if !skipNetwork {
+                if let (data, _) = fetchedResponse {
+                    BatteryUsageStore.shared.recordNetwork(
+                        bucket: .cover, bytesIn: Int64(data.count), bytesOut: 0, failed: true)
+                } else {
+                    BatteryUsageStore.shared.recordNetwork(
+                        bucket: .cover, bytesIn: 0, bytesOut: 0, failed: true)
+                }
             }
             // 网络失败：退回磁盘小图数据（糊图好过无图）。
             if let storedData, let image = Self.decoded(data: storedData, maxPixelSize: bucket) {
                 Self.storeDominantColor(of: image, diskKey: diskKey, store: colorStore)
-                return (image, nil, storedLongEdge)
+                return (image, nil, storedLongEdge, networkFailed)
             }
             if let legacyData, let image = Self.decoded(data: legacyData, maxPixelSize: bucket) {
                 Self.storeDominantColor(of: image, diskKey: diskKey, store: colorStore)
-                return (image, nil, legacyLongEdge)
+                return (image, nil, legacyLongEdge, networkFailed)
             }
-            return (nil, nil, fallbackLongEdge)
+            return (nil, nil, fallbackLongEdge, networkFailed)
         }
         inflight[inflightKey] = task
         let result = await task.value
         inflight[inflightKey] = nil
+        // fix223 B12: a network failure (even one
+        // masked by a disk fallback image) starts
+        // the 5-minute cooldown; a successful
+        // fetch clears it. Disk-only hits neither
+        // start nor clear it.
+        if result.networkFailed {
+            if failureCooldownUntil.count >= 1024 {
+                let now = Date()
+                failureCooldownUntil = failureCooldownUntil.filter { $0.value > now }
+                if failureCooldownUntil.count >= 1024 {
+                    failureCooldownUntil.removeAll(keepingCapacity: true)
+                }
+            }
+            failureCooldownUntil[diskKey] = Date().addingTimeInterval(Self.failureCooldownTTL)
+        } else if result.fetchedLongEdge != nil {
+            failureCooldownUntil[diskKey] = nil
+        }
         // 拉到的原图不比磁盘已有更大：标记已达最大
         // 分辨率，后续请求直接用磁盘数据，不再为凑
         // 档位重复拉网络。
@@ -611,9 +759,93 @@ actor ImageCache {
     /// 按大图渲染）；其余调用方请求 ≤1024，档位不变。
     nonisolated static func bucket(maxPixelSize: Int?, url: URL) -> Int {
         let requested = maxPixelSize ?? declaredPixelSize(from: url) ?? 1024
-        let tiers = [96, 128, 160, 256, 384, 480, 512, 768, 1024, 1536]
-        return tiers.first { $0 >= requested } ?? 1536
+        return sizeTiers.first { $0 >= requested } ?? 1536
     }
+
+    private nonisolated static let sizeTiers = [96, 128, 160, 256, 384, 480, 512, 768, 1024, 1536]
+
+    /// 大档驻留探查（fix223 F9）：按档位从大到小
+    /// 探内存中同封面大于请求档的驻留位图。NSCache
+    /// 探查为权威（登记表为尽力而为口径，不依赖）。
+    private nonisolated func largerResidentImage(
+        diskKey: String, bucket: Int
+    ) -> (image: PlatformImage, memoryKey: String, longEdge: Int)? {
+        for tier in Self.sizeTiers.reversed() where tier > bucket {
+            let tierKey = Self.memoryKey(diskKey: diskKey, bucket: tier)
+            if let hit = memory.object(forKey: tierKey as NSString) {
+                return (hit, tierKey, Self.pixelLongEdge(of: hit))
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func pixelLongEdge(of image: PlatformImage) -> Int {
+        #if os(iOS)
+        if let cgImage = image.cgImage {
+            return max(cgImage.width, cgImage.height)
+        }
+        return Int(max(image.size.width, image.size.height) * image.scale)
+        #else
+        return Int(max(image.size.width, image.size.height))
+        #endif
+    }
+
+    /// 已驻留位图降采样（fix223 F9）：逐级减半到
+    /// 2 倍目标内再终缩放，近似 ImageIO 缩略图
+    /// 的面积平均、避免单步大倍率缩小的锯齿；
+    /// 与 decoded 同口径（长边封顶、保宽高比）。
+    /// macOS 无 CGImage 直达路时返回 nil 回落
+    /// 磁盘解码（行为不变）。
+    private nonisolated static func downsampled(
+        _ image: PlatformImage, maxPixelSize: Int
+    ) -> PlatformImage? {
+        #if os(iOS)
+        guard var current = image.cgImage else { return nil }
+        guard max(current.width, current.height) > maxPixelSize else {
+            return image
+        }
+        while max(current.width, current.height) > maxPixelSize * 2 {
+            guard let halved = resized(current, scale: 0.5) else {
+                return nil
+            }
+            current = halved
+        }
+        let scale = CGFloat(maxPixelSize)
+            / CGFloat(max(current.width, current.height))
+        guard let final = resized(current, scale: scale) else {
+            return nil
+        }
+        return UIImage(cgImage: final)
+        #else
+        return nil
+        #endif
+    }
+
+    #if os(iOS)
+    private nonisolated static func resized(
+        _ cgImage: CGImage, scale: CGFloat
+    ) -> CGImage? {
+        let width = max(Int((CGFloat(cgImage.width) * scale).rounded()), 1)
+        let height = max(Int((CGFloat(cgImage.height) * scale).rounded()), 1)
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        context.interpolationQuality = .high
+        context.draw(
+            cgImage,
+            in: CGRect(x: 0, y: 0, width: width, height: height)
+        )
+        return context.makeImage()
+    }
+    #endif
 
     private nonisolated static let declaredSizeMemo = DeclaredSizeMemo()
 
@@ -659,33 +891,47 @@ actor ImageCache {
     /// screen, #97): reuses the same in-flight merging and caches
     /// as `image(for:)`, capped concurrency so prefetch never
     /// floods the connection pool.
-    nonisolated static func prefetch(urls: [URL], maxPixelSize: Int? = nil) {
+    ///
+    /// 全局分批调度（fix223 F10）：所有预取入同一
+    /// 队列由单 worker 按批（12 张/批、批间 60ms
+    /// 让行、批内并发 4）排空，首页首屏多路预取
+    /// 不再同毫秒叠加成请求+解码同峰；滚动窗口
+    /// 预取走 urgent 车道插队到普通批之前，快速
+    /// 滚动不被首页积压拖住。可见图加载
+    /// （image(for:)）不经此队列、优先级不变。
+    nonisolated static func prefetch(
+        urls: [URL], maxPixelSize: Int? = nil, urgent: Bool = false
+    ) {
         guard !urls.isEmpty else { return }
-        // 内存已驻留与批内重复（同封面多尺寸归一后
-        // 同身份）直接跳过，滚动窗口高频调用不堆积
-        // 无效任务。
+        // 内存已驻留（含大档可复用，fix223 F9）与
+        // 批内重复（同封面多尺寸归一后同身份）直
+        // 接跳过，滚动窗口高频调用不堆积无效任务。
         var seen = Set<String>()
-        let pending = urls.filter { url in
+        var items: [PrefetchItem] = []
+        for url in urls {
             let identity = shared.identityKey(for: url, maxPixelSize: maxPixelSize)
-            guard seen.insert(identity).inserted else { return false }
-            return shared.cachedImage(for: url, maxPixelSize: maxPixelSize) == nil
-        }
-        guard !pending.isEmpty else { return }
-        Task.detached(priority: .utility) {
-            // tab 过渡期延后预取解码（fix176）：预取是
-            // 离屏暖机，不与切换动画抢主线程与解码
-            // 带宽；可见图加载（image(for:)）不经此门。
-            await TabTransitionGate.shared.waitUntilIdle()
-            await withTaskGroup(of: Void.self) { group in
-                var iterator = pending.makeIterator()
-                func enqueueNext() {
-                    guard let url = iterator.next() else { return }
-                    group.addTask { _ = await shared.image(for: url, maxPixelSize: maxPixelSize) }
-                }
-                for _ in 0..<min(4, pending.count) { enqueueNext() }
-                for await _ in group { enqueueNext() }
+            guard seen.insert(identity).inserted else { continue }
+            guard !shared.hasReusableImage(for: url, maxPixelSize: maxPixelSize) else {
+                continue
             }
+            items.append(PrefetchItem(
+                url: url, maxPixelSize: maxPixelSize, identity: identity))
         }
+        guard !items.isEmpty else { return }
+        PrefetchScheduler.shared.enqueue(items, urgent: urgent)
+    }
+
+    /// 内存可复用判定（fix223 F9/F10）：精确档或
+    /// 更大档驻留即可复用，预取据此跳过。
+    nonisolated func hasReusableImage(
+        for url: URL, maxPixelSize: Int? = nil
+    ) -> Bool {
+        if cachedImage(for: url, maxPixelSize: maxPixelSize) != nil {
+            return true
+        }
+        let bucket = Self.bucket(maxPixelSize: maxPixelSize, url: url)
+        let diskKey = Self.cacheKey(for: url, memo: keyMemo)
+        return largerResidentImage(diskKey: diskKey, bucket: bucket) != nil
     }
 
     /// Synchronous in-memory lookup — safe off the actor (`NSCache` is
@@ -744,6 +990,105 @@ actor ImageCache {
         storeInMemory(image, memoryKey: key, diskKey: diskKey, bucket: 768)
         return image
     }
+
+    /// 档位 JPEG 产物（fix223 item X8）：Live Activity
+    /// 与歌词通知的封面共用本缓存的档位解码——内存/
+    /// 磁盘命中直接编码，冷图走同一条获取链（在途
+    /// 合并、归一键、cover 分桶计数），不再各自直取
+    /// 网络再独立解码一遍。编码在后台执行，字节上限
+    /// 阶梯（降质→降像素）与原 LA 编码器同口径。
+    func tierJPEGData(
+        for url: URL,
+        maximumPixelSize: Int,
+        compressionQuality: Double = 0.82,
+        maximumByteCount: Int? = nil
+    ) async -> Data? {
+        guard let image = await image(for: url, maxPixelSize: maximumPixelSize) else {
+            return nil
+        }
+        return await Task.detached(priority: .utility) {
+            Self.tierJPEGData(
+                from: image, maximumPixelSize: maximumPixelSize,
+                compressionQuality: compressionQuality,
+                maximumByteCount: maximumByteCount)
+        }.value
+    }
+
+    /// 已有图片数据（控制器喂入的封面字节）的档位
+    /// JPEG：走本缓存的 ImageIO 缩略图直解（按目标
+    /// 像素解码，不物化全图），与 URL 路径同一编码
+    /// 阶梯（fix223 item X8）。
+    nonisolated static func tierJPEGData(
+        from data: Data,
+        maximumPixelSize: Int,
+        compressionQuality: Double = 0.82,
+        maximumByteCount: Int? = nil
+    ) -> Data? {
+        guard let image = decoded(data: data, maxPixelSize: maximumPixelSize) else {
+            return nil
+        }
+        return tierJPEGData(
+            from: image, maximumPixelSize: maximumPixelSize,
+            compressionQuality: compressionQuality,
+            maximumByteCount: maximumByteCount)
+    }
+
+    nonisolated static func tierJPEGData(
+        from image: PlatformImage,
+        maximumPixelSize: Int,
+        compressionQuality: Double = 0.82,
+        maximumByteCount: Int? = nil
+    ) -> Data? {
+        #if os(iOS)
+        let qualities = [
+            compressionQuality,
+            min(compressionQuality, 0.58),
+            min(compressionQuality, 0.44),
+            min(compressionQuality, 0.32),
+            min(compressionQuality, 0.20),
+        ]
+        var pixelSize = maximumPixelSize
+        while pixelSize >= 24 {
+            let resized = resized(image, maximumPixelSize: pixelSize)
+            for quality in qualities {
+                guard let encoded = resized.jpegData(
+                    compressionQuality: CGFloat(quality)) else {
+                    continue
+                }
+                guard let maximumByteCount else { return encoded }
+                if encoded.count <= maximumByteCount { return encoded }
+            }
+            pixelSize = Int((Double(pixelSize) * 0.78).rounded(.down))
+        }
+        return nil
+        #else
+        return nil
+        #endif
+    }
+
+    #if os(iOS)
+    private nonisolated static func resized(
+        _ image: PlatformImage, maximumPixelSize: Int
+    ) -> PlatformImage {
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        let longEdge = max(pixelWidth, pixelHeight)
+        guard longEdge > CGFloat(maximumPixelSize), longEdge > 0 else {
+            return image
+        }
+        let scale = CGFloat(maximumPixelSize) / longEdge
+        let targetSize = CGSize(
+            width: max(1, (pixelWidth * scale).rounded()),
+            height: max(1, (pixelHeight * scale).rounded()))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: targetSize, format: format)
+            .image { _ in
+                image.draw(in: CGRect(origin: .zero, size: targetSize))
+            }
+    }
+    #endif
 
     /// 内存层统一落点（fix222 面 C）：写 NSCache +
     /// 同封面大档互斥（fix166，行档 ≤160 保留）+
@@ -843,6 +1188,7 @@ actor ImageCache {
         byteLedger.clear()
         inflight.values.forEach { $0.cancel() }
         inflight.removeAll()
+        failureCooldownUntil.removeAll()
         maxedDiskKeys.removeAll()
         // AppCacheManager may remove the now-empty disk directory while it
         // clears temporary files. Recreate it so the next image request can

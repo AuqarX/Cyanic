@@ -613,27 +613,29 @@ struct LibraryView: View {
         .padding(.horizontal, Theme.Layout.contentInset)
     }
 
-    /// 滚动窗口预取（#137）：当前格之后 24 张封面
-    /// 提前进缓存，快速滚动不闪块；内存已驻留的
+    /// 滚动窗口预取（#137，fix223 F10 窗口 24→12）：
+    /// 当前格之后 12 张封面提前进缓存，快速滚动
+    /// 不闪块；滑不到的预取减半。走预取 urgent
+    /// 车道，不被首屏批量积压拖住；内存已驻留的
     /// 封面在预取内直接跳过。
     private func prefetchPlaylistWindow(from index: Int, maxPixelSize: Int) {
-        let window = cachedPlaylistEntries.dropFirst(index + 1).prefix(24)
+        let window = cachedPlaylistEntries.dropFirst(index + 1).prefix(12)
         let urls = window.compactMap { $0.coverURL?.resizedImageURL(maxPixelSize) }
-        ImageCache.prefetch(urls: urls, maxPixelSize: maxPixelSize)
+        ImageCache.prefetch(urls: urls, maxPixelSize: maxPixelSize, urgent: true)
     }
 
     private func prefetchArtistWindow(from index: Int) {
-        let window = cachedArtistEntries.dropFirst(index + 1).prefix(24)
+        let window = cachedArtistEntries.dropFirst(index + 1).prefix(12)
         let urls = window.compactMap { $0.avatarURL?.resizedImageURL(160) }
-        ImageCache.prefetch(urls: urls, maxPixelSize: 160)
+        ImageCache.prefetch(urls: urls, maxPixelSize: 160, urgent: true)
     }
 
     private func prefetchAlbumWindow(
         from index: Int, in entries: [LibraryAlbumEntry], maxPixelSize: Int
     ) {
-        let window = entries.dropFirst(index + 1).prefix(24)
+        let window = entries.dropFirst(index + 1).prefix(12)
         let urls = window.compactMap { $0.coverURL?.resizedImageURL(maxPixelSize) }
-        ImageCache.prefetch(urls: urls, maxPixelSize: maxPixelSize)
+        ImageCache.prefetch(urls: urls, maxPixelSize: maxPixelSize, urgent: true)
     }
 
     /// 手动排序模式下本地歌单行的长按归拖拽独占

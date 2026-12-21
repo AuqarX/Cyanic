@@ -186,13 +186,18 @@ enum LXCatalogService {
 
     /// 插件榜单列表（in-flight 合并 + 60s TTL）。
     /// `bypassCache` 时强制新拉并刷新缓存；失败清缓存，
-    /// 下一轮重试不吃失败结果。
+    /// 下一轮重试不吃失败结果。fix223 F11：bypass
+    /// 也不绕过 10 秒内的同代请求——推荐页核心区
+    /// 与补充区同 generation 并发问同一张榜单列表
+    /// 时，fresh 刷新只发一份 invoke（榜单列表本
+    /// 身更新慢，10 秒内复用无数据差）。
     private static func pluginToplists(_ plugin: ScriptPlatform,
                                        bypassCache: Bool = false) async throws -> [PlaylistSummary] {
         let entry: PluginToplistsCacheEntry = await MainActor.run {
-            if !bypassCache, let cached = pluginToplistsCache,
+            let maxAge: TimeInterval = bypassCache ? 10 : 60
+            if let cached = pluginToplistsCache,
                cached.pluginID == ObjectIdentifier(plugin),
-               Date().timeIntervalSince(cached.at) < 60 {
+               Date().timeIntervalSince(cached.at) < maxAge {
                 return cached
             }
             let fresh = PluginToplistsCacheEntry(
@@ -2581,7 +2586,11 @@ extension LXCatalogService {
         guard let plugin = await pluginPlatform(for: platform) else { return [] }
         do {
             let bridge = await pluginBridge(plugin)
-            let charts = try await plugin.toplists()
+            // fix223 F11：走 pluginToplists 的在途合并
+            // + 短时缓存，与核心区榜单分区/hotSongs 同
+            // 一份数据（原直调 plugin.toplists() 绕过
+            // 合并、推荐页补充区重复发同一 invoke）。
+            let charts = try await pluginToplists(plugin, bypassCache: fresh)
             return charts.map { summary in
                 var mapped = lxPlaylistSummary(summary, bridge: bridge, platform: platform)
                 if platform == .tx {

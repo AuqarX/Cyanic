@@ -72,6 +72,27 @@ enum DynamicCoverResolver {
     /// leg until tomorrow. Definitive verdicts keep their
     /// own 24 h / 7 d negatives and never consume budget.
     private static let qqInconclusiveDailyLimit = 3
+    /// Daily budget for inconclusive NetEase lookups
+    /// (fix223 B7): same shape and limit as the QQ
+    /// budget. The NetEase leg previously recorded
+    /// nothing on a transport failure ("retry next
+    /// play"), so a persistently failing dynamic-
+    /// cover endpoint re-ran one query per play per
+    /// F1 round all day. Definitive "no cover"
+    /// answers keep the 7-day negative and never
+    /// consume budget.
+    private static let neteaseInconclusiveDailyLimit = 3
+    /// Download-failure cooldown (fix223 B8): a
+    /// real-cover download that fails on every
+    /// candidate (transport failure or non-2xx
+    /// rejection) parks that remote for ten
+    /// minutes instead of re-downloading on every
+    /// F1 round (25/70/150 s) and every replay.
+    /// Keyed by remote identity, checked before
+    /// the download phase; a cached valid file
+    /// still wins over the cooldown (phase 1 runs
+    /// first and never reaches the download).
+    private static let downloadFailureCooldownTTL: TimeInterval = 10 * 60
     /// How long a resolved real-cover source descriptor (QQ
     /// VIDs, NetEase path hash) is trusted for the
     /// zero-network cache fast path. Matches the
@@ -770,6 +791,59 @@ enum DynamicCoverResolver {
             BatteryUsageStore.shared.noteCoverInconclusiveAttempt(
                 used: count, limit: qqInconclusiveDailyLimit)
         }
+        return count
+    }
+
+    /// NetEase inconclusive budget (fix223 B7):
+    /// ordinal timestamp entries under today's
+    /// per-song key, the same bounded-store shape
+    /// as the QQ budget — survives relaunches,
+    /// resets with the local calendar day, and
+    /// the read-modify-write runs under
+    /// `storeLock` so parallel legs cannot
+    /// overspend it.
+    private static func neteaseInconclusiveDayKey(songID: Int) -> String {
+        let parts = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+        let month = parts.month ?? 0
+        let dayOfMonth = parts.day ?? 0
+        let day = "\(parts.year ?? 0)-\(month < 10 ? "0" : "")\(month)-\(dayOfMonth < 10 ? "0" : "")\(dayOfMonth)"
+        return "dynamicCover.inconclusive.netease.day.v1.\(day).\(songID)"
+    }
+
+    private static func neteaseInconclusiveAttemptsToday(songID: Int) -> Int {
+        let base = neteaseInconclusiveDayKey(songID: songID)
+        var count = 0
+        for ordinal in 1...neteaseInconclusiveDailyLimit
+        where timestampValue("\(base).\(ordinal)") != nil {
+            count += 1
+        }
+        return count
+    }
+
+    @discardableResult
+    private static func recordNeteaseInconclusiveAttempt(songID: Int) -> Int {
+        ensureStoresLoaded()
+        let base = neteaseInconclusiveDayKey(songID: songID)
+        storeLock.lock()
+        var count = 0
+        var firstFree: Int?
+        for ordinal in 1...neteaseInconclusiveDailyLimit {
+            if timestampMemory["\(base).\(ordinal)"] != nil {
+                count += 1
+            } else if firstFree == nil {
+                firstFree = ordinal
+            }
+        }
+        if let slot = firstFree {
+            let key = "\(base).\(slot)"
+            timestampMemory[key] = Date().timeIntervalSince1970
+            timestampTombstones.remove(key)
+            pruneTimestampStore(&timestampMemory)
+            legacyKeysToDelete.insert(key)
+            schedulePersistLocked()
+            count += 1
+        }
+        storeLock.unlock()
         return count
     }
 
@@ -1950,12 +2024,24 @@ enum DynamicCoverResolver {
             logDiag("网易云真动态封面负缓存命中", detail: "歌曲：\(track.name)（id \(songID)）\n此前已确认无真动态封面（7 天内不重复查询），锁屏用合成动态封面")
             return []
         }
+        // fix223 B7: daily inconclusive budget,
+        // same口径 as the QQ leg — a failing
+        // endpoint gets three attempts per song
+        // per day (first resolve plus F1 recovery
+        // rounds), then the leg parks until
+        // tomorrow instead of querying per play.
+        let attemptsToday = neteaseInconclusiveAttemptsToday(songID: songID)
+        if attemptsToday >= neteaseInconclusiveDailyLimit {
+            logDiag("网易云真动态未确证负缓存命中", detail: "歌曲：\(track.name)（id \(songID)）\n今日未确证尝试已达 \(attemptsToday)/\(neteaseInconclusiveDailyLimit) 次（跨播保留、次日重置），今日不再查询网易云，锁屏走回退链路")
+            return []
+        }
         let url: URL?
         do {
             url = try await LXCatalogService.neteaseDynamicCoverURL(songID: songID)
         } catch {
+            let used = recordNeteaseInconclusiveAttempt(songID: songID)
             logger.info("NetEase dynamic cover lookup failed song=\(songID) error=\(String(describing: error), privacy: .public)")
-            logDiag("真动态封面查询失败（网易云）", detail: "歌曲：\(track.name)\n\(error.localizedDescription)\n未记负缓存，下次播放重试", warning: true)
+            logDiag("真动态封面查询失败（网易云）", detail: "歌曲：\(track.name)\n\(error.localizedDescription)\n已记今日未确证尝试 \(used)/\(neteaseInconclusiveDailyLimit)，达上限后今日不再查询，锁屏暂走回退链路", warning: true)
             return []
         }
         guard let url else {
@@ -2349,6 +2435,13 @@ enum DynamicCoverResolver {
             await withTaskGroup(of: (String, URL?).self) { group in
                 for (remoteKey, entry) in candidatesByRemote {
                     if let first = entry.candidates.first, downloads[first] != nil { continue }
+                    // fix223 B8: a remote inside its
+                    // download-failure cooldown is
+                    // not re-downloaded this round;
+                    // its works fall through to the
+                    // fallback attempt / fallback
+                    // cover with the cooldown named.
+                    if downloadCooldownRemaining(remoteKey: remoteKey) != nil { continue }
                     let candidates = entry.candidates
                     let remote = entry.remote
                     let maxBytes = entry.maxBytes
@@ -2361,6 +2454,24 @@ enum DynamicCoverResolver {
                 for await (remoteKey, local) in group {
                     if let local, let first = candidatesByRemote[remoteKey]?.candidates.first {
                         downloads[first] = local
+                        clearDownloadCooldown(remoteKey: remoteKey)
+                    } else if local == nil,
+                              let entry = candidatesByRemote[remoteKey],
+                              !entry.candidates.isEmpty,
+                              !Task.isCancelled {
+                        // Every candidate failed
+                        // (transport failure, non-2xx
+                        // rejection, or the NetEase
+                        // 403 refresh also failing):
+                        // park the remote for ten
+                        // minutes instead of letting
+                        // each F1 round re-download.
+                        // A cancelled round records
+                        // nothing — being skipped by
+                        // a track change is not a
+                        // source defect.
+                        setDownloadCooldown(remoteKey: remoteKey)
+                        logger.info("Real cover download cooled down remote=\(remoteKey, privacy: .public)")
                     }
                 }
             }
@@ -2406,8 +2517,13 @@ enum DynamicCoverResolver {
             var groups: [URL: [Int]] = [:]
             for index in needsDownload {
                 guard let local = localByWork[index] else {
-                    works[index].lastFailure = candidatesByRemote[remoteByWork[index] ?? ""]?.candidates.isEmpty == false
-                        ? "下载未完成或超过大小上限" : "平台未返回可用视频地址"
+                    if let remoteKey = remoteByWork[index],
+                       let cooldown = downloadCooldownRemaining(remoteKey: remoteKey) {
+                        works[index].lastFailure = "真封面下载此前失败，冷却中（约 \(max(1, cooldown / 60)) 分钟后重试）"
+                    } else {
+                        works[index].lastFailure = candidatesByRemote[remoteByWork[index] ?? ""]?.candidates.isEmpty == false
+                            ? "下载未完成或超过大小上限" : "平台未返回可用视频地址"
+                    }
                     works[index].attemptIndex += 1
                     if works[index].attempt == nil { works[index].exhausted = true }
                     continue
@@ -4504,6 +4620,34 @@ enum DynamicCoverResolver {
     private static func clearFailureCooldown(_ cacheKey: String) {
         clearNegativeCache(failureCooldownKey(cacheKey))
         clearNegativeCache(transientCooldownKey(cacheKey))
+    }
+
+    // MARK: - Download-failure cooldown (fix223 B8)
+
+    /// Cooldown key for one remote's download
+    /// failures, hashed from the remote identity
+    /// (stable NetEase URL / QQ VID) so the key
+    /// stays bounded-store friendly.
+    private static func downloadCooldownKey(remoteKey: String) -> String {
+        "dynamicCover.downloadFail.v1.\(sha256Hex(Data(remoteKey.utf8)))"
+    }
+
+    /// Seconds until this remote may download
+    /// again, or nil when it is not cooled down.
+    private static func downloadCooldownRemaining(remoteKey: String) -> Int? {
+        guard let stamp = timestampValue(downloadCooldownKey(remoteKey: remoteKey))
+        else { return nil }
+        let elapsed = Date().timeIntervalSince1970 - stamp
+        guard elapsed < downloadFailureCooldownTTL else { return nil }
+        return Int(downloadFailureCooldownTTL - elapsed)
+    }
+
+    private static func setDownloadCooldown(remoteKey: String) {
+        setTimestampCache(downloadCooldownKey(remoteKey: remoteKey))
+    }
+
+    private static func clearDownloadCooldown(remoteKey: String) {
+        clearNegativeCache(downloadCooldownKey(remoteKey: remoteKey))
     }
 
     // MARK: - File cache (leases + trim)

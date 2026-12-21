@@ -267,7 +267,146 @@ final class CodaChainSourceResolver {
     /// Per-song stream-failure bookkeeping for the playing song.
     let streamAttempts = StreamAttempts()
 
+    // MARK: - Shared prefetch answer cache (fix223 item X4)
+    //
+    // Four paths resolve the same upcoming track at
+    // prefetch purpose: PlayerService's next-track
+    // pre-resolve, the LX readiness ladder, the queue
+    // prefetcher's window, and the AutoMix coordinator's
+    // incoming resolve. Before this cache each raced the
+    // sources on its own (the prefetcher through a
+    // private table, the ladder through its gate), so
+    // one track could pay two or three full races in
+    // the same handoff window. All four now ask here:
+    // a fresh answer is returned as-is, an in-flight
+    // race is joined, and only a genuine miss starts a
+    // new race. Playback-purpose resolves deliberately
+    // bypass the cache (stream-failure exclusions and
+    // the official-fallback re-ask semantics live on
+    // that path; the playback bottom line is unchanged).
+    // Only remote answers are cached: a local answer
+    // may carry a cache lease, and a lease must have
+    // exactly one holder.
+    private struct SharedAnswerKey: Hashable {
+        let playbackKey: String
+        let qualityTier: String
+        let sourceScope: String
+    }
+
+    private struct SharedAnswer {
+        let source: ResolvedSource
+        let deadline: Date
+    }
+
+    private var sharedAnswers: [SharedAnswerKey: SharedAnswer] = [:]
+    private var sharedAnswerOrder: [SharedAnswerKey] = []
+    private var sharedInFlight: [SharedAnswerKey: Task<ResolvedSource, Error>] = [:]
+
+    /// Retained shared answers cap; the window only
+    /// ever needs the current handoff pair plus reorder
+    /// churn, mirroring the prefetcher's own bound.
+    private static let maximumSharedAnswers = 32
+
     private init() {}
+
+    private func sharedKey(track: Track, quality: AudioQuality) -> SharedAnswerKey {
+        SharedAnswerKey(
+            playbackKey: track.playbackKey,
+            qualityTier: quality.menuTier.rawValue,
+            sourceScope: SettingsManager.shared.playbackSourceMode.rawValue)
+    }
+
+    /// Reuse lifetime for one shared answer: the
+    /// source's stated expiry minus a 30 s safety
+    /// margin, capped at 30 minutes; 10 minutes when
+    /// no expiry is stated (same口径 as the prefetcher
+    /// table this cache now fronts).
+    private static func sharedLifetime(of source: ResolvedSource) -> TimeInterval {
+        guard let expiresAt = source.expiresAt else { return 10 * 60 }
+        return min(max(expiresAt.timeIntervalSinceNow - 30, 0), 30 * 60)
+    }
+
+    /// A fresh shared answer for this track, if one is
+    /// cached. Synchronous peek for callers that keep
+    /// their own scheduling (the prefetcher's window
+    /// worker consults this before starting its task).
+    func cachedSharedAnswer(track: Track, quality: AudioQuality,
+                            path: ResolveSharedPath) -> ResolvedSource? {
+        let key = sharedKey(track: track, quality: quality)
+        guard let answer = sharedAnswers[key] else {
+            // A peek miss is not counted: the caller is
+            // about to ask `resolveSharedPrefetch`, which
+            // records the miss (or join) once.
+            return nil
+        }
+        guard Date() < answer.deadline else {
+            sharedAnswers[key] = nil
+            sharedAnswerOrder.removeAll { $0 == key }
+            return nil
+        }
+        BatteryUsageStore.shared.recordResolveShared(
+            path: path, hit: true, join: false)
+        return answer.source
+    }
+
+    /// Resolves a track at prefetch purpose through the
+    /// shared answer cache: cache hit returns at once,
+    /// an in-flight race for the same key is joined,
+    /// otherwise one race runs and its remote answer is
+    /// cached for the other three paths.
+    func resolveSharedPrefetch(track: Track, quality: AudioQuality,
+                               path: ResolveSharedPath) async throws -> ResolvedSource {
+        let key = sharedKey(track: track, quality: quality)
+        if let answer = sharedAnswers[key], Date() < answer.deadline {
+            BatteryUsageStore.shared.recordResolveShared(
+                path: path, hit: true, join: false)
+            return answer.source
+        }
+        if let running = sharedInFlight[key] {
+            BatteryUsageStore.shared.recordResolveShared(
+                path: path, hit: false, join: true)
+            return try await running.value
+        }
+        BatteryUsageStore.shared.recordResolveShared(
+            path: path, hit: false, join: false)
+        let task = Task<ResolvedSource, Error> { @MainActor in
+            try await CodaChainCustomSourcePriority.$current
+                .withValue(.prefetch) {
+                    try await self.resolve(
+                        track: track, quality: quality, purpose: .prefetch)
+                }
+        }
+        sharedInFlight[key] = task
+        defer { sharedInFlight[key] = nil }
+        let source = try await task.value
+        storeSharedAnswer(source, for: key)
+        return source
+    }
+
+    private func storeSharedAnswer(_ source: ResolvedSource, for key: SharedAnswerKey) {
+        // Local answers can carry a cache lease with a
+        // single-holder contract; they are also cheap
+        // to re-resolve from disk. Only remote answers
+        // (the ones that cost a race) are shared.
+        guard !source.isLocal, source.cacheLease == nil else { return }
+        sharedAnswers[key] = SharedAnswer(
+            source: source,
+            deadline: Date().addingTimeInterval(Self.sharedLifetime(of: source)))
+        sharedAnswerOrder.removeAll { $0 == key }
+        sharedAnswerOrder.append(key)
+        while sharedAnswerOrder.count > Self.maximumSharedAnswers {
+            let evicted = sharedAnswerOrder.removeFirst()
+            sharedAnswers[evicted] = nil
+        }
+    }
+
+    /// Drops one shared answer (a stream failure proved
+    /// the address dead); the next ask re-races.
+    func forgetSharedAnswer(track: Track, quality: AudioQuality) {
+        let key = sharedKey(track: track, quality: quality)
+        sharedAnswers[key] = nil
+        sharedAnswerOrder.removeAll { $0 == key }
+    }
 
     /// Resolves one track to a playable source.
     ///
@@ -417,6 +556,14 @@ final class CodaChainSourceResolver {
     /// The playing stream failed: bookkeep the exclusion / pin
     /// retry so the next `resolve` steps to another candidate.
     func streamFailed(_ source: ResolvedSource, track: Track, error: Error?) async {
+        // fix223 item X4: a failed stream invalidates
+        // any shared answer for this track — the next
+        // prefetch ask must re-race, not reuse the
+        // address that just failed.
+        for key in sharedAnswers.keys where key.playbackKey == track.playbackKey {
+            sharedAnswers[key] = nil
+            sharedAnswerOrder.removeAll { $0 == key }
+        }
         if CodaChainHostCooldown.isTransportFailure(error) {
             CodaChainHostCooldown.shared.noteFailure(host: source.url.host)
         }

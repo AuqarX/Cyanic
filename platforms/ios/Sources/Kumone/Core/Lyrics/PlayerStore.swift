@@ -250,6 +250,26 @@ final class PlayerStore {
         // retries for real.
         guard analysisDuration > 0 else { return }
 
+        // fix223 item X3: reuse the AutoMix analysis
+        // when one already exists for this track
+        // (warm-up / seam planning analyzed the pair
+        // before the vignette asked). The timeline is
+        // built from the same beats/downbeats, so the
+        // flowing light is identical; only the second
+        // decode + BeatNet pass is skipped. A miss
+        // falls through to the full analysis below,
+        // which joins any in-flight AutoMix pass.
+        if let track = service.currentTrack,
+           let cachedTimeline = await service.cachedBeatTimeline(for: track) {
+            guard service.currentTrack?.playbackKey == songKey,
+                  service.currentAudioSourceURL == sourceURL else {
+                return
+            }
+            currentBeatTimeline = cachedTimeline
+            analyzedBeatSongKey = songKey
+            return
+        }
+
         beatAnalysisGeneration += 1
         let generation = beatAnalysisGeneration
         isAnalyzingBeats = true

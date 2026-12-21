@@ -12,9 +12,9 @@
 // `AutoMix017TrackAnalysis` and are not field-convertible (the old
 // type carries key/vocal/stem features BeatNet never computed), so
 // 017 records live in their own directory (`CodaAnalysis017`) and
-// tracks re-analyze once on first play under the new chain. The old
-// directory is left untouched until the integration stage retires
-// the old chain, at which point it can be deleted wholesale.
+// tracks re-analyze once on first play under the new chain. The
+// old chain is retired (fix223 item X1): the legacy directory is
+// deleted wholesale at startup (see `removeLegacyDirectory`).
 
 import CryptoKit
 import Foundation
@@ -66,6 +66,29 @@ actor AutoMix017AnalysisDiskStore {
             .appendingPathComponent("EchoMusic", isDirectory: true)
             .appendingPathComponent("CodaAnalysis017", isDirectory: true)
         ensureDirectory()
+        // fix223 item X1: startup maintenance — retire the
+        // legacy `CodaAnalysis` directory wholesale and trim
+        // the 017 store back inside its budget before the
+        // session adds to it. Detached at utility priority:
+        // directory enumeration must not sit on the first
+        // analysis (or the first frame).
+        let directory = self.directory
+        let legacyDirectory = support
+            .appendingPathComponent("EchoMusic", isDirectory: true)
+            .appendingPathComponent("CodaAnalysis", isDirectory: true)
+        Task.detached(priority: .utility) {
+            Self.removeLegacyDirectory(at: legacyDirectory)
+            Self.trimToBudget(
+                in: directory, protectedStems: [])
+        }
+    }
+
+    /// Deletes the pre-017 analysis directory (fix223 item
+    /// X1). The old chain is retired and its records are not
+    /// field-convertible, so nothing reads this directory;
+    /// leaving it only inflates storage accounting.
+    nonisolated private static func removeLegacyDirectory(at url: URL) {
+        try? FileManager.default.removeItem(at: url)
     }
 
     /// Test seam: an isolated store over a temporary directory.
@@ -79,7 +102,34 @@ actor AutoMix017AnalysisDiskStore {
     /// The analysis for this track at any quality level, or nil on a
     /// miss (absent, unreadable, or stale version).
     func loadAnalysis(forTrackKey key: String) -> AutoMix017TrackAnalysis? {
-        record(forTrackKey: key)?.analysis
+        guard let record = record(forTrackKey: key) else { return nil }
+        touchFileIfStale(forTrackKey: key)
+        return record.analysis
+    }
+
+    /// Marks the tracks whose analyses the budget trim must
+    /// never evict (fix223 item X1): the playing track and
+    /// the prepared next track. The analyzer refreshes this
+    /// on every analysis request, so the protected pair
+    /// follows playback without a second bookkeeping site.
+    func updateProtectedTrackKeys(_ keys: [String]) {
+        protectedStems = Set(keys.map { Self.fileStem(forTrackKey: $0) })
+    }
+
+    private var protectedStems: Set<String> = []
+
+    /// LRU touch (fix223 item X1): a hit older than a day
+    /// refreshes its modification time so the budget trim
+    /// evicts genuinely cold analyses, not frequently
+    /// replayed ones. Throttled to one metadata write per
+    /// file per day, mirroring the image disk cache.
+    private func touchFileIfStale(forTrackKey key: String) {
+        let url = fileURL(forTrackKey: key)
+        guard let modified = (try? url.resourceValues(
+            forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+            Date().timeIntervalSince(modified) > 86_400 else { return }
+        try? FileManager.default.setAttributes(
+            [.modificationDate: Date()], ofItemAtPath: url.path)
     }
 
     /// Every stored analysis for the given tracks — the free half of
@@ -107,6 +157,14 @@ actor AutoMix017AnalysisDiskStore {
                             analysis: analysis, level: level)
         guard let data = try? encoder.encode(record) else { return }
         try? data.write(to: fileURL(forTrackKey: key), options: [.atomic])
+        // fix223 item X1: the just-stored analysis belongs
+        // to the track playback is preparing; protect it
+        // (and the previously protected pair) from the
+        // next trim.
+        protectedStems.insert(Self.fileStem(forTrackKey: key))
+        if protectedStems.count > 4 {
+            protectedStems = [Self.fileStem(forTrackKey: key)]
+        }
         storesSinceTrim += 1
         if storesSinceTrim >= 50 {
             storesSinceTrim = 0
@@ -129,6 +187,20 @@ actor AutoMix017AnalysisDiskStore {
     private var storesSinceTrim = 0
 
     func trimToBudget() {
+        Self.trimToBudget(in: directory, protectedStems: protectedStems)
+    }
+
+    /// Budget trim (fix223 item X1): evicts oldest-first by
+    /// modification time (hits touch stale files, so this
+    /// is LRU in practice) until the store is back inside
+    /// `diskBudgetBytes`. Protected stems — the playing
+    /// and next tracks — are never evicted; if only
+    /// protected files remain over budget, the trim stops
+    /// rather than deleting an analysis playback is about
+    /// to read.
+    nonisolated private static func trimToBudget(
+        in directory: URL, protectedStems: Set<String>
+    ) {
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(
             at: directory,
@@ -143,10 +215,12 @@ actor AutoMix017AnalysisDiskStore {
             entries.append((url, values?.contentModificationDate ?? .distantPast, size))
             total += size
         }
-        guard total > Self.diskBudgetBytes else { return }
+        guard total > diskBudgetBytes else { return }
         entries.sort { $0.modified < $1.modified }
         for entry in entries {
-            if total <= Self.diskBudgetBytes { break }
+            if total <= diskBudgetBytes { break }
+            let stem = entry.url.deletingPathExtension().lastPathComponent
+            if protectedStems.contains(stem) { continue }
             try? fm.removeItem(at: entry.url)
             total -= entry.size
         }

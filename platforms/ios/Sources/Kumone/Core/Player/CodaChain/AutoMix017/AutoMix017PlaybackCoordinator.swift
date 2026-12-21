@@ -549,6 +549,16 @@ final class AutoMix017PlaybackCoordinator {
 
     /// Analysis for one track (disk cache → analyzer), for the
     /// player's trim/order consumers.
+    /// Cache-only analysis for the beat timeline
+    /// (fix223 item X3): nil when neither the analyzer
+    /// memory cache nor the disk store holds this track,
+    /// in which case the caller falls back to the full
+    /// `analysis(for:...)` path (which itself joins any
+    /// in-flight AutoMix analysis for the same track).
+    func cachedAnalysis(for track: Track) async -> AutoMix017TrackAnalysis? {
+        await analyzer.cachedAnalysis(forTrackKey: track.playbackKey)
+    }
+
     func analysis(for track: Track, source: AutoMix017PlaybackSource,
                   isLocal: Bool, duration: TimeInterval,
                   level: String) async -> AutoMix017TrackAnalysis? {

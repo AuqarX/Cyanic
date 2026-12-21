@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 import Combine
@@ -76,26 +77,68 @@ final class AppDataBackupManager {
     private static let iCloudKey = "moumusic.backup.payload.v1"
     private static let currentSchema = 1
     private static let maxKVSBytes = 900_000
-    /// 自动备份最小间隔（发热治理 H25：60 秒 → 15 分钟）。
-    private static let minimumBackupInterval: TimeInterval = 900
+    /// 非库数据变更（设置类）触发的自动备份最小间隔
+    /// （fix223 B1：60 秒 → 600 秒）。库数据变更
+    /// （收藏/本地歌单的显式排程）走即时路径、不受
+    /// 此间隔约束，保证改收藏后 1 分钟内完成备份；
+    /// 后台播放期统计类写入不再触发排程（见
+    /// `relevantSettingsFingerprint`），后台触发量
+    /// 由约 200 次/日降至 ≤12 次/日量级。
+    private static let minimumBackupInterval: TimeInterval = 600
+    /// 上次实际写入 KVS 的内容哈希落盘键（fix223
+    /// B1 去重）：内容未变时跳过 set/synchronize。
+    private static let contentHashKey = "moumusic.backup.contentHash.v1"
 
     @ObservationIgnored private var backupTask: Task<Void, Never>?
+    /// Fingerprint-check debounce (fix223 B1):
+    /// defaults-change notifications arrive per
+    /// write (several per stats flush); coalesce
+    /// them into one fingerprint computation.
+    @ObservationIgnored private var fingerprintTask: Task<Void, Never>?
     @ObservationIgnored private var foregroundObserver: NSObjectProtocol?
-    /// 后台期间排队的备份：回前台再执行（发热治理
-    /// H25）。后台播放整夜不再每分钟全库编码+KVS 同步。
-    @ObservationIgnored private var backupPendingWhileBackground = false
+    @ObservationIgnored private var defaultsObserver: NSObjectProtocol?
+    /// 上次备份尝试（编码）时刻：600 秒间隔按尝试
+    /// 计而非按成功写入计，去重跳过同样占用间隔，
+    /// 避免设置连改时反复编码。
+    @ObservationIgnored private var lastBackupAttemptDate: Date?
+    /// 备份相关设置指纹基线（fix223 B1）：defaults
+    /// 变更通知只比对相关子集指纹，听歌统计类键
+    /// 变更不排程。nil 表示尚未建立基线（init 时
+    /// 同步建立）。
+    @ObservationIgnored private var lastRelevantFingerprint: String?
 
     private init() {
         automaticICloudBackup = UserDefaults.standard.object(forKey: Self.automaticKey) as? Bool ?? true
         lastBackupDate = UserDefaults.standard.object(forKey: Self.lastBackupKey) as? Date
 
-        // 发热治理 H25：不再观察 UserDefaults 全量变更。
-        // 旧实现任何 defaults 写都排备份，播放中听歌
-        // 统计每 15–60 秒写一次 → 全库 JSON 编码 +
-        // KVS set/synchronize 约每分钟一次，后台同样。
-        // 库数据变更已有显式 scheduleAutomaticBackup
-        // 调用（FavoritesStore/LocalPlaylistStore），
-        // 设置类变更由回前台的过期检查与启动排程兜底。
+        // fix223 B1：只对备份相关键变更排程。defaults
+        // 变更通知本身不带键名，故以相关子集指纹
+        // （设置相关键 + 按天封面表，排除听歌统计
+        // 类键）做廉价预筛：指纹未变直接返回，不
+        // 编码、不排程。播放期统计每 60 秒 flush
+        // 写 defaults 不再触发全库编码+KVS 同步。
+        // 库数据变更仍走 FavoritesStore /
+        // LocalPlaylistStore 的显式即时排程。
+        lastRelevantFingerprint = Self.relevantSettingsFingerprint()
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: UserDefaults.standard,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.automaticICloudBackup else { return }
+                self.fingerprintTask?.cancel()
+                self.fingerprintTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(0.85))
+                    guard !Task.isCancelled, let self,
+                          self.automaticICloudBackup else { return }
+                    let fingerprint = Self.relevantSettingsFingerprint()
+                    guard fingerprint != self.lastRelevantFingerprint else { return }
+                    self.lastRelevantFingerprint = fingerprint
+                    self.scheduleSettingsBackup()
+                }
+            }
+        }
         #if os(iOS)
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
@@ -104,13 +147,14 @@ final class AppDataBackupManager {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.automaticICloudBackup else { return }
-                if self.backupPendingWhileBackground {
-                    self.backupPendingWhileBackground = false
-                    self.scheduleAutomaticBackup()
-                } else if self.lastBackupDate.map({
-                    Date().timeIntervalSince($0) >= Self.minimumBackupInterval
-                }) ?? true {
-                    self.scheduleAutomaticBackup()
+                // 回前台只做指纹核对：相关设置在后台
+                // 被改（罕见）或上次尝试已过 600 秒
+                // 且指纹变化时才排程；内容去重在
+                // perform 内兜底。
+                let fingerprint = Self.relevantSettingsFingerprint()
+                if fingerprint != self.lastRelevantFingerprint {
+                    self.lastRelevantFingerprint = fingerprint
+                    self.scheduleSettingsBackup()
                 }
             }
         }
@@ -124,7 +168,11 @@ final class AppDataBackupManager {
         if let foregroundObserver {
             NotificationCenter.default.removeObserver(foregroundObserver)
         }
+        if let defaultsObserver {
+            NotificationCenter.default.removeObserver(defaultsObserver)
+        }
         backupTask?.cancel()
+        fingerprintTask?.cancel()
     }
 
     func startAutomaticBackup() {
@@ -234,25 +282,32 @@ final class AppDataBackupManager {
         }
     }
 
+    /// 库数据变更的即时排程（收藏/本地歌单显式
+    /// 调用）：只做 0.85 秒防抖，不受 600 秒间隔
+    /// 约束，保证改收藏后 1 分钟内完成备份
+    /// （fix223 B1 验收口径）。后台时同样即时
+    /// 排程——编码在 detached utility 执行、KVS
+    /// 同步为小写入；进程被挂起时睡眠任务顺延
+    /// 到下次唤醒，不丢待办（内容哈希去重兜底
+    /// 重复执行）。
     func scheduleAutomaticBackup() {
         guard automaticICloudBackup else { return }
-        #if os(iOS)
-        // 后台只记待办、不跑编码与 KVS 同步：回前台
-        // 由 didBecomeActive 观察者补排（H25）。
-        guard UIApplication.shared.applicationState != .background else {
-            backupPendingWhileBackground = true
-            backupTask?.cancel()
-            backupTask = nil
-            return
-        }
-        #endif
         backupTask?.cancel()
-        // Minimum 15-minute interval between automatic
-        // backups on top of the 0.85s debounce (H25;
-        // was 60s when any defaults write could schedule
-        // one). The encode itself runs off the main
-        // thread (below).
-        let elapsed = lastBackupDate.map { Date().timeIntervalSince($0) } ?? .infinity
+        backupTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(0.85))
+            guard !Task.isCancelled, let self else { return }
+            await self.performICloudBackup()
+        }
+    }
+
+    /// 设置类变更的节流排程（fix223 B1）：距上次
+    /// 备份尝试不足 600 秒时延后到间隔届满，
+    /// 期间的连改合并为一次。后台最小间隔同为
+    /// 600 秒（任务口径 60s→600s）。
+    private func scheduleSettingsBackup() {
+        guard automaticICloudBackup else { return }
+        backupTask?.cancel()
+        let elapsed = lastBackupAttemptDate.map { Date().timeIntervalSince($0) } ?? .infinity
         let delay = max(0.85, Self.minimumBackupInterval - elapsed)
         backupTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(delay))
@@ -264,13 +319,12 @@ final class AppDataBackupManager {
     private func performICloudBackup() async {
         refreshAvailability()
         guard automaticICloudBackup, isICloudAvailable else { return }
-        #if os(iOS)
-        // 排程后转入后台的：延到回前台再备（H25）。
-        guard UIApplication.shared.applicationState != .background else {
-            backupPendingWhileBackground = true
-            return
-        }
-        #endif
+        // fix223 B1：后台不再整段延后到回前台——
+        // 排程侧已用 600 秒间隔+指纹预筛把后台
+        // 触发压到 ≤12 次/日量级，编码 detached
+        // utility、KVS 为小同步，后台播放期可直接
+        // 完成；进程挂起时任务顺延至下次唤醒。
+        lastBackupAttemptDate = Date()
 
         // Capture value-type snapshots on the main actor,
         // then encode off it (build130): the full-library
@@ -290,7 +344,7 @@ final class AppDataBackupManager {
         #endif
         let startedAt = Date()
         let encoded = await Task.detached(priority: .utility) {
-            try? Self.encodeBackupData(
+            try? Self.encodeBackupDataWithHash(
                 tracks: tracks, items: items, playlists: playlists,
                 dayCovers: dayCovers, pretty: false)
         }.value
@@ -300,17 +354,32 @@ final class AppDataBackupManager {
                 level: .info, category: "备份",
                 message: "自动备份编码耗时 \(encodeMilliseconds)ms（收藏 \(tracks.count) · 歌单 \(playlists.count)）", runCategory: .system)
         }
-        guard let data = encoded else {
+        guard let encoded else {
             statusMessage = "iCloud 自动备份失败：编码失败"
             return
         }
+        let (data, contentHash) = encoded
         guard data.count <= Self.maxKVSBytes else {
             statusMessage = "备份超过 iCloud 快速同步容量，请使用文件导出"
+            return
+        }
+        // fix223 B1 编码哈希去重：内容（设置相关
+        // 子集+收藏+歌单+按天封面，不含 exportedAt
+        // 时间戳）与上次写入一致时跳过 set 与
+        // synchronize，不产生 KVS 同步射频唤醒；
+        // lastBackupDate 只记实际写入时刻。
+        if contentHash == UserDefaults.standard.string(forKey: Self.contentHashKey),
+           NSUbiquitousKeyValueStore.default.data(forKey: Self.iCloudKey) != nil {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "备份",
+                message: "自动备份内容未变，已跳过 iCloud 同步",
+                runCategory: .system)
             return
         }
 
         NSUbiquitousKeyValueStore.default.set(data, forKey: Self.iCloudKey)
         NSUbiquitousKeyValueStore.default.synchronize()
+        UserDefaults.standard.set(contentHash, forKey: Self.contentHashKey)
         let now = Date()
         lastBackupDate = now
         UserDefaults.standard.set(now, forKey: Self.lastBackupKey)
@@ -352,6 +421,29 @@ final class AppDataBackupManager {
         playlists: [LocalPlaylist], dayCovers: [String: String]?,
         pretty: Bool
     ) throws -> Data {
+        try encodeBackupDataWithHash(
+            tracks: tracks, items: items, playlists: playlists,
+            dayCovers: dayCovers, pretty: pretty).data
+    }
+
+    /// Encode plus content hash (fix223 B1). The hash
+    /// covers the backup-relevant content only — the
+    /// relevant settings subset (statistics keys
+    /// excluded, see `isStatisticsKey`), favorites,
+    /// playlists and day covers — and deliberately
+    /// excludes `exportedAt`, so an unchanged library
+    /// hashes identically across encodes and the KVS
+    /// write can be skipped. The payload itself still
+    /// carries the full portable settings (statistics
+    /// included) exactly as before; only the dedup
+    /// fingerprint ignores them, so statistics-only
+    /// churn never forces a sync, and the next real
+    /// backup carries the then-current statistics.
+    private nonisolated static func encodeBackupDataWithHash(
+        tracks: [Track], items: [FavoriteCollection],
+        playlists: [LocalPlaylist], dayCovers: [String: String]?,
+        pretty: Bool
+    ) throws -> (data: Data, contentHash: String) {
         let defaults = UserDefaults.standard.dictionaryRepresentation()
         let portableSettings = defaults.filter {
             !isSensitiveKey($0.key) && !isBackupInternalKey($0.key)
@@ -374,7 +466,68 @@ final class AppDataBackupManager {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = pretty ? [.prettyPrinted, .sortedKeys] : [.sortedKeys]
-        return try encoder.encode(payload)
+        let data = try encoder.encode(payload)
+
+        var hasher = SHA256()
+        let relevantSettings = portableSettings.filter { !isStatisticsKey($0.key) }
+        if let relevantPlist = try? PropertyListSerialization.data(
+            fromPropertyList: relevantSettings, format: .binary, options: 0) {
+            hasher.update(data: relevantPlist)
+        }
+        let sectionEncoder = JSONEncoder()
+        sectionEncoder.outputFormatting = [.sortedKeys]
+        if let section = try? sectionEncoder.encode(tracks) { hasher.update(data: section) }
+        if let section = try? sectionEncoder.encode(items) { hasher.update(data: section) }
+        if let section = try? sectionEncoder.encode(playlists) { hasher.update(data: section) }
+        if let dayCovers, let section = try? sectionEncoder.encode(dayCovers) {
+            hasher.update(data: section)
+        }
+        let contentHash = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return (data, contentHash)
+    }
+
+    /// Cheap scheduling fingerprint (fix223 B1): hash
+    /// of the backup-relevant defaults subset plus the
+    /// day-covers table. Runs on the main actor from
+    /// the defaults-change observer, so it stays at
+    /// dictionary-filter + small-plist scale — the
+    /// expensive library JSON encode only happens
+    /// after this fingerprint actually moves (or on
+    /// an explicit library-change schedule).
+    private nonisolated static func relevantSettingsFingerprint() -> String {
+        let defaults = UserDefaults.standard.dictionaryRepresentation()
+        let relevant = defaults.filter {
+            !isSensitiveKey($0.key) && !isBackupInternalKey($0.key)
+                && !isStatisticsKey($0.key)
+        }
+        var hasher = SHA256()
+        if let plist = try? PropertyListSerialization.data(
+            fromPropertyList: relevant, format: .binary, options: 0) {
+            hasher.update(data: plist)
+        }
+        if let dayCovers = UserDefaults.standard.data(
+            forKey: "moumusic.listening.dayCovers.v1") {
+            hasher.update(data: dayCovers)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Listening-statistics keys (fix223 B1): written
+    /// every minute during playback (stats flush,
+    /// NCBL/QQ daily ledgers, sync mirror). They are
+    /// not backup triggers and stay out of the dedup
+    /// fingerprint; the day-covers table is backup
+    /// content and is fingerprinted separately above.
+    private nonisolated static func isStatisticsKey(_ key: String) -> Bool {
+        if key == "moumusic.listening.dayCovers.v1" { return false }
+        return key.hasPrefix("moumusic.listening.")
+            || key == "beans.playback.listeningDuration.v1"
+            || key.hasPrefix("account.sync.")
+            || key.hasPrefix("netease.ncblDaily")
+            || key.hasPrefix("qq.reportDaily")
+            || key.hasPrefix("qq.reportSession")
+            || key.hasPrefix("qq.deviceQIMEI")
+            || key.hasPrefix("battery.")
     }
 
     private func restoreSettings(from data: Data) {
@@ -410,6 +563,7 @@ final class AppDataBackupManager {
              "moumusic.backup.automaticICloud",
              "moumusic.backup.lastICloudDate",
              "moumusic.backup.payload.v1",
+             "moumusic.backup.contentHash.v1",
              // 按天封面补图表由 typed 字段 dayCovers 承载
              // （fix210）：settingsPlist 不再带此键，避免
              // 恢复设置整表覆盖后与内存合并互相踩。

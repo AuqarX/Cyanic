@@ -860,6 +860,18 @@ final class LXHostCoordinator {
 
     /// The task's value, or `CancellationError` as soon as the
     /// caller is cancelled, leaving the task to finish on its own.
+    ///
+    /// fix223 item X6: the wait also carries a hard
+    /// timeout. The script runtime bounds its own calls,
+    /// but a task that never finishes (a hung script
+    /// bridge, a probe stuck past its own deadlines)
+    /// would otherwise hold this continuation — and the
+    /// race slot behind it — forever. On timeout the
+    /// gate finishes with a transport timeout (the
+    /// detached task still completes and records its
+    /// answer through its own path); `finish` is
+    /// first-wins, so a late completion cannot
+    /// double-resume.
     private nonisolated static func waitDetached<T: Sendable>(_ task: Task<T, Error>) async throws -> T {
         let gate = DetachedWait<T>()
         return try await withTaskCancellationHandler {
@@ -867,6 +879,10 @@ final class LXHostCoordinator {
                 gate.start(continuation)
                 Task {
                     do { gate.finish(.success(try await task.value)) } catch { gate.finish(.failure(error)) }
+                }
+                Task {
+                    try? await Task.sleep(for: .seconds(90))
+                    gate.finish(.failure(URLError(.timedOut)))
                 }
             }
         } onCancel: {
@@ -1273,11 +1289,15 @@ final class LXHostCoordinator {
         TaskLifecycleLedger.shared.begin("lxPreResolve")
         preResolveTasks[key] = Task { @MainActor [weak self] in
             defer { TaskLifecycleLedger.shared.end("lxPreResolve") }
-            let resolved = try? await CodaChainCustomSourcePriority.$current
-                .withValue(.prefetch) {
-                    try await CodaChainSourceResolver.shared.resolve(
-                        track: next, quality: quality, purpose: .prefetch)
-                }
+            // fix223 item X4: the ladder asks the shared
+            // prefetch answer cache — if the pre-resolve,
+            // the prefetcher window, or the AutoMix
+            // coordinator already raced this track, this
+            // joins or reuses that answer instead of
+            // starting a second race.
+            let resolved = try? await CodaChainSourceResolver.shared
+                .resolveSharedPrefetch(
+                    track: next, quality: quality, path: .lxLadder)
             guard let self else { return resolved }
             if let resolved {
                 self.preResolved[key] = resolved

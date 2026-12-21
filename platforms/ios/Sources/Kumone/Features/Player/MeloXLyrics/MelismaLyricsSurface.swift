@@ -263,7 +263,10 @@ struct MelismaSurfaceUpdater {
     /// (0 = native ProMotion at 120), with a critical
     /// thermal state pulling the Metal surface to 15 FPS.
     /// Low Power and serious-thermal caps already ride in
-    /// through `effectiveRate`.
+    /// through `effectiveRate`. The default lyric rate
+    /// is 60 (fix223 F3), so the surface defaults to a
+    /// 60 FPS cap; only an explicit user 120 setting
+    /// reaches the native-rate 0.
     private static func energyCappedFPSCap(
         effectiveRate: LyricsRefreshRate
     ) -> Int {
@@ -271,6 +274,59 @@ struct MelismaSurfaceUpdater {
             return 15
         }
         return effectiveRate == .fps120 ? 0 : effectiveRate.rawValue
+    }
+
+    /// 长间奏判定（fix223 F5）：无逐字推进的长
+    /// 空白段（前奏、行间长间奏、尾奏）返回真，
+    /// 宿主据此把 fpsCap 降到 15。保守口径：
+    /// 行间间奏须空白 >3s、且距下一行开始 >1s
+    /// （下一行弹簧启动前恢复全帧）、距上一行
+    /// 唱完 >0.6s（弹簧落定后才降）；背景和声
+    /// 唱段计入唱完时刻。MelismaKit 1.1.1 无
+    /// 「静止帧跳过」宿主开关（Performance 仅
+    /// fpsCap/cacheBudget/overscan/renderScale，
+    /// 包内仅在暂停且落定时停显示链路），播放中
+    /// 的逐字间隙帧跳过依赖包能力、宿主无开关
+    /// 可开（见 fix223 NOTES 缺口明示）；间奏降
+    /// 帧走 fpsCap 是宿主可达的最细粒度。
+    private static func isInLongInterlude(
+        lines: [LyricLine],
+        time: TimeInterval
+    ) -> Bool {
+        guard !lines.isEmpty else { return false }
+        var active: LyricLine?
+        var nextStart: TimeInterval?
+        for line in lines {
+            if line.time <= time {
+                if active == nil || line.time > active!.time {
+                    active = line
+                }
+            } else if nextStart == nil || line.time < nextStart! {
+                nextStart = line.time
+            }
+        }
+        guard let active else {
+            // 前奏：首行开始尚远才算间奏，贴近首行
+            // 时保持全帧迎接第一行弹簧。
+            return (nextStart ?? 0) - time > 3.0
+        }
+        var sungEnd = active.syllables.last?.endTime
+            ?? active.duration.map { active.time + $0 }
+            ?? nextStart
+            ?? active.time
+        if let background = active.backgroundVocal {
+            let backgroundEnd = background.syllables.last?.endTime
+                ?? background.duration.map { background.time + $0 }
+                ?? background.time
+            sungEnd = max(sungEnd, backgroundEnd)
+        }
+        guard time > sungEnd + 0.6 else { return false }
+        guard let nextStart else {
+            // 尾奏：末行唱完且弹簧落定后降帧，
+            // 末行停留画面静态、15fps 无观感差。
+            return true
+        }
+        return nextStart - sungEnd > 3.0 && time < nextStart - 1.0
     }
 
     #if os(iOS)
@@ -498,9 +554,25 @@ struct MelismaSurfaceUpdater {
         // The effective rate already folds in the user's setting
         // plus Low Power / serious-thermal caps; a critical
         // thermal state pulls the Metal surface to 15 FPS.
-        config.performance.fpsCap = Self.energyCappedFPSCap(
+        var fpsCap = Self.energyCappedFPSCap(
             effectiveRate: effectiveLyricsRefreshRate
         )
+        // 间奏降帧（fix223 F5）：长间奏段无逐字推进，
+        // fpsCap 降至 15（间奏点动画为秒级呼吸、
+        // 15fps 无顿挫）；转场门控期与手动浏览期
+        // 不降（门控自有 60 封顶、浏览滚动需全帧，
+        // isFollowing 为假即用户在手动浏览）。本
+        // 更新随播放进度发布节拍到达（约 10Hz），
+        // 间奏起止的帧率切换延迟 ≤100ms，下一行
+        // 开始前 1s 已恢复全帧、弹簧不受影响。
+        if !gated, player.isPlaying, view.isFollowing,
+           Self.isInLongInterlude(
+            lines: lines,
+            time: max(0, player.estimatedProgress() + state.advance)
+           ) {
+            fpsCap = fpsCap == 0 ? 15 : min(fpsCap, 15)
+        }
+        config.performance.fpsCap = fpsCap
         var palette = LyricsPalette()
         palette.mainActive = ink(1)
         #if os(iOS)
@@ -792,7 +864,10 @@ struct MelismaStageSurface {
 
     /// 舞台背景参数映射与流体背景样式同口径（色彩/
     /// 动态速度/画质/音乐响应）；背景隔帧渲染（stride
-    /// 2）与歌词帧率分工。减少动态效果时流动归零。
+    /// 3，fix223 F6：歌词沉浸时背景大面积被遮，
+    /// 有效帧率 standard 20 / high 40 / 热档封顶
+    /// 后 10–20）与歌词帧率分工。减少动态效果
+    /// 时流动归零。
     @MainActor private var stageConfiguration: MelismaStageConfiguration {
         var backdrop = BackdropConfiguration.standard
         backdrop.saturation =
@@ -812,11 +887,11 @@ struct MelismaStageSurface {
         }
         // Heat fix H18: the stage backdrop joins the
         // thermal/low-power caps (it previously read
-        // neither). With stride 2 the effective rates
-        // land at critical 15, serious 30, Low Power
-        // 30. The backdrop view's thermal/low-power
-        // state drives the SwiftUI update that
-        // recomputes this configuration.
+        // neither). With stride 3 (fix223 F6) the
+        // effective rates land at critical 10, serious
+        // 20, Low Power 20. The backdrop view's
+        // thermal/low-power state drives the SwiftUI
+        // update that recomputes this configuration.
         let processInfo = ProcessInfo.processInfo
         if processInfo.thermalState == .critical {
             backdrop.preferredFramesPerSecond =
@@ -828,7 +903,7 @@ struct MelismaStageSurface {
         }
         return MelismaStageConfiguration(
             backdrop: backdrop,
-            backdropFrameStride: 2,
+            backdropFrameStride: 3,
             isPlaying: isPlaying,
             lyricsFrame: lyricsFrame == .zero ? nil : lyricsFrame
         )

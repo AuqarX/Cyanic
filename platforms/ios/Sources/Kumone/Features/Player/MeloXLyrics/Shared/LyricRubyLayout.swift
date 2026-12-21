@@ -54,6 +54,13 @@ enum LyricRubyLayoutPlanner {
     private static let cache = LyricRubyLayoutCache()
     private static let stringWidthCache = LyricRubyStringWidthCache()
 
+    /// 内存警告回收入口（fix223 item X11）：排版
+    /// 计划与字宽两缓存一并清空，按需重排。
+    static func clearCaches() {
+        cache.clear()
+        stringWidthCache.clear()
+    }
+
     static func plan(
         for units: [LyricRubyUnit],
         fontSize: CGFloat,
@@ -347,7 +354,14 @@ private final class LyricRubyStringWidthCache {
 
     private var storage: [Key: CGFloat] = [:]
     private var insertionOrder: [Key] = []
+    /// 条数上限（fix223 item X9 复核）：4096 条
+    /// 字宽（每条一个 CGFloat），满时淘汰最旧。
     private let capacity = 4_096
+
+    func clear() {
+        storage.removeAll()
+        insertionOrder.removeAll()
+    }
 
     func width(
         for text: String,
@@ -389,7 +403,14 @@ private final class LyricRubyLayoutCache {
 
     private var storage: [Key: LyricRubyLayoutPlan] = [:]
     private var insertionOrder: [Key] = []
+    /// 条数上限（fix223 item X9 复核）：512 条排版
+    /// 计划，满时淘汰最旧。
     private let capacity = 512
+
+    func clear() {
+        storage.removeAll()
+        insertionOrder.removeAll()
+    }
 
     func plan(for key: Key) -> LyricRubyLayoutPlan? {
         storage[key]

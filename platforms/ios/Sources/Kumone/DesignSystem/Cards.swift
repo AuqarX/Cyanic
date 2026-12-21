@@ -367,18 +367,34 @@ struct EmptyStateView: View {
 
 #if os(iOS)
 /// Beans-style surface used by the migrated iOS profile/settings pages.
-/// It uses the system Liquid Glass on iOS 26 and the material fallback on
-/// older supported systems, so the page does not become a separate visual
-/// language on iOS 16–25.
+///
+/// 列表卡片静态化（fix223 F8）：原走 compatGlass
+/// 液态玻璃，滚动时每卡逐帧采样背后内容合成。
+/// 现改静态实色面（与 SettingsCard 同口径的
+/// primary 4.5% 实色填充，零采样成本），玻璃只
+/// 留顶栏/底栏/迷你栏等悬浮面；静态壁纸下与
+/// 玻璃压平同口径透空（壁纸透出、描边与投影
+/// 定义卡面）。描边与投影保留，卡面观感连续。
 struct MouGlassCard<Content: View>: View {
     var cornerRadius: CGFloat = Theme.Radius.sheet
     var padding: CGFloat = 16
     @ViewBuilder var content: () -> Content
 
+    private var wallpaper = BackgroundImageStore.shared
+
+    private var staticFill: Color {
+        wallpaper.appWallpaperActive
+            ? Color.clear
+            : Color.primary.opacity(0.045)
+    }
+
     var body: some View {
         content()
             .padding(padding)
-            .compatGlass(interactive: false, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .background {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(staticFill)
+            }
             .overlay {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(.primary.opacity(0.08), lineWidth: 0.8)

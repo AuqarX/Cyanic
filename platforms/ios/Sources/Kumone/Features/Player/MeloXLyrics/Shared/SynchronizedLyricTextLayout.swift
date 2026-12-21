@@ -33,7 +33,14 @@ struct SynchronizedLyricTextLayout {
     }
 
     private static var entries: [Key: Entry] = [:]
+    /// 条数上限（fix223 item X9 复核）：256 条，
+    /// 满时淘汰任意旧条（字典序），驻留有界。
     private static let capacity = 256
+
+    /// 内存警告回收入口（fix223 item X11）。
+    static func clearCache() {
+        entries.removeAll()
+    }
 
     static func resolve(
         line: LyricLine,

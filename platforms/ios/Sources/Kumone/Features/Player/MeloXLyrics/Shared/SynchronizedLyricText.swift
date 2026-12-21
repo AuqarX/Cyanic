@@ -59,6 +59,7 @@ struct SynchronizedLyricText: View {
 
     private static let interactionBackgroundCornerRadius: CGFloat = 16
 
+    @Environment(\.self) private var environment
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.effectiveLyricsRefreshRate) private var effectiveLyricsRefreshRate
@@ -105,6 +106,13 @@ struct SynchronizedLyricText: View {
     private let timedPlaybackRange: ClosedRange<TimeInterval>?
     private let romanizationRows: [LyricRubyRow]
     private let primaryTrailingVisualOverflow: CGFloat
+    /// 辉光预渲染字形表（fix223 F4）：与
+    /// TimedLyricTextBuilder.timedCharacters 同
+    /// 口径逐字展开，渲染器按时序属性反查字形
+    /// 文本、取缓存的模糊纹理，不再逐帧跑辉光
+    /// 模糊滤镜。时序算术与构建器逐字一致，
+    /// Double 键精确相等。
+    private let glowGlyphs: [LyricGlowGlyph]
 
     // Layout resolution is @MainActor-isolated (text measurement and
     // the layout cache live on the main actor); every construction
@@ -215,6 +223,48 @@ struct SynchronizedLyricText: View {
         timedPlaybackRange = layout.timedPlaybackRange
         romanizationRows = layout.romanizationRows
         primaryTrailingVisualOverflow = layout.primaryTrailingVisualOverflow
+        glowGlyphs = Self.makeGlowGlyphs(
+            line: line,
+            usesPseudoTiming: usesPseudoTiming
+        )
+    }
+
+    /// 与 TimedLyricTextBuilder.timedCharacters
+    /// 同口径：音节内逐字均分时长，末字结束取
+    /// 音节结束。伪时序路径与布局解析同源
+    /// （syllables 为空时才用伪音节）。
+    private static func makeGlowGlyphs(
+        line: LyricLine,
+        usesPseudoTiming: Bool
+    ) -> [LyricGlowGlyph] {
+        let activeSyllables = line.syllables.isEmpty
+            ? (usesPseudoTiming ? line.makePseudoSyllables() : [])
+            : line.syllables
+        return activeSyllables.flatMap { syllable -> [LyricGlowGlyph] in
+            let characters = Array(syllable.text)
+            guard !characters.isEmpty else { return [] }
+            let duration = max(
+                syllable.endTime - syllable.startTime,
+                0
+            )
+            let characterDuration = duration / Double(characters.count)
+            return characters.enumerated().map { entry in
+                let startTime = syllable.startTime
+                    + Double(entry.offset) * characterDuration
+                let endTime = entry.offset == characters.count - 1
+                    ? max(syllable.endTime, startTime)
+                    : startTime + characterDuration
+                return LyricGlowGlyph(
+                    text: String(entry.element),
+                    startTime: startTime,
+                    endTime: endTime,
+                    syllableStartTime: syllable.startTime,
+                    syllableEndTime: syllable.endTime,
+                    characterIndex: entry.offset,
+                    characterCount: characters.count
+                )
+            }
+        }
     }
 
     var body: some View {
@@ -235,7 +285,33 @@ struct SynchronizedLyricText: View {
         .lyricTextAttributes()
     }
 
+    /// 主行与罗马音共用一条时间线（fix223 F4）：
+    /// 原先主行、罗马音各挂一条 TimelineView，
+    /// 播放中歌词页两条时间线同帧各算一遍播放
+    /// 时刻、各触发一遍文本渲染。现整行只挂一
+    /// 条，同一 playbackTime 喂主行与罗马音，
+    /// 逐字同步精度不变（同一时刻、同一公式）；
+    /// 非逐字行时间线恒暂停、只渲染一次，视图
+    /// 结构恒定不随逐字开关切换身份。
     private var primaryContent: some View {
+        TimelineView(
+            .animation(
+                minimumInterval: effectiveLyricsRefreshRate.timelineMinimumInterval,
+                paused: !presentsTimedLyrics
+                    || !player.isPlaying || !isAnimationActive
+                    || scenePhase != .active
+            )
+        ) { timeline in
+            let playbackTime = player.estimatedProgress(at: timeline.date)
+                + settings.wordByWordLyricsAdvanceTime
+                + (motionProfile?.animationHeadstart ?? 0)
+            supplementalContent(playbackTime: playbackTime)
+        }
+    }
+
+    private func supplementalContent(
+        playbackTime: TimeInterval
+    ) -> some View {
         LyricSupplementalTextLayout(
             transliterationExpansion:
                 displaysRomanization ? 1 : 0,
@@ -245,7 +321,7 @@ struct SynchronizedLyricText: View {
             translationSpacing: translationSpacing,
             translationBottomPadding: translationBottomPadding
         ) {
-            primaryLyric
+            primaryLyric(at: playbackTime)
                 .animation(
                     accessibilityReduceMotion ? nil : .easeInOut(duration: 0.28),
                     value: legacyTimedLyricAnimationValue
@@ -253,7 +329,7 @@ struct SynchronizedLyricText: View {
                 .lyricSupplementalTextRole(.primary)
 
             if hasIncludedRomanization, !romanizationRows.isEmpty {
-                romanizationLyric
+                romanizationLyric(at: playbackTime)
                     .opacity(displaysRomanization ? 1 : 0)
                     .offset(
                         y: supplementalVerticalOffset(
@@ -380,23 +456,21 @@ struct SynchronizedLyricText: View {
         }
     }
 
-    private var romanizationLyric: some View {
-        TimelineView(
-            .animation(
-                minimumInterval: effectiveLyricsRefreshRate.timelineMinimumInterval,
-                paused: !presentsTimedRomanization || !player.isPlaying
-                    || !isAnimationActive || !displaysRomanization
-                    || scenePhase != .active
-            )
-        ) { timeline in
-            rubyText(
-                at: player.estimatedProgress(at: timeline.date)
-                    + settings.wordByWordLyricsAdvanceTime
-                    + (motionProfile?.animationHeadstart ?? 0),
-                appliesTimingEffects: supportsTimedLyrics,
-                timingEffectsStrength: timedLyricPresentationProgress
-            )
-        }
+    /// 罗马音与主行共用 primaryContent 的时间线
+    /// （fix223 F4）：无逐字罗马音或罗马音未显示
+    /// 时喂冻结时刻，渲染器入参不变、不逐帧重绘
+    /// 静态注音；逐字罗马音显示时与主行同一
+    /// playbackTime，同步精度与双时间线时一致。
+    private func romanizationLyric(
+        at playbackTime: TimeInterval
+    ) -> some View {
+        rubyText(
+            at: presentsTimedRomanization && displaysRomanization
+                ? playbackTime
+                : (timedPlaybackRange?.lowerBound ?? 0),
+            appliesTimingEffects: supportsTimedLyrics,
+            timingEffectsStrength: timedLyricPresentationProgress
+        )
     }
 
     private func translationText(
@@ -439,12 +513,14 @@ struct SynchronizedLyricText: View {
     }
 
     @ViewBuilder
-    private var primaryLyric: some View {
+    private func primaryLyric(
+        at playbackTime: TimeInterval
+    ) -> some View {
         // A timed line keeps the same Text and renderer through promotion and
         // demotion. Exchanging a plain white copy for a timed overlay exposes
         // an intermediate all-white/all-dim frame under the row's animation.
         if supportsTimedLyrics {
-            synchronizedPrimaryLyric
+            synchronizedPrimaryLyric(at: playbackTime)
         } else {
             stablePrimaryLyric
         }
@@ -478,49 +554,41 @@ struct SynchronizedLyricText: View {
             )
     }
 
-    private var synchronizedPrimaryLyric: some View {
-        TimelineView(
-            .animation(
-                minimumInterval: effectiveLyricsRefreshRate.timelineMinimumInterval,
-                paused: !presentsTimedLyrics
-                    || !player.isPlaying || !isAnimationActive
-                    || scenePhase != .active
+    /// 主行逐字渲染：播放时刻由 primaryContent
+    /// 的共用时间线喂入（fix223 F4），本层不再
+    /// 自挂 TimelineView。
+    private func synchronizedPrimaryLyric(
+        at playbackTime: TimeInterval
+    ) -> some View {
+        activeSynchronizedText
+            .font(primaryFont)
+            .foregroundStyle(primaryColor)
+            .multilineTextAlignment(alignment.textAlignment)
+            .lineLimit(nil)
+            .fixedSize(
+                horizontal: alignment == .leading,
+                vertical: true
             )
-        ) { timeline in
-            let playbackTime = player.estimatedProgress(at: timeline.date)
-                + settings.wordByWordLyricsAdvanceTime
-                + (motionProfile?.animationHeadstart ?? 0)
-
-            activeSynchronizedText
-                .font(primaryFont)
-                .foregroundStyle(primaryColor)
-                .multilineTextAlignment(alignment.textAlignment)
-                .lineLimit(nil)
-                .fixedSize(
-                    horizontal: alignment == .leading,
-                    vertical: true
+            .textRenderer(
+                lyricTextRenderer(
+                    at: playbackTime,
+                    timingEffectsStrength:
+                        timedLyricPresentationProgress
                 )
-                .textRenderer(
-                    lyricTextRenderer(
-                        at: playbackTime,
-                        timingEffectsStrength:
-                            timedLyricPresentationProgress
-                    )
-                )
-                .transaction { $0.animation = nil }
-                .frame(
-                    width: timedLayoutWidth,
-                    alignment: alignment.frameAlignment
-                )
-                .frame(
-                    maxWidth: .infinity,
-                    alignment: alignment.frameAlignment
-                )
-                .scaleEffect(
-                    playbackPresentationScale(at: playbackTime),
-                    anchor: .center
-                )
-        }
+            )
+            .transaction { $0.animation = nil }
+            .frame(
+                width: timedLayoutWidth,
+                alignment: alignment.frameAlignment
+            )
+            .frame(
+                maxWidth: .infinity,
+                alignment: alignment.frameAlignment
+            )
+            .scaleEffect(
+                playbackPresentationScale(at: playbackTime),
+                anchor: .center
+            )
     }
 
     private func lyricTextRenderer(
@@ -538,7 +606,8 @@ struct SynchronizedLyricText: View {
                     primaryTrailingVisualOverflow
             ),
             appliesTimingEffects: appliesTimingEffects,
-            timingEffectsStrength: timingEffectsStrength
+            timingEffectsStrength: timingEffectsStrength,
+            glowGlyphs: glowGlyphs
         )
     }
 
@@ -584,7 +653,24 @@ struct SynchronizedLyricText: View {
             liftMode:
                 motionProfile == nil
                     ? settings.lyricsLiftMode
-                    : .character
+                    : .character,
+            glyphFontSize: fontSize,
+            glyphFontWeight: fontWeight,
+            glyphColor: resolvedGlyphColor
+        )
+    }
+
+    /// 辉光纹理的字形颜色（fix223 F4）：与主行
+    /// foregroundStyle 同一 primaryColor 在当前
+    /// 环境下的解析值，预渲染纹理按此上色、缓存
+    /// 键含颜色，深浅模式切换不串色。
+    private var resolvedGlyphColor: LyricGlowGlyphColor {
+        let resolved = primaryColor.resolve(in: environment)
+        return LyricGlowGlyphColor(
+            red: Double(resolved.red),
+            green: Double(resolved.green),
+            blue: Double(resolved.blue),
+            alpha: Double(resolved.opacity)
         )
     }
 

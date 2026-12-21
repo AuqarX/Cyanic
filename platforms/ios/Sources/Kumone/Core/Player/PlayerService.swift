@@ -1515,11 +1515,13 @@ final class PlayerService {
                     track: track, quality: quality) {
                     resolved = gated
                 } else {
-                    resolved = try await CodaChainCustomSourcePriority.$current
-                        .withValue(.prefetch) {
-                            try await CodaChainSourceResolver.shared.resolve(
-                                track: track, quality: quality, purpose: .prefetch)
-                        }
+                    // fix223 item X4: shared prefetch
+                    // answer cache — the prefetcher
+                    // window or the ladder may already
+                    // hold this track's answer.
+                    resolved = try await CodaChainSourceResolver.shared
+                        .resolveSharedPrefetch(
+                            track: track, quality: quality, path: .autoMix)
                 }
             }
         }
@@ -2383,6 +2385,20 @@ final class PlayerService {
     /// analyzed by the 017 analyzer (disk cache first, then a
     /// full-track pass). The caller owns source selection
     /// (cached file preferred, stream retry on failure).
+    /// Beat timeline from an already-computed AutoMix
+    /// analysis (fix223 item X3): memory/disk cache only,
+    /// no decode. Returns nil on a cache miss so the
+    /// caller can fall back to `beatTimeline(for:...)`,
+    /// whose analyzer joins any in-flight AutoMix pass
+    /// for the same track instead of decoding twice.
+    func cachedBeatTimeline(for track: Track) async -> PlaybackBeatTimeline? {
+        guard let analysis = await autoMixCoordinator
+            .cachedAnalysis(for: track) else {
+            return nil
+        }
+        return PlaybackBeatTimeline(analysis: analysis)
+    }
+
     func beatTimeline(for track: Track, sourceURL: URL,
                       duration: TimeInterval) async -> PlaybackBeatTimeline? {
         let source = AutoMix017PlaybackSource(
@@ -3093,6 +3109,27 @@ final class PlayerService {
     /// can re-send it without touching the then-current session.
     /// Capped so a long outage cannot grow this without bound.
     @ObservationIgnored private var pendingScrobbleSegments: [PendingScrobbleSegment] = []
+    /// NCBL readback batch (fix223 B2): accepted
+    /// segments queue here (deduped by trackID, so
+    /// same-track segments share one confirmation)
+    /// and one task confirms them in two shared
+    /// rounds. The task is bounded by the
+    /// background-tail deadline when a tail is
+    /// running and is cancelled with it.
+    @ObservationIgnored private var readbackPendingSongs: [NeteaseNCBLSong] = []
+    @ObservationIgnored private var readbackTask: Task<Void, Never>?
+    /// Pending-segment retry backoff (fix223 B3,
+    /// mirroring `PendingFavoriteSyncStore`):
+    /// 60 s × 2^n capped at 30 minutes, at most
+    /// 3 due segments attempted per flush round.
+    /// Accounting is never dropped by backoff —
+    /// the segment stays persisted and retries
+    /// when due; the cap only spreads a failure
+    /// day's requests instead of re-sending the
+    /// whole queue on every settle.
+    private static let scrobbleRetryBackoffBase: TimeInterval = 60
+    private static let scrobbleRetryBackoffCap: TimeInterval = 30 * 60
+    private static let scrobbleFlushRoundLimit = 3
 
     /// One listening segment's settle outcome. `accepted`
     /// means the built-in NCBL ingest acknowledged the settle
@@ -3130,6 +3167,14 @@ final class PlayerService {
         let interrupted: Bool
         var startAccepted: Bool
         let queuedAt: Date
+        /// Retry backoff state (fix223 B3, mirroring
+        /// `PendingFavoriteSyncStore`): consecutive
+        /// failed attempts and the earliest next
+        /// attempt. A segment inside its backoff is
+        /// skipped by flushes instead of being
+        /// re-sent on every settle.
+        var attemptCount: Int = 0
+        var nextAttemptAt: Date = .distantPast
 
         init(context: ListeningSegmentContext, seconds: Int, interrupted: Bool) {
             self.id = UUID()
@@ -3163,6 +3208,8 @@ final class PlayerService {
             self.interrupted = restored.interrupted
             self.startAccepted = restored.startAccepted
             self.queuedAt = restored.queuedAt
+            self.attemptCount = restored.attemptCount ?? 0
+            self.nextAttemptAt = restored.nextAttemptAt ?? .distantPast
         }
 
         var persisted: PersistedScrobbleSegment {
@@ -3176,7 +3223,8 @@ final class PlayerService {
                 trackID: trackID, sourceID: sourceID,
                 trackPlaybackKey: trackPlaybackKey, trackName: trackName,
                 seconds: seconds, interrupted: interrupted,
-                startAccepted: startAccepted, queuedAt: queuedAt)
+                startAccepted: startAccepted, queuedAt: queuedAt,
+                attemptCount: attemptCount, nextAttemptAt: nextAttemptAt)
         }
     }
 
@@ -3205,6 +3253,11 @@ final class PlayerService {
         var interrupted: Bool
         var startAccepted: Bool
         var queuedAt: Date
+        /// Backoff state (fix223 B3); optional so
+        /// queues persisted before backoff existed
+        /// still decode.
+        var attemptCount: Int?
+        var nextAttemptAt: Date?
     }
     @ObservationIgnored private var runtimeStarted = false
     /// 运行时系统面（音频会话/引擎接线/远程命令）是否已
@@ -6616,11 +6669,11 @@ final class PlayerService {
                 break
             }
             do {
-                resolved = try await CodaChainCustomSourcePriority.$current
-                    .withValue(.prefetch) {
-                        try await CodaChainSourceResolver.shared.resolve(
-                            track: next, quality: requested, purpose: .prefetch)
-                    }
+                // fix223 item X4: shared prefetch answer
+                // cache (see CodaChainSourceResolver).
+                resolved = try await CodaChainSourceResolver.shared
+                    .resolveSharedPrefetch(
+                        track: next, quality: requested, path: .preResolve)
             } catch {
                 if preResolveTargetKey == key {
                     recordResolveDuration(Date().timeIntervalSince(startedAt))
@@ -7595,40 +7648,66 @@ final class PlayerService {
             }
         }
 #endif
-        let attemptIDs = pendingScrobbleSegments.map(\.id)
-        for id in attemptIDs {
+        // fix223 B3: only due segments are attempted
+        // (backoff not yet expired), at most
+        // `scrobbleFlushRoundLimit` per round; the
+        // rest stay persisted for a later flush. The
+        // old shape re-sent the whole queue on every
+        // settle plus a 3 s silent retry, which a
+        // failure day amplified to ~44 requests per
+        // track. No user-facing toast for a stats
+        // sync either way.
+        let now = Date()
+        let dueSegments = pendingScrobbleSegments.filter { $0.nextAttemptAt <= now }
+        let roundSegments = Array(dueSegments.prefix(Self.scrobbleFlushRoundLimit))
+        let backoffSkipped = pendingScrobbleSegments.count - dueSegments.count
+        let roundSkipped = dueSegments.count - roundSegments.count
+        if backoffSkipped > 0 || roundSkipped > 0 {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "网易云时长",
+                message: "待补报退避跳过",
+                detail: "本轮尝试 \(roundSegments.count) 段，退避中跳过 \(backoffSkipped) 段，超单轮上限顺延 \(roundSkipped) 段",
+                runCategory: .network)
+        }
+        var acceptedThisFlush = 0
+        for queued in roundSegments {
             if Task.isCancelled { break }
             if let deadline, Date() >= deadline { break }
             guard let index = pendingScrobbleSegments.firstIndex(
-                where: { $0.id == id }) else { continue }
+                where: { $0.id == queued.id }) else { continue }
             var segment = pendingScrobbleSegments[index]
-            var outcome = await reportListeningSegment(&segment)
-            updatePendingScrobbleSegment(segment)
-            if outcome == .failed,
-               deadline == nil || Date().addingTimeInterval(3) < deadline! {
-                // One silent retry; the diagnostic log
-                // carries both attempts. No user-facing
-                // toast for a stats sync.
-                try? await Task.sleep(for: .seconds(3))
-                if AccountStore.shared.isLoggedIn, !Task.isCancelled {
-                    outcome = await reportListeningSegment(&segment)
-                    updatePendingScrobbleSegment(segment)
-                }
-            }
+            let outcome = await reportListeningSegment(&segment)
             if outcome != .failed {
                 removePendingScrobbleSegment(id: segment.id)
                 ListeningSyncStore.shared.record(seconds: segment.seconds)
                 addDailyReportedSeconds(segment.seconds)
+                acceptedThisFlush += 1
+                scheduleNCBLReadback(song: segment.song)
             } else {
+                segment.attemptCount += 1
+                let delay = min(
+                    Self.scrobbleRetryBackoffBase
+                        * pow(2, Double(segment.attemptCount - 1)),
+                    Self.scrobbleRetryBackoffCap)
+                segment.nextAttemptAt = Date().addingTimeInterval(delay)
+                updatePendingScrobbleSegment(segment)
                 ListeningSyncStore.shared.recordFailure()
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "网易云时长",
                     message: "听歌时长上报未确认，已排队待补报",
-                    detail: "trackID=\(segment.trackID) sourceId=\(segment.sourceID) seconds=\(segment.seconds) interrupted=\(segment.interrupted)", runCategory: .network)
+                    detail: "trackID=\(segment.trackID) sourceId=\(segment.sourceID) seconds=\(segment.seconds) interrupted=\(segment.interrupted) 第 \(segment.attemptCount) 次失败，\(Int(delay)) 秒后重试", runCategory: .network)
             }
         }
         await QQDurationReporter.shared.flushPendingForTail(deadline: deadline)
-        if pendingScrobbleSegments.isEmpty,
+        // fix223 B2 merge: when this flush accepted a
+        // segment, its readback fetches the weekly
+        // ranking and applies it to the account page
+        // (`applyRemoteRecords`), so the separate
+        // refresh fetch only runs when no readback
+        // is coming (queue already empty / all
+        // backoff-skipped with nothing accepted).
+        if acceptedThisFlush == 0,
+           pendingScrobbleSegments.isEmpty,
            deadline == nil || Date().addingTimeInterval(10) < deadline!,
            let uid = AccountStore.shared.profile?.userId {
             await ListeningSyncStore.shared.refreshRemoteRecords(uid: uid)
@@ -7692,6 +7771,17 @@ final class PlayerService {
             guard let self else { return }
             await self.flushReportingQueue(deadline: deadline)
             if Task.isCancelled { return }
+            // fix223 B2: the readback batch is part
+            // of the tail budget — it gets the
+            // remaining window to land its +5 s
+            // round, then `finishBackgroundTail`
+            // cancels it into the unconfirmed
+            // terminal state instead of letting its
+            // sleeps outlive the assertion.
+            while Date() < deadline, self.readbackTask != nil {
+                try? await Task.sleep(for: .milliseconds(500))
+                if Task.isCancelled { return }
+            }
             let analysisStartedAt = Date()
             while Date() < deadline,
                   BatteryUsageStore.memoryContextFlags.analysisActive {
@@ -7727,13 +7817,27 @@ final class PlayerService {
         }
     }
 
-    private func finishBackgroundTail(reason: String) {
+    private func finishBackgroundTail(reason: String, cancelReadback: Bool = true) {
         if backgroundTailTask != nil {
             TaskLifecycleLedger.shared.end("backgroundTail")
         }
         backgroundTailTask?.cancel()
         backgroundTailTask = nil
         backgroundTailDeadline = nil
+        // fix223 B2: budget spent — the readback
+        // batch ends as unconfirmed (its sleeps
+        // throw on cancel and log the terminal
+        // line); queued songs are dropped with it.
+        // Confirmation is diagnostic only, so no
+        // accounting rides on this. On playback
+        // resume the batch survives instead: the
+        // tail budget lifts and it confirms under
+        // playback.
+        if cancelReadback {
+            readbackTask?.cancel()
+            readbackTask = nil
+            readbackPendingSongs = []
+        }
 #if os(iOS)
         if backgroundTailAssertion != .invalid {
             UIApplication.shared.endBackgroundTask(backgroundTailAssertion)
@@ -7751,7 +7855,7 @@ final class PlayerService {
     /// playback instead.
     private func cancelBackgroundTailForPlayback() {
         guard backgroundTailTask != nil else { return }
-        finishBackgroundTail(reason: "恢复播放")
+        finishBackgroundTail(reason: "恢复播放", cancelReadback: false)
         Task { @MainActor [weak self] in
             // The cancelled tail flush unwinds first;
             // then the playback flush takes over.
@@ -7760,6 +7864,42 @@ final class PlayerService {
                 try? await Task.sleep(for: .milliseconds(100))
             }
             await self?.flushReportingQueue(deadline: nil)
+        }
+    }
+
+    /// Queues one accepted segment for batched
+    /// readback confirmation (fix223 B2). Songs
+    /// arriving while a batch is confirming join
+    /// the next batch; the same trackID never
+    /// queues twice, so pause-settle segments of
+    /// one track share one confirmation. When the
+    /// batch's weekly fetch could not be applied
+    /// (fetch failure) and no background tail is
+    /// budgeting the work, one fallback
+    /// `refreshRemoteRecords` keeps the account
+    /// page current — the merge never leaves it
+    /// staler than the old separate fetch did.
+    private func scheduleNCBLReadback(song: NeteaseNCBLSong) {
+        if !readbackPendingSongs.contains(where: { $0.trackID == song.trackID }) {
+            readbackPendingSongs.append(song)
+        }
+        guard readbackTask == nil else { return }
+        readbackTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            while !self.readbackPendingSongs.isEmpty, !Task.isCancelled {
+                let batch = self.readbackPendingSongs
+                self.readbackPendingSongs = []
+                let outcome = await NeteaseNCBLReporter.confirmReadback(
+                    songs: batch,
+                    deadline: { [weak self] in self?.backgroundTailDeadline })
+                if !outcome.appliedWeekly,
+                   !Task.isCancelled,
+                   self.backgroundTailDeadline == nil,
+                   let uid = AccountStore.shared.profile?.userId {
+                    await ListeningSyncStore.shared.refreshRemoteRecords(uid: uid)
+                }
+            }
+            self.readbackTask = nil
         }
     }
 
@@ -7782,7 +7922,7 @@ final class PlayerService {
         }
         let outcome = await NeteaseNCBLReporter.reportFinish(
             song: segment.song, playedSeconds: segment.seconds,
-            interrupted: segment.interrupted, confirmReadback: true)
+            interrupted: segment.interrupted)
         return outcome == .failed ? .failed : .accepted
     }
 

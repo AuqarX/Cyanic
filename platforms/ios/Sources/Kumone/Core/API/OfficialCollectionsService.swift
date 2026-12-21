@@ -155,13 +155,59 @@ enum OfficialCollectionsService {
 
     // MARK: - Reads
 
-    static func loadCollections(platform: LXCatalogPlatform) async throws -> Collections {
+    /// 收藏读取在途合并键（fix223 F12）：同平台同
+    /// 插件实例的并发读取共享一次三路插件读
+    /// （albums/artists/playlists 扇出只发一份）。
+    private struct CollectionsFlightKey: Hashable {
+        let platformRawValue: String
+        let pluginID: ObjectIdentifier
+    }
+
+    private struct CollectionsFlight {
+        let token: UUID
+        let task: Task<Collections, Error>
+    }
+
+    private static var collectionsFlights: [CollectionsFlightKey: CollectionsFlight] = [:]
+
+    /// 收藏全量读取。默认合并同平台在途请求（首页
+    /// 关注板块与关注全量页并发、.task 重跑都只发
+    /// 一份）；`forceFresh`（关注变更后的菜单刷新、
+    /// 失败重试）绕过合并新拉，避免吃到变更前在
+    /// 途结果。在途条目在完成/失败后按 token 清理，
+    /// 后续读取重新发起。
+    static func loadCollections(
+        platform: LXCatalogPlatform, forceFresh: Bool = false
+    ) async throws -> Collections {
         switch platform {
         case .wy, .tx:
             guard let plugin = pluginPlatform(platform) else {
                 throw ServiceError.message("请先登录\(platform.displayName)")
             }
-            return try await loadCollectionsPlugin(plugin, platform: platform)
+            let key = CollectionsFlightKey(
+                platformRawValue: platform.rawValue,
+                pluginID: ObjectIdentifier(plugin))
+            let flight: CollectionsFlight
+            if !forceFresh, let existing = collectionsFlights[key] {
+                flight = existing
+            } else {
+                flight = CollectionsFlight(
+                    token: UUID(),
+                    task: Task { try await loadCollectionsPlugin(plugin, platform: platform) })
+                collectionsFlights[key] = flight
+            }
+            do {
+                let result = try await flight.task.value
+                if collectionsFlights[key]?.token == flight.token {
+                    collectionsFlights[key] = nil
+                }
+                return result
+            } catch {
+                if collectionsFlights[key]?.token == flight.token {
+                    collectionsFlights[key] = nil
+                }
+                throw error
+            }
         case .kg, .kw, .aggregate:
             return Collections()
         }

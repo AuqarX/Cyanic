@@ -72,6 +72,12 @@ struct BatteryDailySnapshot: Codable, Sendable {
     var bgTaskMaintenanceStarts = 0
     var bgTaskMaintenanceSeconds: Double = 0
     var networkBuckets: [String: NetworkBucketStats] = [:]
+    // fix223 item X4: shared-resolve accounting per
+    // asking path (preResolve / lxLadder / prefetcher /
+    // autoMix), so the report can prove the four
+    // resolve paths consult one answer cache instead of
+    // racing the same track independently.
+    var resolveSharedByPath: [String: ResolveSharedStats] = [:]
     var lyricCacheHits = 0
     var lyricCacheMisses = 0
     var memoryPeakContextText = ""
@@ -177,6 +183,7 @@ extension BatteryDailySnapshot {
         bgTaskMaintenanceStarts = try container.decodeIfPresent(Int.self, forKey: .bgTaskMaintenanceStarts) ?? 0
         bgTaskMaintenanceSeconds = try container.decodeIfPresent(Double.self, forKey: .bgTaskMaintenanceSeconds) ?? 0
         networkBuckets = try container.decodeIfPresent([String: NetworkBucketStats].self, forKey: .networkBuckets) ?? [:]
+        resolveSharedByPath = try container.decodeIfPresent([String: ResolveSharedStats].self, forKey: .resolveSharedByPath) ?? [:]
         lyricCacheHits = try container.decodeIfPresent(Int.self, forKey: .lyricCacheHits) ?? 0
         lyricCacheMisses = try container.decodeIfPresent(Int.self, forKey: .lyricCacheMisses) ?? 0
         memoryPeakContextText = try container.decodeIfPresent(String.self, forKey: .memoryPeakContextText) ?? ""
@@ -332,6 +339,35 @@ struct NetworkBucketStats: Codable, Sendable {
     var failures = 0
     var bytesIn: Int64 = 0
     var bytesOut: Int64 = 0
+}
+
+/// fix223 item X4: one resolve path's use of the shared
+/// prefetch answer cache. `requests` counts asks,
+/// `cacheHits` asks answered without a new race, and
+/// `joins` asks that waited on another path's in-flight
+/// race for the same track + quality + source scope.
+struct ResolveSharedStats: Codable, Sendable {
+    var requests = 0
+    var cacheHits = 0
+    var joins = 0
+}
+
+/// The four prefetch-purpose resolve paths that share
+/// one answer cache (fix223 item X4).
+enum ResolveSharedPath: String, CaseIterable, Sendable {
+    case preResolve
+    case lxLadder
+    case prefetcher
+    case autoMix
+
+    var label: String {
+        switch self {
+        case .preResolve: return "预解析"
+        case .lxLadder: return "LX阶梯"
+        case .prefetcher: return "队列预取"
+        case .autoMix: return "AutoMix"
+        }
+    }
 }
 
 /// fix222：单类后台任务的当日 start/end 配对计数。
@@ -872,6 +908,24 @@ final class BatteryUsageStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 同曲解析共查计数（fix223 item X4）：四条预取
+    /// 解析路径每次向共享答案缓存提问时调用。
+    /// hit = 缓存直接答复；join = 等待另一路径在途
+    /// 的同曲竞速；两者皆否 = 本路径发起新竞速。
+    /// 同曲重复竞速消除后，命中+并入应占请求大头。
+    func recordResolveShared(path: ResolveSharedPath, hit: Bool, join: Bool) {
+        lock.lock()
+        noteCallCount += 1
+        withTodayLocked {
+            var stats = $0.resolveSharedByPath[path.rawValue] ?? ResolveSharedStats()
+            stats.requests += 1
+            if hit { stats.cacheHits += 1 }
+            if join { stats.joins += 1 }
+            $0.resolveSharedByPath[path.rawValue] = stats
+        }
+        lock.unlock()
+    }
+
     /// 取词缓存命中计数（fix222 §3.1-5 附带）：每次取词
     /// 查缓存时调用，命中 true / 未命中走网络 false。
     func recordLyricsCache(hit: Bool) {
@@ -1207,6 +1261,14 @@ final class BatteryUsageStore: @unchecked Sendable {
             }
             return parts.isEmpty ? "—" : parts.joined(separator: " · ")
         }()
+        let resolveSharedText: String = {
+            let parts = ResolveSharedPath.allCases.compactMap { path -> String? in
+                guard let stats = today.resolveSharedByPath[path.rawValue],
+                      stats.requests > 0 else { return nil }
+                return "\(path.label) \(stats.requests) 问·命中 \(stats.cacheHits)·并入 \(stats.joins)"
+            }
+            return parts.isEmpty ? "—" : parts.joined(separator: " / ")
+        }()
         let lyricCacheText = today.lyricCacheHitPercent.map {
             String(format: "命中率 %.0f%%（命中 %d / 未命中 %d）", $0, today.lyricCacheHits, today.lyricCacheMisses)
         } ?? "—"
@@ -1258,6 +1320,10 @@ final class BatteryUsageStore: @unchecked Sendable {
             row("pluginResolutions", .playback, "解析插件",
                 resolutionText(count: today.pluginResolutions, ms: today.pluginResolutionMs),
                 Double(today.pluginResolutions) / 300, nil, .normal, nil),
+            row("resolveShared", .playback, "同曲解析共查",
+                resolveSharedText,
+                Double(today.resolveSharedByPath.values.reduce(0) { $0 + $1.requests }) / 200,
+                nil, .normal, nil),
             row("resolutionRetries", .playback, "解析失败重试",
                 "\(today.resolutionRetries) 次",
                 Double(today.resolutionRetries) / 16, 5.0 / 16,
@@ -1384,6 +1450,8 @@ final class BatteryUsageStore: @unchecked Sendable {
         case "lxResolutions": return Double(snapshot.lxResolutions)
         case "pluginResolutions": return Double(snapshot.pluginResolutions)
         case "resolutionRetries": return Double(snapshot.resolutionRetries)
+        case "resolveShared":
+            return Double(snapshot.resolveSharedByPath.values.reduce(0) { $0 + $1.requests })
         case "jsLX": return Double(snapshot.jsPeakPerMinuteLX)
         case "jsPlugin": return Double(snapshot.jsPeakPerMinutePlugin)
         case "tickRate": return snapshot.tickPeakPerSecond

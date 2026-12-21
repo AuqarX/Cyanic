@@ -149,15 +149,18 @@ struct NowPlayingAppleMusicBackground: View {
             || !player.isPlaying
     }
 
+    /// 低动态档（fix223 F2）：设置面运动强度下限为
+    /// 0.4，旧「motion ≤ 0 停表复用」分支在可达
+    /// 配置下恒假、收益为零。改口径：最低动态档
+    /// （≤0.4）且无音频响应时不全停，帧率降到
+    /// 15fps 保微动（见 frameInterval），shader
+    /// 仍按播放进度推进、无跳帧感。
+    private var usesLowMotionRate: Bool {
+        motionIntensity <= 0.4 && !needsAudioSpectrum
+    }
+
     private var pausesTimeline: Bool {
         if pinchStartedAt != nil { return false }
-        // 静止帧复用（#139 路径 4）：无运动强度、无
-        // 音频响应且不在捏合转场时画面恒定，停表
-        // 复用上一帧，不再逐帧重渲 shader。
-        if motionIntensity <= 0 && !needsAudioSpectrum
-            && !isBehindLyrics {
-            return true
-        }
         return pausesAnimation
     }
 
@@ -189,19 +192,29 @@ struct NowPlayingAppleMusicBackground: View {
         if thermalState == .critical {
             return 0.85 / 15.0
         }
+        // 低动态档（fix223 F2）：最低运动强度且无
+        // 音频响应时降至 15fps，不全停、保微动；
+        // 捏合转场与 critical 热档在上优先。
+        if usesLowMotionRate {
+            return 0.85 / 15.0
+        }
         if isLowPowerModeEnabled || renderQuality == .low {
             return 0.85 / 20.0
         }
+        let wantsHighRate = needsAudioSpectrum || renderQuality == .high
         if thermalState == .serious {
-            return 0.85 / 24.0
+            // serious 热档只封顶高帧档（60→24），
+            // 标准档保持 20、不被热档反升（fix223）。
+            return wantsHighRate ? 0.85 / 24.0 : 0.85 / 20.0
         }
-        // 歌词沉浸态（#139 路径 4）：背景被歌词层
-        // 遮罩大面积覆盖，降至 24fps 让帧预算给
-        // 歌词 Metal 管线；捏合转场期由首档保 60。
+        // 歌词沉浸态（#139 路径 4 + fix223 F1）：
+        // 背景被歌词层遮罩大面积覆盖，高帧档封顶
+        // 24fps 让帧预算给歌词管线；标准档已是
+        // 20fps、不反升。捏合转场期由首档保 60。
         if isBehindLyrics {
-            return 0.85 / 24.0
+            return wantsHighRate ? 0.85 / 24.0 : 0.85 / 20.0
         }
-        if needsAudioSpectrum || renderQuality == .high {
+        if wantsHighRate {
             return 0.85 / 60.0
         }
         // Heat fix H16: the default tier's drift is

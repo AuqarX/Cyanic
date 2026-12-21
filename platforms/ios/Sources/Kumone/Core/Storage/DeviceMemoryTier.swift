@@ -164,6 +164,21 @@ enum MemoryWarningReclaimer {
         ArtworkBackdropRenderer.clearCache()
         #endif
         FlowingLightPaletteExtractor.clearCache()
+        // fix223 item X11: render caches beyond the
+        // image trio — the artist-detail backdrop's
+        // palette cache (ArtworkPalette, the color
+        // source behind ArtistFusedBackground; its
+        // bitmaps already ride ImageCache above) and
+        // the lyric layout caches (synchronized layout,
+        // ruby plans/widths, timed text). All rebuild
+        // on demand; the playing surface re-derives
+        // its current line's layout on next render.
+        Task { @MainActor in
+            ArtworkPalette.clearCache()
+            SynchronizedLyricTextLayout.clearCache()
+            LyricRubyLayoutPlanner.clearCaches()
+            TimedLyricTextBuilder.clearCache()
+        }
         let tierLabel = DeviceMemoryTier.current.label
         Task { @MainActor in
             // 内存治理 fix166：回收面扩到详情会话缓存与

@@ -15,6 +15,11 @@ private struct LyricTextHorizontalOffset: Hashable {
 enum TimedLyricTextBuilder {
     private static let cache = LyricTextCache()
 
+    /// 内存警告回收入口（fix223 item X11）。
+    static func clearCache() {
+        cache.clear()
+    }
+
     static func text(
         from syllables: [LyricSyllable],
         constrainedWidth: CGFloat?,
@@ -530,9 +535,16 @@ private final class LyricTextCache {
         )
     }
 
+    /// 条数上限（fix223 item X9 复核）：256 条
+    /// Text，满时按插入序淘汰最旧。
     private static let maximumEntryCount = 256
     private var storage: [Key: Text] = [:]
     private var insertionOrder: [Key] = []
+
+    func clear() {
+        storage.removeAll()
+        insertionOrder.removeAll()
+    }
 
     func text(for key: Key) -> Text? {
         storage[key]

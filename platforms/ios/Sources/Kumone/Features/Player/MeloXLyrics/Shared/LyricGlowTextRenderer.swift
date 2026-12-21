@@ -1,4 +1,61 @@
+import CoreImage
+import CoreText
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
+
+/// 辉光预渲染字形（fix223 F4）：逐字文本与时序，
+/// 由 SynchronizedLyricText 按构建器同口径展开；
+/// 渲染器按时序属性反查字形、取缓存纹理。
+nonisolated struct LyricGlowGlyph: Equatable, Sendable {
+    let text: String
+    let startTime: TimeInterval
+    let endTime: TimeInterval
+    let syllableStartTime: TimeInterval
+    let syllableEndTime: TimeInterval
+    let characterIndex: Int
+    let characterCount: Int
+}
+
+/// 辉光纹理字形颜色（主行 foreground 解析值）。
+nonisolated struct LyricGlowGlyphColor: Equatable, Sendable {
+    let red: Double
+    let green: Double
+    let blue: Double
+    let alpha: Double
+}
+
+/// 字形反查键：时序属性与字形表同字段精确匹配
+/// （两边时序算术同口径，Double 相等可靠）。
+fileprivate struct GlyphKey: Hashable {
+    let startTime: TimeInterval
+    let endTime: TimeInterval
+    let syllableStartTime: TimeInterval
+    let syllableEndTime: TimeInterval
+    let characterIndex: Int
+    let characterCount: Int
+
+    init(_ timing: LyricTimingTextAttribute) {
+        startTime = timing.startTime
+        endTime = timing.endTime
+        syllableStartTime = timing.syllableStartTime
+        syllableEndTime = timing.syllableEndTime
+        characterIndex = timing.characterIndex
+        characterCount = timing.characterCount
+    }
+
+    init(_ glyph: LyricGlowGlyph) {
+        startTime = glyph.startTime
+        endTime = glyph.endTime
+        syllableStartTime = glyph.syllableStartTime
+        syllableEndTime = glyph.syllableEndTime
+        characterIndex = glyph.characterIndex
+        characterCount = glyph.characterCount
+    }
+}
 
 nonisolated struct LyricTimingTextAttribute: TextAttribute, Hashable, Sendable {
     let startTime: TimeInterval
@@ -80,6 +137,14 @@ struct LyricGlowTextRenderer: TextRenderer {
         let highlightGradientReduction: CGFloat
         let lineFinishProgressAnimationDuration: TimeInterval?
         let liftMode: LyricsLiftMode
+        /// 辉光预渲染字形参数（fix223 F4）：与主行
+        /// 实际渲染字体/颜色一致，纹理按此光栅化。
+        /// 带默认值：未传参的既有构造点保持源兼容，
+        /// 字号 0 时纹理路自动禁用、回退滤镜路。
+        var glyphFontSize: CGFloat = 0
+        var glyphFontWeight: LyricsFontWeight = .bold
+        var glyphColor: LyricGlowGlyphColor = LyricGlowGlyphColor(
+            red: 1, green: 1, blue: 1, alpha: 1)
 
         fileprivate var drawsGlow: Bool {
             glowRadius > 0 && glowOpacity > 0
@@ -114,6 +179,9 @@ struct LyricGlowTextRenderer: TextRenderer {
     let layoutConfiguration: LayoutConfiguration
     let appliesTimingEffects: Bool
     var timingEffectsStrength: Double
+    /// 辉光预渲染字形表（fix223 F4）；为空时辉光
+    /// 与未唱模糊回退逐帧滤镜路（行为与旧版一致）。
+    var glowGlyphs: [LyricGlowGlyph] = []
 
     var animatableData: AnimatablePair<Double, Double> {
         get {
@@ -160,6 +228,13 @@ struct LyricGlowTextRenderer: TextRenderer {
         let gradientCache = RevealGradientCache(
             reduction: resolvedHighlightGradientReduction
         )
+        // 辉光字形反查表（fix223 F4）：仅在有效果
+        // 强度且确有辉光/未唱模糊面时构建。
+        let glyphLookup: [GlyphKey: LyricGlowGlyph] =
+            effectsStrength > 0
+                && (style.drawsGlow || style.maximumUnplayedBlurRadius > 0)
+            ? Self.makeGlyphLookup(glowGlyphs)
+            : [:]
         for line in layout {
             var lineContext = context
             if let transform = LyricLineFitting.drawingTransform(
@@ -188,6 +263,7 @@ struct LyricGlowTextRenderer: TextRenderer {
                         lineBounds: lineBounds,
                         effectsStrength: effectsStrength,
                         gradientCache: gradientCache,
+                        glyphLookup: glyphLookup,
                         in: &runContext
                     )
                 } else {
@@ -301,6 +377,7 @@ struct LyricGlowTextRenderer: TextRenderer {
         lineBounds: CGRect,
         effectsStrength: Double,
         gradientCache: RevealGradientCache,
+        glyphLookup: [GlyphKey: LyricGlowGlyph],
         in context: inout GraphicsContext
     ) {
         guard let timing = run[LyricTimingTextAttribute.self] else {
@@ -330,6 +407,8 @@ struct LyricGlowTextRenderer: TextRenderer {
         case .unplayed:
             drawUnplayed(
                 run,
+                timing: timing,
+                glyphLookup: glyphLookup,
                 blurRadius:
                     state.unplayedBlurRadius
                     * CGFloat(effectsStrength),
@@ -340,6 +419,8 @@ struct LyricGlowTextRenderer: TextRenderer {
             if glowStrength > 0 {
                 drawFullGlow(
                     for: run,
+                    timing: timing,
+                    glyphLookup: glyphLookup,
                     strength: glowStrength,
                     in: &runContext
                 )
@@ -348,6 +429,8 @@ struct LyricGlowTextRenderer: TextRenderer {
         case let .partial(revealMask):
             drawUnplayed(
                 run,
+                timing: timing,
+                glyphLookup: glyphLookup,
                 blurRadius:
                     state.unplayedBlurRadius
                     * CGFloat(effectsStrength),
@@ -357,6 +440,8 @@ struct LyricGlowTextRenderer: TextRenderer {
             if glowStrength > 0 {
                 drawPartialGlow(
                     for: run,
+                    timing: timing,
+                    glyphLookup: glyphLookup,
                     revealMask: revealMask,
                     strength: glowStrength,
                     in: &runContext
@@ -442,6 +527,8 @@ struct LyricGlowTextRenderer: TextRenderer {
 
     private func drawUnplayed(
         _ run: Text.Layout.Run,
+        timing: LyricTimingTextAttribute,
+        glyphLookup: [GlyphKey: LyricGlowGlyph],
         blurRadius: CGFloat,
         effectsStrength: Double,
         in context: inout GraphicsContext
@@ -462,9 +549,133 @@ struct LyricGlowTextRenderer: TextRenderer {
                 - (1 - unplayedOpacity) * effectsStrength
         }
         if blurRadius > 0 {
+            // 未唱模糊预渲染（fix223 F4）：半径按
+            // 0.25pt 量化取缓存纹理，每帧只变
+            // alpha；字形反查或光栅化失败回退逐帧
+            // 滤镜（原半径、原观感）。
+            let quantizedRadius = max(
+                0.25,
+                (blurRadius / 0.25).rounded() * 0.25
+            )
+            if let box = glyphImage(
+                for: timing,
+                runBounds: run.typographicBounds,
+                blurRadius: quantizedRadius,
+                glyphLookup: glyphLookup
+            ) {
+                unplayedContext.draw(
+                    Image(decorative: box.image, scale: box.scale),
+                    in: glyphImageRect(
+                        runBounds: run.typographicBounds.rect,
+                        box: box
+                    )
+                )
+                return
+            }
             unplayedContext.addFilter(.blur(radius: blurRadius))
         }
         unplayedContext.draw(run, options: .disablesSubpixelQuantization)
+    }
+
+    /// 辉光/模糊纹理反查（fix223 F4）：按时序
+    /// 属性精确键找字形，再按（字形、字体、颜色、
+    /// 半径）取缓存纹理。任一环失败返回 nil，
+    /// 调用方回退逐帧滤镜路。
+    private func glyphImage(
+        for timing: LyricTimingTextAttribute,
+        runBounds: Text.Layout.TypographicBounds,
+        blurRadius: CGFloat,
+        glyphLookup: [GlyphKey: LyricGlowGlyph]
+    ) -> LyricGlowImageCache.Box? {
+        guard blurRadius > 0,
+              style.glyphFontSize.isFinite,
+              style.glyphFontSize > 0,
+              let glyph = glyphLookup[GlyphKey(timing)],
+              let box = LyricGlowImageCache.shared.blurredGlyph(
+                text: glyph.text,
+                fontSize: style.glyphFontSize,
+                weight: style.glyphFontWeight,
+                color: style.glyphColor,
+                blurRadius: blurRadius
+              ) else {
+            return nil
+        }
+        // 度量校验（fix223 F4）：纹理字形独立排版
+        // 的步进/升降部须与 run 实际排版一致才用
+        // 纹理；连字/合字/上下文塑形不一致时回退
+        // 逐帧滤镜路，不以近似字形顶替真字形。
+        guard abs(box.advance - runBounds.rect.width) <= 1,
+              abs(box.ascent - runBounds.ascent) <= 1,
+              abs(box.descent - runBounds.descent) <= 1 else {
+            return nil
+        }
+        return box
+    }
+
+    /// 纹理落位：纹理内字形排版盒左上位于
+    /// (pad, pad)，与 run 排版盒左上对齐；升降/
+    /// 扩张变换已在 runContext 上，纹理随变换走，
+    /// 与逐帧滤镜路同几何。
+    private func glyphImageRect(
+        runBounds: CGRect,
+        box: LyricGlowImageCache.Box
+    ) -> CGRect {
+        CGRect(
+            x: runBounds.minX - box.pad,
+            y: runBounds.minY - box.pad,
+            width: box.pointSize.width,
+            height: box.pointSize.height
+        )
+    }
+
+    /// 辉光单层纹理绘制（fix223 F4）：plusLighter
+    /// + 层 alpha 与逐帧滤镜路同口径，模糊在纹理
+    /// 里预渲染；partial 时同款渐变裁剪。返回
+    /// false 时调用方回退滤镜层。
+    private func drawGlowLayerImage(
+        for run: Text.Layout.Run,
+        timing: LyricTimingTextAttribute,
+        glyphLookup: [GlyphKey: LyricGlowGlyph],
+        radius: CGFloat,
+        opacity: Double,
+        revealMask: RevealMask?,
+        in context: inout GraphicsContext
+    ) -> Bool {
+        guard radius > 0, opacity > 0,
+              let box = glyphImage(
+                for: timing,
+                runBounds: run.typographicBounds,
+                blurRadius: radius,
+                glyphLookup: glyphLookup
+              ) else {
+            return false
+        }
+        let rect = glyphImageRect(
+            runBounds: run.typographicBounds.rect,
+            box: box
+        )
+        var glowContext = context
+        glowContext.opacity = opacity
+        glowContext.blendMode = .plusLighter
+        if let revealMask {
+            glowContext.drawLayer { layer in
+                applyRevealMask(
+                    revealMask,
+                    bounds: run.typographicBounds.rect,
+                    in: &layer
+                )
+                layer.draw(
+                    Image(decorative: box.image, scale: box.scale),
+                    in: rect
+                )
+            }
+        } else {
+            glowContext.draw(
+                Image(decorative: box.image, scale: box.scale),
+                in: rect
+            )
+        }
+        return true
     }
 
     private func applyGlyphTransform(
@@ -539,25 +750,57 @@ struct LyricGlowTextRenderer: TextRenderer {
 
     private func drawFullGlow(
         for run: Text.Layout.Run,
+        timing: LyricTimingTextAttribute,
+        glyphLookup: [GlyphKey: LyricGlowGlyph],
         strength: Double,
         in context: inout GraphicsContext
     ) {
         let baseOpacity = style.glowOpacity * strength
+        let outerRadius = style.glowRadius
+            * Metrics.outerGlowRadiusMultiplier
+        let outerOpacity = min(
+            baseOpacity * Metrics.outerGlowOpacityMultiplier,
+            1
+        )
+        let innerRadius = style.glowRadius
+            * Metrics.innerGlowRadiusMultiplier
+        let innerOpacity = min(baseOpacity, 1)
 
-        drawFullGlowLayer(
+        // 双层辉光优先走预渲染纹理（fix223 F4）；
+        // 单层纹理不可用时该层回退逐帧滤镜，
+        // 不双绘、不缺层。
+        if !drawGlowLayerImage(
             for: run,
-            radius: style.glowRadius
-                * Metrics.outerGlowRadiusMultiplier,
-            opacity: min(baseOpacity * Metrics.outerGlowOpacityMultiplier, 1),
+            timing: timing,
+            glyphLookup: glyphLookup,
+            radius: outerRadius,
+            opacity: outerOpacity,
+            revealMask: nil,
             in: &context
-        )
-        drawFullGlowLayer(
+        ) {
+            drawFullGlowLayer(
+                for: run,
+                radius: outerRadius,
+                opacity: outerOpacity,
+                in: &context
+            )
+        }
+        if !drawGlowLayerImage(
             for: run,
-            radius: style.glowRadius
-                * Metrics.innerGlowRadiusMultiplier,
-            opacity: min(baseOpacity, 1),
+            timing: timing,
+            glyphLookup: glyphLookup,
+            radius: innerRadius,
+            opacity: innerOpacity,
+            revealMask: nil,
             in: &context
-        )
+        ) {
+            drawFullGlowLayer(
+                for: run,
+                radius: innerRadius,
+                opacity: innerOpacity,
+                in: &context
+            )
+        }
     }
 
     private func drawFullGlowLayer(
@@ -577,28 +820,57 @@ struct LyricGlowTextRenderer: TextRenderer {
 
     private func drawPartialGlow(
         for run: Text.Layout.Run,
+        timing: LyricTimingTextAttribute,
+        glyphLookup: [GlyphKey: LyricGlowGlyph],
         revealMask: RevealMask,
         strength: Double,
         in context: inout GraphicsContext
     ) {
         let baseOpacity = style.glowOpacity * strength
+        let outerRadius = style.glowRadius
+            * Metrics.outerGlowRadiusMultiplier
+        let outerOpacity = min(
+            baseOpacity * Metrics.outerGlowOpacityMultiplier,
+            1
+        )
+        let innerRadius = style.glowRadius
+            * Metrics.innerGlowRadiusMultiplier
+        let innerOpacity = min(baseOpacity, 1)
 
-        drawPartialGlowLayer(
+        if !drawGlowLayerImage(
             for: run,
+            timing: timing,
+            glyphLookup: glyphLookup,
+            radius: outerRadius,
+            opacity: outerOpacity,
             revealMask: revealMask,
-            radius: style.glowRadius
-                * Metrics.outerGlowRadiusMultiplier,
-            opacity: min(baseOpacity * Metrics.outerGlowOpacityMultiplier, 1),
             in: &context
-        )
-        drawPartialGlowLayer(
+        ) {
+            drawPartialGlowLayer(
+                for: run,
+                revealMask: revealMask,
+                radius: outerRadius,
+                opacity: outerOpacity,
+                in: &context
+            )
+        }
+        if !drawGlowLayerImage(
             for: run,
+            timing: timing,
+            glyphLookup: glyphLookup,
+            radius: innerRadius,
+            opacity: innerOpacity,
             revealMask: revealMask,
-            radius: style.glowRadius
-                * Metrics.innerGlowRadiusMultiplier,
-            opacity: min(baseOpacity, 1),
             in: &context
-        )
+        ) {
+            drawPartialGlowLayer(
+                for: run,
+                revealMask: revealMask,
+                radius: innerRadius,
+                opacity: innerOpacity,
+                in: &context
+            )
+        }
     }
 
     private func drawPartialGlowLayer(
@@ -623,12 +895,13 @@ struct LyricGlowTextRenderer: TextRenderer {
         }
     }
 
-    private func drawRevealed(
-        _ run: Text.Layout.Run,
-        revealMask: RevealMask,
+    /// 揭示渐变裁剪（字形与辉光纹理共用）：按
+    /// 揭示前沿在 run 排版盒内装线性渐变遮罩。
+    private func applyRevealMask(
+        _ revealMask: RevealMask,
+        bounds: CGRect,
         in context: inout GraphicsContext
     ) {
-        let bounds = run.typographicBounds.rect
         guard bounds.width > 0, bounds.height > 0 else { return }
 
         let startPoint: CGPoint
@@ -664,6 +937,16 @@ struct LyricGlowTextRenderer: TextRenderer {
                 )
             )
         }
+    }
+
+    private func drawRevealed(
+        _ run: Text.Layout.Run,
+        revealMask: RevealMask,
+        in context: inout GraphicsContext
+    ) {
+        let bounds = run.typographicBounds.rect
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        applyRevealMask(revealMask, bounds: bounds, in: &context)
         context.draw(run, options: .disablesSubpixelQuantization)
     }
 
@@ -732,6 +1015,234 @@ struct LyricGlowTextRenderer: TextRenderer {
     private var effectiveTimingEffectsStrength: Double {
         guard appliesTimingEffects else { return 0 }
         return unitProgress(timingEffectsStrength)
+    }
+
+    private static func makeGlyphLookup(
+        _ glyphs: [LyricGlowGlyph]
+    ) -> [GlyphKey: LyricGlowGlyph] {
+        var lookup: [GlyphKey: LyricGlowGlyph] = [:]
+        lookup.reserveCapacity(glyphs.count)
+        for glyph in glyphs {
+            lookup[GlyphKey(glyph)] = glyph
+        }
+        return lookup
+    }
+}
+
+/// 辉光/模糊字形纹理缓存（fix223 F4）：单字形
+/// 按（文本、字号、字重、颜色、模糊半径）光栅
+/// 化一次并缓存，逐帧绘制只做纹理贴图 + alpha
+/// /裁剪，不再逐帧跑 GraphicsContext 模糊滤镜
+/// 与字形光栅化。纹理 2x 光栅（模糊晕面 2x 与
+/// 3x 无肉眼差）；NSCache 32MB 上限，长时驻留
+/// 由系统按压力回收。光栅化失败返回 nil，调用
+/// 方回退逐帧滤镜路。
+private final class LyricGlowImageCache: @unchecked Sendable {
+    static let shared = LyricGlowImageCache()
+
+    final class Box {
+        let image: CGImage
+        let pad: CGFloat
+        let scale: CGFloat
+        let pointSize: CGSize
+        /// 独立排版度量（fix223 F4）：与 run 实际
+        /// 排版比对，不一致时调用方回退滤镜路。
+        let advance: CGFloat
+        let ascent: CGFloat
+        let descent: CGFloat
+
+        init(
+            image: CGImage,
+            pad: CGFloat,
+            scale: CGFloat,
+            pointSize: CGSize,
+            advance: CGFloat,
+            ascent: CGFloat,
+            descent: CGFloat
+        ) {
+            self.image = image
+            self.pad = pad
+            self.scale = scale
+            self.pointSize = pointSize
+            self.advance = advance
+            self.ascent = ascent
+            self.descent = descent
+        }
+    }
+
+    private let cache = NSCache<NSString, Box>()
+    private let ciContext = CIContext(
+        options: [.cacheIntermediates: false]
+    )
+
+    private init() {
+        cache.totalCostLimit = 32 * 1024 * 1024
+        cache.countLimit = 2048
+    }
+
+    func blurredGlyph(
+        text: String,
+        fontSize: CGFloat,
+        weight: LyricsFontWeight,
+        color: LyricGlowGlyphColor,
+        blurRadius: CGFloat
+    ) -> Box? {
+        let key = "\(text)|\(fontSize)|\(weight.rawValue)|\(color.red),\(color.green),\(color.blue),\(color.alpha)|\(blurRadius)" as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit
+        }
+        guard let box = render(
+            text: text,
+            fontSize: fontSize,
+            weight: weight,
+            color: color,
+            blurRadius: blurRadius
+        ) else {
+            return nil
+        }
+        cache.setObject(
+            box,
+            forKey: key,
+            cost: box.image.width * box.image.height * 4
+        )
+        return box
+    }
+
+    private func render(
+        text: String,
+        fontSize: CGFloat,
+        weight: LyricsFontWeight,
+        color: LyricGlowGlyphColor,
+        blurRadius: CGFloat
+    ) -> Box? {
+        guard fontSize.isFinite, fontSize > 0,
+              blurRadius.isFinite, blurRadius > 0,
+              !text.isEmpty else {
+            return nil
+        }
+        let font = Self.ctFont(fontSize: fontSize, weight: weight)
+        let cgColor = CGColor(
+            red: CGFloat(min(max(color.red, 0), 1)),
+            green: CGFloat(min(max(color.green, 0), 1)),
+            blue: CGFloat(min(max(color.blue, 0), 1)),
+            alpha: CGFloat(min(max(color.alpha, 0), 1))
+        )
+        let attributes: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): cgColor,
+            NSAttributedString.Key(kCTLigatureAttributeName as String): 0,
+        ]
+        let attributed = NSAttributedString(
+            string: text,
+            attributes: attributes
+        )
+        let line = CTLineCreateWithAttributedString(attributed)
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        var leading: CGFloat = 0
+        let advance = CTLineGetTypographicBounds(
+            line,
+            &ascent,
+            &descent,
+            &leading
+        )
+        guard advance > 0, ascent + descent > 0 else { return nil }
+        // 模糊晕面留 3 倍半径边距（高斯尾巴 3σ 外
+        // 不可见），与滤镜路的 displayPadding 口径
+        // 内收敛，不裁晕。
+        let pad = (blurRadius * 3).rounded(.up) + 2
+        let pointSize = CGSize(
+            width: advance.rounded(.up) + pad * 2,
+            height: (ascent + descent + leading).rounded(.up) + pad * 2
+        )
+        let scale: CGFloat = 2
+        let pixelWidth = Int(pointSize.width * scale)
+        let pixelHeight = Int(pointSize.height * scale)
+        guard pixelWidth > 0, pixelHeight > 0,
+              let context = CGContext(
+                data: nil,
+                width: pixelWidth,
+                height: pixelHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+        context.scaleBy(x: scale, y: scale)
+        // CG 坐标 y 向上：基线距底 = 总高 - (pad + ascent)，
+        // 字形排版盒左上落在 (pad, pad)（y 向下口径）。
+        context.textPosition = CGPoint(
+            x: pad,
+            y: pointSize.height - pad - ascent
+        )
+        CTLineDraw(line, context)
+        guard let sharp = context.makeImage() else { return nil }
+        let input = CIImage(cgImage: sharp)
+        guard let filter = CIFilter(
+            name: "CIGaussianBlur",
+            parameters: [
+                kCIInputImageKey: input,
+                kCIInputRadiusKey: blurRadius * scale,
+            ]
+        ),
+              let output = filter.outputImage?
+                .cropped(to: input.extent),
+              let blurred = ciContext.createCGImage(
+                output,
+                from: input.extent
+              ) else {
+            return nil
+        }
+        return Box(
+            image: blurred,
+            pad: pad,
+            scale: scale,
+            pointSize: pointSize,
+            advance: advance,
+            ascent: ascent,
+            descent: descent
+        )
+    }
+
+    /// 与主行实际渲染同字体：iOS 走系统字体名
+    /// （TimedLyricTextBuilder 测量同口径），macOS
+    /// 走系统字体 + 粗体字形特征近似字重。
+    private static func ctFont(
+        fontSize: CGFloat,
+        weight: LyricsFontWeight
+    ) -> CTFont {
+        #if os(iOS)
+        let uiFont = UIFont.systemFont(
+            ofSize: fontSize,
+            weight: weight.uiKitWeight
+        )
+        return CTFontCreateWithName(
+            uiFont.fontName as CFString,
+            fontSize,
+            nil
+        )
+        #else
+        let nsWeight: NSFont.Weight
+        switch weight {
+        case .light: nsWeight = .light
+        case .regular: nsWeight = .regular
+        case .medium: nsWeight = .medium
+        case .semibold: nsWeight = .semibold
+        case .bold: nsWeight = .bold
+        case .heavy: nsWeight = .heavy
+        }
+        let nsFont = NSFont.systemFont(
+            ofSize: fontSize,
+            weight: nsWeight
+        )
+        return CTFontCreateWithName(
+            nsFont.fontName as CFString,
+            fontSize,
+            nil
+        )
+        #endif
     }
 }
 

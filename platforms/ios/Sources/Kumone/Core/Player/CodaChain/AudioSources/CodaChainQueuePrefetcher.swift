@@ -345,6 +345,26 @@ final class CodaChainQueuePrefetcher {
             playbackKey: track.playbackKey,
             quality: quality.menuTier.rawValue,
             sourceScope: sourceScope)
+        // fix223 item X4: consult the shared prefetch
+        // answer cache before this window's own table —
+        // the pre-resolve / LX ladder / AutoMix paths
+        // may already hold (or be racing for) this
+        // track's answer. A shared hit lands in the
+        // local table so the download-refusal forget
+        // below keeps working on the same answer.
+        if case .finished(let local, let deadline)? = resolutions[key],
+           ProcessInfo.processInfo.systemUptime < deadline {
+            return local
+        }
+        if let shared = CodaChainSourceResolver.shared.cachedSharedAnswer(
+            track: track, quality: quality, path: .prefetcher),
+           let mapped = Self.prefetchSource(from: shared) {
+            resolutions[key] = .finished(
+                mapped,
+                deadline: ProcessInfo.processInfo.systemUptime
+                    + Self.lifetime(of: mapped))
+            return mapped
+        }
         let now = ProcessInfo.processInfo.systemUptime
         let task: Task<CodaChainPrefetchSource?, Never>
         switch resolutions[key] {
@@ -391,6 +411,29 @@ final class CodaChainQueuePrefetcher {
             playbackKey: track.playbackKey,
             quality: quality.menuTier.rawValue,
             sourceScope: sourceScope)] = nil
+        // fix223 item X4: the refused address is also
+        // dropped from the shared cache so no other
+        // path reuses it.
+        CodaChainSourceResolver.shared.forgetSharedAnswer(
+            track: track, quality: quality)
+    }
+
+    /// Maps a shared-cache answer to the prefetcher's
+    /// source shape (fix223 item X4). Trial fragments
+    /// and local copies stay with playback, matching
+    /// `resolveSongURL`'s long-standing filter.
+    private static func prefetchSource(
+        from source: ResolvedSource
+    ) -> CodaChainPrefetchSource? {
+        guard !source.isTrial, !source.isLocal else { return nil }
+        return CodaChainPrefetchSource(
+            url: source.url,
+            servedQuality: source.qualityToken ?? source.quality?.lxType,
+            providerLabel: source.pin.map { "\($0.sourceName)/\($0.platform)/\($0.token)" },
+            sourceLabel: source.displayName,
+            platform: source.pin?.platform ?? source.sourceID.platformCode,
+            headers: source.headers,
+            expiresAt: source.expiresAt)
     }
 
     /// fix222 item 4: answers for songs that left the
@@ -572,22 +615,18 @@ final class CodaChainQueuePrefetcher {
     /// prefetched file is the file playback would have streamed.
     /// Trial fragments are left to playback.
     static func resolveSongURL(track: Track, quality: AudioQuality) async -> CodaChainPrefetchSource? {
-        let resolution = await CodaChainCustomSourcePriority.$current
-            .withValue(.prefetch) {
-                await PlaybackSourceResolver.resolve(
-                    track, quality: quality, purpose: .prefetch)
-            }
-        guard let source = resolution.source, !source.isTrial, !source.isLocal else {
+        // fix223 item X4: resolve through the shared
+        // prefetch answer cache so this window joins a
+        // race another path already started (and its
+        // own race answers the other three paths). The
+        // shared path runs the same prefetch-purpose
+        // PlaybackSourceResolver race as before.
+        guard let source = try? await CodaChainSourceResolver.shared
+            .resolveSharedPrefetch(
+                track: track, quality: quality, path: .prefetcher) else {
             return nil
         }
-        return CodaChainPrefetchSource(
-            url: source.url,
-            servedQuality: source.qualityToken ?? source.quality?.lxType,
-            providerLabel: source.pin.map { "\($0.sourceName)/\($0.platform)/\($0.token)" },
-            sourceLabel: source.displayName,
-            platform: source.pin?.platform ?? source.sourceID.platformCode,
-            headers: source.headers,
-            expiresAt: source.expiresAt)
+        return prefetchSource(from: source)
     }
 }
 #endif

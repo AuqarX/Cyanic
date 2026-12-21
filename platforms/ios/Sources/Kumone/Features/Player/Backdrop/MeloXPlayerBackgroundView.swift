@@ -273,7 +273,13 @@ struct MeloXPlayerBackgroundView: View, Equatable {
         configuration.audioReactivity =
             settings.playerBackgroundAudioResponseEnabled ? 0.85 : 0
         switch settings.playerBackgroundRenderQuality {
-        case .automatic, .standard:
+        case .automatic:
+            // fix223 F6：自动档流体洗 60→30fps，
+            // 全屏 Metal 洗的流动为慢速形变、30fps
+            // 无肉眼顿挫；显式 standard 档保留 60
+            // （用户主动选的画质档不降）。
+            configuration.preferredFramesPerSecond = 30
+        case .standard:
             configuration.preferredFramesPerSecond = 60
         case .high:
             configuration.preferredFramesPerSecond = 120

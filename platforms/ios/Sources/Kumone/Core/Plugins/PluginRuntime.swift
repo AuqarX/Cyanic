@@ -129,6 +129,20 @@ final class PluginRuntime: @unchecked Sendable {
     static let callTimeout: TimeInterval = 20
     /// The most a plugin may ask for itself (`timeoutMs`).
     static let maxTimeout: TimeInterval = 60
+    /// Host-side cap on one plugin `net.fetch`
+    /// request timeout (fix223 B6: 120 s → 30 s).
+    /// A plugin may still ask for less; the cap
+    /// only stops one request from holding the
+    /// radio for two minutes. Parse-path calls
+    /// keep their semantics — the host call
+    /// timeout (`callTimeout` / `streamTimeout`)
+    /// is unchanged, and a fetch that hits the
+    /// cap fails as a network error exactly like
+    /// the old 120 s cap did, just sooner.
+    /// Uploads are exempt: their request timeout
+    /// is an idle timeout under the 30-minute
+    /// resource budget, not a total-duration cap.
+    static let fetchTimeoutCap: TimeInterval = 30
     /// One cloud upload, which moves a whole file.
     static let uploadTimeout: TimeInterval = 30 * 60
     static let log = Logger(subsystem: "xiaxia.Auqarx.cyanic", category: "plugins")
@@ -685,7 +699,7 @@ final class PluginRuntime: @unchecked Sendable {
                 }
             case "net.upload":
                 try requirePermission("net")
-                var request = try netRequest(args.first)
+                var request = try netRequest(args.first, isUpload: true)
                 let options = args.first?.toDictionary() as? [String: Any] ?? [:]
                 guard let handle = options["file"] as? String, let file = files[handle] else {
                     throw HostFailure("invalid-argument", "Unknown file handle")
@@ -870,7 +884,7 @@ final class PluginRuntime: @unchecked Sendable {
         }
     }
 
-    private func netRequest(_ options: JSValue?) throws -> URLRequest {
+    private func netRequest(_ options: JSValue?, isUpload: Bool = false) throws -> URLRequest {
         let options = options?.toDictionary() as? [String: Any] ?? [:]
         // Cyanic: LXScriptRuntime is Cyanic's CodaChain LX runtime; its
         // `url(_:)` percent-encodes like Coda's (same call shape).
@@ -883,7 +897,11 @@ final class PluginRuntime: @unchecked Sendable {
         }
         var request = URLRequest(url: url)
         request.httpMethod = (options["method"] as? String ?? "GET").uppercased()
-        if let timeout = (options["timeout"] as? NSNumber)?.doubleValue, timeout > 0 { request.timeoutInterval = min(timeout / 1000, 120) }
+        if let timeout = (options["timeout"] as? NSNumber)?.doubleValue, timeout > 0 {
+            // fix223 B6: fetch cap 120 s → 30 s;
+            // uploads keep the 120 s idle cap.
+            request.timeoutInterval = min(timeout / 1000, isUpload ? 120 : Self.fetchTimeoutCap)
+        }
         request.setValue((options["userAgent"] as? String) ?? Self.defaultUserAgent, forHTTPHeaderField: "User-Agent")
         for (field, value) in options["headers"] as? [String: Any] ?? [:] {
             request.setValue("\(value)", forHTTPHeaderField: field)

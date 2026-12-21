@@ -342,6 +342,10 @@ final class SearchViewModel {
 
     @ObservationIgnored private var resultCache: [String: CachedSearchState] = [:]
     private static let resultCacheTTL: TimeInterval = 300
+    /// 条数上限（fix223 item X9）：TTL 之外再封
+    /// 20 条（平台×查询词），超限淘汰最旧快照；
+    /// 每条含全量结果数组，长时搜索不无界驻留。
+    private static let resultCacheCapacity = 20
 
     init(query: String) {
         self.query = query
@@ -505,6 +509,12 @@ final class SearchViewModel {
         let now = Date()
         resultCache = resultCache.filter {
             now.timeIntervalSince($0.value.storedAt) < Self.resultCacheTTL
+        }
+        if resultCache.count > Self.resultCacheCapacity {
+            let oldest = resultCache.sorted { $0.value.storedAt < $1.value.storedAt }
+            for entry in oldest.prefix(resultCache.count - Self.resultCacheCapacity) {
+                resultCache[entry.key] = nil
+            }
         }
     }
 

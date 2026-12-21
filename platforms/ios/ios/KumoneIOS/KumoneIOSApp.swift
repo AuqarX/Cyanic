@@ -55,7 +55,11 @@ final class MoumusicAppDelegate: NSObject, UIApplicationDelegate {
     private func handleProviderRefresh(_ task: BGAppRefreshTask) {
         scheduleProviderRefresh()
         let work = Task { @MainActor in
-            await MusicSessionRefreshCoordinator.shared.refreshIfNeeded(force: true)
+            // fix223 B5: respect the coordinator's
+            // 12-hour gate — the BG wake itself is
+            // not a reason to refresh; the previous
+            // force:true refreshed on every wake.
+            await MusicSessionRefreshCoordinator.shared.refreshIfNeeded(force: false)
             task.setTaskCompleted(success: true)
         }
         task.expirationHandler = { work.cancel() }

@@ -1707,7 +1707,20 @@ final class ScriptPlatform: PluginPlatform {
                 let result = await self.renewSessionIfNeeded()
                 if result.renewed { onRenewed(self.credentials) }
                 guard let delay = result.nextCheckSeconds, delay > 0 else { return }
-                try? await Task.sleep(for: .seconds(min(max(delay, 60), 3600)))
+                // fix223 B5: background floor 300 s
+                // (foreground unchanged at 60 s). A
+                // plugin returning the 60 s minimum
+                // no longer wakes the renewal loop
+                // 60×/hour per plugin during
+                // background playback; session expiry
+                // horizons are hour-scale, so 300 s
+                // granularity cannot drop a login.
+                #if os(iOS)
+                let renewalFloor: Double = JSAppActivityMonitor.shared.isInBackground ? 300 : 60
+                #else
+                let renewalFloor: Double = 60
+                #endif
+                try? await Task.sleep(for: .seconds(min(max(delay, renewalFloor), 3600)))
             }
         }
     }

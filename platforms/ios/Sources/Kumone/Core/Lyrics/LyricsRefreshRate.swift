@@ -6,11 +6,14 @@ enum LyricsRefreshRate: Int, CaseIterable, Identifiable {
     case fps90 = 90
     case fps120 = 120
 
-    /// 默认走设备原生最高帧率：fps120 的 timelineMinimumInterval
-    /// 为 nil，即每 vsync 更新、由 ProMotion 自适应（静止时
-    /// 系统自动降到低刷新率，前提是各时间线在暂停/不可见时
-    /// 都已 paused）。低电量模式仍降到 30。
-    static let defaultValue = LyricsRefreshRate.fps120
+    /// 默认 60fps（fix223 F3）：逐字高亮是字级离散
+    /// 事件（每秒数次），120Hz 时间线把「等下一个
+    /// 字」变成每帧重算文本渲染器参数；60fps 下
+    /// 逐字推进与弹簧插值观感无差，时间线开销减
+    /// 半。fps120 仍可由用户在设置里显式选（其
+    /// timelineMinimumInterval 为 nil、走原生
+    /// ProMotion）。低电量模式仍降到 30。
+    static let defaultValue = LyricsRefreshRate.fps60
     static let lowPowerValue = LyricsRefreshRate.fps30
 
     var id: Int { rawValue }
@@ -50,7 +53,7 @@ enum LyricsRefreshRate: Int, CaseIterable, Identifiable {
     /// state caps it at 60. Injected as
     /// `effectiveLyricsRefreshRate` by MeloXLyricsHost;
     /// without that injection every SwiftUI lyric timeline
-    /// silently ran at the 120 FPS environment default.
+    /// silently runs at the 60 FPS environment default.
     static func effective(
         user: LyricsRefreshRate,
         lowPower: Bool,

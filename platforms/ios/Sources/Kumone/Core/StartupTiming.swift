@@ -26,7 +26,12 @@ public enum StartupTiming {
     private static var accountReadyUptime: TimeInterval?
     private static var sectionsReadyUptime: TimeInterval?
     private static var summaryEmitted = false
-    private static var firstFrameWaiters: [CheckedContinuation<Void, Never>] = []
+    private struct FirstFrameWaiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Never>
+    }
+
+    private static var firstFrameWaiters: [FirstFrameWaiter] = []
 
     /// 在最早的单例初始化处调用一次，落定 t0。重复调用无副作用。
     public static func anchorProcessStart() {
@@ -124,25 +129,38 @@ public enum StartupTiming {
     }
 
     /// 等到首屏首帧上屏后再继续；首帧已上屏则立即返回。
-    /// 带 600ms 兜底：首帧标记迟迟不来（如冷启动落在非首页
-    /// 场景）时也不让等待方永久挂起。
+    /// fix223 item X6：每位等待者自带 600ms 超时兜底——
+    /// 首帧标记迟迟不来（如冷启动落在非首页场景、后台
+    /// 拉起无首帧）时只释放该等待者，不让其永久挂起，
+    /// 也不误放行其他等待者。超时按 id 摘除后 resume，
+    /// 与首帧到达的批量 resume 互斥（摘除先行者胜），
+    /// 不存在双 resume。
     static func waitForFirstFrame() async {
         guard firstFrameUptime == nil else { return }
+        let waiterID = UUID()
         await withCheckedContinuation { continuation in
-            firstFrameWaiters.append(continuation)
+            firstFrameWaiters.append(
+                FirstFrameWaiter(id: waiterID, continuation: continuation))
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                 MainActor.assumeIsolated {
-                    resumeFirstFrameWaiters()
+                    resumeFirstFrameWaiter(id: waiterID)
                 }
             }
         }
+    }
+
+    private static func resumeFirstFrameWaiter(id: UUID) {
+        guard let index = firstFrameWaiters.firstIndex(
+            where: { $0.id == id }) else { return }
+        let waiter = firstFrameWaiters.remove(at: index)
+        waiter.continuation.resume()
     }
 
     private static func resumeFirstFrameWaiters() {
         let waiters = firstFrameWaiters
         firstFrameWaiters = []
         for waiter in waiters {
-            waiter.resume()
+            waiter.continuation.resume()
         }
     }
 
