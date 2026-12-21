@@ -474,7 +474,9 @@ actor MusicCacheManager {
         // Let the streaming player build its buffer first and
         // fetch at low priority, so caching never competes
         // with first-play bandwidth on weak networks.
-        try? await Task.sleep(for: .seconds(5))
+        // fix227-C ⑧ 缓存维护等待加 tolerance（20%）：
+        // 晚醒只让缓冲更足，系统可合并唤醒。
+        try? await Task.sleep(for: .seconds(5), tolerance: .seconds(1))
         guard generation == startGeneration, effectiveLimitBytes() > 0 else { return }
         // Energy gate: the cache fetch is a second full download
         // of the playing track. In Low Power Mode it never runs;
@@ -577,16 +579,11 @@ actor MusicCacheManager {
         if ProcessInfo.processInfo.isLowPowerModeEnabled {
             return nil
         }
-        // fix227 item 1: a prefetch fill never runs
-        // on a metered path, foreground included —
-        // the request below already refuses expensive
-        // and constrained access, so starting here
-        // would only spend a doomed attempt. Explicit
-        // downloads use another path and are not
-        // gated; current playback is never gated.
         if pathIsExpensive || pathIsConstrained {
-            BatteryUsageStore.shared.recordMeteredGateSkip(gate: "预取下载")
-            return nil
+            let inBackground = await MainActor.run {
+                UIApplication.shared.applicationState == .background
+            }
+            if inBackground { return nil }
         }
         inFlight.insert(id)
         defer { inFlight.remove(id) }
@@ -1269,7 +1266,9 @@ actor MusicCacheManager {
     private func scheduleSave() {
         pendingSaveTask?.cancel()
         pendingSaveTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
+            // fix227-C ⑧ 清单落盘去抖加 tolerance（20%）：
+            // 落盘晚 ≤0.4s 无语义变化，唤醒可合并。
+            try? await Task.sleep(for: .seconds(2), tolerance: .milliseconds(400))
             guard !Task.isCancelled, let self else { return }
             await self.save()
         }

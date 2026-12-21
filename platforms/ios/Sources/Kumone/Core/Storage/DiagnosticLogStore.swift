@@ -407,7 +407,10 @@ final class DiagnosticLogStore {
             await StartupTiming.waitForFirstFrame()
             self.recordStorageSnapshot(reason: "启动")
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(300))
+                // fix227-C ⑧ 长周期采样加 tolerance（周期
+                // 10%）：允许系统把采样唤醒与其他唤醒合并，
+                // 采样行口径不变（间隔 300–330s）。
+                try? await Task.sleep(for: .seconds(300), tolerance: .seconds(30))
                 guard !Task.isCancelled else { return }
                 #if os(iOS)
                 // Background: skip the directory walk entirely;

@@ -177,14 +177,18 @@ struct DynamicIslandProgressRing: View {
     let layout: DynamicIslandRingLayout
     let duration: TimeInterval
 
-    /// 只观察高频时钟（#120 隔离口径）：tick 只重绘本小子树，
-    /// 不牵连整页。时长由父层以值传入，曲目变化时随父层更新。
+    /// 只观察高频时钟（#120 隔离口径）：fix227-C ⑦ 后
+    /// 环面以 TimelineView 读外推时钟逐帧呈现（clock
+    /// 仅供 isPlaying 显隐镜像），2Hz 发布不再决定
+    /// 环面平滑度。时长由父层以值传入，曲目变化时
+    /// 随父层更新。
     @State private var clock = PlayerService.shared.clock
     @Environment(\.colorScheme) private var colorScheme
 
-    private var fraction: Double {
+    private func fraction(at date: Date) -> Double {
         guard duration > 0 else { return 0 }
-        return min(max(clock.progress / duration, 0), 1)
+        let value = PlayerService.shared.estimatedPlaybackTime(at: date)
+        return min(max(value / duration, 0), 1)
     }
 
     /// 已播弧线蓝（#124 用户定版）：与底栏选中 tab 同一
@@ -210,23 +214,28 @@ struct DynamicIslandProgressRing: View {
         // easeInOut，不硬切、不新加动画样式。
         Group {
             if clock.isPlaying {
-                ZStack {
-                    if !layout.isIslandMode {
-                        // 无岛设备胶囊压在内容之上，加一层材质保证可读性；
-                        // 灵动岛模式与 QQ 一致不加底（岛外只见弧线）。
-                        Capsule().fill(Theme.Glass.staticMaterial)
-                    }
-                    Capsule()
-                        .strokeBorder(trackColor, lineWidth: layout.lineWidth)
-                    CapsuleProgressShape(fraction: fraction, lineWidth: layout.lineWidth)
-                        .stroke(progressColor,
-                                style: StrokeStyle(lineWidth: layout.lineWidth, lineCap: .butt))
-                        .animation(.linear(duration: 0.12), value: fraction)
-                    HStack(spacing: Theme.Spacing.sm) {
-                        icon
-                        Text("Cyanic")
-                            .font(AppFont.font(size: 13, weight: .semibold))
-                            .foregroundStyle(.primary)
+                // fix227-C ⑦ 外推驱动：逐帧读外推值画弧，
+                // 不再靠 2Hz 发布 + 0.12s 线性动画补间。
+                TimelineView(.animation(paused: !clock.isPlaying)) { context in
+                    ZStack {
+                        if !layout.isIslandMode {
+                            // 无岛设备胶囊压在内容之上，加一层材质保证可读性；
+                            // 灵动岛模式与 QQ 一致不加底（岛外只见弧线）。
+                            Capsule().fill(Theme.Glass.staticMaterial)
+                        }
+                        Capsule()
+                            .strokeBorder(trackColor, lineWidth: layout.lineWidth)
+                        CapsuleProgressShape(
+                            fraction: fraction(at: context.date),
+                            lineWidth: layout.lineWidth)
+                            .stroke(progressColor,
+                                    style: StrokeStyle(lineWidth: layout.lineWidth, lineCap: .butt))
+                        HStack(spacing: Theme.Spacing.sm) {
+                            icon
+                            Text("Cyanic")
+                                .font(AppFont.font(size: 13, weight: .semibold))
+                                .foregroundStyle(.primary)
+                        }
                     }
                 }
                 .frame(width: layout.size.width, height: layout.size.height)

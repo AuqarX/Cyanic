@@ -272,31 +272,39 @@ struct LikeButton: View {
 
 struct ScrubberLane: View {
     @Environment(PlayerService.self) private var player
-    @State private var clock = PlayerService.shared.clock
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var isHovering = false
     @State private var isDragging = false
     @State private var dragProgress: Double = 0
 
-    private var fraction: Double {
+    /// fix227-C ⑦ 轨道读外推值（与播放页 Scrubber
+    /// 同口径）：TimelineView 逐帧以 context.date 读
+    /// 外推时钟，2Hz 发布不再决定平滑度。
+    private func fraction(at date: Date) -> Double {
         guard player.duration > 0 else { return 0 }
-        let value = isDragging ? dragProgress : clock.progress
+        let value = isDragging
+            ? dragProgress
+            : player.estimatedPlaybackTime(at: date)
         return min(max(value / player.duration, 0), 1)
     }
 
     var body: some View {
-        HStack(spacing: Theme.Spacing.md) {
-            timeLabel(elapsedDisplay)
-            track
-            timeLabel(player.duration)
+        TimelineView(.animation(paused: !player.isPlaying || isDragging)) { context in
+            HStack(spacing: Theme.Spacing.md) {
+                timeLabel(elapsedDisplay(at: context.date))
+                track(at: context.date)
+                timeLabel(player.duration)
+            }
         }
         .frame(maxWidth: 460)
     }
 
     /// 已播放时间不能超过总时长，避免音源长度和元数据不一致时显示越界。
-    private var elapsedDisplay: TimeInterval {
-        let value = isDragging ? dragProgress : clock.progress
+    private func elapsedDisplay(at date: Date) -> TimeInterval {
+        let value = isDragging
+            ? dragProgress
+            : player.estimatedPlaybackTime(at: date)
         return player.duration > 0 ? min(value, player.duration) : value
     }
 
@@ -307,21 +315,22 @@ struct ScrubberLane: View {
             .frame(width: 34)
     }
 
-    private var track: some View {
+    private func track(at date: Date) -> some View {
         GeometryReader { geo in
             let width = geo.size.width
+            let trackFraction = fraction(at: date)
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(colorScheme == .dark ? Color.white.opacity(0.18) : .black.opacity(0.15))
                     .frame(height: 3.5)
                 Capsule()
                     .fill(Theme.accent)
-                    .frame(width: max(3.5, width * fraction), height: 3.5)
+                    .frame(width: max(3.5, width * trackFraction), height: 3.5)
                 Circle()
                     .fill(.white)
                     .frame(width: thumbDiameter, height: thumbDiameter)
                     .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
-                    .offset(x: width * fraction - thumbDiameter / 2)
+                    .offset(x: width * trackFraction - thumbDiameter / 2)
                     .opacity(isHovering || isDragging ? 1 : 0)
             }
             .frame(maxHeight: .infinity)

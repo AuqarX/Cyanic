@@ -310,7 +310,12 @@ final class AppDataBackupManager {
         let elapsed = lastBackupAttemptDate.map { Date().timeIntervalSince($0) } ?? .infinity
         let delay = max(0.85, Self.minimumBackupInterval - elapsed)
         backupTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
+            // fix227-C ⑧ 备份排程加 tolerance（延迟 10%，
+            // 上限 30s）：备份晚数秒无语义变化，系统可
+            // 把唤醒与其他维护唤醒合并。
+            try? await Task.sleep(
+                for: .seconds(delay),
+                tolerance: .milliseconds(Int64(min(delay * 100, 30_000))))
             guard !Task.isCancelled, let self else { return }
             await self.performICloudBackup()
         }

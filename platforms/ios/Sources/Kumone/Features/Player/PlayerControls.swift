@@ -1034,9 +1034,10 @@ struct AutoTransitionGlyph: View {
 // MARK: - Scrubber (white-on-dark variant)
 
 /// 进度条（#136 时钟隔离）：本体直读 PlayerService
-/// 的低频属性（总时长/音质徽标，按读追踪），2Hz 进度发布只重算下方
-/// 两个 PlaybackClock 子视图（轨道与时间行），
-/// 音质胶囊与播放页其余层不陪跑。拖动状态由本
+/// 的低频属性（总时长/音质徽标，按读追踪）。fix227-C
+/// ⑦ 后下方两个子视图以 TimelineView 读外推时钟
+/// 逐帧呈现，2Hz 进度发布不再驱动其重算，音质胶囊
+/// 与播放页其余层不陪跑。拖动状态由本
 /// 体持有供轨道与时间行同步，拖动写直调
 /// PlayerService.shared。几何与改前逐项一致：
 /// 轨道命中框 32、胶囊行 44、时间行上移 10。
@@ -1107,9 +1108,10 @@ struct NowPlayingScrubber: View {
 
 }
 
-/// 进度轨道（#136）：只观察 PlaybackClock，进度
-/// 发布只重算本视图。拖动写直调 PlayerService
-/// .shared（isScrubbing/预览/seek）。
+/// 进度轨道（#136）：fix227-C ⑦ 后以 TimelineView
+/// 读外推时钟（clock 仅供 isPlaying 停表镜像）。
+/// 拖动写直调 PlayerService.shared（isScrubbing/
+/// 预览/seek）。
 private struct ScrubberTrackView: View {
     @State private var clock = PlayerService.shared.clock
     let duration: TimeInterval
@@ -1124,9 +1126,14 @@ private struct ScrubberTrackView: View {
     @State private var scrubEngaged = false
     @State private var scrubRejected = false
 
-    private var fraction: Double {
+    /// fix227-C ⑦ 轨道读外推值：TimelineView 每帧以
+    /// context.date 读外推时钟，2Hz 发布不再决定轨道
+    /// 平滑度；拖动期仍跟手 dragProgress。
+    private func fraction(at date: Date) -> Double {
         guard duration > 0 else { return 0 }
-        let value = isDragging ? dragProgress : clock.progress
+        let value = isDragging
+            ? dragProgress
+            : PlayerService.shared.estimatedPlaybackTime(at: date)
         return min(max(value / duration, 0), 1)
     }
 
@@ -1139,14 +1146,21 @@ private struct ScrubberTrackView: View {
     }
 
     /// VoiceOver 进度读数：「已播放 / 总时长」。
-    private var accessibilityProgressText: String {
-        let elapsed = isDragging ? dragProgress : clock.progress
+    private func accessibilityProgressText(at date: Date) -> String {
+        let elapsed = isDragging
+            ? dragProgress
+            : PlayerService.shared.estimatedPlaybackTime(at: date)
         let clamped = duration > 0 ? min(max(elapsed, 0), duration) : max(elapsed, 0)
         return "\(Formatters.duration(clamped)) / \(Formatters.duration(duration))"
     }
 
     var body: some View {
+        // fix227-C ⑦ 外推驱动：播放中逐帧读外推值，
+        // 暂停/拖动时停表（拖动跟手走 dragProgress，
+        // 暂停读数冻结在锚点）。
+        TimelineView(.animation(paused: !clock.isPlaying || isDragging)) { context in
         GeometryReader { geo in
+            let trackFraction = fraction(at: context.date)
             let width = geo.size.width
             // 轨道中心上移到命中框内 10pt 处（原居中
             // 16）：歌手名→轨道距离按参考图收紧（顶距
@@ -1161,7 +1175,7 @@ private struct ScrubberTrackView: View {
                     .padding(.top, 10 - trackHeight / 2)
                 Capsule()
                     .fill(.white)
-                    .frame(width: max(trackHeight, width * fraction), height: trackHeight)
+                    .frame(width: max(trackHeight, width * trackFraction), height: trackHeight)
                     .padding(.top, 10 - trackHeight / 2)
                 Circle()
                     .fill(.white)
@@ -1170,7 +1184,7 @@ private struct ScrubberTrackView: View {
                     // F4-20：拇指中心钳制在轨道内，两端
                     // 不溢出轨道（旧 offset 在 0/1 处各
                     // 溢出半个拇指）。
-                    .offset(x: min(max(width * fraction - thumbDiameter / 2, 0),
+                    .offset(x: min(max(width * trackFraction - thumbDiameter / 2, 0),
                                    max(width - thumbDiameter, 0)),
                             y: 10 - thumbDiameter / 2)
                     .opacity(isHovering || isDragging ? 1 : 0)
@@ -1228,10 +1242,12 @@ private struct ScrubberTrackView: View {
             // G13：VoiceOver 可调进度（上下滑动 ±10 秒）。
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("播放进度")
-            .accessibilityValue(Text(verbatim: accessibilityProgressText))
+            .accessibilityValue(Text(verbatim: accessibilityProgressText(at: context.date)))
             .accessibilityAdjustableAction { direction in
                 guard duration > 0 else { return }
-                let base = isDragging ? dragProgress : clock.progress
+                let base = isDragging
+                    ? dragProgress
+                    : PlayerService.shared.estimatedPlaybackTime()
                 let target: TimeInterval
                 switch direction {
                 case .increment: target = min(base + 10, duration)
@@ -1240,6 +1256,7 @@ private struct ScrubberTrackView: View {
                 }
                 PlayerService.shared.seek(to: target)
             }
+        }
         }
         .frame(height: 32)
         .onHover { hovering in
@@ -1258,27 +1275,31 @@ private struct ScrubberTrackView: View {
     }
 }
 
-/// 进度时间行（#136）：只观察 PlaybackClock，与
-/// 轨道同为 2Hz 发布时仅有的重算面。
+/// 进度时间行（#136）：fix227-C ⑦ 后与轨道同读
+/// 外推时钟（clock 仅供 isPlaying 停表镜像）。
 private struct ScrubberTimesView: View {
     @State private var clock = PlayerService.shared.clock
     let duration: TimeInterval
     let isDragging: Bool
     let dragProgress: Double
 
-    /// 显示的已播放时间同时受总时长约束。
-    private var elapsedDisplay: TimeInterval {
-        let value = isDragging ? dragProgress : clock.progress
+    /// 显示的已播放时间同时受总时长约束。fix227-C ⑦
+    /// 读外推值：秒数随外推时钟逐帧推进，2Hz 发布
+    /// 不再决定时间行刷新。
+    private func elapsedDisplay(at date: Date) -> TimeInterval {
+        let value = isDragging
+            ? dragProgress
+            : PlayerService.shared.estimatedPlaybackTime(at: date)
         return duration > 0 ? min(value, duration) : value
     }
 
     /// 右端剩余时间（灵动岛 Live Activity 同款）：负号 +
     /// 分:秒，随播放实时递减，拖动时跟随拖动位置。
-    private var remainingDisplay: String {
+    private func remainingDisplay(at date: Date) -> String {
         guard duration > 0 else {
             return Formatters.duration(duration)
         }
-        return "-" + Formatters.duration(max(duration - elapsedDisplay, 0))
+        return "-" + Formatters.duration(max(duration - elapsedDisplay(at: date), 0))
     }
 
     var body: some View {
@@ -1286,12 +1307,15 @@ private struct ScrubberTimesView: View {
         // 与曲库元数据不一致时真实位置可能先超过元数据
         // 时长）、右剩余。上移 10pt 使文字顶落在块顶下
         // 28pt（轨道底下 15pt）；不拦截触摸，进度拖动
-        // 区不受影响。
-        HStack(alignment: .center, spacing: Theme.Spacing.md) {
-            Text(Formatters.duration(elapsedDisplay))
-                .lineLimit(1)
-            Spacer()
-            Text(remainingDisplay)
+        // 区不受影响。fix227-C ⑦ 播放中 TimelineView
+        // 逐帧读外推值，暂停/拖动停表。
+        TimelineView(.animation(paused: !clock.isPlaying || isDragging)) { context in
+            HStack(alignment: .center, spacing: Theme.Spacing.md) {
+                Text(Formatters.duration(elapsedDisplay(at: context.date)))
+                    .lineLimit(1)
+                Spacer()
+                Text(remainingDisplay(at: context.date))
+            }
         }
         .offset(y: -10)
         .allowsHitTesting(false)

@@ -53,7 +53,10 @@ final class CoverRotationClock {
         let timer = Timer(timeInterval: 4, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.phase += 1 }
         }
-        timer.tolerance = 0.25
+        // fix227-C ⑧ 封面轮换为非播放关键维护节拍：
+        // tolerance 由 0.25 放宽到周期 20%（0.8s），
+        // 允许系统合并唤醒，轮换相位视觉无感。
+        timer.tolerance = 0.8
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }

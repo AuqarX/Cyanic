@@ -155,14 +155,13 @@ final class PlayerStore {
     var now: Date { .now }
 
     func estimatedProgress(at date: Date = Date()) -> TimeInterval {
-        // karaokeTime is the engine's live lyric time basis (scrub
-        // preview / seek target / engine position). A caller-supplied
-        // future date (e.g. a TimelineView context date) projects
-        // forward from it while playing.
-        var projected = service.karaokeTime
-        if isPlaying {
-            projected += max(date.timeIntervalSinceNow, 0)
-        }
+        // fix227-C ⑦ 外推时钟供数：service 的外推时钟以
+        // 引擎 100ms 采样锚定（死区/硬重锚吸收漂移），
+        // 任意帧率按墙钟日期读外推值，零引擎查询；
+        // 拖动预览/seek 乐观锚由 service 同口径优先。
+        // 速率由时钟锚点携带（倍速即时重锚），不再以
+        // 1× 墙钟增量近似投影。
+        let projected = service.estimatedPlaybackTime(at: date)
         let clamped = max(projected, 0)
         let limit = playbackDurationLimit
         guard limit.isFinite, limit > 0 else { return clamped }

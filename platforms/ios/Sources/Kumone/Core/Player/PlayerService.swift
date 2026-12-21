@@ -226,9 +226,11 @@ enum RightPanel {
 /// The playback engine: queue, shuffle/repeat, personal FM, URL resolution,
 /// lyrics, scrobbling. Modeled on YesPlayMusic's Player class, backed by
 /// the CodaChain (Coda 0.1.7 streaming engine + AutoMix017).
-/// High-frequency playback position, isolated so per-tick updates only
-/// re-render the scrubbers/lyrics that observe it — not every view holding
-/// the PlayerService.
+/// Coarse playback position (fix227-C ⑦: published at
+/// 2 Hz; fine-grained surfaces read the extrapolation
+/// clock instead), isolated so publishes only re-render
+/// the coarse consumers that observe it — not every view
+/// holding the PlayerService.
 @MainActor
 @Observable
 final class PlaybackClock {
@@ -242,6 +244,104 @@ final class PlaybackClock {
     func setPlaying(_ playing: Bool) {
         guard isPlaying != playing else { return }
         isPlaying = playing
+    }
+}
+
+/// fix227-C ⑦ 位置外推时钟（MeloX PlaybackTimelineClock 移植）：
+/// 引擎 100ms 采样喂入本时钟，UI/进度条/歌词以任意帧率读
+/// 外推值（锚点 + 流逝×速率），不再逐帧直读引擎位置。
+/// 周期采样漂移吸收：死区 0.045s 内忽略（引擎按渲染块
+/// 量化报告位置，约 23–46ms 台阶）；漂移 >0.35s 硬重锚；
+/// 正漂移每采样吸收 25%；负漂移保持单调、最多后置锚点
+/// 0.03s 等音频追上，不让歌词/进度倒退。seek/切歌/倍速/
+/// 暂停/恢复走 reanchor 即时重锚，不等周期采样纠正。
+struct PlaybackTimelineClock: Sendable {
+    private enum PeriodicDriftMetrics {
+        static let jitterDeadband: TimeInterval = 0.045
+        static let hardReanchorThreshold: TimeInterval = 0.35
+        static let forwardCorrectionGain: Double = 0.25
+        static let backwardHoldThreshold: TimeInterval = 0.10
+        static let backwardHoldGain: Double = 0.25
+        static let maximumBackwardHold: TimeInterval = 0.03
+    }
+
+    private var anchorPosition: TimeInterval = 0
+    private var anchorDate = Date()
+    private var playbackRate: Double = 0
+
+    mutating func reanchor(
+        to position: TimeInterval,
+        rate: Double,
+        at date: Date = Date()
+    ) {
+        anchorPosition = position.isFinite
+            ? max(position, 0)
+            : 0
+        playbackRate = rate.isFinite
+            ? max(rate, 0)
+            : 0
+        anchorDate = date
+    }
+
+    mutating func synchronizePeriodic(
+        to position: TimeInterval,
+        rate: Double,
+        at date: Date = Date(),
+        duration: TimeInterval
+    ) {
+        let measured = position.isFinite ? max(position, 0) : 0
+        let normalizedRate = rate.isFinite ? max(rate, 0) : 0
+        guard normalizedRate > 0,
+              playbackRate > 0,
+              abs(normalizedRate - playbackRate) < 0.001 else {
+            reanchor(to: measured, rate: normalizedRate, at: date)
+            return
+        }
+
+        let predicted = self.position(at: date, duration: duration)
+        let delta = measured - predicted
+        if abs(delta) <= PeriodicDriftMetrics.jitterDeadband {
+            return
+        }
+        if abs(delta) > PeriodicDriftMetrics.hardReanchorThreshold {
+            reanchor(to: measured, rate: normalizedRate, at: date)
+            return
+        }
+
+        if delta > 0 {
+            let corrected = predicted
+                + delta * PeriodicDriftMetrics.forwardCorrectionGain
+            reanchor(to: corrected, rate: normalizedRate, at: date)
+        } else if -delta > PeriodicDriftMetrics.backwardHoldThreshold {
+            // Keep the projected timeline monotonic: briefly hold at the
+            // current predicted position instead of stepping lyrics backwards.
+            let holdDuration = min(
+                (-delta - PeriodicDriftMetrics.backwardHoldThreshold)
+                    * PeriodicDriftMetrics.backwardHoldGain,
+                PeriodicDriftMetrics.maximumBackwardHold
+            )
+            anchorPosition = predicted
+            playbackRate = normalizedRate
+            anchorDate = date.addingTimeInterval(holdDuration)
+        }
+    }
+
+    func position(
+        at date: Date = Date(),
+        duration: TimeInterval
+    ) -> TimeInterval {
+        let elapsed = max(
+            date.timeIntervalSince(anchorDate),
+            0
+        )
+        let estimated = max(
+            anchorPosition + elapsed * playbackRate,
+            0
+        )
+        guard duration.isFinite, duration > 0 else {
+            return estimated
+        }
+        return min(estimated, duration)
     }
 }
 
@@ -593,6 +693,11 @@ final class PlayerService {
                 return
             }
             UserDefaults.standard.set(Double(playbackRate), forKey: "player.playbackRate")
+            // fix227-C ⑦ 倍速即时重锚：先以旧锚点算当前
+            // 外推位置，再以新速率重锚，进度/歌词不跳变。
+            reanchorTimelineClock(
+                to: estimatedPlaybackTime(),
+                rate: isPlaying ? Double(playbackRate) : 0)
             guard isPlaying else { return }
             backendSetRate(playbackRate)
             lyricSeekRevision &+= 1
@@ -642,7 +747,39 @@ final class PlayerService {
     var karaokeTime: TimeInterval {
         if isScrubbing { return progress }
         if let lyricSeekTarget { return lyricSeekTarget.target }
-        return livePlaybackTime
+        return estimatedPlaybackTime()
+    }
+
+    /// fix227-C ⑦ 外推播放位置：拖动预览与 seek 乐观锚
+    /// 优先（与 karaokeTime 同口径），其余读外推时钟。
+    /// 引擎采样由位置环 100ms 喂入（死区/硬重锚吸收
+    /// 漂移），本读数零引擎查询；系统面锚点仍读
+    /// livePlaybackTime 原始引擎位置，精度不降。
+    func estimatedPlaybackTime(at date: Date = Date()) -> TimeInterval {
+        if isScrubbing { return progress }
+        if let lyricSeekTarget { return lyricSeekTarget.target }
+        guard backendHasItem else { return progress }
+        return timelineClock.position(at: date, duration: duration)
+    }
+
+    /// 外推时钟的有效速率：真正出声时才推进。缓冲/加载/
+    /// 续播 seek 未落地时为 0，时钟冻结在引擎实测位置，
+    /// 不外推假进度（与 nowPlayingAnchorRate 同口径，
+    /// 另加缓冲冻结）。
+    private var timelineEffectiveRate: Double {
+        (isPlaying && backendIsAudiblyPlaying && !isBuffering && !isRestoringSeek)
+            ? Double(playbackRate) : 0
+    }
+
+    /// seek/切歌/倍速/暂停落定等事件的即时重锚：外推
+    /// 时钟与 2Hz 发布值同帧落到事件位置，不等下一
+    /// 周期采样或发布节拍。
+    private func reanchorTimelineClock(to position: TimeInterval, rate: Double) {
+        timelineClock.reanchor(to: position, rate: rate)
+        if progress != position {
+            progress = position
+        }
+        lastProgressPublishAt = Date()
     }
     var activePanel: RightPanel?
     var showNowPlaying = false
@@ -1185,10 +1322,6 @@ final class PlayerService {
     /// catches the analyses up).
     @ObservationIgnored private var pickDeferredByPower = false
     @ObservationIgnored private var powerStateObservers: [NSObjectProtocol] = []
-    /// 应用内省电开关上次已知值（fix227-B）：开
-    /// 关翻转检测用，无关 defaults 写入不触发
-    /// 恢复路径。
-    @ObservationIgnored private var lastKnownAppPowerSaving = false
     /// Cache limit last folded into the engine settings.
     @ObservationIgnored private var chainSettingsCacheLimit: Int64 = -1
     /// Last chain-settings refresh (heat fix H34: the
@@ -1212,6 +1345,14 @@ final class PlayerService {
     /// save only encodes when it is set.
     @ObservationIgnored private var statePersistDirty = true
     @ObservationIgnored private var positionTickerTask: Task<Void, Never>?
+    /// fix227-C ⑦ 外推时钟：位置环每 tick 以引擎采样喂入，
+    /// UI/进度条/歌词读 estimatedPlaybackTime 外推值；
+    /// progress 发布降为 2Hz（见 handlePositionTick）。
+    @ObservationIgnored private var timelineClock = PlaybackTimelineClock()
+    @ObservationIgnored private var lastProgressPublishAt = Date.distantPast
+    /// NowPlaying elapsed 写入节拍的独立记账：与改前同一
+    /// 0.45/1.9 位置差门，不随 progress 发布降频变化。
+    @ObservationIgnored private var lastNowPlayingElapsedSent: TimeInterval?
     @ObservationIgnored private var tickerGeneration = 0
     /// Frozen-position buffering backstop (the chain reports
     /// `.loading` itself; this covers a deck whose position
@@ -2471,6 +2612,9 @@ final class PlayerService {
     /// 刷新并重启采样环。四处表面（播放页歌词、锁屏、
     /// 灵动岛、控制中心）从同一锚点出发。
     private func reanchorSystemSurfaces(landed: TimeInterval) {
+        // fix227-C ⑦ 系统面重锚同帧重锚外推时钟，四处
+        // 表面（播放页/锁屏/灵动岛/控制中心）同锚点。
+        reanchorTimelineClock(to: landed, rate: timelineEffectiveRate)
         NowPlayingManager.shared.reanchor(elapsed: landed, rate: nowPlayingAnchorRate)
         #if os(iOS)
         refreshSystemLyricSurfaces()
@@ -2552,12 +2696,18 @@ final class PlayerService {
         // didSet only applies while playing), so re-assert it.
         autoMixEngine.rate = playbackRate
         autoMixEngine.play()
+        // fix227-C ⑦ 恢复播放即时重锚：以链实测位置与
+        // 当前速率起锚，周期采样随后只做漂移吸收。
+        timelineClock.reanchor(to: backendPosition, rate: Double(playbackRate))
         startPositionTicker()
         restartLyricSampling()
     }
 
     private func backendPause() {
         autoMixEngine.pause()
+        // fix227-C ⑦ 暂停落定冻结外推时钟在引擎实测
+        // 位置（速率 0），暂停期读数不漂移。
+        timelineClock.reanchor(to: backendPosition, rate: 0)
     }
 
     private func backendSetRate(_ rate: Float) {
@@ -2610,6 +2760,10 @@ final class PlayerService {
     /// lands (or the deadline passes).
     private func beginLyricSeek(to seconds: TimeInterval) {
         guard seconds.isFinite, seconds >= 0 else { return }
+        // fix227-C ⑦ seek 即时重锚：乐观锚在目标、速率
+        // 0 冻结，落地后由 beginSeekVerification 以引擎
+        // 落点重锚并恢复速率。
+        reanchorTimelineClock(to: seconds, rate: 0)
         lyricSeekTarget = (seconds, Date().addingTimeInterval(5))
         // A new seek supersedes any verification still running
         // for the previous landing.
@@ -2626,6 +2780,10 @@ final class PlayerService {
     /// sampling loop runs the checkpoints.
     private func beginSeekVerification(landed: TimeInterval) {
         guard landed.isFinite, let trackKey = currentTrack?.playbackKey else { return }
+        // fix227-C ⑦ seek 落地即时重锚：外推时钟与发布
+        // 值同帧落到引擎落点，后续漂移由复核检查点与
+        // 周期采样吸收。
+        reanchorTimelineClock(to: landed, rate: timelineEffectiveRate)
         seekVerification = (trackKey: trackKey, anchorPosition: landed,
                             accumulatedPlaying: 0, lastSampleDate: Date(),
                             wasPlaying: isPlaying,
@@ -3507,7 +3665,12 @@ final class PlayerService {
         // thumb, duration correction, fade self-healing, handoff
         // upkeep). Lyric time is fed by the transition-scheduled
         // sampling loop below; the ticker never rewrites a lyric
-        // sample. Cadence: 0.1 s in the foreground; in the
+        // sample. fix227-C ⑦: the 0.1 s foreground cadence is
+        // the engine sampling rate feeding the extrapolation
+        // clock (stall/handoff watchdogs keep their timing);
+        // the observable progress publish inside the tick is
+        // thinned to 2 Hz and UI surfaces read extrapolated
+        // values between publishes. Cadence: 0.1 s in the foreground; in the
         // background it rides the shared 1 s beat grid with the
         // AutoMix clock and lyric sampling (fix203), with a
         // 0.25 s fast lane for the last 10 s, seek holds and an
@@ -3696,6 +3859,18 @@ final class PlayerService {
             chainStallSince = nil
         }
 
+        // fix227-C ⑦ 引擎采样喂外推时钟：位置环保持
+        // 100ms 采样节拍（停滞检测/接缝看门狗等播放
+        // 关键路径不变），采样只喂时钟做漂移吸收
+        // （死区 0.045s、硬重锚 0.35s），UI 读外推值。
+        // seek 乐观锚/续播定位期间不喂（引擎位置尚未
+        // 到达目标），落地重锚后恢复喂入。缓冲时有效
+        // 速率 0，时钟冻结在实测位置不外推假进度。
+        if lyricSeekTarget == nil, !isRestoringSeek {
+            timelineClock.synchronizePeriodic(
+                to: seconds, rate: timelineEffectiveRate, duration: duration)
+        }
+
         // Position is enqueued to disk every 5 seconds
         // while playing (background serial queue; heat
         // fix H38, was 1 s), so a force-quit (no
@@ -3720,7 +3895,7 @@ final class PlayerService {
                 backendPause()
                 backendGain = chainRestingGain
                 // 暂停落定后以链的实际位置冻结歌词，避免停在淡出前的位置。
-                progress = livePlaybackTime
+                reanchorTimelineClock(to: livePlaybackTime, rate: 0)
                 updateSystemLyric()
             } else if isPlaying, abs(backendGain - chainRestingGain) > 0.01, !transitionOwnsGain {
                 // An active transition ramp owns the gain;
@@ -3757,33 +3932,50 @@ final class PlayerService {
         updateHandoffPreparation(position: seconds)
         updateAutoMixPillWatchdog(position: seconds)
 
-        // The scrubber does not need per-tick publishes. Half a
-        // second is still smoother than the eye needs. While a seek
-        // is in flight the thumb stays at the requested target
-        // instead of bouncing back to the pre-seek position.
+        // While a seek is in flight the thumb stays at the
+        // requested target instead of bouncing back to the
+        // pre-seek position.
         let displayPosition = lyricSeekTarget?.target ?? seconds
         // After an engine-chain track end the queue-end path reset
         // progress to 0; do not bounce it back to the end position.
         let suppressEndedPublish = chainPlaybackEnded && !isPlaying
-        // 后台把进度发布门放宽到约 0.5 Hz（1.9 秒位置差门，1 s 网格 tick 下约每两拍发布一次）：
-        // 锁屏进度由系统按锚点外推，不依赖发布频率；前台
-        // 保持 0.45 的细腻度。tab 过渡期（fix176）同后台
-        // 口径放宽：0.35s 动画内进度推进不足 1.9 不发布，
-        // 过渡结束下一 tick 按累计差补发，迷你栏与播放页
-        // 不陪跑重算。
-        if !suppressEndedPublish, abs(displayPosition - progress) > (isInBackground || TabTransitionGate.shared.isActive ? 1.9 : 0.45) {
-            progress = displayPosition
-            NowPlayingManager.shared.updateElapsed(
-                nowPlayingAnchorElapsed,
-                rate: nowPlayingAnchorRate
-            )
-            // 全状态落盘（编码最多 1000 首队列）后台不再周期
-            // 执行：后台只保留 10 秒级的位置文件落盘（上方
-            // persistPosition），全状态靠曲目变化、暂停与进
-            // 后台瞬间的即时保存兜底。
-            if isPlaying, !isInBackground,
-               Date().timeIntervalSince(lastProgressPersistAt) >= 5 {
-                savePlaybackProgress()
+        if !suppressEndedPublish {
+            // fix227-C ⑦ NowPlaying elapsed 写入节拍不变：
+            // 与改前同一位置差门（前台 0.45、后台/tab
+            // 过渡 1.9）独立记账，锁屏/灵动岛/LA 进度
+            // 精度不随 progress 发布降频变化；锚点仍取
+            // 引擎实测位置（nowPlayingAnchorElapsed）。
+            let elapsedGate = (isInBackground || TabTransitionGate.shared.isActive) ? 1.9 : 0.45
+            if lastNowPlayingElapsedSent.map({ abs(displayPosition - $0) > elapsedGate }) ?? true {
+                lastNowPlayingElapsedSent = displayPosition
+                NowPlayingManager.shared.updateElapsed(
+                    nowPlayingAnchorElapsed,
+                    rate: nowPlayingAnchorRate
+                )
+            }
+            // fix227-C ⑦ progress 发布降为 2Hz（墙钟
+            // 0.5s 节拍，与倍速无关）：进度条/时间行/环
+            // 改读外推值逐帧呈现，2Hz 发布只驱动歌词
+            // 同步器等粗粒度消费者。后台与 tab 过渡期
+            // （fix176）放宽到 2s 节拍：0.35s 过渡动画
+            // 内不发布、结束下一节拍补发，迷你栏与
+            // 播放页不陪跑重算。seek/切歌/暂停等事件
+            // 经 reanchorTimelineClock 即时发布，不等
+            // 节拍。值未变（缓冲冻结）不写，零失效重绘。
+            let publishInterval = (isInBackground || TabTransitionGate.shared.isActive) ? 2.0 : 0.5
+            if Date().timeIntervalSince(lastProgressPublishAt) >= publishInterval {
+                lastProgressPublishAt = Date()
+                if progress != displayPosition {
+                    progress = displayPosition
+                }
+                // 全状态落盘（编码最多 1000 首队列）后台不再周期
+                // 执行：后台只保留 10 秒级的位置文件落盘（上方
+                // persistPosition），全状态靠曲目变化、暂停与进
+                // 后台瞬间的即时保存兜底。
+                if isPlaying, !isInBackground,
+                   Date().timeIntervalSince(lastProgressPersistAt) >= 5 {
+                    savePlaybackProgress()
+                }
             }
         }
     }
@@ -4301,7 +4493,9 @@ final class PlayerService {
             self.backendGain = self.chainRestingGain
             // 淡出期间链还在走：暂停落定后以实际位置冻结歌词与进度，
             // 否则暂停状态下高亮停在淡出开始前的位置。
-            self.progress = self.livePlaybackTime
+            // fix227-C ⑦ 冻结外推时钟同点（backendPause
+            // 已以引擎位置重锚，此处同帧对齐发布值）。
+            self.reanchorTimelineClock(to: self.livePlaybackTime, rate: 0)
             self.updateSystemLyric()
             // Persist the frozen position now; the periodic persist
             // stops once paused, so without this the saved position
@@ -4417,7 +4611,9 @@ final class PlayerService {
         guard seconds.isFinite, seconds >= 0 else { return }
         lastScrubPreviewAt = Date()
         let target = min(seconds, duration > 0 ? duration : seconds)
-        progress = target
+        // fix227-C ⑦ 拖动预览冻结外推时钟在预览位，
+        // 松手 seek 落地后重锚恢复。
+        reanchorTimelineClock(to: target, rate: 0)
         updateSystemLyric()
     }
 
@@ -4853,7 +5049,7 @@ final class PlayerService {
         handoffAwaitingFirstAudio = false
         // 队列自然播完：把进度归零再持久化，下次启动不会又停在
         // 结尾位置（否则会显示成上一次听完时的进度）。
-        progress = 0
+        reanchorTimelineClock(to: 0, rate: 0)
         refreshLyricsSync()
         NowPlayingManager.shared.updateElapsed(0, rate: 0)
         savePlaybackProgress()
@@ -5795,7 +5991,10 @@ final class PlayerService {
         currentResolvedURL = loaded.url
         duration = autoMixEngine.playbackDuration(
             referenceDuration: incoming.duration) ?? incoming.duration
-        progress = backendPosition
+        // fix227-C ⑦ AutoMix 接缝交接即时重锚：外推
+        // 时钟落到入站曲实测位置，不带出站曲锚点跨缝
+        // 外推（周期采样的硬重锚只作兜底）。
+        reanchorTimelineClock(to: backendPosition, rate: timelineEffectiveRate)
         qualitySelectionTier = currentQuality
         requestedQualityTier = SettingsManager.shared.effectiveAudioQuality
         clearServedQuality(for: incoming)
@@ -5951,20 +6150,18 @@ final class PlayerService {
         return orderGateAllows(next.normalizedForLXPlayback())
     }
 
-    /// Power-constraint deferral state (fix222,
-    /// unified source fix227-B): non-essential
-    /// analysis and beyond-next prefetch wait while
-    /// the unified constraint holds — Low Power Mode,
-    /// a serious-or-worse thermal state, or the
-    /// in-app power-saving switch
-    /// (`PowerConstraintPolicy`, shared with the
-    /// render-surface degradation table). Cached
-    /// analyses and the imminent seam's head/tail
-    /// analysis are never deferred, and the settle
-    /// deadline still bounds every deferral, so
-    /// playback is never affected.
+    /// Low-power / thermal deferral state (fix222):
+    /// non-essential analysis and beyond-next prefetch
+    /// wait while the device is in low-power mode or
+    /// thermally serious/critical. Cached analyses and
+    /// the imminent seam's head/tail analysis are
+    /// never deferred, and the settle deadline still
+    /// bounds every deferral, so playback is never
+    /// affected.
     private var powerConstrained: Bool {
-        PowerConstraintPolicy.isConstrainedNow
+        ProcessInfo.processInfo.isLowPowerModeEnabled
+            || ProcessInfo.processInfo.thermalState.rawValue
+            >= ProcessInfo.ThermalState.serious.rawValue
     }
 
     private func registerPowerStateObservers() {
@@ -5982,28 +6179,6 @@ final class PlayerService {
                 }
             })
         }
-        // 应用内省电开关翻转同样走恢复路径：开关
-        // 落盘触发 UserDefaults 变更通知，只在开
-        // 关值真翻转时处理（无关 defaults 写入不
-        // 惊动补跑）；关→开时 handlePowerStateChange
-        // 的受限守卫直接返回，延迟在下一次门控读
-        // 实时状态时自然生效。
-        lastKnownAppPowerSaving =
-            PowerConstraintPolicy.appPowerSavingEnabled
-        powerStateObservers.append(center.addObserver(
-            forName: UserDefaults.didChangeNotification,
-            object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                let current =
-                    PowerConstraintPolicy.appPowerSavingEnabled
-                guard current != self.lastKnownAppPowerSaving
-                else { return }
-                self.lastKnownAppPowerSaving = current
-                self.handlePowerStateChange()
-            }
-        })
     }
 
     /// Power state recovered: re-run a deferred pick
@@ -7029,6 +7204,11 @@ final class PlayerService {
         // kill during source resolution would restore the old track's
         // position file against this track's queue entry.
         persistPosition(progress)
+        // fix227-C ⑦ 切歌即时重锚：新曲外推时钟落在
+        // 起播位、速率 0，首帧音频后由位置环采样接管
+        // （速率失配即硬重锚，不带旧曲锚点外推）。
+        timelineClock.reanchor(to: progress, rate: 0)
+        lastProgressPublishAt = Date()
 #if os(iOS)
         // 切歌同步点：新曲目立即发布到桌面小组件（封面未到先占位）。
         HomeWidgetStatePublisher.shared.publish(
