@@ -20,13 +20,14 @@ enum SearchTimingLog {
 import UIKit
 #endif
 
-// 搜索页（2026-12-15 整页重写）：底层按系统代码走——
-// Tab(role:.search) + 系统 .searchable 挂搜索栈根、无
-// isPresented 绑定、呈现全程不切换；查询只有 SearchView
+// 搜索页（2026-12-15 整页重写）：查询只有 SearchView
 // 的 searchText 一份状态，模型只做数据层（405 治理、
-// 缓存、在途合并、热搜链保留）。旧补丁层（呈现切换、
-// 焦点一次性消费、背景锚点挂载、双源查询同步、侧滑
-// 返回快照+形变副本）已全部删除。
+// 缓存、在途合并、热搜链保留）。iOS tab 根页自 fix220
+// 起用页内搜索条头部区（标题下搜索条、激活形变、
+// 平台分段条），系统 .searchable 只保留给 macOS tab
+// 根页；push/盖层形态用顶部自绘条。旧补丁层（呈现
+// 切换、焦点一次性消费、背景锚点挂载、双源查询同步、
+// 侧滑返回快照+形变副本）已全部删除。
 
 @MainActor
 @Observable
@@ -1611,12 +1612,32 @@ struct SearchView: View {
     /// 同步后的值做数据层工作，不再有第二份查询状态。
     @State private var searchText: String = ""
     @FocusState private var searchFieldFocused: Bool
-    /// fix214：搜索圆钮靠 .searchTabSelection 恢复，
-    /// 该激活方式会在进搜索页时自动获焦弹键盘。入口
-    /// 短窗内抑制自动获焦；窗口过后用户点搜索框照常
-    /// 获焦，搜索武装逻辑不变。
-    @State private var suppressSearchAutoFocusUntil: Date?
-    @State private var searchAutoFocusSuppressionTask: Task<Void, Never>?
+    /// fix220：页内搜索条激活态（条上移顶部行、平台
+    /// 胶囊形变 × 球、分段条出现）。与键盘焦点分离：
+    /// 滚动收键盘只失焦、激活态保留，点 × 才回落。
+    @State private var searchBarActivated = false
+    /// 头部区高度（fix220，头部区经 preference 上报）：
+    /// 分类吸顶条据此让位，初值展开态 103。
+    @State private var headerZoneHeight: CGFloat = 103
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// 搜索条形变动画（量测 0.22s，Reduce Motion 时
+    /// 降级近瞬时）。
+    private var searchActivationAnimation: Animation {
+        Theme.Animation.gated(
+            .spring(response: 0.22, dampingFraction: 0.85),
+            reduceMotion: reduceMotion)
+    }
+
+    /// iOS tab 根页走页内搜索条头部区（fix220）；macOS
+    /// 与 push/盖层形态维持原路径。
+    private var usesHeaderZone: Bool {
+        #if os(iOS)
+        return isTabRoot
+        #else
+        return false
+        #endif
+    }
     /// 长按菜单触发的批量下载（取到曲目后呈现下载页）。
     @State private var downloadSheetTracks: [Track] = []
     @State private var showDownloadSheet = false
@@ -1675,7 +1696,7 @@ struct SearchView: View {
                 }
             }
             .modifier(SearchSystemFieldModifier(
-                isEnabled: usesSystemSearchField,
+                isEnabled: usesSystemSearchField && !usesHeaderZone,
                 text: $searchText,
                 focused: $searchFieldFocused
             ))
@@ -1685,24 +1706,24 @@ struct SearchView: View {
             .onChange(of: searchText) { _, newValue in
                 model.setQuery(newValue)
             }
-            .onAppear {
-                if isTabRoot { suppressInitialSearchFocus() }
-            }
             .onChange(of: searchFieldFocused) { _, focused in
-                guard focused, let until = suppressSearchAutoFocusUntil, Date() < until else { return }
-                searchFieldFocused = false
-                DiagnosticLogStore.shared.append(
-                    level: .info, category: "搜索",
-                    message: "搜索页自动获焦已抑制",
-                    detail: "点搜索框后手动获焦",
-                    runCategory: .interface)
+                // 页内条获焦即激活（点条/程序化聚焦同路）：
+                // 形变与键盘同事务起升。系统搜索条形态
+                // （macOS）不走激活态。
+                guard focused, usesHeaderZone, !searchBarActivated else { return }
+                withAnimation(searchActivationAnimation) {
+                    searchBarActivated = true
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: .echoOpenSearch)) { _ in
                 // 程序化打开全站搜索（详情页搜索球等入口）：
                 // 清空查询进干净根页；点底栏搜索球切 tab
                 // 不走这条通知，查询与结果原样保留。
                 searchText = ""
-                if isTabRoot { suppressInitialSearchFocus() }
+                searchFieldFocused = false
+                withAnimation(searchActivationAnimation) {
+                    searchBarActivated = false
+                }
             }
             .task(id: "\(model.tab.rawValue)-\(model.platform.rawValue)-\(trimmedQuery)-\(model.platform.isPluginAvailable)-\(model.hotPlatform.isPluginAvailable)") {
                 if trimmedQuery.isEmpty {
@@ -1718,6 +1739,11 @@ struct SearchView: View {
                         model.markDebounced(query: trimmedQuery)
                     }
                     await model.load(tab: model.tab)
+                }
+            }
+            .onPreferenceChange(SearchHeaderZoneHeightKey.self) { height in
+                if height > 0, abs(height - headerZoneHeight) > 0.5 {
+                    headerZoneHeight = height
                 }
             }
             .sheet(isPresented: $showDownloadSheet) {
@@ -1748,7 +1774,11 @@ struct SearchView: View {
                         .padding(.bottom, -20)
                         .id(Self.resultsTopAnchor)
                     if trimmedQuery.isEmpty {
-                        rootContent
+                        if usesHeaderZone && searchBarActivated {
+                            recentSearchContent
+                        } else {
+                            rootContent
+                        }
                     } else {
                         resultsContent
                     }
@@ -1761,7 +1791,9 @@ struct SearchView: View {
             // 折叠小标题栏下方钉住，判定状态在修饰符
             // 子树内、本页 body 不随滚动帧重算；挂在
             // tabRootHeader 内侧，与广场吸顶同序。
-            .modifier(SearchCategoryStickyModifier {
+            .modifier(SearchCategoryStickyModifier(
+                topBarHeight: usesHeaderZone ? headerZoneHeight : 44
+            ) {
                 categoryRowFloating
             })
             .onChange(of: model.tab) { _, _ in
@@ -1783,7 +1815,7 @@ struct SearchView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .top) {
-            if !usesSystemSearchField {
+            if !isTabRoot {
                 inlineSearchBar
                     .padding(.bottom, Theme.Spacing.md)
                     .cyanStaticSurface(in: Rectangle())
@@ -1792,7 +1824,17 @@ struct SearchView: View {
 
         if isTabRoot {
             #if os(iOS)
-            scroll.tabRootHeader(title: "搜索") { platformBall }
+            scroll.modifier(SearchHeaderZoneModifier(
+                searchText: $searchText,
+                focused: $searchFieldFocused,
+                activated: $searchBarActivated,
+                platform: platformBinding,
+                queryIsEmpty: trimmedQuery.isEmpty,
+                activationAnimation: searchActivationAnimation,
+                onSubmit: { submitSearchAfterInputMethodCommits() },
+                onActivate: { activateSearchBar() },
+                onDeactivate: { deactivateSearchBar() }
+            ))
             #else
             // 非 iOS 的 tabRootHeader 不渲染尾随控件，
             // 平台胶囊改挂工具栏，避免 macOS 失去切换入口。
@@ -2003,7 +2045,59 @@ struct SearchView: View {
                     .frame(minHeight: 300)
             }
         }
-        .padding(.top, Theme.Spacing.xxl)
+        // tab 根页头部区已给出条下间距，根内容不再叠
+        // 顶部留白；push 形态保持原间距。
+        .padding(.top, isTabRoot ? Theme.Spacing.none : Theme.Spacing.xxl)
+    }
+
+    /// 激活空查询态的最近搜索（fix220）：词条行
+    /// （放大镜+词+右箭头），点按即搜；无历史时回
+    /// 热搜区，不留空白页。
+    @ViewBuilder
+    private var recentSearchContent: some View {
+        if history.entries.isEmpty {
+            hotSection
+        } else {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("最近搜索")
+                        .font(AppFont.font(.title3, weight: .semibold))
+                    Spacer()
+                    Button("清空") { history.clear() }
+                        .font(AppFont.font(.subheadline))
+                        .foregroundStyle(.secondary)
+                }
+                VStack(spacing: Theme.Spacing.none) {
+                    ForEach(Array(history.entries.prefix(8).enumerated()), id: \.element) { index, item in
+                        Button {
+                            performSearch(item)
+                        } label: {
+                            HStack(spacing: Theme.Spacing.xl) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24, alignment: .leading)
+                                Text(item)
+                                    .font(AppFont.font(size: 16))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer(minLength: Theme.Spacing.none)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        if index < min(history.entries.count, 8) - 1 {
+                            Divider().padding(.leading, 36)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+        }
     }
 
     private var historySection: some View {
@@ -2926,25 +3020,23 @@ struct SearchView: View {
 
     // MARK: - Submit
 
-    private func suppressInitialSearchFocus() {
-        // fix216: 350ms missed the system search
-        // activation, which lands after the tab
-        // transition (build-192 log: search ran with
-        // no suppression line). One second covers the
-        // transition; a manual tap inside the window
-        // is swallowed once and works on the next tap.
-        suppressSearchAutoFocusUntil = Date().addingTimeInterval(1.0)
-        if searchFieldFocused { searchFieldFocused = false }
-        DiagnosticLogStore.shared.append(
-            level: .info, category: "搜索",
-            message: "搜索页自动获焦抑制窗开启",
-            detail: "窗口 1 秒，窗内自动获焦将被解除",
-            runCategory: .interface)
-        searchAutoFocusSuppressionTask?.cancel()
-        searchAutoFocusSuppressionTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(1_000))
-            guard !Task.isCancelled else { return }
-            suppressSearchAutoFocusUntil = nil
+    /// 点按页内搜索条激活：形变与键盘同事务起升
+    /// （fix220）。页内 TextField 默认不自动获焦，
+    /// 进页不弹键盘由构造保证，fix214/216 的抑制
+    /// 窗整删。
+    private func activateSearchBar() {
+        withAnimation(searchActivationAnimation) {
+            searchBarActivated = true
+            searchFieldFocused = true
+        }
+    }
+
+    /// × 球回落：失焦 + 反向形变回平台胶囊，查询
+    /// 词保留（结果页保持），清词走条内小钮。
+    private func deactivateSearchBar() {
+        searchFieldFocused = false
+        withAnimation(searchActivationAnimation) {
+            searchBarActivated = false
         }
     }
 
@@ -2954,6 +3046,13 @@ struct SearchView: View {
         guard !query.isEmpty else { return }
         searchText = query
         searchFieldFocused = false
+        // 热搜/历史点按即搜：搜索条同步上移顶部行，
+        // 结果页条常驻（fix220）。
+        if usesHeaderZone && !searchBarActivated {
+            withAnimation(searchActivationAnimation) {
+                searchBarActivated = true
+            }
+        }
         history.add(query)
         model.setQuery(query)
         model.markDebounced(query: query)
@@ -2997,11 +3096,16 @@ private struct SearchCategoryStickyModifier<Bar: View>: ViewModifier {
     @State private var inlineBarFrame: CGRect = .zero
     @Environment(\.detailTopBarInset) private var statusBarInset
 
-    /// 折叠标题栏行高（与 TabRootHeader.barHeight
-    /// 同值）：浮动条钉在其下沿 + 间距。
-    private let collapsedBarHeight: CGFloat = 44
+    /// 顶部栏高（fix220）：页内搜索条头部区高随激活
+    /// 变化由页面传入；其余形态为折叠标题栏行高
+    /// 44（与 TabRootHeader 同值）。浮动条钉在其
+    /// 下沿 + 间距。
+    let topBarHeight: CGFloat
 
-    init(@ViewBuilder bar: @escaping () -> Bar) {
+    private var collapsedBarHeight: CGFloat { topBarHeight }
+
+    init(topBarHeight: CGFloat = 44, @ViewBuilder bar: @escaping () -> Bar) {
+        self.topBarHeight = topBarHeight
         self.bar = bar
     }
 
@@ -3015,6 +3119,7 @@ private struct SearchCategoryStickyModifier<Bar: View>: ViewModifier {
                 content
                 bar()
                     .offset(y: pinTop + (pinned ? 0 : -10))
+                    .gatedAnimation(Theme.Animation.standard, value: pinTop)
                     .opacity(pinned ? 1 : 0)
                     .allowsHitTesting(pinned)
                     .accessibilityHidden(!pinned)
@@ -3031,12 +3136,421 @@ private struct SearchCategoryStickyModifier<Bar: View>: ViewModifier {
     }
 }
 
+/// 头部区高度上报（fix220）：分类吸顶条据此把钉住
+/// 位置让到搜索条区下沿，区高随激活/分段条变化。
+private struct SearchHeaderZoneHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+#if os(iOS)
+/// 搜索 tab 根页头部区（fix220）：大标题行 + 页内搜索
+/// 条 + 激活态平台分段条。未激活时搜索条在标题下
+/// （实色胶囊）；点按激活后标题行收起、搜索条上移
+/// 53pt 至顶部行并转玻璃，右上平台胶囊同事务形变
+/// 成 × 玻璃球（同 glassEffectID，GlassEffectContainer
+/// 插值形状与材质）；× 回落反向形变、查询词保留。
+/// 滚动时大标题折叠为居中小标题（与 TabRootHeader
+/// 同口径），搜索条钉在区内不随滚动。区高经
+/// preference 上报给分类吸顶条。
+private struct SearchHeaderZoneModifier: ViewModifier {
+    @Binding var searchText: String
+    var focused: FocusState<Bool>.Binding
+    @Binding var activated: Bool
+    @Binding var platform: LXCatalogPlatform
+    let queryIsEmpty: Bool
+    let activationAnimation: Animation
+    let onSubmit: () -> Void
+    let onActivate: () -> Void
+    let onDeactivate: () -> Void
+
+    @State private var scrollOffset: CGFloat = 0
+    @Namespace private var glassNamespace
+    @Environment(\.detailTopBarInset) private var statusBarInset
+
+    private let expandedTitleHeight: CGFloat = 54
+    private let collapsedTitleHeight: CGFloat = 44
+    private let barHeight: CGFloat = 41
+    private let fadeDepth: CGFloat = 46
+
+    private var collapseProgress: CGFloat {
+        min(1, max(0, (scrollOffset - 2) / 26))
+    }
+
+    private var titleRowHeight: CGFloat {
+        activated ? 0
+            : expandedTitleHeight
+                - (expandedTitleHeight - collapsedTitleHeight) * collapseProgress
+    }
+
+    private var segmentVisible: Bool { activated && queryIsEmpty }
+
+    /// 区高（状态栏下沿起算）：标题行 + 条上间距 +
+    /// 搜索条 + 分段条 + 底距。展开 103、激活 50、
+    /// 激活空查询 94。
+    private var zoneHeight: CGFloat {
+        titleRowHeight + (activated ? 5 : 4) + barHeight
+            + (segmentVisible ? 44 : 0) + 4
+    }
+
+    private func smoothstep(_ edge0: CGFloat, _ edge1: CGFloat, _ x: CGFloat) -> Double {
+        let t = min(1, max(0, (x - edge0) / (edge1 - edge0)))
+        return Double(t * t * (3 - 2 * t))
+    }
+
+    private var largeTitleOpacity: Double {
+        activated ? 0 : 1 - smoothstep(0, 0.55, collapseProgress)
+    }
+
+    private var smallTitleOpacity: Double {
+        activated ? 0 : smoothstep(0.4, 1, collapseProgress)
+    }
+
+    func body(content: Content) -> some View {
+        GeometryReader { proxy in
+            let statusTop = statusBarInset ?? proxy.safeAreaInsets.top
+            let phantom = max(0, proxy.safeAreaInsets.top - statusTop)
+            ZStack(alignment: .top) {
+                content
+                    .safeAreaInset(edge: .top, spacing: Theme.Spacing.none) {
+                        Color.clear.frame(height: max(0, zoneHeight - phantom))
+                    }
+                    .onScrollGeometryChange(
+                        for: CGFloat.self,
+                        of: { $0.contentOffset.y + $0.contentInsets.top }
+                    ) { _, newValue in
+                        if abs(scrollOffset - newValue) > 0.5 {
+                            scrollOffset = newValue
+                        }
+                    }
+                headerZone(statusTop: statusTop)
+                    .offset(y: -phantom)
+            }
+            .preference(key: SearchHeaderZoneHeightKey.self, value: zoneHeight)
+        }
+        .navigationTitle("搜索")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private func headerZone(statusTop: CGFloat) -> some View {
+        VStack(spacing: Theme.Spacing.none) {
+            zoneRows
+            if segmentVisible {
+                platformSegmentBar
+            }
+        }
+        .padding(.bottom, 4)
+        .frame(maxWidth: .infinity)
+        .background(alignment: .top) { backdrop(statusTop: statusTop) }
+        .animation(activationAnimation, value: activated)
+        .animation(activationAnimation, value: segmentVisible)
+    }
+
+    /// 标题行 + 搜索条行：iOS 26 放进同一
+    /// GlassEffectContainer，平台胶囊与 × 球同
+    /// glassEffectID 在容器内插值形变（与详情页
+    /// ArtistTopBar 同一官方路径）；旧系统直排，
+    /// 形变走 matchedGeometry。
+    @ViewBuilder
+    private var zoneRows: some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 8) {
+                rowsStack
+            }
+        } else {
+            rowsStack
+        }
+    }
+
+    private var rowsStack: some View {
+        VStack(spacing: Theme.Spacing.none) {
+            titleRow
+            barRow
+        }
+    }
+
+    /// 折叠/激活后区下毛玻璃渐隐底（与 TabRootHeader
+    /// 折叠栏同口径）：内容滚到区下时溶进毛玻璃。
+    private func backdrop(statusTop: CGFloat) -> some View {
+        let total = statusTop + zoneHeight + fadeDepth
+        let opacity = min(collapseProgress * 1.4, 1) * 0.55
+        return Rectangle()
+            .fill(Theme.Glass.staticMaterial)
+            .opacity(opacity)
+            .frame(height: total)
+            .mask {
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: (statusTop + zoneHeight * 0.5) / total),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .offset(y: -statusTop)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    private var titleRow: some View {
+        HStack(alignment: .center, spacing: Theme.Spacing.xl) {
+            Text("搜索")
+                .font(AppFont.systemFont(.largeTitle, weight: .bold))
+                .accessibilityAddTraits(.isHeader)
+                .opacity(largeTitleOpacity)
+            Spacer(minLength: Theme.Spacing.xl)
+            if !activated {
+                platformCapsule
+            }
+        }
+        .padding(.horizontal, 20)
+        .frame(height: titleRowHeight)
+        .clipped()
+        .overlay {
+            Text("搜索")
+                .font(AppFont.systemFont(.headline, weight: .semibold))
+                .opacity(smallTitleOpacity)
+                .allowsHitTesting(false)
+        }
+        .allowsHitTesting(!activated)
+        .accessibilityHidden(activated)
+    }
+
+    private var barRow: some View {
+        HStack(spacing: 8) {
+            searchBar
+            if activated {
+                closeBall
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, activated ? 5 : 4)
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: Theme.Spacing.md) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.secondary)
+            TextField("搜索歌曲、歌手、专辑或歌单", text: $searchText)
+                .focused(focused)
+                .font(AppFont.font(size: 15))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .onSubmit { onSubmit() }
+            if !queryIsEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索词")
+            }
+        }
+        .padding(.horizontal, Theme.Spacing.xl)
+        .frame(maxWidth: .infinity)
+        .frame(height: barHeight)
+        .modifier(SearchBarSurfaceModifier(activated: activated))
+        .contentShape(Capsule())
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                if !activated { onActivate() }
+            }
+        )
+    }
+
+    /// 平台胶囊（未激活态）：与工具栏形态同内容同
+    /// 菜单，玻璃走形变路径（iOS 26 原生 glassEffect
+    /// + glassEffectID；旧系统 compatGlass +
+    /// matchedGeometry）。
+    @ViewBuilder
+    private var platformCapsule: some View {
+        let menu = Menu {
+            Picker("搜索平台", selection: $platform) {
+                ForEach(LXCatalogPlatform.searchCases) { item in
+                    capsuleMenuLabel(item)
+                        .tag(item)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: Theme.Spacing.sm) {
+                if platform != .aggregate {
+                    PlatformGlyph(platform: platform, size: 15)
+                }
+                Text(platform.displayName)
+                    .font(AppFont.font(size: 13, weight: .medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, Theme.Spacing.xl)
+            .frame(height: 34)
+            .contentShape(Capsule())
+        }
+        .accessibilityLabel("切换搜索平台，当前\(platform.displayName)")
+        .accessibilityHint("点按展开平台菜单")
+
+        if #available(iOS 26.0, *) {
+            menu
+                .glassEffect(.regular.interactive(), in: Capsule())
+                .glassEffectID("searchPlatformMorph", in: glassNamespace)
+        } else {
+            menu
+                .compatGlass(interactive: true, in: Capsule())
+                .matchedGeometryEffect(id: "searchPlatformMorph", in: glassNamespace)
+        }
+    }
+
+    @ViewBuilder
+    private func capsuleMenuLabel(_ item: LXCatalogPlatform) -> some View {
+        if item == .aggregate {
+            Text("聚合 · 默认")
+        } else {
+            Label {
+                Text(item.displayName)
+            } icon: {
+                PlatformGlyph(platform: item, size: 18)
+            }
+        }
+    }
+
+    /// × 玻璃球（激活态）：胶囊形变落点，右缘与
+    /// 胶囊同锚（右距 20），点按回落。
+    @ViewBuilder
+    private var closeBall: some View {
+        let button = Button {
+            onDeactivate()
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.primary)
+                .frame(width: 40, height: 40)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("关闭搜索")
+
+        if #available(iOS 26.0, *) {
+            button
+                .glassEffect(.regular.interactive(), in: Circle())
+                .glassEffectID("searchPlatformMorph", in: glassNamespace)
+        } else {
+            button
+                .compatGlass(interactive: true, in: Circle())
+                .matchedGeometryEffect(id: "searchPlatformMorph", in: glassNamespace)
+        }
+    }
+
+    /// 平台五段分段条（资料库同款系统液态玻璃横条：
+    /// 系统 segmented Picker 自带玻璃滑块，可点选
+    /// 也可滑动切换，参数与资料库 segmentBar 一致）。
+    private var platformSegmentBar: some View {
+        Picker("搜索平台", selection: $platform) {
+            ForEach(LXCatalogPlatform.searchCases) { item in
+                Text(segmentTitle(item)).tag(item)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.top, Theme.Spacing.xl)
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+
+    private func segmentTitle(_ item: LXCatalogPlatform) -> String {
+        switch item {
+        case .aggregate: return "聚合"
+        case .wy: return "网易云"
+        case .tx: return "QQ"
+        case .kg: return "酷狗"
+        case .kw: return "酷我"
+        }
+    }
+}
+
+/// 页内搜索条表面（fix220）：未激活实色胶囊（浅
+/// RGB238,236,240 / 深 RGB27,24,31，量测值），激活
+/// 转液态玻璃。结构恒定只切参数（与 compatGlass
+/// 同口径）：背景实色层与 glassEffect 常驻，激活时
+/// 实色淡出、玻璃切 regular；旧系统实色与静态
+/// 材质交叉淡化。关闭液态/过渡期降级静态材质。
+private struct SearchBarSurfaceModifier: ViewModifier {
+    let activated: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(AppAppearanceKeys.disableLiquid) private var disableLiquid = false
+    @Environment(\.tabTransitionActive) private var tabTransitionActive
+
+    private var solidFill: Color {
+        colorScheme == .dark
+            ? Color(red: 27 / 255, green: 24 / 255, blue: 31 / 255)
+            : Color(red: 238 / 255, green: 236 / 255, blue: 240 / 255)
+    }
+
+    func body(content: Content) -> some View {
+        let downgraded = disableLiquid || tabTransitionActive
+        if #available(iOS 26.0, *) {
+            content
+                .background {
+                    ZStack {
+                        Capsule().fill(solidFill)
+                            .opacity(activated ? 0 : 1)
+                        // 降级期（关液态/过渡中）激活态以
+                        // 静态材质垫底，玻璃切 identity
+                        // 时条面不透明消失。
+                        Capsule().fill(Theme.Glass.staticMaterial)
+                            .opacity(activated && downgraded ? 1 : 0)
+                    }
+                }
+                .glassEffect(
+                    activated && !downgraded
+                        ? Glass.regular.interactive()
+                        : Glass.identity,
+                    in: Capsule())
+        } else {
+            content.background {
+                ZStack {
+                    Capsule().fill(solidFill)
+                        .opacity(activated ? 0 : 1)
+                    Capsule().fill(Theme.Glass.staticMaterial)
+                        .opacity(activated ? 1 : 0)
+                }
+            }
+        }
+    }
+}
+#else
+/// 非 iOS 不走页内搜索条头部区（macOS 维持系统
+/// searchable 路径），此桩只满足类型存在。
+private struct SearchHeaderZoneModifier: ViewModifier {
+    @Binding var searchText: String
+    var focused: FocusState<Bool>.Binding
+    @Binding var activated: Bool
+    @Binding var platform: LXCatalogPlatform
+    let queryIsEmpty: Bool
+    let activationAnimation: Animation
+    let onSubmit: () -> Void
+    let onActivate: () -> Void
+    let onDeactivate: () -> Void
+
+    func body(content: Content) -> some View { content }
+}
+#endif
+
 /// 系统搜索条挂载（独立 modifier，升 SDK 只动这一处）：
-/// .searchable 挂搜索栈根内容、无 isPresented 绑定、默认
-/// placement——在搜索角色 tab 里搜索条由系统形变进底栏，
-/// 呈现全程不切换；进页自动获焦由 SearchView 入口
-/// 短窗抑制（fix214），用户点搜索框后手动获焦。
-/// 被 push 形态不挂系统搜索条。
+/// fix220 后仅 macOS tab 根页使用；iOS tab 根页走页内
+/// 搜索条头部区，push/盖层形态走顶部自绘条。
 private struct SearchSystemFieldModifier: ViewModifier {
     let isEnabled: Bool
     @Binding var text: String
