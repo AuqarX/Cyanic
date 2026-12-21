@@ -279,9 +279,12 @@ private struct LibraryZoomSourceModifier: ViewModifier {
 }
 
 /// 账号详情页的初始分区（fix173）：「我的」页四格
-/// 各自落到对应分区（关注/粉丝/听歌），总览为页顶。
+/// 各自落到对应分区（关注/歌单/粉丝/听歌），总览
+/// 为页顶。fix211 起四格全部改道进账号详情页对应
+/// 分区（歌单为新增分区），原直达页保留为详情页内
+/// 二级入口。
 enum ProviderProfileSection: String, Hashable, Sendable {
-    case overview, follows, fans, listening
+    case overview, follows, playlists, fans, listening
 }
 
 #if os(iOS)

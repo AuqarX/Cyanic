@@ -389,20 +389,19 @@ struct MyProfileView: View {
                 // 跳转目标，点按改走登录引导（见
                 // cardStatCell）。歌单格计数未落地时
                 // 显示「—」，不拿空数组的 0 冒充。
-                // 关注进关注歌手页（插件 library 通道
-                // 供数）；粉丝只有官方计数、插件无粉
-                // 丝列表能力，进账号页如实呈现计数
-                // （fix173，不编列表）。
+                // fix211 四格改道：全部进网易云账号详情
+                // 页对应分区（关注/歌单/粉丝/听歌），原
+                // 直达页保留为详情页内二级入口。
                 CardStat(slot: HeaderSlot(label: "关注", value: account.profile?.follows),
-                         destination: account.isLoggedIn ? .followedArtistsAll(.wy) : nil),
+                         destination: account.isLoggedIn ? .providerProfile(.wy, section: .follows) : nil),
                 CardStat(slot: HeaderSlot(label: "歌单",
                                           value: account.isLoggedIn && neteasePlaylistsSettled
                                             ? account.userPlaylists.count : nil),
-                         destination: account.isLoggedIn ? .neteaseAccountPlaylists : nil),
+                         destination: account.isLoggedIn ? .providerProfile(.wy, section: .playlists) : nil),
                 CardStat(slot: HeaderSlot(label: "粉丝", value: account.profile?.followeds),
                          destination: account.isLoggedIn ? .providerProfile(.wy, section: .fans) : nil),
                 CardStat(slot: HeaderSlot(label: "听歌", value: account.profile?.listenSongs),
-                         destination: account.isLoggedIn ? .listeningRank(.wy) : nil),
+                         destination: account.isLoggedIn ? .providerProfile(.wy, section: .listening) : nil),
             ],
             avatarAction: { cycleLoggedInPlatform() },
             login: {
@@ -433,8 +432,8 @@ struct MyProfileView: View {
         let value: Int?
     }
 
-    /// 账号卡四格之一：数值 + 可选跳转（关注/歌单/粉丝/
-    /// 听歌各自去向与改造前一致）。
+    /// 账号卡四格之一：数值 + 可选跳转（fix211 起四格
+    /// 全部进账号详情页对应分区）。
     private struct CardStat {
         let slot: HeaderSlot
         var destination: Destination? = nil
@@ -446,8 +445,10 @@ struct MyProfileView: View {
     /// + glassEffect .regular，#124），沉浸背景开启时浮
     /// 在封面背景上、文字随
     /// colorScheme 环境按背景明暗自适应；关闭时为普通
-    /// 分组卡面。账号管理入口维持现行（设置顶部账号卡），
-    /// 本卡纯展示（头像点按切换已登录平台、四格点按跳转除外）。
+    /// 分组卡面。账号管理入口维持现行（设置顶部账号卡）。
+    /// fix211：卡面空白区域点按进账号资料详情页（背景层
+    /// NavigationLink，头像点按切平台与四格子控件优先
+    /// 命中不冲突；未登录空白区走登录引导）。
     /// 已登录不显示「重新登录」按钮（现行口径）。
     @ViewBuilder
     private func accountCard(
@@ -525,6 +526,10 @@ struct MyProfileView: View {
                             .lineLimit(2)
                     }
                 }
+                // 纯文本区不参与命中（fix211）：点按落到
+                // 卡面背景层的详情入口，头像/四格/登录
+                // 按钮等子控件仍优先命中。
+                .allowsHitTesting(false)
                 Spacer(minLength: Theme.Spacing.none)
                 if !loggedIn {
                     Button(action: login) {
@@ -547,7 +552,37 @@ struct MyProfileView: View {
         }
         .padding(.horizontal, Theme.Spacing.page)
         .padding(.vertical, Theme.Spacing.section)
-        .background { profileCardGlass }
+        .background {
+            ZStack {
+                profileCardGlass
+                // 卡面空白区入口（fix211）：背景层控件
+                // 铺满卡面，子控件（头像手势、四格链接、
+                // 登录按钮）命中优先；已登录进账号详情
+                // 页总览，未登录走登录引导（与登录按钮
+                // 同路，插件未启用时落插件管理引导）。
+                if loggedIn {
+                    NavigationLink(
+                        value: Destination.providerProfile(platform, section: .overview)
+                    ) {
+                        Color.clear
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .contentShape(RoundedRectangle(
+                                cornerRadius: Theme.Radius.panel, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(verbatim: "查看\(title)账号资料"))
+                } else {
+                    Button(action: login) {
+                        Color.clear
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .contentShape(RoundedRectangle(
+                                cornerRadius: Theme.Radius.panel, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHidden(true)
+                }
+            }
+        }
         .overlay(alignment: .topTrailing) {
             // 右上角灰色小字提示（fix184）：头像点按
             // 切换平台的入口说明，纯文本不参与命中。
@@ -633,8 +668,10 @@ struct MyProfileView: View {
             stats: [
                 CardStat(slot: HeaderSlot(label: "关注", value: qqMusic.follows),
                          destination: .providerProfile(.tx, section: .follows)),
+                // fix211：QQ 歌单格改道进 QQ 账号详情页
+                // 歌单分区，全量页保留为货架二级入口。
                 CardStat(slot: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.tx]),
-                         destination: .platformPlaylistsAll(.tx)),
+                         destination: .providerProfile(.tx, section: .playlists)),
                 CardStat(slot: HeaderSlot(label: "粉丝", value: qqMusic.fans),
                          destination: .providerProfile(.tx, section: .fans)),
                 // 听歌格（fix173）：QQ 官方听歌口径是

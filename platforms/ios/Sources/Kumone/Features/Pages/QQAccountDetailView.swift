@@ -1,12 +1,13 @@
 #if os(iOS)
 import SwiftUI
 
-/// QQ 账号详情页（fix173 重做，取代 Echo-Music 时代的
-/// ProviderProfileStatusView 裸 List 页）：沉浸头 +
+/// QQ 账号详情页（fix173 重做，fix211 按 v3 定版
+/// 删沉浸头黑卡改浅色纵排）：160pt 头像居中 +
 /// 官方四格统计 + 听歌数据（SoundPower 今日/累计/
-/// 等级）+ 关注与粉丝（官方 RelationList 分页）+
-/// 我的歌单。数据全部走宿主官方读侧
-/// （QQDurationReporter），取不到显示「—」不编数。
+/// 等级）+ 关注与粉丝（官方 RelationList 分页，
+/// 分类条换液态玻璃滑块）+ 我的歌单。数据全部走
+/// 宿主官方读侧（QQDurationReporter），取不到显示
+/// 「—」不编数。
 /// 官方关注页的小组/话题两 tab 无公开接口证据，
 /// 不做假入口（能力缺口见 fix173 报告）。
 struct QQAccountDetailView: View {
@@ -124,6 +125,7 @@ struct QQAccountDetailView: View {
                         relationsCard
                             .id("relations")
                         PlatformAccountPlaylists(platform: .tx)
+                            .id("playlists")
                     } else if PluginLoginRouting.isPluginManaged(.tx) {
                         EmptyStateView(
                             icon: "person.crop.circle.badge.plus",
@@ -152,21 +154,40 @@ struct QQAccountDetailView: View {
             .task {
                 await refresh()
                 scrollToInitialSection(proxy)
+                // 歌单货架自带加载任务、晚于本页 refresh
+                // 落地时分区高度才定型，歌单分区初始定位
+                // 再对一次（fix211）。
+                if initialSection == .playlists {
+                    try? await Task.sleep(for: .milliseconds(600))
+                    guard !Task.isCancelled else { return }
+                    scrollToInitialSection(proxy)
+                }
             }
             .refreshable { await refresh() }
         }
     }
 
+    /// 分类切换统一入口（fix211）：玻璃滑块、内四格
+    /// 与初始分区都经此切 tab 并触发该分类加载（原
+    /// Picker onChange 的加载触发随控件替换一并收口
+    /// 到这里，数据层零改动）。
+    private func selectRelationTab(_ tab: RelationTab) {
+        relationTab = tab
+        Task { await loadRelations(tab, reset: false) }
+    }
+
     private func scrollToInitialSection(_ proxy: ScrollViewProxy) {
         switch initialSection {
         case .follows:
-            relationTab = .singers
+            selectRelationTab(.singers)
             withAnimation { proxy.scrollTo("relations", anchor: .top) }
         case .fans:
-            relationTab = .fans
+            selectRelationTab(.fans)
             withAnimation { proxy.scrollTo("relations", anchor: .top) }
         case .listening:
             withAnimation { proxy.scrollTo("listening", anchor: .top) }
+        case .playlists:
+            withAnimation { proxy.scrollTo("playlists", anchor: .top) }
         case .overview:
             break
         }
@@ -174,92 +195,83 @@ struct QQAccountDetailView: View {
 
     // MARK: - Header
 
+    /// fix211 按 v3 定版：删沉浸头黑卡，浅色底纵排
+    /// ——160pt 头像居中、名称 + 音响力等级徽章并排
+    /// （徽章与听歌数据行共用 officialLevelText 同一
+    /// 来源）、平台名、会员行、四格卡原位置。
     private func headerCard(proxy: ScrollViewProxy) -> some View {
-        ZStack(alignment: .bottomLeading) {
-            headerBackground
-            VStack(alignment: .leading, spacing: Theme.Spacing.page) {
-                HStack(alignment: .center, spacing: Theme.Spacing.xxl) {
-                    CachedAsyncImage(url: qqMusic.avatarURL?.resizedImageURL(384)) {
-                        PlatformMarkPlaceholder(platform: .tx, size: 72)
-                    }
-                    .frame(width: 72, height: 72)
-                    .clipShape(Circle())
-                    .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 1))
-                    VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                        HStack(spacing: Theme.Spacing.sm) {
-                            Text(qqMusic.profileName ?? "QQ 音乐用户")
-                                .font(AppFont.font(size: 19, weight: .bold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                            if let levelText = officialLevelText {
-                                Text(levelText)
-                                    .font(AppFont.font(size: 11, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, Theme.Spacing.sm)
-                                    .padding(.vertical, Theme.Spacing.micro)
-                                    .background(.white.opacity(0.22), in: Capsule())
-                            }
-                        }
-                        Text("QQ 音乐 · 已登录")
-                            .font(AppFont.font(size: 12.5))
-                            .foregroundStyle(.white.opacity(0.85))
-                        if let badge = OfficialMembershipBadge.qq(
-                            name: qqMusic.vipLabel,
-                            isMember: qqMusic.isVIP == true,
-                            level: qqMusic.level > 0 ? qqMusic.level : nil) {
-                            ProfileCardMembershipBadge(badge: badge)
-                        } else if qqMusic.isVIP == false {
-                            Text("非会员")
-                                .font(AppFont.font(size: 12))
-                                .foregroundStyle(.white.opacity(0.85))
-                        }
-                    }
-                    Spacer(minLength: Theme.Spacing.none)
+        VStack(spacing: Theme.Spacing.page) {
+            VStack(spacing: Theme.Spacing.md) {
+                CachedAsyncImage(url: qqMusic.avatarURL?.resizedImageURL(768)) {
+                    PlatformMarkPlaceholder(platform: .tx, size: 160)
                 }
-                HStack(spacing: Theme.Spacing.none) {
-                    statCell(label: "关注", value: qqMusic.follows) {
-                        relationTab = .singers
-                        withAnimation { proxy.scrollTo("relations", anchor: .top) }
+                .frame(width: 160, height: 160)
+                .clipShape(Circle())
+                .overlay(Circle().strokeBorder(.primary.opacity(0.08), lineWidth: 1))
+                HStack(spacing: Theme.Spacing.sm) {
+                    Text(qqMusic.profileName ?? "QQ 音乐用户")
+                        .font(AppFont.font(size: 26, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if let levelText = officialLevelText {
+                        Text(levelText)
+                            .font(AppFont.font(size: 12, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, Theme.Spacing.md)
+                            .padding(.vertical, Theme.Spacing.xs)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
                     }
-                    statCell(label: "粉丝", value: qqMusic.fans) {
-                        relationTab = .fans
-                        withAnimation { proxy.scrollTo("relations", anchor: .top) }
-                    }
-                    statCell(
-                        // fix191：今日下限兜底时格标改「今日时长」，
-                        // 不冒充终身累计。
-                        label: qqMusic.officialTotalIsTodayFloor ? "今日时长" : "听歌时长",
-                        value: totalStat.value,
-                        suffix: totalStat.suffix) {
-                        withAnimation { proxy.scrollTo("listening", anchor: .top) }
-                    }
-                    statCell(label: "今日有效", value: qqMusic.officialTodaySeconds.map { $0 / 60 }, suffix: "分钟") {
-                        withAnimation { proxy.scrollTo("listening", anchor: .top) }
-                    }
+                }
+                Text("QQ 音乐 · 已登录")
+                    .font(AppFont.font(size: 13))
+                    .foregroundStyle(.secondary)
+                if let badge = OfficialMembershipBadge.qq(
+                    name: qqMusic.vipLabel,
+                    isMember: qqMusic.isVIP == true,
+                    level: qqMusic.level > 0 ? qqMusic.level : nil) {
+                    ProfileCardMembershipBadge(badge: badge)
+                } else if qqMusic.isVIP == false {
+                    Text("非会员")
+                        .font(AppFont.font(size: 12.5))
+                        .foregroundStyle(.secondary)
                 }
             }
-            .padding(Theme.Spacing.page)
+            .frame(maxWidth: .infinity)
+            .padding(.top, Theme.Spacing.md)
+
+            HStack(spacing: Theme.Spacing.none) {
+                statCell(label: "关注", value: qqMusic.follows) {
+                    selectRelationTab(.singers)
+                    withAnimation { proxy.scrollTo("relations", anchor: .top) }
+                }
+                statDivider
+                statCell(label: "粉丝", value: qqMusic.fans) {
+                    selectRelationTab(.fans)
+                    withAnimation { proxy.scrollTo("relations", anchor: .top) }
+                }
+                statDivider
+                statCell(
+                    // fix191：今日下限兜底时格标改「今日时长」，
+                    // 不冒充终身累计。
+                    label: qqMusic.officialTotalIsTodayFloor ? "今日时长" : "听歌时长",
+                    value: totalStat.value,
+                    suffix: totalStat.suffix) {
+                    withAnimation { proxy.scrollTo("listening", anchor: .top) }
+                }
+                statDivider
+                statCell(label: "今日有效", value: qqMusic.officialTodaySeconds.map { $0 / 60 }, suffix: "分钟") {
+                    withAnimation { proxy.scrollTo("listening", anchor: .top) }
+                }
+            }
+            .padding(.vertical, Theme.Spacing.lg)
+            .cyanStaticSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+            .padding(.horizontal, Theme.Spacing.page)
         }
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-        .padding(.horizontal, Theme.Spacing.page)
     }
 
-    private var headerBackground: some View {
-        Group {
-            if let background = qqMusic.officialBackgroundURL ?? qqMusic.avatarURL {
-                CachedAsyncImage(url: background.resizedImageURL(1024), animated: false) {
-                    Color.black.opacity(0.55)
-                }
-                .scaledToFill()
-                .blur(radius: 18)
-                .clipped()
-                .overlay(Color.black.opacity(0.38))
-            } else {
-                Color.black.opacity(0.55)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .frame(minHeight: 190)
+    private var statDivider: some View {
+        Divider().frame(height: 36)
     }
 
     private func statCell(
@@ -270,12 +282,12 @@ struct QQAccountDetailView: View {
             VStack(spacing: Theme.Spacing.sm) {
                 Text(value.map { number in suffix.map { "\(number)\($0)" } ?? "\(number)" } ?? "—")
                     .font(AppFont.font(size: 18, weight: .bold, design: .rounded))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
                 Text(label)
                     .font(AppFont.font(.caption))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
@@ -376,16 +388,19 @@ struct QQAccountDetailView: View {
         VStack(alignment: .leading, spacing: Theme.Spacing.page) {
             SectionHeader(title: "关注与粉丝")
                 .padding(.horizontal, Theme.Spacing.xxl)
-            Picker("关系类型", selection: $relationTab) {
-                ForEach(RelationTab.allCases) { tab in
-                    Text(tab.title).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, Theme.Spacing.page)
-            .onChange(of: relationTab) { _, tab in
-                Task { await loadRelations(tab, reset: false) }
-            }
+            // fix211：分类条换液态玻璃滑块（可点按/
+            // 横拖切换），四分类数据层零改动；计数以
+            // 各分类列表接口 total 为准，未落地不显示。
+            AccountGlassSegmentedControl(
+                titles: RelationTab.allCases.map(\.title),
+                counts: RelationTab.allCases.map { relationStates[$0]?.total },
+                selection: Binding(
+                    get: { RelationTab.allCases.firstIndex(of: relationTab) ?? 0 },
+                    set: { index in
+                        guard RelationTab.allCases.indices.contains(index) else { return }
+                        selectRelationTab(RelationTab.allCases[index])
+                    }))
+                .padding(.horizontal, Theme.Spacing.page)
             relationList
         }
     }

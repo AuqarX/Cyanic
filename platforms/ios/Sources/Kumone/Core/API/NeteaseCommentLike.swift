@@ -47,6 +47,11 @@ import Security
 /// transport failure is `.uncertain` and is never resent
 /// (the sheet rolls its optimistic update back and the
 /// user can tap again deliberately).
+///
+/// fix211: the two transports also serve host-direct
+/// reads the plugin cannot supply (account followers,
+/// cumulative listen time) through `readJSON`, under
+/// the same one-fallback risk discipline.
 enum NeteaseCommentLikeError: Error, LocalizedError {
     case notLoggedIn
     /// Official risk control refused this device. The
@@ -100,7 +105,7 @@ enum NeteaseCommentLike {
             "commentId": commentValue,
         ]
         do {
-            try await eapiLike(uri: uri, data: data, pairs: pairs)
+            _ = try await eapiLike(uri: uri, data: data, pairs: pairs)
             log(level: .info, message: "网易云评论点赞成功",
                 detail: "action=\(action) transport=eapi songID=\(songID)")
             return
@@ -110,7 +115,7 @@ enum NeteaseCommentLike {
                 detail: "action=\(action) transport=eapi songID=\(songID)")
         }
         do {
-            try await weapiLike(uri: uri, data: data, jar: jar)
+            _ = try await weapiLike(uri: uri, data: data, jar: jar)
             log(level: .info, message: "网易云评论点赞成功",
                 detail: "action=\(action) transport=weapi songID=\(songID)")
         } catch let error as NeteaseCommentLikeError {
@@ -122,12 +127,46 @@ enum NeteaseCommentLike {
         }
     }
 
+    /// Host-direct read over the same two transports
+    /// (fix211: account followers and cumulative listen
+    /// time, which the plugin cannot supply). Same risk
+    /// discipline as the like writer: eapi first, one
+    /// weapi attempt after a device-risk rejection, a
+    /// second rejection stops the chain — reads are
+    /// user-initiated and low-frequency, never retried
+    /// in a loop. Returns the decoded response object.
+    static func readJSON(
+        uri: String, data: [String: Any], operation: String
+    ) async throws -> [String: Any] {
+        let jar = NeteaseCookieJar.shared
+        guard jar.isLoggedIn, let pairs = jar.desktopCookiePairs() else {
+            throw NeteaseCommentLikeError.notLoggedIn
+        }
+        do {
+            return try await eapiLike(uri: uri, data: data, pairs: pairs, uncertainPrefix: "网络请求失败")
+        } catch let error as NeteaseCommentLikeError {
+            guard case .deviceRisk = error else { throw error }
+            log(level: .warning, message: "网易云宿主直连读侧被风控拦截，改走 weapi 一次",
+                detail: "operation=\(operation) transport=eapi")
+        }
+        do {
+            return try await weapiLike(uri: uri, data: data, jar: jar, uncertainPrefix: "网络请求失败")
+        } catch let error as NeteaseCommentLikeError {
+            if case .deviceRisk = error {
+                log(level: .warning, message: "网易云宿主直连读侧被风控拦截",
+                    detail: "operation=\(operation) transport=weapi")
+            }
+            throw error
+        }
+    }
+
     // MARK: - eapi transport
 
     private static func eapiLike(
         uri: String, data: [String: Any],
-        pairs: [(key: String, value: String)]
-    ) async throws {
+        pairs: [(key: String, value: String)],
+        uncertainPrefix: String = "网络请求失败，点赞结果不明"
+    ) async throws -> [String: Any] {
         func pairValue(_ key: String) -> String {
             pairs.first(where: { $0.key == key })?.value ?? ""
         }
@@ -182,14 +221,15 @@ enum NeteaseCommentLike {
         request.setValue(
             encodedCookieHeader(cookieValues), forHTTPHeaderField: "Cookie")
         request.httpBody = formEncodedData(["params": params])
-        try await send(request)
+        return try await send(request, uncertainPrefix: uncertainPrefix)
     }
 
     // MARK: - weapi transport
 
     private static func weapiLike(
-        uri: String, data: [String: Any], jar: NeteaseCookieJar
-    ) async throws {
+        uri: String, data: [String: Any], jar: NeteaseCookieJar,
+        uncertainPrefix: String = "网络请求失败，点赞结果不明"
+    ) async throws -> [String: Any] {
         let csrf = jar.csrfToken
         let path = uri.replacingOccurrences(of: "/api/", with: "/weapi/")
         // csrf_token rides in the query as well as the
@@ -222,12 +262,12 @@ enum NeteaseCommentLike {
         request.setValue(jar.webCookieHeader(), forHTTPHeaderField: "Cookie")
         request.httpBody = formEncodedData(
             ["params": params, "encSecKey": encSecKey])
-        try await send(request)
+        return try await send(request, uncertainPrefix: uncertainPrefix)
     }
 
     // MARK: - Response handling
 
-    private static func send(_ request: URLRequest) async throws {
+    private static func send(_ request: URLRequest, uncertainPrefix: String) async throws -> [String: Any] {
         let body: Data
         let response: URLResponse
         do {
@@ -236,7 +276,7 @@ enum NeteaseCommentLike {
             throw CancellationError()
         } catch {
             throw NeteaseCommentLikeError.uncertain(
-                "网络请求失败，点赞结果不明：\(error.localizedDescription)")
+                "\(uncertainPrefix)：\(error.localizedDescription)")
         }
         guard let http = response as? HTTPURLResponse else {
             throw NeteaseCommentLikeError.uncertain("响应形态不识别")
@@ -255,7 +295,7 @@ enum NeteaseCommentLike {
         let message = (object["message"] as? String)
             ?? (object["msg"] as? String)
         if code == 200 {
-            return
+            return object
         }
         if isDeviceRiskRejection(code: code, message: message) {
             throw NeteaseCommentLikeError.deviceRisk(message: message)
