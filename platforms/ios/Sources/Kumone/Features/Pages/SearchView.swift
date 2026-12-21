@@ -1611,6 +1611,12 @@ struct SearchView: View {
     /// 同步后的值做数据层工作，不再有第二份查询状态。
     @State private var searchText: String = ""
     @FocusState private var searchFieldFocused: Bool
+    /// fix214：搜索圆钮靠 .searchTabSelection 恢复，
+    /// 该激活方式会在进搜索页时自动获焦弹键盘。入口
+    /// 短窗内抑制自动获焦；窗口过后用户点搜索框照常
+    /// 获焦，搜索武装逻辑不变。
+    @State private var suppressSearchAutoFocusUntil: Date?
+    @State private var searchAutoFocusSuppressionTask: Task<Void, Never>?
     /// 长按菜单触发的批量下载（取到曲目后呈现下载页）。
     @State private var downloadSheetTracks: [Track] = []
     @State private var showDownloadSheet = false
@@ -1679,11 +1685,24 @@ struct SearchView: View {
             .onChange(of: searchText) { _, newValue in
                 model.setQuery(newValue)
             }
+            .onAppear {
+                if isTabRoot { suppressInitialSearchFocus() }
+            }
+            .onChange(of: searchFieldFocused) { _, focused in
+                guard focused, let until = suppressSearchAutoFocusUntil, Date() < until else { return }
+                searchFieldFocused = false
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "搜索",
+                    message: "搜索页自动获焦已抑制",
+                    detail: "点搜索框后手动获焦",
+                    runCategory: .interface)
+            }
             .onReceive(NotificationCenter.default.publisher(for: .echoOpenSearch)) { _ in
                 // 程序化打开全站搜索（详情页搜索球等入口）：
                 // 清空查询进干净根页；点底栏搜索球切 tab
                 // 不走这条通知，查询与结果原样保留。
                 searchText = ""
+                if isTabRoot { suppressInitialSearchFocus() }
             }
             .task(id: "\(model.tab.rawValue)-\(model.platform.rawValue)-\(trimmedQuery)-\(model.platform.isPluginAvailable)-\(model.hotPlatform.isPluginAvailable)") {
                 if trimmedQuery.isEmpty {
@@ -2907,6 +2926,17 @@ struct SearchView: View {
 
     // MARK: - Submit
 
+    private func suppressInitialSearchFocus() {
+        suppressSearchAutoFocusUntil = Date().addingTimeInterval(0.35)
+        if searchFieldFocused { searchFieldFocused = false }
+        searchAutoFocusSuppressionTask?.cancel()
+        searchAutoFocusSuppressionTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            suppressSearchAutoFocusUntil = nil
+        }
+    }
+
     private func performSearch(_ submittedText: String? = nil) {
         let query = (submittedText ?? searchText)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2993,8 +3023,9 @@ private struct SearchCategoryStickyModifier<Bar: View>: ViewModifier {
 /// 系统搜索条挂载（独立 modifier，升 SDK 只动这一处）：
 /// .searchable 挂搜索栈根内容、无 isPresented 绑定、默认
 /// placement——在搜索角色 tab 里搜索条由系统形变进底栏，
-/// 呈现全程不切换，键盘随系统行为（点搜索球进页弹键盘、
-/// 详情返回不重新激活）。被 push 形态不挂系统搜索条。
+/// 呈现全程不切换；进页自动获焦由 SearchView 入口
+/// 短窗抑制（fix214），用户点搜索框后手动获焦。
+/// 被 push 形态不挂系统搜索条。
 private struct SearchSystemFieldModifier: ViewModifier {
     let isEnabled: Bool
     @Binding var text: String

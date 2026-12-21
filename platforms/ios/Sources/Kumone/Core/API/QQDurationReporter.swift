@@ -2743,3 +2743,447 @@ final class QQDurationReporter {
         "e400768": "🔥", "e400432": "👑",
     ]
 }
+
+
+// MARK: - Official listening report (fix214)
+
+private enum QQOfficialBarKind {
+    case week
+    case month
+    case year
+}
+
+extension QQDurationReporter {
+    /// Host-direct QQ official report bundle: week bars,
+    /// previous-week total, 30-day average, month curve,
+    /// year totals and rank-derived artist aggregates.
+    /// Every leg degrades alone and logs the wire shape
+    /// it hit, so a device log can name the exact field
+    /// forms the official service answered with.
+    func officialReportBundle() async -> QQOfficialBundle? {
+        guard let cred = await credentials() else {
+            logRead("官方报告跳过", "无可用 QQ 登录凭证")
+            return nil
+        }
+        await ensureDeviceBootstrap()
+        var bundle = QQOfficialBundle()
+        var anySuccess = false
+
+        let weekBar = await readCall(
+            module: "music.individuation.ListenReportSvr",
+            method: "GetBar",
+            param: ["type": 2, "optionType": 1, "token": "", "uin": "", "version": "v2"],
+            cred: cred)
+        var token = ""
+        var availableDates: [String] = []
+        if let weekBar {
+            anySuccess = true
+            token = Self.stringValue(weekBar["token"]) ?? ""
+            availableDates = Self.availableDateTexts(in: weekBar)
+            bundle.weekBars = Self.officialBars(in: weekBar, kind: .week)
+            bundle.weekTotalSeconds = Self.barListenSeconds(in: weekBar)
+                ?? (bundle.weekBars.isEmpty ? nil : bundle.weekBars.compactMap(\.seconds).reduce(0, +))
+            logRead("官方报告 GetBar周 字段命中",
+                    "bars=\(bundle.weekBars.count) totalSeconds=\(bundle.weekTotalSeconds.map(String.init) ?? "无") 键=\(Self.keyNames(weekBar)) availableDates=\(availableDates.prefix(6).joined(separator: ",")) token=\(token.isEmpty ? "无" : "有")")
+        }
+
+        let weekAnchor = bundle.weekBars.first?.date ?? Date()
+        if let previous = await officialBar(
+            type: 2, date: weekAnchor.addingTimeInterval(-7 * 24 * 3_600),
+            token: token, availableDates: availableDates, cred: cred,
+            label: "GetBar上周") {
+            anySuccess = true
+            bundle.previousWeekTotalSeconds = Self.barListenSeconds(in: previous)
+                ?? Self.officialBars(in: previous, kind: .week).compactMap(\.seconds).reduce(0, +)
+        }
+
+        let month = await officialMonthData(
+            token: token, availableDates: availableDates, cred: cred)
+        if let month {
+            anySuccess = true
+            bundle.monthPoints = month.points
+            bundle.thirtyDayAverageSeconds = month.thirtyDayAverage
+        }
+        if bundle.thirtyDayAverageSeconds == nil {
+            var sum = 0
+            var weeks = 0
+            for offset in 1...4 {
+                if Task.isCancelled { break }
+                let date = weekAnchor.addingTimeInterval(TimeInterval(-offset * 7 * 24 * 3_600))
+                guard let bar = await officialBar(
+                    type: 2, date: date, token: token,
+                    availableDates: availableDates, cred: cred,
+                    label: "GetBar翻周\(offset)") else { continue }
+                if let seconds = Self.barListenSeconds(in: bar) {
+                    sum += min(max(seconds, 0), 366 * 24 * 3_600)
+                    weeks += 1
+                }
+            }
+            if weeks > 0 {
+                bundle.thirtyDayAverageSeconds = Double(sum) / Double(weeks * 7)
+                logRead("官方报告 30天均线翻周兜底",
+                        "weeks=\(weeks) sum=\(sum) avg=\(bundle.thirtyDayAverageSeconds ?? 0)")
+            }
+        }
+
+        if let rank = await officialRank(type: 2, cred: cred, label: "GetRank周") {
+            anySuccess = true
+            bundle.weekArtists = rank.artists
+        }
+        if let rank = await officialRank(type: 3, cred: cred, label: "GetRank月") {
+            anySuccess = true
+            bundle.monthArtists = rank.artists
+            bundle.monthTitles = rank.titles
+        } else if let rank = await officialRank(type: 2, cred: cred, label: "GetRank月兜底周") {
+            bundle.monthArtists = rank.artists
+            bundle.monthTitles = rank.titles
+        }
+
+        let years = await officialYears(
+            token: token, availableDates: availableDates, cred: cred)
+        if !years.points.isEmpty {
+            anySuccess = true
+            bundle.years = years.points
+        }
+        for point in bundle.years {
+            guard let date = point.date else { continue }
+            let year = Calendar.current.component(.year, from: date)
+            if let rank = await officialRank(
+                type: 4, date: date, token: token,
+                availableDates: availableDates, cred: cred,
+                label: "GetRank年\(year)"),
+               let top = rank.artists.first {
+                bundle.yearTopArtists[year] = top
+            }
+        }
+
+        logRead("官方报告结果",
+                "weekBars=\(bundle.weekBars.count) weekTotal=\(bundle.weekTotalSeconds.map(String.init) ?? "无") prevWeek=\(bundle.previousWeekTotalSeconds.map(String.init) ?? "无") monthPoints=\(bundle.monthPoints.count) years=\(bundle.years.count) weekArtists=\(bundle.weekArtists.count)")
+        return anySuccess ? bundle : nil
+    }
+
+    private func officialBar(
+        type: Int, date: Date, token: String,
+        availableDates: [String], cred: QQCredentials, label: String
+    ) async -> [String: Any]? {
+        let cal = Calendar.current
+        let compact = OfficialReportDates.compactDay(date)
+        let dashed = OfficialReportDates.dashedDay(date)
+        let monthCompact = OfficialReportDates.compactMonth(date)
+        let monthDashed = OfficialReportDates.dashedMonth(date)
+        let year = cal.component(.year, from: date)
+        var shapes: [(name: String, value: Any?)] = []
+        if let verbatim = availableDates.first(where: {
+            $0.contains(compact) || $0.contains(dashed)
+                || $0.contains(monthCompact) || $0.contains(monthDashed)
+                || (type == 4 && $0.contains(String(year)))
+        }) {
+            shapes.append(("verbatim", verbatim))
+        }
+        shapes.append(("yyyyMMdd", compact))
+        shapes.append(("yyyy-MM-dd", dashed))
+        shapes.append(("yyyyMM", monthCompact))
+        shapes.append(("yyyy-MM", monthDashed))
+        shapes.append(("numericYear", year))
+        shapes.append(("yyyy", String(year)))
+        shapes.append(("dateless", nil))
+        for shape in shapes {
+            if Task.isCancelled { return nil }
+            var param: [String: Any] = ["type": type, "optionType": 1,
+                                        "token": token, "uin": "", "version": "v2"]
+            if let value = shape.value { param["date"] = value }
+            if let bar = await readCall(
+                module: "music.individuation.ListenReportSvr",
+                method: "GetBar", param: param, cred: cred) {
+                logRead("官方报告 \(label) 形状命中",
+                        "形状=\(shape.name) 键=\(Self.keyNames(bar))")
+                return bar
+            }
+        }
+        logRead("官方报告 \(label) 全形状失败",
+                "阶梯=\(shapes.map(\.name).joined(separator: ","))")
+        return nil
+    }
+
+    private func officialMonthData(
+        token: String, availableDates: [String], cred: QQCredentials
+    ) async -> (points: [OfficialBarPoint], thirtyDayAverage: Double?)? {
+        let now = Date()
+        guard let current = await officialBar(
+            type: 3, date: now, token: token,
+            availableDates: availableDates, cred: cred, label: "GetBar月") else {
+            return nil
+        }
+        let currentBars = Self.officialBars(in: current, kind: .month)
+        let monthly = currentBars.filter { point in
+            guard let date = point.date else { return false }
+            return Calendar.current.component(.day, from: date) == 1
+        }
+        if monthly.count >= 3 {
+            let points = Array(monthly.suffix(6))
+            logRead("官方报告 GetBar月 字段命中",
+                    "形态=逐月 points=\(points.count) 键=\(Self.keyNames(current))")
+            return (points, nil)
+        }
+        var points: [OfficialBarPoint] = []
+        let cal = Calendar.current
+        let currentMonthStart = cal.date(from: cal.dateComponents([.year, .month], from: now)) ?? now
+        var thirtyDayAverage: Double?
+        if !currentBars.isEmpty {
+            let daily = currentBars.compactMap(\.seconds)
+            if !daily.isEmpty {
+                thirtyDayAverage = Double(daily.reduce(0, +)) / Double(max(daily.count, 1))
+            }
+        }
+        for offset in stride(from: -5, through: 0, by: 1) {
+            if Task.isCancelled { break }
+            guard let monthDate = cal.date(byAdding: .month, value: offset, to: currentMonthStart) else { continue }
+            let payload: [String: Any]?
+            if offset == 0 {
+                payload = current
+            } else {
+                payload = await officialBar(
+                    type: 3, date: monthDate, token: token,
+                    availableDates: availableDates, cred: cred,
+                    label: "GetBar翻月\(offset)")
+            }
+            guard let payload else { continue }
+            let bars = Self.officialBars(in: payload, kind: .month)
+            let count = Self.intValue((payload["listenTime"] as? [String: Any])?["listenCnt"])
+                ?? Self.findCount(in: payload, keys: ["listenCnt"])
+                ?? (bars.isEmpty ? nil : bars.compactMap(\.count).reduce(0, +))
+            let seconds = Self.barListenSeconds(in: payload)
+                ?? (bars.isEmpty ? nil : bars.compactMap(\.seconds).reduce(0, +))
+            points.append(OfficialBarPoint(
+                id: "qq-month-\(OfficialReportDates.compactMonth(monthDate))",
+                label: "\(cal.component(.month, from: monthDate))月",
+                date: monthDate, seconds: seconds, count: count,
+                isCurrent: offset == 0))
+        }
+        logRead("官方报告 GetBar月 字段命中",
+                "形态=翻月 points=\(points.count) 键=\(Self.keyNames(current))")
+        return points.isEmpty ? nil : (points, thirtyDayAverage)
+    }
+
+    private func officialYears(
+        token: String, availableDates: [String], cred: QQCredentials
+    ) async -> (points: [OfficialBarPoint], years: [Int]) {
+        let cal = Calendar.current
+        let currentYear = cal.component(.year, from: Date())
+        guard let first = await officialBar(
+            type: 4, date: Date(), token: token,
+            availableDates: availableDates, cred: cred, label: "GetBar年") else {
+            return ([], [])
+        }
+        var years = Self.reportYears(in: first).compactMap(Int.init)
+        if years.isEmpty {
+            years = Self.reportYears(fromTexts: availableDates).compactMap(Int.init)
+        }
+        if years.isEmpty {
+            years = Array((currentYear - 5)...currentYear)
+        }
+        years = Array(Array(Set(years)).sorted().suffix(12))
+        var points: [OfficialBarPoint] = []
+        var emptyStreak = 0
+        for year in years {
+            if Task.isCancelled { break }
+            guard let yearDate = OfficialReportDates.make(year: year, month: 1, day: 1) else { continue }
+            let payload: [String: Any]?
+            if year == currentYear {
+                payload = first
+            } else {
+                payload = await officialBar(
+                    type: 4, date: yearDate, token: token,
+                    availableDates: availableDates, cred: cred,
+                    label: "GetBar逐年\(year)")
+            }
+            guard let payload else {
+                emptyStreak += 1
+                if !points.isEmpty, emptyStreak >= 3 { break }
+                continue
+            }
+            let seconds = Self.barListenSeconds(in: payload)
+            let count = Self.intValue((payload["listenTime"] as? [String: Any])?["listenCnt"])
+                ?? Self.findCount(in: payload, keys: ["listenCnt"])
+            points.append(OfficialBarPoint(
+                id: "qq-year-\(year)", label: "\(year)", date: yearDate,
+                seconds: seconds, count: count, isCurrent: year == currentYear))
+            if (seconds ?? 0) > 0 || (count ?? 0) > 0 {
+                emptyStreak = 0
+            } else {
+                emptyStreak += 1
+                if points.contains(where: { ($0.seconds ?? 0) > 0 }), emptyStreak >= 3 { break }
+            }
+        }
+        logRead("官方报告 GetBar年 字段命中",
+                "points=\(points.map { "\($0.label)=\($0.seconds.map(String.init) ?? "无")s/\($0.count.map(String.init) ?? "无")首" }.joined(separator: ","))")
+        return (points, years)
+    }
+
+    private func officialRank(
+        type: Int, date: Date? = nil, token: String = "",
+        availableDates: [String] = [], cred: QQCredentials, label: String
+    ) async -> (artists: [OfficialArtistRank], titles: [String])? {
+        var param: [String: Any] = ["type": type, "uin": "", "version": "v2", "token": token]
+        if let date {
+            param["date"] = OfficialReportDates.compactDay(date)
+        }
+        var payload = await readCall(
+            module: "music.individuation.ListenReportSvr",
+            method: "GetRank", param: param, cred: cred)
+        if payload == nil, date != nil {
+            param["date"] = OfficialReportDates.compactMonth(date!)
+            payload = await readCall(
+                module: "music.individuation.ListenReportSvr",
+                method: "GetRank", param: param, cred: cred)
+        }
+        if payload == nil, date != nil {
+            param.removeValue(forKey: "date")
+            payload = await readCall(
+                module: "music.individuation.ListenReportSvr",
+                method: "GetRank", param: param, cred: cred)
+        }
+        guard let payload else { return nil }
+        let parsed = Self.officialRankArtists(in: payload)
+        logRead("官方报告 \(label) 字段命中",
+                "artists=\(parsed.artists.count) titles=\(parsed.titles.count) 键=\(Self.keyNames(payload))")
+        return parsed.artists.isEmpty && parsed.titles.isEmpty ? nil : parsed
+    }
+
+    private static func officialBars(
+        in payload: [String: Any], kind: QQOfficialBarKind
+    ) -> [OfficialBarPoint] {
+        var best: [OfficialBarPoint] = []
+        for array in OfficialJSON.dictArrays(in: payload) {
+            var points: [OfficialBarPoint] = []
+            for (index, entry) in array.enumerated() {
+                let seconds = intValue(entry["listenTimeSec"])
+                    ?? OfficialJSON.findDurationSeconds(
+                        in: entry,
+                        keys: ["listenTimeSec", "listenTime", "duration", "seconds"])
+                let count = intValue(entry["listenCnt"])
+                    ?? OfficialJSON.findInt(
+                        in: entry, keys: ["listenCnt", "songCount", "count", "playCount"])
+                let dateText = OfficialJSON.findString(
+                    in: entry, keys: ["date", "day", "time", "name", "label", "title"])
+                let date = OfficialReportDates.parse(dateText)
+                guard seconds != nil || count != nil || date != nil else { continue }
+                let label: String
+                switch kind {
+                case .week:
+                    label = date.map { OfficialReportFormat.weekdayShort($0) } ?? "\(index + 1)"
+                case .month:
+                    label = date.map { "\(Calendar.current.component(.month, from: $0))月" } ?? "\(index + 1)"
+                case .year:
+                    label = date.map { "\(Calendar.current.component(.year, from: $0))" } ?? "\(index + 1)"
+                }
+                points.append(OfficialBarPoint(
+                    id: "qq-bar-\(index)-\(dateText ?? "")",
+                    label: label, date: date, seconds: seconds,
+                    count: count, isCurrent: false))
+            }
+            if points.count > best.count { best = points }
+        }
+        if best.count > 1, best.allSatisfy({ $0.date != nil }) {
+            best.sort { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) }
+        }
+        if !best.isEmpty {
+            let today = Calendar.current.startOfDay(for: Date())
+            var currentIndex = best.lastIndex(where: { point in
+                guard let date = point.date else { return false }
+                return Calendar.current.startOfDay(for: date) == today
+            })
+            if currentIndex == nil { currentIndex = best.indices.last }
+            if let currentIndex { best[currentIndex].isCurrent = true }
+        }
+        return best
+    }
+
+    private static func officialRankArtists(
+        in payload: [String: Any]
+    ) -> (artists: [OfficialArtistRank], titles: [String]) {
+        var rows: [[String: Any]] = []
+        if let rank = payload["rank"] as? [Any] {
+            rows = rank.compactMap { $0 as? [String: Any] }
+        }
+        if rows.isEmpty {
+            for array in OfficialJSON.dictArrays(in: payload) {
+                if array.contains(where: { $0["track"] != nil || $0["listenCnt"] != nil }) {
+                    rows = array
+                    break
+                }
+            }
+        }
+        var titles: [String] = []
+        var totals: [String: (name: String, avatar: URL?, seconds: Int, count: Int)] = [:]
+        var order: [String] = []
+        for row in rows {
+            let track = (row["track"] as? [String: Any]) ?? row
+            let title = stringValue(track["name"]) ?? stringValue(track["title"])
+                ?? stringValue(track["songname"]) ?? stringValue(track["songName"])
+            if let title, !title.isEmpty { titles.append(title) }
+            let playCount = max(intValue(row["listenCnt"]) ?? intValue(track["listenCnt"]) ?? 1, 1)
+            let durationSeconds = officialTrackDurationSeconds(track)
+            let singers = officialSingers(in: track)
+            guard !singers.isEmpty else { continue }
+            for singer in singers {
+                let key = singer.mid ?? singer.name
+                if totals[key] == nil { order.append(key) }
+                var current = totals[key] ?? (name: singer.name, avatar: singer.avatar, seconds: 0, count: 0)
+                current.seconds += durationSeconds * playCount
+                current.count += playCount
+                if current.avatar == nil { current.avatar = singer.avatar }
+                totals[key] = current
+            }
+        }
+        let artists = order.compactMap { key -> OfficialArtistRank? in
+            guard let total = totals[key] else { return nil }
+            return OfficialArtistRank(
+                id: "qq-artist-\(key)", name: total.name,
+                avatarURL: total.avatar,
+                estimatedSeconds: total.seconds, playCount: total.count)
+        }.sorted { $0.estimatedSeconds > $1.estimatedSeconds }
+        return (Array(artists.prefix(10)), titles)
+    }
+
+    private static func officialTrackDurationSeconds(_ track: [String: Any]) -> Int {
+        if let interval = intValue(track["interval"]), interval > 0 {
+            return interval > 10_000 ? interval / 1_000 : interval
+        }
+        if let duration = OfficialJSON.findDurationSeconds(
+            in: track, keys: ["duration", "durationMs", "dt", "time"]) {
+            return duration
+        }
+        return 0
+    }
+
+    private static func officialSingers(
+        in track: [String: Any]
+    ) -> [(name: String, mid: String?, avatar: URL?)] {
+        var singers: [(name: String, mid: String?, avatar: URL?)] = []
+        let rawSingers = (track["singer"] as? [Any])
+            ?? (track["singers"] as? [Any])
+            ?? (track["artist"] as? [Any])
+            ?? (track["artists"] as? [Any])
+            ?? []
+        for raw in rawSingers {
+            guard let dict = raw as? [String: Any] else { continue }
+            let name = stringValue(dict["name"]) ?? stringValue(dict["title"])
+                ?? stringValue(dict["singerName"]) ?? ""
+            guard !name.isEmpty else { continue }
+            let mid = stringValue(dict["mid"]) ?? stringValue(dict["singerMid"])
+                ?? stringValue(dict["singermid"])
+            let avatarText = stringValue(dict["pic"]) ?? stringValue(dict["picUrl"])
+                ?? stringValue(dict["avatar"]) ?? stringValue(dict["cover"])
+            let avatar = avatarText.flatMap { URL(string: $0) }
+                ?? mid.flatMap { URL(string: "https://y.gtimg.cn/music/photo_new/T001R300x300M000\($0).jpg") }
+            singers.append((name: name, mid: mid, avatar: avatar))
+        }
+        if singers.isEmpty,
+           let name = stringValue(track["singerName"]) ?? stringValue(track["artistName"])
+            ?? stringValue(track["singer"]) {
+            singers.append((name: name, mid: nil, avatar: nil))
+        }
+        return singers
+    }
+}

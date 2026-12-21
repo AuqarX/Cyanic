@@ -1596,6 +1596,12 @@ struct PlazaStickyBarModifier: ViewModifier {
     }
 }
 
+@MainActor
+private final class DiscoverColdStartTopGate {
+    static let shared = DiscoverColdStartTopGate()
+    var didScrollToTop = false
+}
+
 struct DiscoverView: View {
     @State private var model = DiscoverViewModel.shared
     @State private var home = HomeViewModel.shared
@@ -1633,6 +1639,7 @@ struct DiscoverView: View {
     @State private var plazaScrollTick = 0
 
     private static let plazaTopAnchor = "discover-plaza-top"
+    private static let pageTopAnchor = "discover-page-top"
     /// 动态加载代次：后完成的旧轮次不得覆盖新轮次结果。
     @State private var dynamicsGeneration = 0
 
@@ -1720,6 +1727,10 @@ struct DiscoverView: View {
         ScrollViewReader { proxy in
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.Spacing.none) {
+                Color.clear
+                    .frame(height: 1)
+                    .id(Self.pageTopAnchor)
+
                 dynamicsSection
                     .padding(.top, Theme.Spacing.sm)
 
@@ -1776,6 +1787,9 @@ struct DiscoverView: View {
         }
         .onChange(of: plazaScrollTick) { _, _ in
             scrollToPlazaTop(proxy)
+        }
+        .onChange(of: sectionsMounted) { _, mounted in
+            if mounted { scrollToPageTopOnce(proxy) }
         }
         }
         // 自绘大标题头：标题贴状态栏下方，滚动折叠为居中小
@@ -2563,6 +2577,19 @@ struct DiscoverView: View {
         .buttonStyle(.plain)
         .trackContextMenu(track: track)
         .accessibilityLabel(Text(verbatim: "播放 \(track.name)"))
+    }
+
+    /// 冷启动首帧挂载后仅进程一次无动画回到整页顶部。
+    /// 进程级一次性门：冷启动新进程自然重置，
+    /// tab 切走再切回不强制回顶。
+    private func scrollToPageTopOnce(_ proxy: ScrollViewProxy) {
+        guard !DiscoverColdStartTopGate.shared.didScrollToTop else { return }
+        DiscoverColdStartTopGate.shared.didScrollToTop = true
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            proxy.scrollTo(Self.pageTopAnchor, anchor: .top)
+        }
     }
 
     /// 切分类/切排序/换一批后滚回广场顶部
