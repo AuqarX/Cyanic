@@ -143,12 +143,10 @@ enum Destination: Hashable {
     // 保证 path 驱动的栈里每一次 push 都在 path 内、顺序
     // 恒为追加在栈顶。
     case accountPlaylist(AccountPlaylistRoute)
-    case neteaseAccountPlaylists
     case accountPlaylists
     case platformPlaylistsAll(LXCatalogPlatform)
     case listeningRank(LXCatalogPlatform)
     case listeningReport
-    case providerProfile(LXCatalogPlatform, section: ProviderProfileSection)
     case homePlaylistsAll
     case likedSimilarAll
     case followedArtistsAll(LXCatalogPlatform)
@@ -191,8 +189,8 @@ enum Destination: Hashable {
             return "listeningReport"
         case .accountSync, .toplists, .collections, .cloud,
              .search, .localPlaylists, .pluginManager,
-             .neteaseAccountPlaylists, .accountPlaylists,
-             .platformPlaylistsAll, .providerProfile,
+             .accountPlaylists,
+             .platformPlaylistsAll,
              .homePlaylistsAll, .likedSimilarAll,
              .followedArtistsAll, .artistAllSongs, .artistAlbums,
              .lxArtistAllSongs, .lxArtistAlbums:
@@ -214,9 +212,9 @@ enum Destination: Hashable {
             return true
         case .accountSync, .toplists, .collections, .cloud, .search,
              .localPlaylists, .pluginManager,
-             .neteaseAccountPlaylists, .accountPlaylists,
+             .accountPlaylists,
              .platformPlaylistsAll, .listeningRank, .listeningReport,
-             .providerProfile, .homePlaylistsAll, .likedSimilarAll,
+             .homePlaylistsAll, .likedSimilarAll,
              .followedArtistsAll:
             return false
         }
@@ -277,37 +275,6 @@ private struct LibraryZoomSourceModifier: ViewModifier {
         }
     }
 }
-
-/// 账号详情页的初始分区（fix173）：「我的」页四格
-/// 各自落到对应分区（关注/歌单/粉丝/听歌），总览
-/// 为页顶。fix211 起四格全部改道进账号详情页对应
-/// 分区（歌单为新增分区），原直达页保留为详情页内
-/// 二级入口。
-enum ProviderProfileSection: String, Hashable, Sendable {
-    case overview, follows, playlists, fans, listening
-}
-
-#if os(iOS)
-/// 平台账号详情页分发（fix173）：QQ 走重做的
-/// QQAccountDetailView（官方读侧 + 关系列表）；
-/// 网易云走 NeteaseAccountDetailView（插件统计 +
-/// 关注歌手入口，社交面阶段4已整删、粉丝无列表
-/// 能力时如实只显计数）。取代 Echo-Music 时代的
-/// ProviderProfileStatusView 裸 List 页。
-struct ProviderProfileStatusView: View {
-    let platform: LXCatalogPlatform
-    let section: ProviderProfileSection
-
-    var body: some View {
-        if platform == .tx {
-            QQAccountDetailView(initialSection: section)
-        } else {
-            NeteaseAccountDetailView(initialSection: section)
-        }
-    }
-}
-
-#endif
 
 /// Registers all shared navigation destinations on a stack.
 ///
@@ -402,12 +369,6 @@ struct AppDestinationsView<Content: View>: View {
         case .accountPlaylist(let route):
             AccountPlaylistDestinationView(route: route)
                 .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)
-        case .neteaseAccountPlaylists:
-            #if os(iOS)
-            NeteaseAccountPlaylistsView()
-            #else
-            EmptyView()
-            #endif
         case .accountPlaylists:
             #if os(iOS)
             AccountPlaylistsView()
@@ -431,12 +392,6 @@ struct AppDestinationsView<Content: View>: View {
             #if os(iOS)
             ListeningReportPage()
                 .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)
-            #else
-            EmptyView()
-            #endif
-        case .providerProfile(let platform, let section):
-            #if os(iOS)
-            ProviderProfileStatusView(platform: platform, section: section)
             #else
             EmptyView()
             #endif

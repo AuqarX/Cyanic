@@ -194,25 +194,6 @@ enum OfficialCollectionsService {
         }
     }
 
-    /// The account's followed artists only (fix211 account
-    /// detail relations section): the same plugin
-    /// `library@1.getFollowedArtists` leg `loadCollections`
-    /// uses, without pulling albums and playlists along.
-    /// Plugin-supplied; without a plugin (or a plugin
-    /// session) this throws 「请先登录X」.
-    static func followedArtists(platform: LXCatalogPlatform) async throws -> [ArtistItem] {
-        switch platform {
-        case .kg, .kw, .aggregate:
-            return []
-        case .wy, .tx:
-            break
-        }
-        guard let plugin = pluginPlatform(platform), plugin.hasSession else {
-            throw ServiceError.message("请先登录\(platform.displayName)")
-        }
-        return try await pluginArtistItems(plugin, platform: platform)
-    }
-
     /// Plugin collections: three sections assembled from the
     /// plugin library reads. Sections fail independently — a
     /// section that throws carries its error while the other

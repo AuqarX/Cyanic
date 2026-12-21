@@ -385,23 +385,17 @@ struct MyProfileView: View {
                     : "网易云插件未启用 · 点击查看"),
             signature: account.profile?.signature,
             stats: [
-                // 四格入口门控（#137 A20）：未登录时不给
-                // 跳转目标，点按改走登录引导（见
-                // cardStatCell）。歌单格计数未落地时
-                // 显示「—」，不拿空数组的 0 冒充。
-                // fix211 四格改道：全部进网易云账号详情
-                // 页对应分区（关注/歌单/粉丝/听歌），原
-                // 直达页保留为详情页内二级入口。
-                CardStat(slot: HeaderSlot(label: "关注", value: account.profile?.follows),
-                         destination: account.isLoggedIn ? .providerProfile(.wy, section: .follows) : nil),
+                // 四格只展示（fix213）：不可点击、不进
+                // 任何页面；账号卡唯一可点处是头像
+                // （点按切平台）与未登录时的登录按钮。
+                // 歌单格计数未落地时显示「—」，不拿
+                // 空数组的 0 冒充。
+                CardStat(slot: HeaderSlot(label: "关注", value: account.profile?.follows)),
                 CardStat(slot: HeaderSlot(label: "歌单",
                                           value: account.isLoggedIn && neteasePlaylistsSettled
-                                            ? account.userPlaylists.count : nil),
-                         destination: account.isLoggedIn ? .providerProfile(.wy, section: .playlists) : nil),
-                CardStat(slot: HeaderSlot(label: "粉丝", value: account.profile?.followeds),
-                         destination: account.isLoggedIn ? .providerProfile(.wy, section: .fans) : nil),
-                CardStat(slot: HeaderSlot(label: "听歌", value: account.profile?.listenSongs),
-                         destination: account.isLoggedIn ? .providerProfile(.wy, section: .listening) : nil),
+                                            ? account.userPlaylists.count : nil)),
+                CardStat(slot: HeaderSlot(label: "粉丝", value: account.profile?.followeds)),
+                CardStat(slot: HeaderSlot(label: "听歌", value: account.profile?.listenSongs)),
             ],
             avatarAction: { cycleLoggedInPlatform() },
             login: {
@@ -422,9 +416,8 @@ struct MyProfileView: View {
             neteasePlaylistsSettled = true
             // fix212: the account card renders the
             // membership badge from the host level read;
-            // ask for it here too (guarded, idempotent)
-            // so the card never waits on a detail-page
-            // visit to show the leveled badge.
+            // ask for it here (guarded, idempotent) so
+            // the card shows the leveled badge.
             await account.refreshMembershipBadge()
         }
     }
@@ -438,11 +431,10 @@ struct MyProfileView: View {
         let value: Int?
     }
 
-    /// 账号卡四格之一：数值 + 可选跳转（fix211 起四格
-    /// 全部进账号详情页对应分区）。
+    /// 账号卡四格之一：只展示数值（fix213 起四格不可
+    /// 点击，无跳转）。
     private struct CardStat {
         let slot: HeaderSlot
-        var destination: Destination? = nil
     }
 
     /// A 版账号卡：大头像（72，右下液态玻璃平台圆钮）+
@@ -452,9 +444,9 @@ struct MyProfileView: View {
     /// 在封面背景上、文字随
     /// colorScheme 环境按背景明暗自适应；关闭时为普通
     /// 分组卡面。账号管理入口维持现行（设置顶部账号卡）。
-    /// fix211：卡面空白区域点按进账号资料详情页（背景层
-    /// NavigationLink，头像点按切平台与四格子控件优先
-    /// 命中不冲突；未登录空白区走登录引导）。
+    /// fix213：卡面空白区与四格均不可点击（账号详情页
+    /// 已整删）；唯一可点处是头像（点按切平台）与未
+    /// 登录时的登录按钮。
     /// 已登录不显示「重新登录」按钮（现行口径）。
     @ViewBuilder
     private func accountCard(
@@ -532,10 +524,6 @@ struct MyProfileView: View {
                             .lineLimit(2)
                     }
                 }
-                // 纯文本区不参与命中（fix211）：点按落到
-                // 卡面背景层的详情入口，头像/四格/登录
-                // 按钮等子控件仍优先命中。
-                .allowsHitTesting(false)
                 Spacer(minLength: Theme.Spacing.none)
                 if !loggedIn {
                     Button(action: login) {
@@ -552,43 +540,15 @@ struct MyProfileView: View {
 
             HStack(spacing: Theme.Spacing.none) {
                 ForEach(Array(stats.enumerated()), id: \.offset) { _, stat in
-                    cardStatCell(stat, loggedIn: loggedIn, login: login)
+                    cardStatCell(stat)
                 }
             }
         }
         .padding(.horizontal, Theme.Spacing.page)
         .padding(.vertical, Theme.Spacing.section)
-        .background {
-            ZStack {
-                profileCardGlass
-                // 卡面空白区入口（fix211）：背景层控件
-                // 铺满卡面，子控件（头像手势、四格链接、
-                // 登录按钮）命中优先；已登录进账号详情
-                // 页总览，未登录走登录引导（与登录按钮
-                // 同路，插件未启用时落插件管理引导）。
-                if loggedIn {
-                    NavigationLink(
-                        value: Destination.providerProfile(platform, section: .overview)
-                    ) {
-                        Color.clear
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .contentShape(RoundedRectangle(
-                                cornerRadius: Theme.Radius.panel, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(Text(verbatim: "查看\(title)账号资料"))
-                } else {
-                    Button(action: login) {
-                        Color.clear
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .contentShape(RoundedRectangle(
-                                cornerRadius: Theme.Radius.panel, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityHidden(true)
-                }
-            }
-        }
+        // 卡面背景只作玻璃面（fix213）：空白区无入口
+        // 控件，点按不进任何页面。
+        .background { profileCardGlass }
         .overlay(alignment: .topTrailing) {
             // 右上角灰色小字提示（fix184）：头像点按
             // 切换平台的入口说明，纯文本不参与命中。
@@ -603,24 +563,11 @@ struct MyProfileView: View {
         .padding(.horizontal, Theme.Spacing.page)
     }
 
-    @ViewBuilder
-    private func cardStatCell(_ stat: CardStat, loggedIn: Bool,
-                              login: @escaping () -> Void) -> some View {
-        let cell = headerSlot(stat.slot)
+    /// 四格单元格（fix213）：纯展示，无链接无按钮，
+    /// 点按无反应。
+    private func cardStatCell(_ stat: CardStat) -> some View {
+        headerSlot(stat.slot)
             .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
-        if let destination = stat.destination, loggedIn {
-            NavigationLink(value: destination) { cell }
-                .buttonStyle(.plain)
-        } else if !loggedIn {
-            // 未登录门控（#137 A20）：四格不跳任何
-            // 账号页，点按走现行登录流程作引导。
-            Button(action: login) { cell }
-                .buttonStyle(.plain)
-                .accessibilityHint("点按登录")
-        } else {
-            cell
-        }
     }
 
     private func headerSlot(_ slot: HeaderSlot) -> some View {
@@ -672,21 +619,16 @@ struct MyProfileView: View {
                     ? "登录后同步这个平台的歌单"
                     : "QQ 音乐插件未启用 · 点击查看"),
             stats: [
-                CardStat(slot: HeaderSlot(label: "关注", value: qqMusic.follows),
-                         destination: .providerProfile(.tx, section: .follows)),
-                // fix211：QQ 歌单格改道进 QQ 账号详情页
-                // 歌单分区，全量页保留为货架二级入口。
-                CardStat(slot: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.tx]),
-                         destination: .providerProfile(.tx, section: .playlists)),
-                CardStat(slot: HeaderSlot(label: "粉丝", value: qqMusic.fans),
-                         destination: .providerProfile(.tx, section: .fans)),
+                // 四格只展示（fix213）：不可点击。
+                CardStat(slot: HeaderSlot(label: "关注", value: qqMusic.follows)),
+                CardStat(slot: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.tx])),
+                CardStat(slot: HeaderSlot(label: "粉丝", value: qqMusic.fans)),
                 // 听歌格（fix173）：QQ 官方听歌口径是
                 // 时长不是首数——官方累计时长在场时显
                 // 小时数并标「听歌时长」；官方时长取不
                 // 到时才退插件统计首数，再退本机去重数
                 // 并标注「本机」，不冒充官方累计。
-                CardStat(slot: qqListenSlot,
-                         destination: .providerProfile(.tx, section: .listening)),
+                CardStat(slot: qqListenSlot),
             ],
             avatarAction: { cycleLoggedInPlatform() },
             login: { presentLogin(.tx) }

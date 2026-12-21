@@ -1,66 +1,10 @@
 #if os(iOS)
 import SwiftUI
 
-struct NeteaseAccountPlaylistsView: View {
-    @Environment(AccountStore.self) private var account
-
-    var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: Theme.Spacing.none) {
-                if account.userPlaylists.isEmpty {
-                    EmptyStateView(
-                        icon: "music.note.list",
-                        title: account.isLoggedIn ? "暂无网易云歌单" : "登录网易云后查看歌单",
-                        subtitle: account.isLoggedIn ? "创建或收藏歌单后会显示在这里" : nil)
-                        .frame(minHeight: 300)
-                } else {
-                    ForEach(account.userPlaylists) { playlist in
-                        NavigationLink(value: Destination.playlist(playlist.id)) {
-                            HStack(spacing: Theme.Spacing.xl) {
-                                CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(160)) {
-                                    Color.secondary.opacity(0.15)
-                                }
-                                .frame(width: 52, height: 52)
-                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
-                                .libraryZoomSource(Destination.playlist(playlist.id).zoomSourceID)
-                                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                                    Text(playlist.name).font(AppFont.font(.body, weight: .semibold)).lineLimit(1)
-                                    Text("\(playlist.trackCount) 首").font(AppFont.font(.caption)).foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: Theme.Spacing.none)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .padding(.horizontal, Theme.Spacing.xxl)
-                            .padding(.vertical, Theme.Spacing.lg)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .collectionContextMenu(.netEasePlaylist(playlist))
-                        if playlist.id != account.userPlaylists.last?.id {
-                            Divider().padding(.leading, 84)
-                        }
-                    }
-                    .cyanStaticSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-                }
-                PlayerClearanceSpacer()
-            }
-            .padding(.horizontal, Theme.Spacing.page)
-            .padding(.vertical, Theme.Spacing.page)
-        }
-        .navigationTitle("网易云歌单")
-        .navigationBarTitleDisplayMode(.inline)
-        .task { if account.isLoggedIn { await account.refreshLibrary() } }
-        .refreshable { if account.isLoggedIn { await account.refreshLibrary() } }
-    }
-}
-
 extension CollectionMenuModel {
     /// 账号歌单长按菜单模型（统一轮）：自己的账号歌单
-    /// 无收藏/减少建议语义，曲目走各平台账号歌单接口
-    /// （与详情页同源）。列表行与红心页卡片共用。
+    /// 无收藏/减少建议语义，曲目走各平台账号歌单接口。
+    /// 列表行与红心页卡片共用。
     static func qqAccountPlaylist(_ list: CachedPlaylistSummary) -> CollectionMenuModel {
         CollectionMenuModel(
             title: list.name,
