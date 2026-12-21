@@ -1,5 +1,96 @@
-#if os(iOS)
 import Foundation
+
+/// 数据缓存设置（fix200）：自定义上限 + 自动清理开关。
+///
+/// 上限覆盖数据缓存类（歌词、分析、封面/图片缓存、临时
+/// 文件、后台抓取、网络缓存等，口径与存储页「数据缓存
+/// + 分析缓存」两行合计一致）；音乐缓存沿用其独立上限
+/// （MusicCacheManager.LimitOption），不在此列。自动清理
+/// 开（默认）：冷启动清扫 + 写入时超限 LRU 淘汰 + 过期
+/// 清理；关：不自动删，上限仅作统计提示，手动清理入口
+/// 保留。旧用户无存档时默认自动档 + 开关开。
+enum DataCacheSettings {
+    enum LimitOption: String, CaseIterable, Identifiable, Sendable {
+        case automatic
+        case m512
+        case g1
+        case g2
+        case g5
+
+        var id: String { rawValue }
+
+        var displayName: String {
+            switch self {
+            case .automatic: return "自动设置"
+            case .m512: return "512MB"
+            case .g1: return "1GB"
+            case .g2: return "2GB"
+            case .g5: return "5GB"
+            }
+        }
+
+        /// 固定上限（十进制，与标签一致）；自动档为 nil，
+        /// 按卷信息现算。
+        var fixedBytes: Int64? {
+            switch self {
+            case .automatic: return nil
+            case .m512: return 512_000_000
+            case .g1: return 1_000_000_000
+            case .g2: return 2_000_000_000
+            case .g5: return 5_000_000_000
+            }
+        }
+    }
+
+    private static let limitDefaultsKey = "cyanic.dataCache.limit.v1"
+    private static let autoCleanDefaultsKey = "cyanic.dataCache.autoClean.v1"
+
+    static var limitOption: LimitOption {
+        get {
+            let raw = UserDefaults.standard.string(forKey: limitDefaultsKey)
+            return raw.flatMap { LimitOption(rawValue: $0) } ?? .automatic
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: limitDefaultsKey)
+        }
+    }
+
+    /// 自动清理开关：无存档（旧用户）默认开。
+    static var autoCleanEnabled: Bool {
+        get {
+            UserDefaults.standard.object(forKey: autoCleanDefaultsKey) as? Bool ?? true
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: autoCleanDefaultsKey)
+        }
+    }
+
+    /// 自动档算法：可用空间的 1/4，夹在 256MB 与 2GB
+    /// 之间（默认 2GB 口径），向下取整到 64MB；卷信息
+    /// 读不到时回落 2GB。数据缓存是可再生数据，不按
+    /// 卷总量放大到音乐缓存的量级。
+    static func automaticLimitBytes(volumeTotal: Int64, volumeAvailable: Int64) -> Int64 {
+        guard volumeTotal > 0, volumeAvailable > 0 else { return 2_000_000_000 }
+        let quarter = volumeAvailable / 4
+        let clamped = min(2_000_000_000, max(256_000_000, quarter))
+        return (clamped / 64_000_000) * 64_000_000
+    }
+
+    /// 当前生效上限（自动档按实时卷信息现算）。
+    static func effectiveLimitBytes() -> Int64 {
+        if let fixed = limitOption.fixedBytes { return fixed }
+        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        let values = try? home.resourceValues(forKeys: [
+            .volumeTotalCapacityKey,
+            .volumeAvailableCapacityForImportantUsageKey
+        ])
+        return automaticLimitBytes(
+            volumeTotal: Int64(values?.volumeTotalCapacity ?? 0),
+            volumeAvailable: Int64(values?.volumeAvailableCapacityForImportantUsage ?? 0))
+    }
+}
+
+#if os(iOS)
 
 /// 启动缓存维护（fix199）：给所有「只在写入时修剪、进程被杀
 /// 就留孤儿」的缓存补一轮启动清扫，并把共享 URLCache 的
@@ -26,11 +117,23 @@ enum CacheMaintenance {
     /// 冷启动清扫入口（IOSMainWindow 2500ms 档调用）：
     /// 文件清扫在 utility 分离任务跑，音乐缓存上限复查
     /// 回 actor 执行，结果记一行重要级诊断日志。
+    ///
+    /// fix200：数据缓存清扫与预算淘汰受自动清理开关
+    /// 门控——关时跳过并记一行说明（上限仅作统计
+    /// 提示）；音乐缓存上限复查是其独立上限体系，
+    /// 不受此开关影响。
     static func runLaunchSweep() async {
         configureSharedURLCache()
-        let report = await Task.detached(priority: .utility) {
-            sweep()
-        }.value
+        if DataCacheSettings.autoCleanEnabled {
+            await performSweep(logTitle: "启动清扫")
+            await enforceDataCacheBudget(reason: "启动")
+        } else {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "缓存维护",
+                message: "数据缓存自动清理已关闭：跳过启动清扫，上限仅作统计提示",
+                detail: "当前上限 \(StorageSpaceManager.formatBytes(DataCacheSettings.effectiveLimitBytes()))，可在存储空间页手动清理",
+                runCategory: .system, importance: .important)
+        }
         // 音乐缓存上限复查：自动上限随可用空间变化，
         // 此前只在写入时修剪；启动复查让缩小的上限
         // 立即生效。当前播放曲经 protectedCachePlaybackKey
@@ -39,6 +142,85 @@ enum CacheMaintenance {
             PlayerService.shared.protectedCachePlaybackKey
         }
         await MusicCacheManager.shared.trim(protectedPlaybackKey: protectedKey)
+    }
+
+    /// 设置页开启自动清理后立即跑一轮（清扫 + 预算
+    /// 淘汰），不等下次冷启动。
+    static func runAutoCleanupNow() async {
+        guard DataCacheSettings.autoCleanEnabled else { return }
+        await performSweep(logTitle: "自动清理")
+        await enforceDataCacheBudget(reason: "设置")
+    }
+
+    /// 数据缓存写入通知（歌词/分析等落盘路径调用）：
+    /// 节流后做一次预算复查，超限即 LRU 淘汰。
+    static func noteDataCacheWrite() {
+        Task { await DataCacheBudget.shared.noteWrite() }
+    }
+
+    /// 数据缓存预算淘汰（fix200）：占用（数据缓存 +
+    /// 分析缓存，与存储页两行合计同口径）超过生效
+    /// 上限时，按最近访问顺序淘汰最久未用的文件，
+    /// 直到回落到上限内。受保护类不参与淘汰：锁屏
+    /// 动态封面（lease 管理）、解密/整文件副本的最新
+    /// 文件（可能是正在播的那首）、在途写入（120 秒
+    /// 内修改、tmp 内 600 秒内修改）、诊断日志与
+    /// App Group 状态（计入占用但不淘汰）。文件淘汰
+    /// 后仍超限时再清共享 URLCache。结果记重要级
+    /// 日志（淘汰类别数与释放量）。
+    static func enforceDataCacheBudget(reason: String) async {
+        guard DataCacheSettings.autoCleanEnabled else { return }
+        let snapshot = await StorageSpaceManager.shared.snapshot(forceRefresh: true)
+        let total = snapshot.dataCacheBytes + snapshot.analysisCacheBytes
+        let limit = DataCacheSettings.effectiveLimitBytes()
+        guard total > limit else { return }
+        let candidates = await AppCacheManager.shared.dataCacheEvictionCandidates()
+        let fm = FileManager.default
+        var projected = total
+        var freed: Int64 = 0
+        var files = 0
+        var categories: Set<String> = []
+        for candidate in candidates {
+            if projected <= limit { break }
+            guard (try? fm.removeItem(at: candidate.url)) != nil else { continue }
+            projected -= candidate.size
+            freed += candidate.size
+            files += 1
+            categories.insert(candidate.category)
+        }
+        if projected > limit {
+            let urlBytes = Int64(URLCache.shared.currentDiskUsage)
+            if urlBytes > 0 {
+                URLCache.shared.removeAllCachedResponses()
+                projected -= urlBytes
+                freed += urlBytes
+                categories.insert("网络缓存")
+            }
+        }
+        await StorageSpaceManager.shared.invalidate()
+        let detail = "占用 \(StorageSpaceManager.formatBytes(total))→\(StorageSpaceManager.formatBytes(max(0, projected))) / 上限 \(StorageSpaceManager.formatBytes(limit)) · 类别 \(categories.count) 类"
+        if freed > 0 {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "缓存维护",
+                message: "数据缓存自动清理（\(reason)）：淘汰 \(files) 个文件，释放 \(megabytes(freed))MB",
+                detail: detail,
+                runCategory: .system, importance: .important)
+        }
+        if projected > limit {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "缓存维护",
+                message: "数据缓存仍超限：可淘汰文件已耗尽（锁屏封面、日志等受保护类不参与淘汰）",
+                detail: detail,
+                runCategory: .system, importance: .important)
+        }
+    }
+
+    /// 过期清扫一轮（fix199 清扫 + 分析上限复查），
+    /// 结果记一行重要级诊断日志。
+    private static func performSweep(logTitle: String) async {
+        let report = await Task.detached(priority: .utility) {
+            sweep()
+        }.value
         await AutoMix017AnalysisDiskStore.shared.trimToBudget()
         let totalFiles = report.values.reduce(0) { $0 + $1.files }
         let totalBytes = report.values.reduce(Int64(0)) { $0 + $1.bytes }
@@ -48,7 +230,7 @@ enum CacheMaintenance {
             .joined(separator: " · ")
         DiagnosticLogStore.shared.append(
             level: .info, category: "缓存维护",
-            message: "启动清扫：删除 \(totalFiles) 个文件，释放 \(megabytes(totalBytes))MB",
+            message: "\(logTitle)：删除 \(totalFiles) 个文件，释放 \(megabytes(totalBytes))MB",
             detail: detail.isEmpty ? nil : detail,
             runCategory: .system, importance: .important)
     }
@@ -249,6 +431,22 @@ enum CacheMaintenance {
             tally.bytes += Int64(values?.fileSize ?? 0)
         }
         return tally
+    }
+}
+
+/// 数据缓存预算复查节流（fix200）：写入路径频繁通知，
+/// 60 秒内只复查一次；复查本身走 utility 量级的
+/// 快照枚举，不阻塞写入。
+actor DataCacheBudget {
+    static let shared = DataCacheBudget()
+
+    private var lastCheck: Date = .distantPast
+
+    func noteWrite() async {
+        guard DataCacheSettings.autoCleanEnabled else { return }
+        guard Date().timeIntervalSince(lastCheck) >= 60 else { return }
+        lastCheck = Date()
+        await CacheMaintenance.enforceDataCacheBudget(reason: "写入")
     }
 }
 

@@ -160,7 +160,10 @@ final class BackgroundDownloadService: NSObject, URLSessionDownloadDelegate, @un
         // 结果区过期清扫（fix199）：此前只在同 key 复取时
         // 删过期文件，不同 URL 的结果 .bin 无界累积；
         // 每次抓取顺手清掉全部过期结果（目录很小）。
-        Self.sweepExpiredFetchResults()
+        // fix200：受数据缓存自动清理开关门控。
+        if DataCacheSettings.autoCleanEnabled {
+            Self.sweepExpiredFetchResults()
+        }
         let key = Self.fetchKey(for: url)
         let resultURL = Self.fetchDirectory.appendingPathComponent("\(key).bin")
         if let attrs = try? FileManager.default.attributesOfItem(atPath: resultURL.path),

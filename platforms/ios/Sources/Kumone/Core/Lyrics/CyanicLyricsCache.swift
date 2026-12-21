@@ -209,10 +209,17 @@ nonisolated final class CyanicLyricsCache: @unchecked Sendable {
 
     /// 落盘计数触发清扫（调用时持锁）：每 100 次写入
     /// 在后台跑一轮过期+容量清扫，写入路径零负担。
+    /// fix200：清扫受数据缓存自动清理开关门控（关时
+    /// 不自动删），并通知预算复查（节流在
+    /// CacheMaintenance 内）。
     private func noteDiskWrite() {
         putsSinceSweep += 1
+#if os(iOS)
+        CacheMaintenance.noteDataCacheWrite()
+#endif
         guard putsSinceSweep >= 100 else { return }
         putsSinceSweep = 0
+        guard DataCacheSettings.autoCleanEnabled else { return }
         let directory = self.directory
         Task.detached(priority: .utility) {
             Self.sweepDisk(directory: directory)

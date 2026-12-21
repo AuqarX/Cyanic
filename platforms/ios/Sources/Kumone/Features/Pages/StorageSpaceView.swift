@@ -3,12 +3,15 @@ import SwiftUI
 
 /// 存储空间页：Cyanic 设置页风格（分组卡片、系统排版、
 /// 液态玻璃按钮），数字全部来自 StorageSpaceManager 的
-/// 真实枚举。音乐缓存上限在本页以系统菜单直接选择，
-/// 不再有二级页。
+/// 真实枚举。音乐与数据缓存上限在本页以系统菜单直接
+/// 选择，数据缓存另有自动清理开关，不再有二级页。
 struct StorageSpaceView: View {
     @State private var snapshot: StorageSpaceManager.Snapshot?
     @State private var limitOption: MusicCacheManager.LimitOption = .automatic
     @State private var limitBytes: Int64 = 0
+    @State private var dataLimitOption: DataCacheSettings.LimitOption = DataCacheSettings.limitOption
+    @State private var dataLimitBytes: Int64 = 0
+    @State private var dataAutoClean: Bool = DataCacheSettings.autoCleanEnabled
     @State private var isWorking = false
     @State private var showDownloads = false
     @State private var confirmAction: ConfirmAction?
@@ -188,18 +191,138 @@ struct StorageSpaceView: View {
     }
 
     private var dataCacheRow: some View {
-        storageRow(
-            title: "数据缓存",
-            sizeText: sizeText(snapshot?.dataCacheBytes),
-            description: "使用 Cyanic 过程中产生的临时数据，可提高 Cyanic 使用的流畅性，清理后不会影响正常使用。",
-            explanation: Explanation(
-                id: "data", title: "数据缓存",
-                message: "包含封面与图片缓存、推荐与目录数据、歌词匹配缓存、锁屏封面渲染文件、诊断日志和临时文件。清理后这些内容会在需要时重新生成，不影响收藏、歌单与下载。")
-        ) {
-            clearButton(enabled: (snapshot?.dataCacheBytes ?? 0) > 0) {
-                confirmAction = .clearDataCache
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+            storageRow(
+                title: "数据缓存",
+                sizeText: sizeText(snapshot?.dataCacheBytes),
+                description: "使用 Cyanic 过程中产生的临时数据，可提高 Cyanic 使用的流畅性，清理后不会影响正常使用。",
+                explanation: Explanation(
+                    id: "data", title: "数据缓存",
+                    message: "包含封面与图片缓存、推荐与目录数据、歌词匹配缓存、锁屏封面渲染文件、诊断日志和临时文件。清理后这些内容会在需要时重新生成，不影响收藏、歌单与下载。")
+            ) {
+                clearButton(enabled: (snapshot?.dataCacheBytes ?? 0) > 0) {
+                    confirmAction = .clearDataCache
+                }
             }
+            dataLimitMenuRow
+            dataAutoCleanRow
+            Text(dataCacheStatusText)
+                .font(AppFont.font(.caption))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    /// 数据缓存上限（fix200）：与音乐缓存同一菜单形态；
+    /// 上限口径为数据缓存与分析缓存两行合计（分析
+    /// 缓存同属可再生数据，一并纳入预算）。
+    private var dataLimitMenuRow: some View {
+        Menu {
+            Picker("数据缓存上限", selection: dataLimitSelection) {
+                ForEach(DataCacheSettings.LimitOption.allCases) { option in
+                    Text(dataLimitOptionLabel(option)).tag(option)
+                }
+            }
+        } label: {
+            HStack(spacing: Theme.Spacing.md) {
+                Text("数据缓存上限：\(dataLimitDescription)")
+                    .font(AppFont.font(.subheadline))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: Theme.Spacing.md)
+                Text("修改上限")
+                    .font(AppFont.font(.subheadline, weight: .medium))
+                    .foregroundStyle(Theme.accent)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, Theme.Spacing.xl)
+            .frame(minHeight: 44)
+            .compatGlass(flattenOnWallpaper: false,
+                         in: RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .disabled(isWorking)
+    }
+
+    private var dataAutoCleanRow: some View {
+        HStack(spacing: Theme.Spacing.md) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                Text("自动清理")
+                    .font(AppFont.font(.subheadline))
+                    .foregroundStyle(.primary)
+                Text(dataAutoClean
+                     ? "启动与写入时自动清理过期缓存，超限时按最近使用顺序淘汰"
+                     : "已关闭：上限仅用于统计提示，不会自动删除数据缓存")
+                    .font(AppFont.font(.caption))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: Theme.Spacing.md)
+            Toggle("", isOn: dataAutoCleanBinding)
+                .labelsHidden()
+        }
+        .padding(.horizontal, Theme.Spacing.xl)
+        .padding(.vertical, Theme.Spacing.md)
+        .frame(minHeight: 44)
+        .compatGlass(flattenOnWallpaper: false,
+                     in: RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+        .disabled(isWorking)
+    }
+
+    private var dataCacheStatusText: String {
+        guard let snapshot else { return "当前占用计算中…" }
+        let used = snapshot.dataCacheBytes + snapshot.analysisCacheBytes
+        let base = "当前占用（含分析缓存）\(StorageSpaceManager.formatBytes(used)) / 上限 \(StorageSpaceManager.formatBytes(dataLimitBytes))"
+        return dataAutoClean
+            ? base + " · 自动清理已开启"
+            : base + " · 自动清理已关闭，上限仅作统计提示，可随时手动清理"
+    }
+
+    private var dataLimitSelection: Binding<DataCacheSettings.LimitOption> {
+        Binding(
+            get: { dataLimitOption },
+            set: { option in
+                guard option != dataLimitOption else { return }
+                dataLimitOption = option
+                Task { await applyDataLimit(option) }
+            })
+    }
+
+    private func dataLimitOptionLabel(_ option: DataCacheSettings.LimitOption) -> String {
+        switch option {
+        case .automatic:
+            return "自动设置（预估 \(StorageSpaceManager.formatCap(dataAutomaticLimitBytes))）"
+        default:
+            return option.displayName
+        }
+    }
+
+    private var dataAutomaticLimitBytes: Int64 {
+        guard let snapshot else { return dataLimitBytes }
+        return DataCacheSettings.automaticLimitBytes(
+            volumeTotal: snapshot.volumeTotalBytes,
+            volumeAvailable: snapshot.volumeAvailableBytes)
+    }
+
+    private var dataLimitDescription: String {
+        switch dataLimitOption {
+        case .automatic:
+            return "自动（预估 \(StorageSpaceManager.formatCap(dataLimitBytes))）"
+        default:
+            return dataLimitOption.displayName
+        }
+    }
+
+    private var dataAutoCleanBinding: Binding<Bool> {
+        Binding(
+            get: { dataAutoClean },
+            set: { enabled in
+                guard enabled != dataAutoClean else { return }
+                dataAutoClean = enabled
+                Task { await applyDataAutoClean(enabled) }
+            })
     }
 
     private var musicCacheRow: some View {
@@ -434,6 +557,52 @@ struct StorageSpaceView: View {
         snapshot = loaded
         limitOption = await MusicCacheManager.shared.limitOption
         limitBytes = await MusicCacheManager.shared.effectiveLimitBytes()
+        dataLimitOption = DataCacheSettings.limitOption
+        dataLimitBytes = DataCacheSettings.effectiveLimitBytes()
+        dataAutoClean = DataCacheSettings.autoCleanEnabled
+    }
+
+    /// 数据缓存上限变更（fix200）：持久化后，自动清理
+    /// 开启时立即按新上限淘汰一轮；关闭时仅更新统计
+    /// 口径，不自动删。
+    private func applyDataLimit(_ option: DataCacheSettings.LimitOption) async {
+        guard !isWorking else { return }
+        isWorking = true
+        DataCacheSettings.limitOption = option
+        if DataCacheSettings.autoCleanEnabled {
+            await CacheMaintenance.enforceDataCacheBudget(reason: "修改上限")
+        }
+        await reload(force: true)
+        isWorking = false
+        switch option {
+        case .automatic:
+            FeedbackCenter.shared.show(
+                "数据缓存上限已设置为自动（预估 \(StorageSpaceManager.formatCap(dataLimitBytes))）",
+                kind: .success)
+        default:
+            FeedbackCenter.shared.show(
+                "数据缓存上限已设置为 \(option.displayName)",
+                kind: .success)
+        }
+    }
+
+    /// 自动清理开关变更（fix200）：开启时立即跑一轮
+    /// 清扫与预算淘汰；关闭时仅持久化，上限转为统计
+    /// 提示，手动清理入口保留。
+    private func applyDataAutoClean(_ enabled: Bool) async {
+        guard !isWorking else { return }
+        isWorking = true
+        DataCacheSettings.autoCleanEnabled = enabled
+        if enabled {
+            await CacheMaintenance.runAutoCleanupNow()
+        }
+        await reload(force: true)
+        isWorking = false
+        FeedbackCenter.shared.show(
+            enabled
+                ? "数据缓存自动清理已开启"
+                : "数据缓存自动清理已关闭，上限仅作统计提示",
+            kind: .success)
     }
 
     private func applyLimit(_ option: MusicCacheManager.LimitOption) async {

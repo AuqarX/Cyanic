@@ -1049,7 +1049,7 @@ struct SettingsView: View {
                 let loaded = await StorageSpaceManager.shared.snapshot()
                 storageTotalText = StorageSpaceManager.formatBytes(loaded.totalBytes)
             }
-            Text("查看 Cyanic 占用、清理数据与音乐缓存、设置音乐缓存上限。")
+            Text("查看 Cyanic 占用、清理数据与音乐缓存、设置数据与音乐缓存上限。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Picker("下载音质", selection: Binding(

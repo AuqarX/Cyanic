@@ -107,8 +107,15 @@ actor AutoMix017AnalysisDiskStore {
         storesSinceTrim += 1
         if storesSinceTrim >= 50 {
             storesSinceTrim = 0
-            trimToBudget()
+            // fix200：容量修剪受数据缓存自动清理开关
+            // 门控（关时不自动删），并通知预算复查。
+            if DataCacheSettings.autoCleanEnabled {
+                trimToBudget()
+            }
         }
+#if os(iOS)
+        CacheMaintenance.noteDataCacheWrite()
+#endif
     }
 
     /// 磁盘容量上限（fix199）：分析按首保存约 17KB，

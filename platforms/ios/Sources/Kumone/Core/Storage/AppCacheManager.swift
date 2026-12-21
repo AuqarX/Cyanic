@@ -68,6 +68,107 @@ actor AppCacheManager {
         return ClearResult(fileCount: removedFiles, byteCount: removedBytes)
     }
 
+    // MARK: - 数据缓存预算淘汰候选（fix200）
+
+    /// 一条可淘汰的数据缓存文件：字节数、最近访问时间
+    /// （淘汰排序键）与类别名（日志明细用）。
+    struct EvictionCandidate: Sendable {
+        let url: URL
+        let size: Int64
+        let lastAccess: Date
+        let category: String
+    }
+
+    /// 枚举可参与 LRU 淘汰的数据缓存文件，按最近访问
+    /// 从旧到新排序。根目录与手动清理同源（cacheRoots）
+    /// 并补分析目录与首页快照；豁免：锁屏动态封面
+    /// （lease 管理，系统可能正在显示）、音乐缓存
+    /// （独立上限体系）、解密/整文件副本各自的最新
+    /// 文件（可能是正在播的那首）、在途写入（120 秒
+    /// 内修改；tmp 内 600 秒内修改，下载暂存可达
+    /// 分钟级）。诊断日志与 App Group 不在根目录内，
+    /// 计入占用但不淘汰。
+    func dataCacheEvictionCandidates() -> [EvictionCandidate] {
+        let now = Date()
+        var roots = cacheRoots()
+        if let support = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let echo = support.appendingPathComponent("EchoMusic", isDirectory: true)
+            for name in ["CodaAnalysis", "CodaAnalysis017"] {
+                roots.append(echo.appendingPathComponent(name, isDirectory: true))
+            }
+            roots.append(support.appendingPathComponent("CyanicHomeCache", isDirectory: true))
+        }
+        var seenRoots: Set<String> = []
+        roots = roots.filter { seenRoots.insert($0.path).inserted }
+
+        let tmpPath = fileManager.temporaryDirectory.path
+        var candidates: [EvictionCandidate] = []
+        var newestPlaybackCopy: [String: (url: URL, modified: Date)] = [:]
+        for root in roots {
+            guard fileManager.fileExists(atPath: root.path) else { continue }
+            guard let enumerator = fileManager.enumerator(
+                at: root,
+                includingPropertiesForKeys: [
+                    .isRegularFileKey, .fileSizeKey,
+                    .contentModificationDateKey, .contentAccessDateKey
+                ],
+                options: []) else { continue }
+            let inTmp = root.path == tmpPath
+            for case let file as URL in enumerator {
+                guard let values = try? file.resourceValues(forKeys: [
+                    .isRegularFileKey, .fileSizeKey,
+                    .contentModificationDateKey, .contentAccessDateKey
+                ]), values.isRegularFile == true else { continue }
+                let components = file.pathComponents
+                if components.contains("LockScreenArtwork") { continue }
+                if components.contains("MusicCache") { continue }
+                // URLCache 数据库走 API 清理（预算淘汰末段），
+                // 不在活缓存下删文件。
+                if file.lastPathComponent.hasPrefix("Cache.db") { continue }
+                let modified = values.contentModificationDate ?? .distantPast
+                // 在途写入保护：刚修改的文件不淘汰。
+                let writeGuard: TimeInterval = inTmp ? 600 : 120
+                guard now.timeIntervalSince(modified) >= writeGuard else { continue }
+                let lastAccess = max(values.contentAccessDate ?? modified, modified)
+                let category = Self.evictionCategory(for: file)
+                candidates.append(EvictionCandidate(
+                    url: file,
+                    size: Int64(values.fileSize ?? 0),
+                    lastAccess: lastAccess,
+                    category: category))
+                if category == "解密副本" || category == "整文件副本" {
+                    if let current = newestPlaybackCopy[category] {
+                        if modified > current.modified {
+                            newestPlaybackCopy[category] = (file, modified)
+                        }
+                    } else {
+                        newestPlaybackCopy[category] = (file, modified)
+                    }
+                }
+            }
+        }
+        let protected = Set(newestPlaybackCopy.values.map { $0.url.path })
+        candidates.removeAll { protected.contains($0.url.path) }
+        candidates.sort { $0.lastAccess < $1.lastAccess }
+        return candidates
+    }
+
+    private static func evictionCategory(for url: URL) -> String {
+        let components = url.pathComponents
+        if components.contains("CyanicLyrics") { return "歌词缓存" }
+        if components.contains("CodaChainDecryptedPlayback") { return "解密副本" }
+        if components.contains("CodaChainWholeFilePlayback") { return "整文件副本" }
+        if components.contains("StaticImmersiveArtwork") { return "静态封面" }
+        if components.contains("bg-fetch") { return "后台抓取" }
+        if components.contains("analysis-cache")
+            || components.contains("CodaAnalysis")
+            || components.contains("CodaAnalysis017") { return "分析缓存" }
+        if components.contains("CyanicHomeCache") { return "首页快照" }
+        if components.contains("images") { return "图片缓存" }
+        if components.contains("tmp") { return "临时文件" }
+        return "数据缓存"
+    }
+
     private func cacheRoots() -> [URL] {
         var roots: [URL] = []
         if let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first {
