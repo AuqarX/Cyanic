@@ -1033,7 +1033,6 @@ public struct IOSMainWindow: View {
         // 自 iOS 26 可用，部署目标 26.0 无需版本门控；
         // searchable 仍挂搜索栈根（SearchView），本修饰
         // 只改激活与呈现，不动四 tab 与迷你栏形态。
-        .tabViewSearchActivation(.searchTabSelection)
     }
 
     /// 搜索横条（独立视图）请求打开全站搜索的通知入口。
