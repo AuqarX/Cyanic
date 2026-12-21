@@ -219,6 +219,9 @@ final class NowPlayingManager {
         // 落地后由 reanchor 以引擎落点纠正。此前写 0 让
         // 系统在解析窗口内从 0 外推，锁屏进度与声音脱节。
         publishNowPlayingInfo()
+        // fix205：切歌即更新封面淘汰豁免登记（同曲重写
+        // 不走 refreshArtworkMode 时下一首也可能已变）。
+        refreshProtectedCoverURLs()
         // Restoring metadata must not pretend that a terminated/paused app is
         // already playing. This keeps Apple's default Play affordance visible
         // and lets the next remote Play command resume the saved track.
@@ -286,6 +289,59 @@ final class NowPlayingManager {
         return image.size
     }
 
+    /// 封面获取专用超时（fix205）：图片 CDN 慢响应时
+    /// 不等 URLSession 默认 60 秒，8 秒未达即降级小档
+    /// 或磁盘小图（先行发布已保证锁屏不空白）。
+    private static let artworkFetchTimeout: TimeInterval = 8
+    /// 高清档获取失败后的降级档位（fix205）。
+    private static let artworkDowngradePixelSize = 600
+
+    /// Video covers (16:9) are center-cropped so the system
+    /// player shows a square cover.
+    private static func squareCropped(_ loaded: UIImage) -> UIImage {
+        let w = loaded.size.width, h = loaded.size.height
+        guard w > 0, h > 0, abs(w - h) / max(w, h) > 0.03, let cg = loaded.cgImage else { return loaded }
+        let s = loaded.scale
+        let side = min(w, h) * s
+        let rect = CGRect(x: (w * s - side) / 2, y: (h * s - side) / 2, width: side, height: side)
+        guard let cropped = cg.cropping(to: rect) else { return loaded }
+        return UIImage(cgImage: cropped, scale: s, orientation: loaded.imageOrientation)
+    }
+
+    /// 静态封面先行发布（fix205）：切歌瞬间先把已有
+    /// 的图（同曲全尺寸图/内存任意档/磁盘小图）写进
+    /// Now Playing 并发布，锁屏与灵动岛同帧有封面；
+    /// 高清档获取完成后由 refreshArtworkMode 原子替换。
+    /// 先行图不写 fullImage、不动交付签名，动态/沉浸
+    /// 面仍以高清档为源；埋点计数口径不变（封面获取
+    /// 完成行只在高清档落定后记一次）。
+    private func publishStandInArtwork(_ image: UIImage, track: Track, source: String, started: Date) {
+        let cropped = Self.squareCropped(image)
+        info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(
+            boundsSize: Self.artworkBoundsSize(for: cropped)) { _ in cropped }
+        publishNowPlayingInfo()
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "动态封面",
+            message: "静态封面先行发布",
+            detail: "歌曲：\(track.name)\n来源：\(source)\n先行耗时：\(String(format: "%.0f", Date().timeIntervalSince(started) * 1000))ms",
+            runCategory: .background)
+    }
+
+    /// 登记当前曲与下一首的封面为淘汰豁免（fix205）：
+    /// 数据缓存 LRU 淘汰与图片层修剪不删这两首的
+    /// 封面文件，切歌时封面仍在本地。
+    private func refreshProtectedCoverURLs() {
+        var urls: [URL] = []
+        // picUrl 为字符串：高清档 URL 与原串 URL 都登记，
+        // 归一键与旧键两种文件名形态一并覆盖。
+        for pic in [currentTrack?.album.picUrl, player?.naturalNextTrack?.album.picUrl] {
+            guard let pic else { continue }
+            if let resized = pic.resizedImageURL(Self.lockScreenArtworkPixelSize) { urls.append(resized) }
+            if let raw = URL(string: pic) { urls.append(raw) }
+        }
+        ImageCache.shared.setProtectedCoverURLs(urls)
+    }
+
     func refreshArtworkMode() {
         guard let track = currentTrack else { return }
         artworkTask?.cancel()
@@ -293,11 +349,28 @@ final class NowPlayingManager {
         backgroundUpgradeTask = nil
         artworkGeneration = UUID()
         let generation = artworkGeneration
+        refreshProtectedCoverURLs()
         // 恒取高清档：静态面与动态/沉浸面共用同一份全
         // 尺寸图，开关翻转不重下，系统原生卡片也不再
         // 喂小图（见 lockScreenArtworkPixelSize）。
         let artworkSize = Self.lockScreenArtworkPixelSize
         let imageStarted = Date()
+        // fix205 先行发布（同步段）：同曲全尺寸图优先，
+        // 其次内存任意档变体——切歌同帧锁屏即有封面，
+        // 不等高清档网络获取（此前整段阻塞，慢响应时
+        // 无封面窗口实测达 65.7 秒）。
+        let standInPublished: Bool = {
+            if let fullImage, fullImageKey == track.playbackKey {
+                publishStandInArtwork(fullImage, track: track, source: "同曲全尺寸图", started: imageStarted)
+                return true
+            }
+            if let picURL = track.album.picUrl?.resizedImageURL(artworkSize),
+               let variant = ImageCache.shared.cachedImageVariant(for: picURL) {
+                publishStandInArtwork(variant, track: track, source: "内存变体", started: imageStarted)
+                return true
+            }
+            return false
+        }()
         artworkTask = Task { [weak self] in
             let url: URL?
             if let directURL = track.album.picUrl?.resizedImageURL(artworkSize) {
@@ -305,13 +378,33 @@ final class NowPlayingManager {
             } else {
                 url = await Self.fallbackArtworkURL(for: track, size: artworkSize)
             }
-            // Forced immersive cover: retry a failed download once, then fall back to a
-            // generated cover so every track still gets full-size (and animated) artwork.
+            // fix205 先行发布（磁盘段）：内存未命中时读
+            // 磁盘已有小图先行发布，不走网络。
+            if !standInPublished, let url,
+               let diskStandIn = await ImageCache.shared.standInImage(for: url) {
+                guard !Task.isCancelled, let self, self.artworkGeneration == generation,
+                      self.currentTrack?.playbackKey == track.playbackKey else { return }
+                self.publishStandInArtwork(diskStandIn, track: track, source: "磁盘小图", started: imageStarted)
+            }
+            // 高清档获取带专用超时（fix205）：8 秒未达
+            // 降级小档 URL 再试一次，不再同 URL 等满
+            // 60 秒默认超时后重试。
             var fetched: UIImage?
-            if let url { fetched = await ImageCache.shared.image(for: url, maxPixelSize: artworkSize) }
+            var downgraded = false
+            if let url {
+                fetched = await ImageCache.shared.image(
+                    for: url, maxPixelSize: artworkSize, fetchTimeout: Self.artworkFetchTimeout)
+            }
             if fetched == nil, url != nil, !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
-                if let url { fetched = await ImageCache.shared.image(for: url, maxPixelSize: artworkSize) }
+                if let smallURL = track.album.picUrl?.resizedImageURL(Self.artworkDowngradePixelSize) {
+                    fetched = await ImageCache.shared.image(
+                        for: smallURL, maxPixelSize: Self.artworkDowngradePixelSize,
+                        fetchTimeout: Self.artworkFetchTimeout)
+                    downgraded = fetched != nil
+                } else if let url {
+                    fetched = await ImageCache.shared.image(
+                        for: url, maxPixelSize: artworkSize, fetchTimeout: Self.artworkFetchTimeout)
+                }
             }
             guard !Task.isCancelled, let self, self.artworkGeneration == generation,
                   self.currentTrack?.playbackKey == track.playbackKey else { return }
@@ -319,18 +412,10 @@ final class NowPlayingManager {
                 let bounds = Self.artworkBoundsSize(for: image)
                 return "\(Int(bounds.width))×\(Int(bounds.height))"
             } ?? "生成占位图"
-            DiagnosticLogStore.shared.append(level: .info, category: "动态封面", message: "封面图片获取完成", detail: "歌曲：\(track.name)\n来源：\(fetched == nil ? "生成占位图" : "图片缓存/下载")\n喂图像素：\(fedText)\n图片获取耗时：\(String(format: "%.2f", Date().timeIntervalSince(imageStarted)))s", runCategory: .background)
+            let sourceText = fetched == nil ? "生成占位图" : (downgraded ? "降级小档" : "图片缓存/下载")
+            DiagnosticLogStore.shared.append(level: .info, category: "动态封面", message: "封面图片获取完成", detail: "歌曲：\(track.name)\n来源：\(sourceText)\n喂图像素：\(fedText)\n图片获取耗时：\(String(format: "%.2f", Date().timeIntervalSince(imageStarted)))s", runCategory: .background)
             let loaded = fetched ?? Self.placeholderArtwork(for: track)
-            // Video covers (16:9) are center-cropped so the system player shows a square cover.
-            let image: UIImage = {
-                let w = loaded.size.width, h = loaded.size.height
-                guard w > 0, h > 0, abs(w - h) / max(w, h) > 0.03, let cg = loaded.cgImage else { return loaded }
-                let s = loaded.scale
-                let side = min(w, h) * s
-                let rect = CGRect(x: (w * s - side) / 2, y: (h * s - side) / 2, width: side, height: side)
-                guard let cropped = cg.cropping(to: rect) else { return loaded }
-                return UIImage(cgImage: cropped, scale: s, orientation: loaded.imageOrientation)
-            }()
+            let image = Self.squareCropped(loaded)
             self.fullImage = image
             self.fullImageKey = track.playbackKey
             // 静态面恒喂全尺寸图，boundsSize 报原图实际
@@ -839,15 +924,20 @@ final class NowPlayingManager {
         scheduleNextTrackPrefetch()
     }
 
-    /// Warms the next track's dynamic cover while the current one
-    /// plays, so a track change delivers from cache. Runs only
-    /// with the dynamic switch on; the resolver keeps just the
-    /// newest prefetch alive.
+    /// Warms the next track's cover while the current one
+    /// plays, so a track change delivers from cache. The
+    /// static image warm-up always runs (fix205: it used
+    /// to sit behind the dynamic switch, so with the
+    /// switch off every track change fetched cold); only
+    /// the dynamic-cover resolve stays gated on the
+    /// switch. The resolver keeps just the newest
+    /// prefetch alive.
     private func scheduleNextTrackPrefetch() {
         guard #available(iOS 26.0, *),
-              SettingsManager.shared.lockScreenAnimatedArtworkAutoPlay,
               let next = player?.naturalNextTrack,
               next.playbackKey != currentTrack?.playbackKey else { return }
+        refreshProtectedCoverURLs()
+        let dynamicEnabled = SettingsManager.shared.lockScreenAnimatedArtworkAutoPlay
         let generation = artworkGeneration
         let nextKey = next.playbackKey
         let lowResolution = SettingsManager.shared.lockScreenAnimatedArtworkLowResolution
@@ -867,11 +957,16 @@ final class NowPlayingManager {
                   self.currentTrack?.playbackKey != nextKey else { return }
             var fetched: UIImage?
             if let url = next.album.picUrl?.resizedImageURL(Self.lockScreenArtworkPixelSize) {
-                fetched = await ImageCache.shared.image(for: url, maxPixelSize: Self.lockScreenArtworkPixelSize)
+                fetched = await ImageCache.shared.image(
+                    for: url, maxPixelSize: Self.lockScreenArtworkPixelSize,
+                    fetchTimeout: Self.artworkFetchTimeout)
             }
             guard !Task.isCancelled,
                   self.artworkGeneration == generation,
                   self.player?.naturalNextTrack?.playbackKey == nextKey else { return }
+            // fix205：静态图预热到此完成（动态关时切歌
+            // 靠它先行发布）；动态解析段仍挂动态开关。
+            guard dynamicEnabled else { return }
             // F1: the prefetch runs the real-cover resolve
             // here (utility priority, generation-cancelled)
             // instead of deferring every uncached next

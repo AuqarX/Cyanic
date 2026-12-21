@@ -31,6 +31,26 @@ final class DominantColorStore: @unchecked Sendable {
     }
 }
 
+/// 受保护磁盘键集合（fix205）：当前曲与下一首封面
+/// 的磁盘文件名，锁保护、整表替换。淘汰路径只读
+/// 快照，不阻塞登记方。
+final class ProtectedDiskKeys: @unchecked Sendable {
+    private let lock = NSLock()
+    private var names: Set<String> = []
+
+    func replace(_ newNames: Set<String>) {
+        lock.lock()
+        defer { lock.unlock() }
+        names = newNames
+    }
+
+    func snapshot() -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return names
+    }
+}
+
 /// 缓存键备忘：归一化 + MD5 按 URL 全串备忘，行
 /// 渲染期同步查缓存不重复付字符串处理。
 final class CacheKeyMemo: @unchecked Sendable {
@@ -213,9 +233,13 @@ actor ImageCache {
             entries.append((url, size, values.contentModificationDate ?? .distantPast))
         }
         guard total > diskBudgetBytes else { return }
+        // fix205：当前曲与下一首的封面文件豁免修剪，
+        // 与数据缓存 LRU 淘汰同口径。
+        let protectedNames = ImageCache.shared.protectedDiskFileNames()
         entries.sort { $0.modified < $1.modified }
         for entry in entries {
             if total <= diskBudgetBytes { break }
+            if protectedNames.contains(entry.url.lastPathComponent) { continue }
             try? fileManager.removeItem(at: entry.url)
             total -= entry.size
         }
@@ -253,14 +277,23 @@ actor ImageCache {
     /// 磁盘数据。maxPixelSize 为 nil 时从 URL 的尺寸
     /// 参数推导（resizedImageURL 的 param=/WxH 形态），
     /// 推导不出按 1024 档（播放页大图口径）。
-    func image(for url: URL, maxPixelSize: Int? = nil) async -> PlatformImage? {
+    /// fetchTimeout（fix205）：锁屏封面获取专用超时。
+    /// 默认 nil 走 URLSession.shared 60 秒请求超时；封面
+    /// 路径传约 8 秒，慢 CDN 不再把切歌后的无封面窗口
+    /// 拉到分钟级。带超时的请求用独立在途键，不与无
+    /// 超时的普通获取合并（合并会让 8 秒界失效）。
+    func image(for url: URL, maxPixelSize: Int? = nil, fetchTimeout: TimeInterval? = nil) async -> PlatformImage? {
         let bucket = Self.bucket(maxPixelSize: maxPixelSize, url: url)
         let diskKey = Self.cacheKey(for: url, memo: keyMemo)
         let key = Self.memoryKey(diskKey: diskKey, bucket: bucket)
         if let cached = memory.object(forKey: key as NSString) {
             return cached
         }
-        if let existing = inflight[key] {
+        // 在途合并键与内存键分离：带超时的请求不与无
+        // 超时请求合并（8 秒界不被 60 秒在途拖住），
+        // 内存读写仍走同一键。
+        let inflightKey = fetchTimeout != nil ? key + "|t" : key
+        if let existing = inflight[inflightKey] {
             return await existing.value.image
         }
         // Detached: disk reads and bitmap decoding must not serialise on this actor, and the
@@ -298,7 +331,15 @@ actor ImageCache {
                 }
             }
             let fallbackLongEdge = max(storedLongEdge, legacyLongEdge)
-            if let (data, response) = try? await URLSession.shared.data(from: url),
+            let fetchedResponse: (Data, URLResponse)?
+            if let fetchTimeout {
+                var request = URLRequest(url: url)
+                request.timeoutInterval = fetchTimeout
+                fetchedResponse = try? await URLSession.shared.data(for: request)
+            } else {
+                fetchedResponse = try? await URLSession.shared.data(from: url)
+            }
+            if let (data, response) = fetchedResponse,
                (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
                let image = Self.decoded(data: data, maxPixelSize: bucket) {
                 let fetchedLongEdge = Self.pixelLongEdge(of: data) ?? 0
@@ -324,9 +365,9 @@ actor ImageCache {
             }
             return (nil, nil, fallbackLongEdge)
         }
-        inflight[key] = task
+        inflight[inflightKey] = task
         let result = await task.value
-        inflight[key] = nil
+        inflight[inflightKey] = nil
         // 拉到的原图不比磁盘已有更大：标记已达最大
         // 分辨率，后续请求直接用磁盘数据，不再为凑
         // 档位重复拉网络。
@@ -548,6 +589,56 @@ actor ImageCache {
             }
         }
         return nil
+    }
+
+    /// 封面先行图（fix205）：内存变体未命中时读磁盘
+    /// 已有数据（任意分辨率）解出 768 档，不走网络。
+    /// 锁屏/灵动岛切歌先拿它发布，高清档随后替换，
+    /// 无封面窗口从「等网络」缩到「读一次磁盘」。
+    /// 解出的图入内存 768 档，后续同封面请求直接命中。
+    func standInImage(for url: URL) async -> PlatformImage? {
+        if let hit = cachedImageVariant(for: url) { return hit }
+        let diskKey = Self.cacheKey(for: url, memo: keyMemo)
+        let legacyKey = Self.legacyCacheKey(for: url)
+        let task = Task.detached(priority: .userInitiated) { [diskURL] () -> PlatformImage? in
+            for key in [diskKey, legacyKey] {
+                let fileURL = diskURL.appendingPathComponent(key)
+                if let data = try? Data(contentsOf: fileURL),
+                   let image = Self.decoded(data: data, maxPixelSize: 768) {
+                    return image
+                }
+            }
+            return nil
+        }
+        guard let image = await task.value else { return nil }
+        let key = Self.memoryKey(diskKey: diskKey, bucket: 768)
+        memory.setObject(image, forKey: key as NSString, cost: Self.pixelCost(of: image))
+        for evictedBucket in bucketRegistry.record(diskKey: diskKey, bucket: 768) {
+            memory.removeObject(
+                forKey: Self.memoryKey(diskKey: diskKey, bucket: evictedBucket) as NSString)
+        }
+        return image
+    }
+
+    // MARK: - 当前/下一首封面淘汰豁免（fix205）
+
+    private nonisolated(unsafe) let protectedKeys = ProtectedDiskKeys()
+
+    /// 登记当前曲与下一首的封面 URL：其磁盘文件在
+    /// 数据缓存 LRU 淘汰与图片层自身修剪中豁免，
+    /// 避免播放中把马上要用的封面清掉致切歌冷获取。
+    /// 只记归一键与旧键的文件名，不记 URL 本身。
+    nonisolated func setProtectedCoverURLs(_ urls: [URL]) {
+        var names = Set<String>()
+        for url in urls {
+            names.insert(Self.cacheKey(for: url, memo: keyMemo))
+            names.insert(Self.legacyCacheKey(for: url))
+        }
+        protectedKeys.replace(names)
+    }
+
+    nonisolated func protectedDiskFileNames() -> Set<String> {
+        protectedKeys.snapshot()
     }
 
     /// 内存警告回收（内存优化 B 组）：只清内存层位图，

@@ -84,10 +84,12 @@ actor AppCacheManager {
     /// 并补分析目录与首页快照；豁免：锁屏动态封面
     /// （lease 管理，系统可能正在显示）、音乐缓存
     /// （独立上限体系）、解密/整文件副本各自的最新
-    /// 文件（可能是正在播的那首）、在途写入（120 秒
-    /// 内修改；tmp 内 600 秒内修改，下载暂存可达
-    /// 分钟级）。诊断日志与 App Group 不在根目录内，
-    /// 计入占用但不淘汰。
+    /// 文件（可能是正在播的那首）、当前曲与下一首
+    /// 的封面图片文件（fix205，ImageCache 登记的受
+    /// 保护文件名，播放中清掉会致切歌冷获取）、在途
+    /// 写入（120 秒内修改；tmp 内 600 秒内修改，下载
+    /// 暂存可达分钟级）。诊断日志与 App Group 不在
+    /// 根目录内，计入占用但不淘汰。
     func dataCacheEvictionCandidates() -> [EvictionCandidate] {
         let now = Date()
         var roots = cacheRoots()
@@ -102,6 +104,7 @@ actor AppCacheManager {
         roots = roots.filter { seenRoots.insert($0.path).inserted }
 
         let tmpPath = fileManager.temporaryDirectory.path
+        let protectedImageNames = ImageCache.shared.protectedDiskFileNames()
         var candidates: [EvictionCandidate] = []
         var newestPlaybackCopy: [String: (url: URL, modified: Date)] = [:]
         for root in roots {
@@ -122,6 +125,9 @@ actor AppCacheManager {
                 let components = file.pathComponents
                 if components.contains("LockScreenArtwork") { continue }
                 if components.contains("MusicCache") { continue }
+                // fix205：当前/下一首封面图片文件豁免。
+                if components.contains("images"),
+                   protectedImageNames.contains(file.lastPathComponent) { continue }
                 // URLCache 数据库走 API 清理（预算淘汰末段），
                 // 不在活缓存下删文件。
                 if file.lastPathComponent.hasPrefix("Cache.db") { continue }
