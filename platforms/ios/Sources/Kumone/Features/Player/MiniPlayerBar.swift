@@ -363,17 +363,10 @@ private struct MiniPlayerBarContent: View, Equatable {
             .aspectRatio(1, contentMode: .fit)
             .frame(width: artworkSize, height: artworkSize)
             .clipShape(.rect(cornerRadius: Theme.Radius.small))
-            // fix206：封面全局帧上报给 overlay 形变作起手
-            // 帧（替代系统 zoom 的 matchedTransitionSource
-            // 标记；封面单元素连续由 overlay 层接管）。
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(
-                        key: NowPlayingMiniArtworkFramePreferenceKey.self,
-                        value: proxy.frame(in: .global)
-                    )
-                }
-            }
+            .matchedTransitionSource(
+                id: artworkTransitionID,
+                in: artworkTransitionNamespace
+            )
             .accessibilityHidden(true)
     }
 

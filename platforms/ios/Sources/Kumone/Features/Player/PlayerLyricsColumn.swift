@@ -139,12 +139,6 @@ extension NowPlayingView {
                             )
                             .contentShape(Rectangle())
                             .padding(.top, 18)
-                            // fix207 展开时序：歌名贴封面
-                            // 底边跟随（lift）并随封面落
-                            // 位淡入；收起时两值恒 0/1，
-                            // 整页刚性平移不受影响。
-                            .opacity(morphTitleOpacity)
-                            .offset(y: morphContentLift)
                         }
                         .modifier(measureHeight(.appleMusicGroup))
                         Spacer(minLength: Theme.Spacing.none)
@@ -225,45 +219,12 @@ extension NowPlayingView {
                         ? size.width / 2
                         : compactFrame.midX
 
-                    // fix206：目标几何上报给 overlay 形变。
-                    // 布局帧与下方封面面同口径（帧宽高 +
-                    // 目标中心），换算到全局坐标；可见帧
-                    // 按暂停缩放（展开态 0.733）绕中心
-                    // 换算。歌词/队列态目标为紧凑帧，
-                    // overlay 封面随之缩到歌名行左侧。
-                    let layoutFrame = CGRect(
-                        x: targetCenterX - targetFrame.width / 2,
-                        y: targetFrame.minY,
-                        width: targetFrame.width,
-                        height: targetFrame.height
-                    )
-                    let pauseScale: CGFloat = showsExpandedArtwork
-                        && !player.isPlaying
-                        && appSettings.shrinksPausedArtwork ? 0.733 : 1
-                    let proxyOrigin = proxy.frame(in: .global).origin
-                    let globalLayoutFrame = layoutFrame.offsetBy(
-                        dx: proxyOrigin.x,
-                        dy: proxyOrigin.y
-                    )
-                    Color.clear.preference(
-                        key: NowPlayingArtworkTargetPreferenceKey.self,
-                        value: NowPlayingArtworkTargetGeometry(
-                            layoutFrame: globalLayoutFrame,
-                            visualFrame: globalLayoutFrame.scaledAroundCenter(by: pauseScale),
-                            visualCornerRadius: (showsExpandedArtwork
-                                ? Theme.Radius.large
-                                : Theme.Radius.standard) * pauseScale
-                        )
-                    )
-
-                    if !externalArtwork {
-                        immersiveArtworkSurface(isExpanded: showsExpandedArtwork)
-                            .frame(width: targetFrame.width, height: targetFrame.height)
-                            .position(x: targetCenterX, y: targetFrame.midY)
-                            // 沉浸封面（zoom 形变源为迷你栏
-                            // 封面，系统缩放本页呈现）。
-                            .accessibilityIdentifier("immersiveArtwork")
-                    }
+                    immersiveArtworkSurface(isExpanded: showsExpandedArtwork)
+                        .frame(width: targetFrame.width, height: targetFrame.height)
+                        .position(x: targetCenterX, y: targetFrame.midY)
+                        // 沉浸封面（zoom 形变源为迷你栏
+                        // 封面，系统缩放本页呈现）。
+                        .accessibilityIdentifier("immersiveArtwork")
                 }
             }
             .allowsHitTesting(false)
@@ -309,16 +270,6 @@ extension NowPlayingView {
         .padding(.bottom, Theme.Spacing.section)
         .modifier(measureHeight(.appleMusicControls))
         .accessibilityIdentifier("immersiveControls")
-        // fix207 展开时序：控件最后淡入并跟随封面
-        // 底边（lift 与标题同量，标题-控件间距恒
-        // 定）；歌词/队列态封面目标为紧凑帧，不施
-        // lift 免锚点反馈。收起时恒 1/0。
-        .opacity(morphControlsOpacity)
-        .offset(
-            y: (showLyricsOnMobile || showQueueOnMobile)
-                ? 0
-                : morphContentLift
-        )
     }
 
     private func immersiveArtworkSurface(isExpanded: Bool) -> some View {

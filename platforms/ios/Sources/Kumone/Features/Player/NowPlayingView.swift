@@ -14,18 +14,11 @@ struct NowPlayingView: View {
     var embedded = false
     /// iPad 双栏里功能栏收起后，右侧播放页占满整窗：半屏与全屏各用一套版式。
     var fillsWindow = false
-    /// fix206 overlay 形变呈现：封面由 overlay 层的单
-    /// 元素封面接管（形变全程连续），本页只保留封面
-    /// 槽位与点按锚点、隐藏自身封面面，并经
-    /// NowPlayingArtworkTargetPreferenceKey 上报目标
-    /// 几何（布局帧/可见帧/可见圆角）。
-    var externalArtwork = false
 
     @MainActor
-    init(embedded: Bool = false, fillsWindow: Bool = false, externalArtwork: Bool = false) {
+    init(embedded: Bool = false, fillsWindow: Bool = false) {
         self.embedded = embedded
         self.fillsWindow = fillsWindow
-        self.externalArtwork = externalArtwork
         // 封面同步种子（#112）：zoom 呈现首帧即带真封面
         // 与取色。旧路径首帧为占位矩形+渐变背景，768
         // 变体异步到达后封面在形变中途跳入（实测团块
@@ -103,12 +96,6 @@ struct NowPlayingView: View {
     var backgroundStore = BackgroundImageStore.shared
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.dismissNowPlayingAction) private var dismissNowPlayingAction
-    /// fix207 overlay 形变分层时序（非形变期恒
-    /// 1/1/0）：展开时控件最后淡入、歌名随封面落
-    /// 位淡入、标题/控件组跟随封面底边上移。
-    @Environment(\.nowPlayingMorphControlsOpacity) var morphControlsOpacity
-    @Environment(\.nowPlayingMorphTitleOpacity) var morphTitleOpacity
-    @Environment(\.nowPlayingMorphContentLift) var morphContentLift
     #endif
 
     @State var artworkImage: PlatformImage?
@@ -964,15 +951,8 @@ struct NowPlayingView: View {
     }
 
     func artworkView(size: CGFloat) -> some View {
-        // 与沉浸封面同口径：播放全尺寸、暂停约 0.78 倍
-        // （暂停缩小关闭时保持全尺寸，#131）。
-        let pauseScale: CGFloat = player.isPlaying || !appSettings.shrinksPausedArtwork ? 1 : 0.78
-        return Group {
-            if externalArtwork {
-                // fix206：封面面由 overlay 单元素封面接管，
-                // 本页只留槽位（点按锚点在调用方外层）。
-                Color.clear
-            } else if let artworkImage {
+        Group {
+            if let artworkImage {
                 Image(platformImage: artworkImage)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
@@ -988,32 +968,12 @@ struct NowPlayingView: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
-        // fix207：externalArtwork 时槽位不投影——overlay
-        // 封面自带阴影，槽位影子与封面错位会读成双影。
-        .shadow(
-            color: externalArtwork ? .clear : .black.opacity(0.35),
-            radius: 28,
-            y: 12
-        )
-        .scaleEffect(pauseScale)
+        .shadow(color: .black.opacity(0.35), radius: 28, y: 12)
+        // 与沉浸封面同口径：播放全尺寸、暂停约 0.78 倍
+        // （暂停缩小关闭时保持全尺寸，#131）。
+        .scaleEffect(player.isPlaying || !appSettings.shrinksPausedArtwork ? 1 : 0.78)
         .animation(AppAnimation.bouncy, value: player.isPlaying)
         .animation(AppAnimation.bouncy, value: appSettings.shrinksPausedArtwork)
-        // fix206：目标几何上报。background 挂在缩放之
-        // 外，量到的是未缩放布局帧；可见帧按暂停缩放
-        // 绕中心换算，overlay 封面以可见帧落位。
-        .background {
-            GeometryReader { proxy in
-                let layoutFrame = proxy.frame(in: .global)
-                Color.clear.preference(
-                    key: NowPlayingArtworkTargetPreferenceKey.self,
-                    value: NowPlayingArtworkTargetGeometry(
-                        layoutFrame: layoutFrame,
-                        visualFrame: layoutFrame.scaledAroundCenter(by: pauseScale),
-                        visualCornerRadius: Theme.Radius.large * pauseScale
-                    )
-                )
-            }
-        }
     }
 
     var trackMetaView: some View {
