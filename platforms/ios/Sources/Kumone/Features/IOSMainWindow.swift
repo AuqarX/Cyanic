@@ -1007,6 +1007,17 @@ public struct IOSMainWindow: View {
         // 页面内 tint 在 tabStack 里恢复 Theme.accent，
         // 迷你播放器 accessory 在 miniPlayerBar 里同样恢复。
         .tint(.blue)
+        // 搜索球分离 opt-in（fix195）：iOS 27 把搜索角色
+        // tab 的独立圆钮改成 opt-in——179 首包换 iOS 27
+        // SDK 编译后圆钮消失、搜索退化为普通等宽 tab。
+        // .searchTabSelection 恢复右侧独立圆钮：点选即
+        // 激活搜索（底栏形变为底部搜索条+键盘），取消
+        // 搜索时系统重选上一 tab（经 tabSelection 绑定
+        // 走 requestTab，与 closeSearch 口径一致）。API
+        // 自 iOS 26 可用，部署目标 26.0 无需版本门控；
+        // searchable 仍挂搜索栈根（SearchView），本修饰
+        // 只改激活与呈现，不动四 tab 与迷你栏形态。
+        .tabViewSearchActivation(.searchTabSelection)
     }
 
     /// 搜索横条（独立视图）请求打开全站搜索的通知入口。
