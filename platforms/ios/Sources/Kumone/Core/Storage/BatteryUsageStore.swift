@@ -1100,9 +1100,26 @@ final class BatteryUsageStore: @unchecked Sendable {
         return Double(sum) / Double(window)
     }
 
+    #if os(iOS)
+    /// 小组件电池计数读取（fix204c）：KumoneCore 看不到扩展侧
+    /// NowPlayingWidgetStore，按 HomeWidgetStatePublisher 的候选
+    /// 组同口径读共享 defaults 最大值；键名须与
+    /// NowPlayingWidgetShared 的 batteryRefreshKey/batteryDecodeKey 一致。
+    private static func widgetBatteryCounters() -> (refresh: Int, decode: Int) {
+        var refresh = 0
+        var decode = 0
+        for id in HomeWidgetStatePublisher.candidateGroupIDs {
+            guard let defaults = UserDefaults(suiteName: id) else { continue }
+            refresh = max(refresh, defaults.integer(forKey: "battery.widgetRefreshCount.v1"))
+            decode = max(decode, defaults.integer(forKey: "battery.widgetDecodeCount.v1"))
+        }
+        return (refresh, decode)
+    }
+    #endif
+
     private func ingestWidgetCountersLocked() {
         #if os(iOS)
-        let counters = NowPlayingWidgetStore.batteryWidgetCounters()
+        let counters = Self.widgetBatteryCounters()
         let refreshDelta = counters.refresh >= widgetRefreshBaseline
             ? counters.refresh - widgetRefreshBaseline : counters.refresh
         let decodeDelta = counters.decode >= widgetDecodeBaseline

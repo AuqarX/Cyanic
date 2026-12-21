@@ -319,7 +319,7 @@ final class HomeWidgetStatePublisher {
         var teamID: String?
     }
 
-    private static let profileDiscovery: ProfileDiscovery = {
+    private nonisolated static let profileDiscovery: ProfileDiscovery = {
         HomeWidgetStatePublisher.discoverProfile()
     }()
 
@@ -350,7 +350,8 @@ final class HomeWidgetStatePublisher {
     /// （profile 真值 → ALTAppGroups 容错解析 → 团队 id 推导
     /// → bundle id 团队后缀 → 字面）。fix191：重签只改
     /// entitlement 时，真实 group id 只在 profile 里可发现。
-    private static let candidateGroupIDs: [String] = {
+    /// fix204c：nonisolated+internal 供 BatteryUsageStore 同口径读小组件电池计数。
+    nonisolated static let candidateGroupIDs: [String] = {
         var result: [String] = []
         func append(_ id: String) {
             if id.hasPrefix("group."), !result.contains(id) {
