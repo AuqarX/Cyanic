@@ -274,7 +274,7 @@ final class BatteryUsageStore: @unchecked Sendable {
     // 开销自证：计数调用次数与聚合耗时累计。
     private var noteCallCount = 0
     private var aggregationMsTotal: Double = 0
-    private var aggregationDayKey = 
+    private var aggregationDayKey = ""
 
     private var observers: [NSObjectProtocol] = []
 
