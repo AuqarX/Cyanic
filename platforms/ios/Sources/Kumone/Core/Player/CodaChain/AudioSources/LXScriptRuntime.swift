@@ -29,8 +29,9 @@ import UIKit
 /// must not read `UIApplication` state directly, so lifecycle
 /// notifications maintain this flag and timer scheduling
 /// consults it: in the background idle JS timers
-/// (setTimeout and interval re-arms alike) get a 1 s
-/// effective floor — callers lift the floor while a host
+/// (setTimeout and interval re-arms alike) get a 5 s
+/// effective floor (fix222 §3.1-6, was 1 s) — callers
+/// lift the floor while a host
 /// resolve call is in flight — while foreground
 /// scheduling is byte-for-byte unchanged.
 /// The flag flips on `didEnterBackground` /
@@ -66,7 +67,10 @@ final class JSAppActivityMonitor: @unchecked Sendable {
     /// background floor. Callers apply their own delay caps
     /// first; the floor never exceeds them.
     func throttledDelayMilliseconds(_ delay: Double) -> Double {
-        isInBackground ? max(delay, 1000) : delay
+        // fix222 §3.1-6：后台非解析期下限 1s→5s。
+        // 解析期豁免在调用方（host call 在飞时不走
+        // 本函数），播放底线不受影响。
+        isInBackground ? max(delay, 5000) : delay
     }
 }
 
@@ -337,9 +341,10 @@ final class LXScriptRuntime: @unchecked Sendable {
         }
         let setTimeout: @convention(block) (String, Int, Double) -> Void = { [weak self] key, id, delay in
             guard let self, key == self.key else { return }
-            // fix203: background timers (interval re-arms
-            // included — the preload re-arms through this
-            // same host call) get a 1 s effective floor;
+            // fix203/222: background timers (interval
+            // re-arms included — the preload re-arms
+            // through this same host call) get a 5 s
+            // effective floor;
             // foreground scheduling is unchanged. The
             // floor lifts while a host call is in flight
             // (resolve or lyric request, init included):
@@ -470,14 +475,16 @@ final class LXScriptRuntime: @unchecked Sendable {
             }
         }
         let binary = data["binary"] as? Bool == true
-        BatteryUsageStore.shared.noteNetworkRequest()
+        // fix222 面 C：LX 脚本 HTTP 归 other 桶（解析
+        // 探针流量，非插件系统 API；新 API 一次记
+        // 请求/字节/失败，不再叠加 noteNetwork*）。
         let requestBodyBytes = Int64(request.httpBody?.count ?? 0)
         let task = session.dataTask(with: request) { [weak self] body, response, error in
-            BatteryUsageStore.shared.noteNetworkBytes(
-                up: requestBodyBytes, down: Int64(body?.count ?? 0))
-            if error != nil {
-                BatteryUsageStore.shared.noteNetworkFailure()
-            }
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .other,
+                bytesIn: Int64(body?.count ?? 0),
+                bytesOut: requestBodyBytes,
+                failed: error != nil)
             self?.queue.async { [weak self] in
                 guard let self, self.tasks.removeValue(forKey: id) != nil else { return }
                 if let error {

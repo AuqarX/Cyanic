@@ -130,6 +130,110 @@ final class QQDurationReporter {
     }
 
     private var pendingSegments: [QQReportSegment] = []
+    private var pendingLoaded = false
+
+    /// Persisted pending segment (fix222 item 16).
+    /// `attempted` marks a segment whose send may have
+    /// reached the wire: the QQ channel is not
+    /// idempotent, so an attempted segment found after
+    /// a relaunch is dropped, never resent — the same
+    /// discipline the in-memory queue kept, now across
+    /// process death. Unattempted segments flush at
+    /// the next opportunity.
+    private struct PersistedSegment: Codable {
+        var id: UUID = UUID()
+        var songMid: String
+        var numericID: Int?
+        var title: String
+        var artistNames: [String]
+        var durationMS: Int
+        var mediaMid: String?
+        var seconds: Int
+        var interrupted: Bool
+        var firstForSession: Bool
+        var streamVKey: String?
+        var servedOfficialQQ: Bool
+        var isTrial: Bool
+        var attempted: Bool
+        var queuedAt: Date
+
+        init(segment: QQReportSegment, attempted: Bool, queuedAt: Date) {
+            songMid = segment.song.songMid
+            numericID = segment.song.numericID
+            title = segment.song.title
+            artistNames = segment.song.artistNames
+            durationMS = segment.song.durationMS
+            mediaMid = segment.song.mediaMid
+            seconds = segment.seconds
+            interrupted = segment.interrupted
+            firstForSession = segment.firstForSession
+            streamVKey = segment.streamVKey
+            servedOfficialQQ = segment.servedOfficialQQ
+            isTrial = segment.isTrial
+            self.attempted = attempted
+            self.queuedAt = queuedAt
+        }
+
+        var segment: QQReportSegment {
+            QQReportSegment(
+                song: QQReportSong(
+                    songMid: songMid, numericID: numericID,
+                    title: title, artistNames: artistNames,
+                    durationMS: durationMS, mediaMid: mediaMid),
+                seconds: seconds, interrupted: interrupted,
+                firstForSession: firstForSession,
+                // A vkey older than an hour is dropped so
+                // the reporter refetches an account-bound
+                // one instead of binding a stale stream.
+                streamVKey: Date().timeIntervalSince(queuedAt) > 3600
+                    ? nil : streamVKey,
+                servedOfficialQQ: servedOfficialQQ,
+                isTrial: isTrial)
+        }
+    }
+
+    private var persistedPending: [PersistedSegment] = []
+
+    private static let pendingDefaultsKey = "qq.pendingReportSegments.v1"
+
+    private func loadPendingIfNeeded() {
+        guard !pendingLoaded else { return }
+        pendingLoaded = true
+        guard let data = UserDefaults.standard.data(
+                forKey: Self.pendingDefaultsKey),
+              let restored = try? JSONDecoder().decode(
+                [PersistedSegment].self, from: data)
+        else { return }
+        let cutoff = Date().addingTimeInterval(-7 * 24 * 3600)
+        persistedPending = restored.filter {
+            !$0.attempted && $0.queuedAt >= cutoff
+        }
+        pendingSegments = persistedPending.map(\.segment)
+        persistPending()
+    }
+
+    private func persistPending() {
+        if let data = try? JSONEncoder().encode(persistedPending) {
+            UserDefaults.standard.set(data, forKey: Self.pendingDefaultsKey)
+        }
+    }
+
+    /// Background-tail flush (fix222 item 16): attempts
+    /// each queued segment once inside the budget;
+    /// pre-send failures stay queued for the next
+    /// playback period or wake.
+    func flushPendingForTail(deadline: Date?) async {
+        loadPendingIfNeeded()
+        guard !pendingSegments.isEmpty else { return }
+        let previous = reportChain
+        let task = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            await self.flushPendingSegments(deadline: deadline)
+        }
+        reportChain = task
+        await task.value
+    }
     private var vkeyCache: [String: (vkey: String, fetchedAt: Date)] = [:]
     private var vkeyFailureCooldownUntil: [String: Date] = [:]
 
@@ -155,32 +259,68 @@ final class QQDurationReporter {
     }
 
     private func performReportSegment(_ segment: QQReportSegment) async {
-        await flushPendingSegments()
+        loadPendingIfNeeded()
+        await flushPendingSegments(deadline: nil)
+        // fix222 item 16: persist as attempted before
+        // the send, so a crash mid-send drops the
+        // segment on relaunch instead of resending a
+        // report that may have landed.
+        let marker = PersistedSegment(
+            segment: segment, attempted: true, queuedAt: Date())
+        persistedPending.append(marker)
+        persistPending()
         let outcome = await sendSegment(segment)
+        persistedPending.removeAll { $0.id == marker.id }
         if case .preSendFailed(let reason) = outcome {
             queuePending(segment)
             log(.info, "QQ 上报待补",
                 "歌曲《\(segment.song.title)》\(segment.seconds) 秒待补报：\(reason)")
+        } else {
+            persistPending()
         }
     }
 
-    private func flushPendingSegments() async {
+    private func flushPendingSegments(deadline: Date?) async {
         guard !pendingSegments.isEmpty else { return }
         let queued = pendingSegments
         pendingSegments = []
+        persistedPending = []
+        persistPending()
         for segment in queued {
+            if let deadline, Date() >= deadline {
+                queuePending(segment)
+                continue
+            }
+            let marker = PersistedSegment(
+                segment: segment, attempted: true, queuedAt: Date())
+            persistedPending.append(marker)
+            persistPending()
             let outcome = await sendSegment(segment)
+            persistedPending.removeAll { $0.id == marker.id }
             if case .preSendFailed = outcome {
                 queuePending(segment)
+            } else {
+                persistPending()
             }
         }
     }
 
     private func queuePending(_ segment: QQReportSegment) {
         pendingSegments.append(segment)
-        if pendingSegments.count > 20 {
-            pendingSegments.removeFirst(pendingSegments.count - 20)
+        persistedPending.append(PersistedSegment(
+            segment: segment, attempted: false, queuedAt: Date()))
+        // fix222 item 16: the cap bounds storage, not
+        // accounting — 100 segments with a 7-day
+        // expiry instead of silently dropping at 20.
+        let cutoff = Date().addingTimeInterval(-7 * 24 * 3600)
+        persistedPending.removeAll { $0.queuedAt < cutoff }
+        if persistedPending.count > 100 {
+            persistedPending.removeFirst(persistedPending.count - 100)
         }
+        pendingSegments = persistedPending
+            .filter { !$0.attempted }
+            .map(\.segment)
+        persistPending()
     }
 
     private func sendSegment(_ segment: QQReportSegment) async -> SendOutcome {
@@ -381,10 +521,20 @@ final class QQDurationReporter {
         do {
             (data, response) = try await URLSession.shared.data(for: request)
         } catch {
+            // fix222 面 C：QQ 时长上报分桶（reporting；
+            // 改前宿主直连路径无网络计数）。
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .reporting, bytesIn: 0,
+                bytesOut: Int64(request.httpBody?.count ?? 0),
+                failed: !Task.isCancelled)
             if Task.isCancelled { return .uncertain("请求被取消") }
             return .uncertain("网络请求失败")
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: .reporting, bytesIn: Int64(data.count),
+            bytesOut: Int64(request.httpBody?.count ?? 0),
+            failed: status != 200)
         log(.info, "QQ 上报响应", "HTTP \(status) 回执字节=\(data.count)")
         guard status == 200 else {
             return status >= 500
@@ -1396,6 +1546,12 @@ final class QQDurationReporter {
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            // fix222 面 C：QIMEI 为上报设备标识前置请求，
+            // 归 reporting 桶。
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .reporting, bytesIn: Int64(data.count),
+                bytesOut: Int64(request.httpBody?.count ?? 0),
+                failed: status != 200)
             let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             var inner = root?["data"] as? [String: Any]
             if inner == nil, let text = root?["data"] as? String,
@@ -1423,6 +1579,10 @@ final class QQDurationReporter {
             defaults.set(Date().timeIntervalSince1970 + 86_400, forKey: "qq.deviceQIMEIExpiry")
             logRead("QIMEI 已获取", "有效期 24 小时")
         } catch {
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .reporting, bytesIn: 0,
+                bytesOut: Int64(request.httpBody?.count ?? 0),
+                failed: true)
             logRead("QIMEI 获取失败", "网络请求失败")
         }
     }
@@ -1667,6 +1827,11 @@ final class QQDurationReporter {
         do {
             (data, response) = try await URLSession.shared.data(for: request)
         } catch {
+            // fix222 面 C：QQ vkey 补取归 other 桶（解析
+            // 补取流量，非上报本体）。
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .other, bytesIn: 0, bytesOut: 0,
+                failed: !Task.isCancelled)
             if Task.isCancelled {
                 log(.info, "QQ vkey 补取取消", "songmid=\(songMid) 请求被取消")
                 return nil
@@ -1674,6 +1839,9 @@ final class QQDurationReporter {
             return fail("网络请求失败", transport: true)
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: .other, bytesIn: Int64(data.count), bytesOut: 0,
+            failed: status != 200)
         guard status == 200 else {
             return fail("HTTP \(status)", transport: true)
         }
@@ -1816,10 +1984,21 @@ final class QQDurationReporter {
         do {
             (data, response) = try await URLSession.shared.data(for: request)
         } catch {
+            // fix222 面 C：musicu 通用通道归 other 桶
+            // （读侧与上报辅助共用此通道，无法在通道
+            // 层区分上报本体，见 NOTES-C 待补项）。
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .other, bytesIn: 0,
+                bytesOut: Int64(request.httpBody?.count ?? 0),
+                failed: !Task.isCancelled)
             if Task.isCancelled { throw CancellationError() }
             throw QQReportError(detail: "网络请求失败")
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: .other, bytesIn: Int64(data.count),
+            bytesOut: Int64(request.httpBody?.count ?? 0),
+            failed: status != 200)
         guard status == 200 else {
             throw QQReportError(detail: "HTTP \(status)")
         }
@@ -2281,9 +2460,18 @@ final class QQDurationReporter {
         do {
             (data, response) = try await URLSession.shared.data(for: request)
         } catch {
+            // fix222 面 C：QQ 评论宿主直连归 other 桶。
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .other, bytesIn: 0,
+                bytesOut: Int64(request.httpBody?.count ?? 0),
+                failed: !Task.isCancelled)
             if Task.isCancelled { throw CancellationError() }
             throw QQHostMusicuError(code: nil, detail: "QQ 评论请求失败")
         }
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: .other, bytesIn: Int64(data.count),
+            bytesOut: Int64(request.httpBody?.count ?? 0),
+            failed: (response as? HTTPURLResponse)?.statusCode != 200)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw QQHostMusicuError(code: nil, detail: "QQ 评论读取失败")
@@ -2373,9 +2561,17 @@ final class QQDurationReporter {
         do {
             (data, response) = try await URLSession.shared.data(for: request)
         } catch {
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .other, bytesIn: 0,
+                bytesOut: Int64(request.httpBody?.count ?? 0),
+                failed: !Task.isCancelled)
             if Task.isCancelled { throw CancellationError() }
             throw QQHostMusicuError(code: nil, detail: "QQ 热门评论请求失败")
         }
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: .other, bytesIn: Int64(data.count),
+            bytesOut: Int64(request.httpBody?.count ?? 0),
+            failed: (response as? HTTPURLResponse)?.statusCode != 200)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               Self.intValue(root["code"]) == 0,

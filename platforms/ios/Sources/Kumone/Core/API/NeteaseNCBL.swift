@@ -172,6 +172,15 @@ enum NeteaseNCBLReporter {
             request.httpBody = multipart.body
             do {
                 let (data, response) = try await session.data(for: request)
+                // fix222 面 C：NCBL 上报分桶（reporting；
+                // 按主机尝试逐次记，兜底主机重试是新
+                // 请求。改前此路径无网络计数）。
+                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                BatteryUsageStore.shared.recordNetwork(
+                    bucket: .reporting,
+                    bytesIn: Int64(data.count),
+                    bytesOut: Int64(multipart.body.count),
+                    failed: !(200..<300).contains(status))
                 guard let http = response as? HTTPURLResponse,
                       (200..<300).contains(http.statusCode) else {
                     log(level: .warning, message: "NCBL 上报被拒绝",
@@ -188,6 +197,11 @@ enum NeteaseNCBLReporter {
                         + " session=\(sessionKindLabel())")
                 return accepted ? .accepted : .failed
             } catch {
+                BatteryUsageStore.shared.recordNetwork(
+                    bucket: .reporting,
+                    bytesIn: 0,
+                    bytesOut: Int64(multipart.body.count),
+                    failed: true)
                 // Only connection-establishment failures (TLS,
                 // cannot connect, DNS) fall through to the fallback
                 // host; a mid-flight failure may already have

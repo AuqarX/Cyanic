@@ -124,6 +124,17 @@ final class ResidentBucketRegistry: @unchecked Sendable {
         return evicted
     }
 
+    /// 移除单个驻留登记（fix222 面 C：字节账本淘汰
+    /// 与档位互斥淘汰时同步登记，避免登记与实际驻留
+    /// 长期漂移）。
+    func forget(diskKey: String, bucket: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var buckets = bucketsByDiskKey[diskKey] else { return }
+        buckets.remove(bucket)
+        bucketsByDiskKey[diskKey] = buckets.isEmpty ? nil : buckets
+    }
+
     /// 快照所有大于上限的驻留档位（进后台削档用），
     /// 同时把它们从登记中移除。
     func takeBuckets(above limit: Int) -> [(diskKey: String, bucket: Int)] {
@@ -147,12 +158,108 @@ final class ResidentBucketRegistry: @unchecked Sendable {
     }
 }
 
+/// 内存总字节账本（fix222 面 C，电池报告 §3.2-13）：
+/// NSCache 的 totalCostLimit 是软上限（系统可超发、
+/// 视图引用驻留不计入），账本按内存键登记每张驻留
+/// 图的像素字节与最近使用序，总量超硬上限时按
+/// LRU 淘汰。账本是上界口径：NSCache 自行淘汰后
+/// 账本可能多记，多记键的淘汰只是空操作且随条目
+/// 周转自愈；条数封顶防账本自身膨胀。受保护键
+/// （当前/下一首封面，fix205 豁免口径）永不被账本
+/// 淘汰选中。
+final class MemoryByteLedger: @unchecked Sendable {
+    private struct Entry {
+        let diskKey: String
+        let cost: Int
+        var sequence: Int
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+    private var totalBytes = 0
+    private var sequence = 0
+
+    /// 登记（或刷新）一个驻留键，返回超限时应淘汰
+    /// 的内存键（LRU 序，受保护 diskKey 与刚登记键
+    /// 豁免）。淘汰后总量回落到上限内（受保护驻留
+    /// 本身超限时只淘汰到无可淘汰为止，不动受保护）。
+    func record(memoryKey: String, diskKey: String, cost: Int,
+                hardCapBytes: Int, protectedDiskKeys: Set<String>) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        if entries.count >= 4000 {
+            entries.removeAll(keepingCapacity: true)
+            totalBytes = 0
+        }
+        sequence += 1
+        if let old = entries[memoryKey] {
+            totalBytes -= old.cost
+        }
+        entries[memoryKey] = Entry(diskKey: diskKey, cost: max(cost, 0),
+                                   sequence: sequence)
+        totalBytes += max(cost, 0)
+        guard totalBytes > hardCapBytes else { return [] }
+        let evictable = entries
+            .filter { key, entry in
+                key != memoryKey && !protectedDiskKeys.contains(entry.diskKey)
+            }
+            .sorted { $0.value.sequence < $1.value.sequence }
+        var evicted: [String] = []
+        for (key, entry) in evictable {
+            guard totalBytes > hardCapBytes else { break }
+            entries[key] = nil
+            totalBytes -= entry.cost
+            evicted.append(key)
+        }
+        return evicted
+    }
+
+    /// 命中刷新使用序（LRU 近似：同步查图路径调用，
+    /// 锁内只改序号）。
+    func touch(memoryKey: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard entries[memoryKey] != nil else { return }
+        sequence += 1
+        entries[memoryKey]?.sequence = sequence
+    }
+
+    func remove(memoryKey: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let old = entries.removeValue(forKey: memoryKey) {
+            totalBytes -= old.cost
+        }
+    }
+
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.removeAll(keepingCapacity: true)
+        totalBytes = 0
+    }
+
+    var residentBytes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return totalBytes
+    }
+}
+
 /// Two-tier (memory + disk) image cache with in-flight request coalescing.
 actor ImageCache {
     static let shared = ImageCache()
 
     private nonisolated(unsafe) let memory = NSCache<NSString, PlatformImage>()
     private nonisolated(unsafe) let bucketRegistry = ResidentBucketRegistry()
+    private nonisolated(unsafe) let byteLedger = MemoryByteLedger()
+    /// 封面内存缓存总字节硬上限（fix222 面 C，电池
+    /// 报告 §3.2-13）：150MB 绝对天花板。现行分档软
+    /// 上限（32–40MB）低于此值，日常由 NSCache 软
+    /// 上限先行淘汰；账本硬顶兜住 NSCache 超发与
+    /// 分档调高后的失控驻留。淘汰豁免当前/下一首
+    /// 封面（fix205 protectedDiskFileNames 口径）。
+    private static let memoryHardCapBytes = 150 * 1024 * 1024
     private nonisolated(unsafe) let colorStore = DominantColorStore()
     private nonisolated(unsafe) let keyMemo = CacheKeyMemo()
     private let diskURL: URL
@@ -177,7 +284,10 @@ actor ImageCache {
         // 见 ResidentBucketRegistry 与 trimLargeBuckets。
         let tier = DeviceMemoryTier.current
         memory.countLimit = tier.imageCacheCountLimit
-        memory.totalCostLimit = tier.imageCacheCostLimit
+        // fix222 面 C：软上限取分档值与 150MB 硬顶的
+        // 较小者，硬顶另由 MemoryByteLedger 强制执行。
+        memory.totalCostLimit = min(tier.imageCacheCostLimit,
+                                    Self.memoryHardCapBytes)
         MemoryWarningReclaimer.install()
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         diskURL = caches.appendingPathComponent("im.missuo.Kumone/images", isDirectory: true)
@@ -287,6 +397,7 @@ actor ImageCache {
         let diskKey = Self.cacheKey(for: url, memo: keyMemo)
         let key = Self.memoryKey(diskKey: diskKey, bucket: bucket)
         if let cached = memory.object(forKey: key as NSString) {
+            byteLedger.touch(memoryKey: key)
             return cached
         }
         // 在途合并键与内存键分离：带超时的请求不与无
@@ -331,6 +442,12 @@ actor ImageCache {
                 }
             }
             let fallbackLongEdge = max(storedLongEdge, legacyLongEdge)
+            // fix222 面 C：封面网络分桶（cover）。原实现
+            // 此处无任何网络计数，封面流量在电池报告里
+            // 不可见；现以 recordNetwork 一次记请求/字节/
+            // 失败并入分桶与总计数（防双计约定：新 API
+            // 已并入旧总计数，不再叠加 noteNetwork*）。
+            // 只加计数，不改获取与重试逻辑。
             let fetchedResponse: (Data, URLResponse)?
             if let fetchTimeout {
                 var request = URLRequest(url: url)
@@ -342,6 +459,8 @@ actor ImageCache {
             if let (data, response) = fetchedResponse,
                (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
                let image = Self.decoded(data: data, maxPixelSize: bucket) {
+                BatteryUsageStore.shared.recordNetwork(
+                    bucket: .cover, bytesIn: Int64(data.count), bytesOut: 0, failed: false)
                 let fetchedLongEdge = Self.pixelLongEdge(of: data) ?? 0
                 // 只在新数据分辨率更高时落盘覆盖：归一键
                 // 下磁盘只保留一份最高分辨率数据。
@@ -353,6 +472,16 @@ actor ImageCache {
                 }
                 Self.storeDominantColor(of: image, diskKey: diskKey, store: colorStore)
                 return (image, fetchedLongEdge, fallbackLongEdge)
+            }
+            // fix222 面 C：封面获取失败分桶（传输失败 /
+            // 非 2xx / 解码失败同记 failed，字节按实际
+            // 收到记）。
+            if let (data, _) = fetchedResponse {
+                BatteryUsageStore.shared.recordNetwork(
+                    bucket: .cover, bytesIn: Int64(data.count), bytesOut: 0, failed: true)
+            } else {
+                BatteryUsageStore.shared.recordNetwork(
+                    bucket: .cover, bytesIn: 0, bytesOut: 0, failed: true)
             }
             // 网络失败：退回磁盘小图数据（糊图好过无图）。
             if let storedData, let image = Self.decoded(data: storedData, maxPixelSize: bucket) {
@@ -380,14 +509,7 @@ actor ImageCache {
             maxedDiskKeys.insert(diskKey)
         }
         if let image = result.image {
-            memory.setObject(image, forKey: key as NSString,
-                             cost: Self.pixelCost(of: image))
-            // 同封面大档互斥（内存治理 fix166）：新大档
-            // 落缓存时淘汰同键旧大档，行档（≤160）保留。
-            for evictedBucket in bucketRegistry.record(diskKey: diskKey, bucket: bucket) {
-                memory.removeObject(
-                    forKey: Self.memoryKey(diskKey: diskKey, bucket: evictedBucket) as NSString)
-            }
+            storeInMemory(image, memoryKey: key, diskKey: diskKey, bucket: bucket)
             // 磁盘修剪计数（build130）：磁盘命中也计
             // 数只会让检查略提前，修剪本身幂等。
             noteDiskWrite()
@@ -572,7 +694,12 @@ actor ImageCache {
     nonisolated func cachedImage(for url: URL, maxPixelSize: Int? = nil) -> PlatformImage? {
         let bucket = Self.bucket(maxPixelSize: maxPixelSize, url: url)
         let key = Self.memoryKey(diskKey: Self.cacheKey(for: url, memo: keyMemo), bucket: bucket)
-        return memory.object(forKey: key as NSString)
+        let hit = memory.object(forKey: key as NSString)
+        if hit != nil {
+            // fix222 面 C：命中刷新账本使用序（LRU）。
+            byteLedger.touch(memoryKey: key)
+        }
+        return hit
     }
 
     /// 同步变体命中（#123 zoom 首帧）：详情页 Hero 请求
@@ -614,12 +741,54 @@ actor ImageCache {
         }
         guard let image = await task.value else { return nil }
         let key = Self.memoryKey(diskKey: diskKey, bucket: 768)
-        memory.setObject(image, forKey: key as NSString, cost: Self.pixelCost(of: image))
-        for evictedBucket in bucketRegistry.record(diskKey: diskKey, bucket: 768) {
-            memory.removeObject(
-                forKey: Self.memoryKey(diskKey: diskKey, bucket: evictedBucket) as NSString)
-        }
+        storeInMemory(image, memoryKey: key, diskKey: diskKey, bucket: 768)
         return image
+    }
+
+    /// 内存层统一落点（fix222 面 C）：写 NSCache +
+    /// 同封面大档互斥（fix166，行档 ≤160 保留）+
+    /// 总字节账本硬顶淘汰（150MB，当前/下一首封面
+    /// 豁免）。三处淘汰同步账本与档位登记。取图与
+    /// 重试逻辑不变，只加内存上限。
+    private nonisolated func storeInMemory(
+        _ image: PlatformImage, memoryKey: String, diskKey: String, bucket: Int
+    ) {
+        let cost = Self.pixelCost(of: image)
+        memory.setObject(image, forKey: memoryKey as NSString, cost: cost)
+        for evictedBucket in bucketRegistry.record(diskKey: diskKey, bucket: bucket) {
+            let evictedKey = Self.memoryKey(diskKey: diskKey, bucket: evictedBucket)
+            memory.removeObject(forKey: evictedKey as NSString)
+            byteLedger.remove(memoryKey: evictedKey)
+        }
+        let overCapKeys = byteLedger.record(
+            memoryKey: memoryKey, diskKey: diskKey, cost: cost,
+            hardCapBytes: Self.memoryHardCapBytes,
+            protectedDiskKeys: protectedDiskFileNames())
+        for evictedKey in overCapKeys {
+            memory.removeObject(forKey: evictedKey as NSString)
+            if let parsed = Self.parseMemoryKey(evictedKey) {
+                bucketRegistry.forget(diskKey: parsed.diskKey, bucket: parsed.bucket)
+            }
+        }
+    }
+
+    /// 内存键反解（diskKey@bucket）：账本淘汰时同步
+    /// 档位登记用。diskKey 为 MD5 十六进制串、不含
+    /// @，按最后一个 @ 切分。
+    private nonisolated static func parseMemoryKey(
+        _ memoryKey: String
+    ) -> (diskKey: String, bucket: Int)? {
+        guard let separator = memoryKey.lastIndex(of: "@"),
+              let bucket = Int(String(memoryKey[memoryKey.index(after: separator)...])) else {
+            return nil
+        }
+        return (diskKey: String(memoryKey[..<separator]), bucket: bucket)
+    }
+
+    /// 账本口径的当前内存驻留字节（诊断/报告用，
+    /// 上界口径，见 MemoryByteLedger 说明）。
+    nonisolated var memoryResidentBytes: Int {
+        byteLedger.residentBytes
     }
 
     // MARK: - 当前/下一首封面淘汰豁免（fix205）
@@ -650,6 +819,7 @@ actor ImageCache {
     nonisolated func handleMemoryWarning() {
         memory.removeAllObjects()
         bucketRegistry.clear()
+        byteLedger.clear()
     }
 
     /// 进后台削大档（内存治理 fix166）：淘汰所有大于
@@ -658,8 +828,9 @@ actor ImageCache {
     /// 从磁盘重解码。登记为空时为空操作。
     nonisolated func trimLargeBuckets(keepingAtMost limit: Int) {
         for entry in bucketRegistry.takeBuckets(above: limit) {
-            memory.removeObject(
-                forKey: Self.memoryKey(diskKey: entry.diskKey, bucket: entry.bucket) as NSString)
+            let key = Self.memoryKey(diskKey: entry.diskKey, bucket: entry.bucket)
+            memory.removeObject(forKey: key as NSString)
+            byteLedger.remove(memoryKey: key)
         }
     }
 
@@ -669,6 +840,7 @@ actor ImageCache {
     func removeAll() {
         memory.removeAllObjects()
         bucketRegistry.clear()
+        byteLedger.clear()
         inflight.values.forEach { $0.cancel() }
         inflight.removeAll()
         maxedDiskKeys.removeAll()

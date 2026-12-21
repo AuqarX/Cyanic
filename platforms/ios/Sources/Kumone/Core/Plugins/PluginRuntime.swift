@@ -447,10 +447,11 @@ final class PluginRuntime: @unchecked Sendable {
         case "timer":
             let id = Int(arg(0)?.toInt32() ?? 0)
             let requestedDelay = max(0, min(arg(1)?.toDouble() ?? 0, 24 * 3600 * 1000))
-            // fix203: background timers (interval re-arms
-            // included — the preload re-schedules through
-            // this same sync call) get a 1 s effective
-            // floor; foreground scheduling is unchanged.
+            // fix203/222: background timers (interval
+            // re-arms included — the preload re-schedules
+            // through this same sync call) get a 5 s
+            // effective floor; foreground scheduling is
+            // unchanged.
             // The floor lifts while a host call is in
             // flight (the audit's non-resolve-period
             // qualifier), so a timer-paced resolve keeps
@@ -918,15 +919,25 @@ final class PluginRuntime: @unchecked Sendable {
         }
         let manifest = manifest
         let control = RedirectControl(mode: redirect) { url in url.host.map(manifest.allows(host:)) ?? false }
-        BatteryUsageStore.shared.noteNetworkRequest()
+        // fix222 面 C：插件分桶（plugin）迁移——新 API
+        // 一次记请求/上下行字节/失败并入总计数，不再
+        // 叠加 noteNetwork*。重定向被拒属传输已完成，
+        // 记非 failed（字节已实际传输）。
         do {
             let (data, received) = try await session.data(for: request, delegate: control)
-            BatteryUsageStore.shared.noteNetworkBytes(
-                up: Int64(body?.count ?? 0), down: Int64(data.count))
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .plugin,
+                bytesIn: Int64(data.count),
+                bytesOut: Int64(body?.count ?? 0),
+                failed: false)
             if control.refused { return .failure(.host("network", "Unexpected redirect")) }
             return .success(response(from: received, data: data, request: request, useCookies: useCookies, redirected: control.redirected))
         } catch {
-            BatteryUsageStore.shared.noteNetworkFailure()
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .plugin,
+                bytesIn: 0,
+                bytesOut: Int64(body?.count ?? 0),
+                failed: true)
             return .failure(.host("network", error.localizedDescription))
         }
     }
@@ -937,7 +948,8 @@ final class PluginRuntime: @unchecked Sendable {
         if useCookies, let url = request.url, request.value(forHTTPHeaderField: "Cookie") == nil, let header = cookies.header(for: url) {
             request.setValue(header, forHTTPHeaderField: "Cookie")
         }
-        BatteryUsageStore.shared.noteNetworkRequest()
+        // fix222 面 C：插件分桶迁移（口径同 perform；
+        // 上行字节沿用改前口径记文件总大小）。
         do {
             let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
             let manifest = manifest
@@ -957,11 +969,18 @@ final class PluginRuntime: @unchecked Sendable {
                 let chunk = try handle.read(upToCount: max(0, count)) ?? Data()
                 (data, response) = try await session.upload(for: request, from: chunk, delegate: progress)
             }
-            BatteryUsageStore.shared.noteNetworkBytes(
-                up: Int64(size), down: Int64(data.count))
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .plugin,
+                bytesIn: Int64(data.count),
+                bytesOut: Int64(size),
+                failed: false)
             return .success(self.response(from: response, data: data, request: request, useCookies: useCookies, redirected: progress.redirected))
         } catch {
-            BatteryUsageStore.shared.noteNetworkFailure()
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .plugin,
+                bytesIn: 0,
+                bytesOut: 0,
+                failed: true)
             return .failure(.host("network", error.localizedDescription))
         }
     }

@@ -5,6 +5,76 @@ import Observation
 import UIKit
 #endif
 
+/// Task lifecycle ledger (fix222 lifecycle audit):
+/// start/end pairing counts for every long-lived
+/// background task class (pre-resolve, analysis,
+/// prefetch, maintenance rings), so a task that never
+/// ends shows up as a nonzero active count instead of
+/// silently holding the process awake. Face A will
+/// fold this into BatteryUsageStore
+/// (`recordTaskLifecycle(name:event:)`); until then
+/// the counts live here and the all-zero transition
+/// is journalled for the pause-settle acceptance.
+final class TaskLifecycleLedger: @unchecked Sendable {
+    static let shared = TaskLifecycleLedger()
+
+    private let lock = NSLock()
+    private var active: [String: Int] = [:]
+    private var started: [String: Int] = [:]
+    private var ended: [String: Int] = [:]
+
+    private init() {}
+
+    func begin(_ name: String) {
+        lock.lock()
+        active[name, default: 0] += 1
+        started[name, default: 0] += 1
+        lock.unlock()
+        // fix222 整合：转发 store 计数，电池报告
+        // 「任务生命周期」行逐类可见悬挂任务。
+        BatteryUsageStore.shared.recordTaskLifecycle(name: name, event: .began)
+    }
+
+    func end(_ name: String) {
+        lock.lock()
+        let was = active[name, default: 0]
+        active[name] = max(was - 1, 0)
+        ended[name, default: 0] += 1
+        let totalActive = active.values.reduce(0, +)
+        let totalStarted = started.values.reduce(0, +)
+        let snapshot = snapshotLocked()
+        lock.unlock()
+        BatteryUsageStore.shared.recordTaskLifecycle(name: name, event: .ended)
+        if was == 0 {
+            Task { @MainActor in
+                DiagnosticLogStore.shared.append(
+                    level: .warning, category: "后台衔接",
+                    message: "任务计数配平异常：\(name) 无开始记录的结束",
+                    detail: snapshot, runCategory: .background)
+            }
+        } else if totalActive == 0, totalStarted > 0 {
+            Task { @MainActor in
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "后台衔接",
+                    message: "后台任务计数归零",
+                    detail: snapshot, runCategory: .background)
+            }
+        }
+    }
+
+    func snapshot() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return snapshotLocked()
+    }
+
+    private func snapshotLocked() -> String {
+        started.keys.sorted().map { name in
+            "\(name)：开始 \(started[name, default: 0]) / 结束 \(ended[name, default: 0]) / 在飞 \(active[name, default: 0])"
+        }.joined(separator: "；")
+    }
+}
+
 enum RepeatMode: String, CaseIterable {
     case off, all, one
 
@@ -781,6 +851,7 @@ final class PlayerService {
         effectiveOrder = planned.order
         playNextIndices = planned.block
         pendingCycleOrder = nil
+        noteManualQueueReorder()
     }
 
     var hasCurrentTrack: Bool { currentTrack != nil }
@@ -1093,6 +1164,27 @@ final class PlayerService {
     /// Smart-order pick bookkeeping: one pick per track start.
     @ObservationIgnored private var orderPickGeneration = -1
     @ObservationIgnored private var orderWarmTask: Task<Void, Never>?
+    /// fix222 items 9/10: order-settled state for the
+    /// current track. Prefetch-class work (audio window,
+    /// LX pre-resolve, next-track pre-resolve, cover
+    /// prefetch, AutoMix warm-up) waits until the pick
+    /// has decided and the 2 s debounce (fix202) has
+    /// passed without a new pick, so a pick can no
+    /// longer discard work started for the displaced
+    /// next track. Manual targets are exempt.
+    @ObservationIgnored private var orderSettled = true
+    @ObservationIgnored private var orderSettleDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var currentStartWasManual = false
+    /// Normalized playback key of the manual next target
+    /// (play-next block head), exempt from the settle
+    /// gate.
+    @ObservationIgnored private var manualExemptNextKey: String?
+    /// fix222 power deferral: the pick decision was
+    /// deferred by low-power/thermal state; recovery
+    /// re-runs it (or, past the settle deadline,
+    /// catches the analyses up).
+    @ObservationIgnored private var pickDeferredByPower = false
+    @ObservationIgnored private var powerStateObservers: [NSObjectProtocol] = []
     /// Cache limit last folded into the engine settings.
     @ObservationIgnored private var chainSettingsCacheLimit: Int64 = -1
     /// Last chain-settings refresh (heat fix H34: the
@@ -1192,6 +1284,7 @@ final class PlayerService {
         // (which follows per-track store swaps through
         // the feed box) reinstalls.
         applySpectrumTapState()
+        registerPowerStateObservers()
         spectrumAnalysisObserver = NotificationCenter.default.addObserver(
             forName: AudioSpectrum.analysisStateDidChangeNotification,
             object: nil, queue: .main
@@ -2440,6 +2533,7 @@ final class PlayerService {
         autoMixEngine.rate = playbackRate
         autoMixEngine.play()
         startPositionTicker()
+        restartLyricSampling()
     }
 
     private func backendPause() {
@@ -2482,6 +2576,11 @@ final class PlayerService {
                                    wasPlaying: Bool,
                                    checkpoints: [TimeInterval])?
     @ObservationIgnored private var lyricSamplingTask: Task<Void, Never>?
+    @ObservationIgnored private var isSamplingLyricClock = false
+    @ObservationIgnored private var lastLyricSampleAt = Date.distantPast
+    // fix222 §3.2-12：LA/歌词通知推送 1s 合并窗状态。
+    @ObservationIgnored private var pendingLyricSurfacePushTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingLyricSurfacePush: (lines: [LyricLine], highlightedID: LyricLine.ID?)?
     /// Double guard with `resolveGeneration` for lyric loads: a superseded
     /// request may not publish even within the same track generation.
     @ObservationIgnored private var lyricsRequestID = UUID()
@@ -2586,6 +2685,13 @@ final class PlayerService {
     /// sampler, so the long sleeps never delay a visible update.
     private func sampleLyricClock() -> TimeInterval {
         EnergyDiagnostics.shared.noteLyricSampleTick()
+        // fix222 §3.1-8：采样去重簿记。采样进行中发生的
+        // 行变化重启（updateSystemLyric 内）不再取消任务
+        // 立即重采样——本次采样已按新行算好下一次唤醒，
+        // 直接返回该延迟即可，每行少一次 tick。
+        isSamplingLyricClock = true
+        lastLyricSampleAt = Date()
+        defer { isSamplingLyricClock = false }
         guard !isScrubbing else { return 0.25 }
         let seconds = backendPosition
         guard seconds.isFinite else { return 1 }
@@ -2677,11 +2783,30 @@ final class PlayerService {
     /// is first created in `init`.
     private func restartLyricSampling() {
         guard lyricSamplingTask != nil else { return }
+        // fix222：采样环自身触发的重启（行变化）距上次
+        // 采样 <0.3s 时跳过立即重采样，沿用本次采样
+        // 算好的下一次唤醒；外部重启（seek/播放态/换歌
+        // 同步刷新）不在采样中，照常立即重启。
+        if isSamplingLyricClock,
+           Date().timeIntervalSince(lastLyricSampleAt) < 0.3 {
+            return
+        }
         lyricSamplingTask?.cancel()
+        TaskLifecycleLedger.shared.begin("lyricSampling")
         lyricSamplingTask = Task { @MainActor [weak self] in
+            defer { TaskLifecycleLedger.shared.end("lyricSampling") }
             while !Task.isCancelled {
                 guard let self else { return }
                 let delay = self.sampleLyricClock()
+                // fix222 lifecycle audit: paused with
+                // no seek pending, the sampling ring
+                // exits instead of waking every 5 s
+                // forever; play/seek/track-change
+                // restarts it synchronously.
+                if !self.isPlaying, self.lyricSeekTarget == nil,
+                   !self.isRestoringSeek, !self.isScrubbing {
+                    return
+                }
                 try? await Task.sleep(for: .seconds(delay))
             }
         }
@@ -2691,7 +2816,9 @@ final class PlayerService {
     /// the current line's compact text actually needs scrolling (the
     /// widget interpolates between pushed distances; it cannot advance
     /// the scroll on its own).
-    private static let liveActivityHeartbeatInterval: TimeInterval = 2
+    // fix222 §3.1-2：紧凑滚动心跳 2s→4s，滚动距离阈值
+    // 在 LyricsLiveActivityController 同步加大。
+    private static let liveActivityHeartbeatInterval: TimeInterval = 4
 
     /// Computes the highlighted line with MeloX's timeline and, on change
     /// (or a play/pause flip), feeds the lock screen, Live Activity and
@@ -2730,7 +2857,12 @@ final class PlayerService {
             && Date().timeIntervalSince(lastLiveActivityPushAt)
                 >= Self.liveActivityHeartbeatInterval
         if lineChanged || textChanged || playingChanged || heartbeatDue {
-            pushSystemLyricSurfaces(lines: lines, highlightedID: newID)
+            // fix222 §3.2-12：行变化推送走 1s 合并窗
+            // （锁屏行晚 ≤1s）；播放态变化与心跳立即推，
+            // 并取消待合并的尾随推送（本次已带最新行）。
+            requestSystemLyricSurfacePush(
+                lines: lines, highlightedID: newID,
+                immediate: playingChanged || heartbeatDue)
         }
         #endif
         // A line or play-state change moves the next transition (or
@@ -2745,6 +2877,39 @@ final class PlayerService {
     }
 
     #if os(iOS)
+    /// fix222 §3.2-12：LA/歌词通知推送合并节流。距上次
+    /// 实际推送 <1s 的行变化只更新待推载荷，窗末尾随
+    /// 推送一次（锁屏行切换晚 ≤1s）；immediate（播放态
+    /// 变化/心跳/设置刷新）立即推送并清待推。
+    private func requestSystemLyricSurfacePush(
+        lines: [LyricLine], highlightedID: LyricLine.ID?, immediate: Bool
+    ) {
+        if immediate {
+            pendingLyricSurfacePushTask?.cancel()
+            pendingLyricSurfacePushTask = nil
+            pendingLyricSurfacePush = nil
+            pushSystemLyricSurfaces(lines: lines, highlightedID: highlightedID)
+            return
+        }
+        let elapsed = Date().timeIntervalSince(lastLiveActivityPushAt)
+        if elapsed >= 1 {
+            pushSystemLyricSurfaces(lines: lines, highlightedID: highlightedID)
+            return
+        }
+        pendingLyricSurfacePush = (lines, highlightedID)
+        guard pendingLyricSurfacePushTask == nil else { return }
+        let wait = max(0.05, 1 - elapsed)
+        pendingLyricSurfacePushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(wait))
+            guard let self, !Task.isCancelled else { return }
+            self.pendingLyricSurfacePushTask = nil
+            guard let pending = self.pendingLyricSurfacePush else { return }
+            self.pendingLyricSurfacePush = nil
+            self.pushSystemLyricSurfaces(
+                lines: pending.lines, highlightedID: pending.highlightedID)
+        }
+    }
+
     private func pushSystemLyricSurfaces(lines: [LyricLine], highlightedID: LyricLine.ID?) {
         EnergyDiagnostics.shared.noteLiveActivityPush()
         lastLiveActivityPushAt = Date()
@@ -2782,6 +2947,11 @@ final class PlayerService {
     /// Forces a Live Activity / notification refresh (artwork arrived,
     /// settings flipped) without waiting for the next line change.
     func refreshSystemLyricSurfaces() {
+        // fix222：设置/封面触发的强制刷新立即推送，并清
+        // 掉待合并尾随推送，避免窗末重复推同一状态。
+        pendingLyricSurfacePushTask?.cancel()
+        pendingLyricSurfacePushTask = nil
+        pendingLyricSurfacePush = nil
         pushSystemLyricSurfaces(lines: lyricsStore.lyrics, highlightedID: highlightedLyricID)
         NowPlayingManager.shared.refreshLockScreenMetadata()
         // A settings flip may have just enabled compact scrolling;
@@ -2886,8 +3056,16 @@ final class PlayerService {
     @ObservationIgnored private var handoffAwaitingFirstAudio = false
 #if os(iOS)
     @ObservationIgnored private var handoffBackgroundTask: UIBackgroundTaskIdentifier = .invalid
-    @ObservationIgnored private var handoffBatteryToken: Int?
+    @ObservationIgnored private var handoffBeganAt: Date?
+    /// fix222 item 16: merged non-playback background
+    /// tail (reporting + analysis + maintenance) under
+    /// one assertion with a 60 s budget.
+    @ObservationIgnored private var backgroundTailAssertion: UIBackgroundTaskIdentifier = .invalid
 #endif
+    @ObservationIgnored private var backgroundTailTask: Task<Void, Never>?
+    @ObservationIgnored private var backgroundTailDeadline: Date?
+    @ObservationIgnored private var reportingFlushInFlight = false
+    @ObservationIgnored private var pendingScrobbleLoaded = false
     @ObservationIgnored private var scrobbled = false
     @ObservationIgnored private var startScrobbled = false
     @ObservationIgnored private var listeningSeconds: TimeInterval = 0
@@ -2942,25 +3120,91 @@ final class PlayerService {
     }
 
     private struct PendingScrobbleSegment: Sendable {
+        let id: UUID
         let song: NeteaseNCBLSong
         let trackID: Int
         let sourceID: Int
-        let track: Track
-        let quality: AudioQuality
+        let trackPlaybackKey: String
+        let trackName: String
         let seconds: Int
         let interrupted: Bool
         var startAccepted: Bool
+        let queuedAt: Date
 
         init(context: ListeningSegmentContext, seconds: Int, interrupted: Bool) {
+            self.id = UUID()
             self.song = context.song
             self.trackID = context.trackID
             self.sourceID = context.sourceID
-            self.track = context.track
-            self.quality = context.quality
+            self.trackPlaybackKey = context.track.playbackKey
+            self.trackName = context.track.name
             self.seconds = seconds
             self.interrupted = interrupted
             self.startAccepted = context.startAccepted
+            self.queuedAt = Date()
         }
+
+        init(restored: PersistedScrobbleSegment) {
+            self.id = restored.id
+            self.song = NeteaseNCBLSong(
+                trackID: restored.songTrackID,
+                sourceID: restored.songSourceID,
+                sourceName: restored.songSourceName,
+                durationSeconds: restored.songDurationSeconds,
+                bitrateKbps: restored.songBitrateKbps,
+                level: restored.songLevel,
+                fee: restored.songFee,
+                vipType: restored.songVipType)
+            self.trackID = restored.trackID
+            self.sourceID = restored.sourceID
+            self.trackPlaybackKey = restored.trackPlaybackKey
+            self.trackName = restored.trackName
+            self.seconds = restored.seconds
+            self.interrupted = restored.interrupted
+            self.startAccepted = restored.startAccepted
+            self.queuedAt = restored.queuedAt
+        }
+
+        var persisted: PersistedScrobbleSegment {
+            PersistedScrobbleSegment(
+                id: id,
+                songTrackID: song.trackID, songSourceID: song.sourceID,
+                songSourceName: song.sourceName,
+                songDurationSeconds: song.durationSeconds,
+                songBitrateKbps: song.bitrateKbps, songLevel: song.level,
+                songFee: song.fee, songVipType: song.vipType,
+                trackID: trackID, sourceID: sourceID,
+                trackPlaybackKey: trackPlaybackKey, trackName: trackName,
+                seconds: seconds, interrupted: interrupted,
+                startAccepted: startAccepted, queuedAt: queuedAt)
+        }
+    }
+
+    /// On-disk form of a pending NCBL segment (fix222
+    /// item 16): the queue persists before any send, so
+    /// a process death mid-flush loses no accounting.
+    /// A segment whose send was accepted but whose
+    /// removal was not yet persisted can resend once
+    /// after a crash — bounded to one segment and
+    /// preferred over losing it.
+    private struct PersistedScrobbleSegment: Codable, Sendable {
+        var id: UUID
+        var songTrackID: Int
+        var songSourceID: Int
+        var songSourceName: String
+        var songDurationSeconds: Int
+        var songBitrateKbps: Int
+        var songLevel: String
+        var songFee: Int
+        var songVipType: String
+        var trackID: Int
+        var sourceID: Int
+        var trackPlaybackKey: String
+        var trackName: String
+        var seconds: Int
+        var interrupted: Bool
+        var startAccepted: Bool
+        var queuedAt: Date
     }
     @ObservationIgnored private var runtimeStarted = false
     /// 运行时系统面（音频会话/引擎接线/远程命令）是否已
@@ -3123,7 +3367,7 @@ final class PlayerService {
                     DiagnosticLogStore.shared.append(
                         level: .info, category: "后台治理",
                         message: "进后台：已停非必要工作",
-                        detail: "频谱 FFT 停+引擎 tap 卸、位置观察/AutoMix 时钟/歌词采样对齐 1s 网格（末 30 秒快速道 0.25s）、IO buffer 0.15s、全状态周期落盘停、动态封面仅缓存、歌词视图同步停、跑马灯/封面轮换停；保留音频渲染/曲末预备/10 秒位置落盘/锁屏歌词推送", runCategory: .background)
+                        detail: "频谱 FFT 停+引擎 tap 卸、位置观察/AutoMix 时钟/歌词采样对齐 1s 网格（末 10 秒快速道 0.25s）、IO buffer 0.15s、全状态周期落盘停、动态封面仅缓存、歌词视图同步停、跑马灯/封面轮换停；保留音频渲染/曲末预备/10 秒位置落盘/锁屏歌词推送", runCategory: .background)
                     DiagnosticLogStore.shared.append(
                         level: .info, category: "能耗计数",
                         message: "前台区间能耗计数（进后台结算）",
@@ -3209,7 +3453,7 @@ final class PlayerService {
         // sample. Cadence: 0.1 s in the foreground; in the
         // background it rides the shared 1 s beat grid with the
         // AutoMix clock and lyric sampling (fix203), with a
-        // 0.25 s fast lane for the last 30 s, seek holds and an
+        // 0.25 s fast lane for the last 10 s, seek holds and an
         // armed single-deck fallback — the background body
         // needs nothing finer (handoff windows are tens of
         // seconds wide, the lock screen extrapolates from the
@@ -3219,10 +3463,21 @@ final class PlayerService {
         // callbacks bound in setupChain.
         startPositionTicker()
 
+        TaskLifecycleLedger.shared.begin("lyricSampling")
         lyricSamplingTask = Task { @MainActor [weak self] in
+            defer { TaskLifecycleLedger.shared.end("lyricSampling") }
             while !Task.isCancelled {
                 guard let self else { return }
                 let delay = self.sampleLyricClock()
+                // fix222 lifecycle audit: paused with
+                // no seek pending, the sampling ring
+                // exits instead of waking every 5 s
+                // forever; play/seek/track-change
+                // restarts it synchronously.
+                if !self.isPlaying, self.lyricSeekTarget == nil,
+                   !self.isRestoringSeek, !self.isScrubbing {
+                    return
+                }
                 try? await Task.sleep(for: .seconds(delay))
             }
         }
@@ -3237,16 +3492,32 @@ final class PlayerService {
     /// coarse clock. Cadence: 0.1 s foreground; background
     /// on the shared 1 s beat grid (fix203), 0.25 s in the
     /// fast lane (seek hold, armed single-deck fallback,
-    /// or the last 30 s) so handoff windows and the end
+    /// or the last 10 s) so handoff windows and the end
     /// watchdog stay timely without a 10 Hz wakeup all night.
     private func startPositionTicker() {
         tickerGeneration += 1
         let generation = tickerGeneration
         positionTickerTask?.cancel()
+        TaskLifecycleLedger.shared.begin("positionTicker")
         positionTickerTask = Task { @MainActor [weak self] in
+            defer { TaskLifecycleLedger.shared.end("positionTicker") }
             while !Task.isCancelled {
                 guard let self, generation == self.tickerGeneration else { return }
                 self.handlePositionTick()
+                // fix222 lifecycle audit: the ticker
+                // used to run forever (10 Hz foreground,
+                // 1 s grid background) after a pause.
+                // Nothing it drives matters while
+                // stopped — handoff windows, the end
+                // watchdog and listening accumulation
+                // are playback-only, and `backendPlay`
+                // restarts the ticker on resume.
+                if !self.isPlaying, !self.isBuffering,
+                   self.lyricSeekTarget == nil,
+                   !self.isRestoringSeek, !self.isScrubbing,
+                   self.pendingSingleDeckFallback == nil {
+                    return
+                }
                 let interval = self.desiredTickerInterval()
                 try? await Task.sleep(for: .seconds(interval))
             }
@@ -3263,20 +3534,29 @@ final class PlayerService {
         // ticker, the AutoMix hand-over clock and lyric
         // sampling wake together once per second instead
         // of at three unrelated phases. The fast lane
-        // stays for the last 30 s (handoff windows, end
+        // stays for the last 10 s (handoff windows, end
         // watchdog), seek holds and an armed single-deck
         // fallback. AutoMix engagement alone no longer
         // fast-lanes: away from the seam the per-tick
         // drive self-throttles to 1 s
         // (`driveAutoMixPreparation`), every pill-watchdog
         // threshold is ≥ 1 s, and the seam itself lives
-        // inside the last-30 s lane — engagement used to
+        // inside the last-10 s lane — engagement used to
         // hold the ticker at 4 Hz for most of every
         // AutoMix track.
+        // fix222 §3.2-15：快速道 30s→10s。接缝执行点
+        // 仍在快速道内：双 deck 接缝由 AutoMix 时钟的
+        // 20ms 紧轮询（末 0.25s）执行，与位置环无关；
+        // 单 deck 回退一经武装即由本条件首项进快速道
+        // （不看剩余秒数），其执行检查 position >=
+        // plan.outgoingStartTime 恒在 4Hz 下跑；曲末
+        // 看门狗在 ≤3s 武装，落在 10s 道内。10–30s
+        // 窗口位置环走 1s 网格，driveAutoMixPreparation
+        // 的准备/门控领先量均为数十秒级，1Hz 足够。
         let fastLane = pendingSingleDeckFallback != nil
             || lyricSeekTarget != nil
             || isRestoringSeek
-            || remainingSeconds <= 30
+            || remainingSeconds <= 10
         return fastLane ? 0.25 : WakeBeatGrid.delayToNextBeat()
 #else
         return 0.1
@@ -3318,7 +3598,7 @@ final class PlayerService {
         // (systemUptime anchor), so its cadence does not
         // affect the total; keep it on every tick. The tick
         // itself runs at 0.1 s foreground / 1 s beat grid
-        // background (0.25 s in the last-30 s fast lane),
+        // background (0.25 s in the last-10 s fast lane),
         // so no further thinning happens here.
         updateListeningTime()
         BatteryUsageStore.shared.notePlayback(
@@ -3698,6 +3978,7 @@ final class PlayerService {
         effectiveOrder = planned.order
         playNextIndices = planned.block
         pendingCycleOrder = nil
+        noteManualQueueReorder()
         persistState()
 #if os(iOS)
         refreshLXPreResolves()
@@ -3803,6 +4084,7 @@ final class PlayerService {
         effectiveOrder = planned.order
         playNextIndices = planned.block
         pendingCycleOrder = nil
+        noteManualQueueReorder()
     }
 
     /// 长按拖动调整即将播放的顺序。`toOffset` 是即将播放列表里的目标位置。
@@ -3816,6 +4098,7 @@ final class PlayerService {
         effectiveOrder = planned.order
         playNextIndices = planned.block
         pendingCycleOrder = nil
+        noteManualQueueReorder()
 #if os(iOS)
         refreshLXPreResolves()
 #endif
@@ -3971,6 +4254,15 @@ final class PlayerService {
     }
 
     private func resumeWithFade() {
+        cancelBackgroundTailForPlayback()
+#if os(iOS)
+        // The pause cancelled the next-track cover
+        // prefetch (lifecycle audit); a settled order
+        // re-schedules it on resume.
+        if orderSettled {
+            NowPlayingManager.shared.noteOrderSettled()
+        }
+#endif
         fadeTask?.cancel()
         if fadeEnabled { backendGain = 0 }
         backendPlay()
@@ -3990,6 +4282,8 @@ final class PlayerService {
             pauseWithFade()
             handoffAwaitingFirstAudio = false
             endHandoffBackgroundTask(reason: "用户暂停")
+            notePlaybackStoppedForLifecycle()
+            startBackgroundTail(reason: "用户暂停")
         } else if !backendHasItem {
             // 用户手动重播：卡住换源轮次清零（复核 N1，
             // 终态停止后同曲重播不得立即再终态）。
@@ -4015,6 +4309,8 @@ final class PlayerService {
         // stream stays cached for the next play.
         handoffAwaitingFirstAudio = false
         endHandoffBackgroundTask(reason: "用户暂停")
+        notePlaybackStoppedForLifecycle()
+            startBackgroundTail(reason: "用户暂停")
     }
 
     func next() {
@@ -4215,6 +4511,7 @@ final class PlayerService {
             }
         }
         persistState()
+        noteManualQueueReorder()
         // fix194：随机开关改变队尾种子与预取窗，重置
         // 枯竭守卫并立即查预取。
         resetAutoPlayDryGuard()
@@ -4518,6 +4815,8 @@ final class PlayerService {
             break
         }
         endHandoffBackgroundTask(reason: "队列结束")
+        notePlaybackStoppedForLifecycle()
+        startBackgroundTail(reason: "队列结束")
     }
 
     // MARK: - AutoPlay （自动续播）
@@ -4973,6 +5272,8 @@ final class PlayerService {
             pause()
             stopChain()
             endHandoffBackgroundTask(reason: "睡眠定时到点")
+            notePlaybackStoppedForLifecycle()
+        startBackgroundTail(reason: "睡眠定时到点")
             return
         }
         if repeatMode == .one, !isFMMode {
@@ -5189,7 +5490,10 @@ final class PlayerService {
     /// immediately (disk cache makes repeats free), so the
     /// plan exists long before the seam window opens.
     private func warmUpAutoMixForCurrentTrack() {
-        guard isPlaying, let outgoing = currentTrack,
+        // fix222 item 9: seam warm-up resolves and
+        // analyzes the incoming track — prefetch-class
+        // work that waits for the settled order.
+        guard orderSettled, isPlaying, let outgoing = currentTrack,
               let loaded = currentLoadedSource else { return }
         if sleepTimer.state == .endOfCurrentTrack { return }
         autoMixCoordinator.warmUp(
@@ -5247,8 +5551,15 @@ final class PlayerService {
             return
         }
         let peeked = normalizedPeek()
+        // fix222 item 9: settle check runs before any
+        // prefetch-class scheduling in this tick, and
+        // the settle deadline (handoff lead + 15 s)
+        // guarantees the order is settled before the
+        // pre-resolve lead opens, so gating below can
+        // never make the next resolve late.
+        updateOrderSettle(remaining: remaining, configuration: configuration)
 #if os(iOS)
-        if let next = peeked.next {
+        if let next = peeked.next, orderGateAllows(next) {
             LXHostCoordinator.shared.schedulePreResolve(
                 next: next,
                 quality: SettingsManager.shared.effectiveAudioQuality,
@@ -5267,7 +5578,8 @@ final class PlayerService {
                 quality: SettingsManager.shared.effectiveAudioQuality)
         }
 #endif
-        autoMixCoordinator.prepareIfNeeded(
+        if orderSettled {
+            autoMixCoordinator.prepareIfNeeded(
             isEnabled: autoMixEnabled,
             isPlaying: isPlaying,
             repeatsCurrentSong: repeatMode == .one && !isFMMode,
@@ -5281,7 +5593,7 @@ final class PlayerService {
             outgoingProgress: position,
             incoming: peeked.next,
             configuration: configuration)
-        updateQueueOrderPick()
+        }
         schedulePreResolveIfNeeded(remaining: remaining)
         if remaining <= 3 {
             armEndWatchdog(remaining: remaining)
@@ -5378,6 +5690,7 @@ final class PlayerService {
         let generation = resolveGeneration
         endHandledGeneration = -1
         orderPickGeneration = -1
+        resetOrderSettle(manual: false)
         currentStartWasAutoAdvance = true
         handoffAwaitingFirstAudio = true
         lastTrackEndedAt = Date()
@@ -5564,105 +5877,313 @@ final class PlayerService {
 
     // MARK: Smart queue order (item ⑨)
 
-    /// Once per track, in the preparation window: score the
-    /// upcoming non-play-next candidates against the outgoing
-    /// analysis and move the best seam to the next slot.
-    /// Candidate analyses warm through the analyzer (disk
-    /// first); losers age inside the coordinator.
-    private func updateQueueOrderPick() {
-        let configuration = AutoMix017Preferences.shared.configuration
+    // MARK: Order settle (fix222 items 9/10)
+
+    /// Whether prefetch-class work for `track` (a
+    /// normalized upcoming track) may start: the order
+    /// is settled, or the track is the manual target.
+    private func orderGateAllows(_ track: Track) -> Bool {
+        orderSettled || track.playbackKey == manualExemptNextKey
+    }
+
+    /// Cover-prefetch gate for NowPlayingManager: the
+    /// natural next track's cover waits for the settled
+    /// order unless it is the manual target.
+    var nextTrackPrefetchSettled: Bool {
+        guard let next = peekNextTrack() else { return true }
+        return orderGateAllows(next.normalizedForLXPlayback())
+    }
+
+    /// Low-power / thermal deferral state (fix222):
+    /// non-essential analysis and beyond-next prefetch
+    /// wait while the device is in low-power mode or
+    /// thermally serious/critical. Cached analyses and
+    /// the imminent seam's head/tail analysis are
+    /// never deferred, and the settle deadline still
+    /// bounds every deferral, so playback is never
+    /// affected.
+    private var powerConstrained: Bool {
+        ProcessInfo.processInfo.isLowPowerModeEnabled
+            || ProcessInfo.processInfo.thermalState.rawValue
+            >= ProcessInfo.ThermalState.serious.rawValue
+    }
+
+    private func registerPowerStateObservers() {
+        guard powerStateObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        for name in [
+            NSProcessInfoPowerStateDidChange,
+            ProcessInfo.thermalStateDidChangeNotification,
+        ] {
+            powerStateObservers.append(center.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handlePowerStateChange()
+                }
+            })
+        }
+    }
+
+    /// Power state recovered: re-run a deferred pick
+    /// while the order is still unsettled; past the
+    /// settle deadline, catch the seam analyses up and
+    /// resume the full prefetch window.
+    private func handlePowerStateChange() {
+        guard !powerConstrained else { return }
+        let wasDeferred = pickDeferredByPower
+        pickDeferredByPower = false
+#if os(iOS)
+        CodaChainSourceResolver.shared.notePowerRecovered()
+#endif
+        guard isPlaying else { return }
+        if wasDeferred, !orderSettled {
+            orderPickGeneration = -1
+            startOrderPickDecision(
+                configuration: AutoMix017Preferences.shared.configuration)
+        } else if wasDeferred {
+            warmUpAutoMixForCurrentTrack()
+        }
+        refreshLXPreResolvesIfAvailable()
+    }
+
+    private func refreshLXPreResolvesIfAvailable() {
+#if os(iOS)
+        refreshLXPreResolves()
+#endif
+    }
+
+    private func manualExemptKeys() -> Set<String> {
+        manualExemptNextKey.map { [$0] } ?? []
+    }
+
+    private func refreshManualExemptNextKey() {
+        manualExemptNextKey = playNextIndices.first.map {
+            queue[$0].normalizedForLXPlayback().playbackKey
+        }
+    }
+
+    /// A new track starts: the order is unsettled until
+    /// this track's pick decides (or the deadline
+    /// settles it). Manual starts decide from cached
+    /// analyses only, so a tap never waits on analysis.
+    private func resetOrderSettle(manual: Bool) {
+        orderSettleDebounceTask?.cancel()
+        orderSettleDebounceTask = nil
+        orderSettled = false
+        currentStartWasManual = manual
+        refreshManualExemptNextKey()
+#if os(iOS)
+        CodaChainSourceResolver.shared.setPrefetchOrderSettled(
+            false, manualExemptKeys: manualExemptKeys())
+        // fix222 lifecycle audit: pre-resolves for
+        // tracks this start displaced are cancelled
+        // instead of running to their deadline for a
+        // seam that will not happen; the current and
+        // next tracks keep theirs.
+        let quality = SettingsManager.shared.effectiveAudioQuality
+        var keep: [(track: Track, quality: AudioQuality)] = []
+        if let current = currentTrack {
+            keep.append((current.normalizedForLXPlayback(), quality))
+        }
+        if let next = peekNextTrack() {
+            keep.append((next.normalizedForLXPlayback(), quality))
+        }
+        LXHostCoordinator.shared.cancelStalePreResolves(keeping: keep)
+#endif
+    }
+
+    /// The remaining-time lead the settle deadline is
+    /// measured against: the same handoff lead the LX
+    /// pre-resolve starts at, so settling at lead + 15
+    /// always precedes the pre-resolve window.
+    private func settleLeadSeconds(
+        configuration: AutoMix017Configuration
+    ) -> TimeInterval {
+#if os(iOS)
+        return AutoMixHandoffBudget.leadSeconds(
+            prepareWindow: configuration.preloadLeadTime,
+            resolveBudget: AutoMixHandoffBudget.resolveBudget(
+                samples: resolveDurationSamples),
+            analysisBudget: AutoMixHandoffBudget.analysisBudget,
+            deckBAllowance: 12, tailAllowance: 5)
+#else
+        return max(configuration.preloadLeadTime, 75)
+#endif
+    }
+
+    /// Per-tick settle drive: enforce the deadline,
+    /// then start the one pick decision for this track.
+    private func updateOrderSettle(
+        remaining: TimeInterval,
+        configuration: AutoMix017Configuration
+    ) {
+        guard !orderSettled else { return }
+        if remaining <= settleLeadSeconds(configuration: configuration) + 15 {
+            settleOrderNow(reason: "定稿时限")
+            return
+        }
+        guard orderPickGeneration != resolveGeneration else { return }
+        startOrderPickDecision(configuration: configuration)
+    }
+
+    /// The one pick decision per outgoing track
+    /// (fix222 item 10). Scoring reads disk-cached
+    /// candidate analyses only — candidate analysis
+    /// warming moved behind the settled signal
+    /// (fix222 item 11), so the decision lands in
+    /// seconds instead of after up to eight sequential
+    /// candidate analyses, and losers are never
+    /// analyzed for a seam they will not play.
+    private func startOrderPickDecision(
+        configuration: AutoMix017Configuration
+    ) {
+        // A seam still finishing from the previous
+        // track defers the decision to the next tick
+        // (the settle deadline bounds the wait); it
+        // must not settle the order by default.
+        guard !autoMixCoordinator.isEngaged else { return }
         guard autoMixEnabled, configuration.orderEnabled,
               configuration.mode == .smart,
               isPlaying, !isFMMode, !shuffleEnabled, repeatMode != .one,
-              !autoMixCoordinator.isEngaged,
-              orderPickGeneration != resolveGeneration,
               let outgoing = currentTrack,
-              let loaded = currentLoadedSource else { return }
+              let loaded = currentLoadedSource else {
+            settleOrderNow(reason: "无智能重排")
+            return
+        }
         let candidates = peekUpcomingTracks(limit: 8).filter { track in
             guard let queueIndex = queue.firstIndex(where: {
                 $0.playbackKey == track.playbackKey
             }) else { return false }
             return !playNextIndices.contains(queueIndex)
         }
+        // Too few candidates yet (autoplay may still
+        // append): defer; the deadline settles.
         guard candidates.count > 1 else { return }
         orderPickGeneration = resolveGeneration
         let generation = resolveGeneration
+        let manual = currentStartWasManual
         orderWarmTask?.cancel()
+        TaskLifecycleLedger.shared.begin("orderPick")
         orderWarmTask = Task { @MainActor [weak self] in
+            defer { TaskLifecycleLedger.shared.end("orderPick") }
             guard let self else { return }
-            let source = AutoMix017PlaybackSource(
-                url: loaded.url, format: loaded.format,
-                bufferDuration: 8, headers: loaded.headers)
-            guard let outgoingAnalysis = await self.autoMixCoordinator.analysis(
-                for: outgoing, source: source, isLocal: loaded.isLocal,
-                duration: self.duration, level: self.servedQuality ?? "")
-            else { return }
-            for candidate in candidates {
-                if Task.isCancelled || generation != self.resolveGeneration { return }
-                let stored = await AutoMix017AnalysisDiskStore.shared
-                    .loadAnalysis(forTrackKey: candidate.playbackKey)
-                if stored == nil {
-                    await self.warmCandidateAnalysis(
-                        candidate, configuration: configuration)
+            let outgoingAnalysis: AutoMix017TrackAnalysis?
+            if manual {
+                // Manual start: cached analyses only, so
+                // the tap's next-track preparation never
+                // waits on a decode. A miss settles with
+                // the listed order for this track.
+                outgoingAnalysis = await AutoMix017AnalysisDiskStore.shared
+                    .loadAnalysis(forTrackKey: outgoing.playbackKey)
+            } else if self.powerConstrained {
+                // fix222 power deferral: smart-order
+                // analysis is non-essential — cached
+                // analyses still score, but a fresh
+                // decode waits for power recovery. The
+                // order stays unsettled (the settle
+                // deadline still bounds it) and recovery
+                // re-runs this decision.
+                outgoingAnalysis = await AutoMix017AnalysisDiskStore.shared
+                    .loadAnalysis(forTrackKey: outgoing.playbackKey)
+                if outgoingAnalysis == nil {
+                    guard generation == self.resolveGeneration else { return }
+                    self.pickDeferredByPower = true
+                    BatteryUsageStore.shared.recordAnalysisDeferred(
+                        lowPower: ProcessInfo.processInfo
+                            .isLowPowerModeEnabled)
+                    return
                 }
+            } else {
+                let source = AutoMix017PlaybackSource(
+                    url: loaded.url, format: loaded.format,
+                    bufferDuration: 8, headers: loaded.headers)
+                outgoingAnalysis = await self.autoMixCoordinator.analysis(
+                    for: outgoing, source: source, isLocal: loaded.isLocal,
+                    duration: self.duration, level: self.servedQuality ?? "")
             }
             guard generation == self.resolveGeneration,
-                  !self.autoMixCoordinator.isEngaged else { return }
-            guard let winnerKey = await self.autoMixCoordinator.pickNextTrack(
+                  !self.orderSettled else { return }
+            guard let outgoingAnalysis else {
+                self.settleOrderNow(reason: "无当前曲分析")
+                return
+            }
+            let winnerKey = await self.autoMixCoordinator.pickNextTrack(
                 outgoing: outgoing, outgoingAnalysis: outgoingAnalysis,
-                candidates: candidates, configuration: configuration),
-                  winnerKey != candidates.first?.playbackKey else { return }
-            self.commitOrderPick(winnerKey: winnerKey)
+                candidates: candidates, configuration: configuration)
+            guard generation == self.resolveGeneration,
+                  !self.orderSettled else { return }
+            if let winnerKey,
+               winnerKey != candidates.first?.playbackKey {
+                self.commitOrderPick(winnerKey: winnerKey)
+            }
+            if manual {
+                self.settleOrderNow(reason: "手动切歌定稿")
+            } else {
+                self.scheduleOrderSettleDebounce(generation: generation)
+            }
         }
     }
 
-    private func warmCandidateAnalysis(
-        _ candidate: Track, configuration: AutoMix017Configuration
-    ) async {
+    /// fix202's 2 s debounce, promoted to the settle
+    /// definition: the pick has decided and no new
+    /// pick or manual reorder lands inside the window.
+    private func scheduleOrderSettleDebounce(generation: Int) {
+        orderSettleDebounceTask?.cancel()
+        orderSettleDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard let self, !Task.isCancelled,
+                  generation == self.resolveGeneration,
+                  !self.orderSettled else { return }
+            self.settleOrderNow(reason: "重排防抖定稿")
+        }
+    }
+
+    /// Releases every gated prefetch for the settled
+    /// order: the audio window, LX pre-resolve, the
+    /// next-track pre-resolve (next drive tick), the
+    /// cover prefetch and the AutoMix warm-up, whose
+    /// pair analysis is the settled candidate's
+    /// analysis (fix222 item 11).
+    private func settleOrderNow(reason: String) {
+        guard !orderSettled else { return }
+        orderSettled = true
+        orderSettleDebounceTask?.cancel()
+        orderSettleDebounceTask = nil
+        orderWarmTask?.cancel()
+        orderWarmTask = nil
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "自动过渡",
+            message: "播放顺序定稿（\(reason)），预取放行",
+            detail: "下一首：\(peekNextTrack()?.name ?? "-")",
+            runCategory: .playback)
 #if os(iOS)
-        let quality = SettingsManager.shared.effectiveAudioQuality
-        let resolved: ResolvedSource
-        if let record = DownloadManager.shared.record(for: candidate) {
-            _ = await autoMixCoordinator.analysis(
-                for: candidate,
-                source: AutoMix017PlaybackSource(
-                    url: record.fileURL, format: record.fileURL.pathExtension,
-                    bufferDuration: 8, headers: [:]),
-                isLocal: true, duration: candidate.duration,
-                level: record.quality ?? "")
-            return
-        }
-        guard configuration.analyzesStreamingTracks else { return }
-        let resolvedSource = try? await CodaChainCustomSourcePriority.$current
-            .withValue(.prefetch) {
-                try await CodaChainSourceResolver.shared.resolve(
-                    track: candidate, quality: quality, purpose: .prefetch)
-            }
-        guard let resolvedSource else { return }
-        resolved = resolvedSource
-        _ = await autoMixCoordinator.analysis(
-            for: candidate,
-            source: AutoMix017PlaybackSource(
-                url: resolved.url, format: resolved.format,
-                bufferDuration: 8, headers: resolved.headers),
-            isLocal: resolved.isLocal, duration: candidate.duration,
-            level: resolved.qualityToken ?? "")
-        if let lease = resolved.cacheLease {
-            Task { await lease.release() }
-        }
-#else
-        guard configuration.analyzesStreamingTracks else { return }
-        guard let loaded = try? await resolveMacOSSource(
-            track: candidate, quality: SettingsManager.shared.effectiveAudioQuality)
-        else { return }
-        _ = await autoMixCoordinator.analysis(
-            for: candidate,
-            source: AutoMix017PlaybackSource(
-                url: loaded.url, format: loaded.format,
-                bufferDuration: 8, headers: loaded.headers),
-            isLocal: loaded.isLocal, duration: candidate.duration,
-            level: loaded.qualityToken ?? "")
+        CodaChainSourceResolver.shared.setPrefetchOrderSettled(
+            true, manualExemptKeys: manualExemptKeys())
+        NowPlayingManager.shared.noteOrderSettled()
+        refreshLXPreResolves()
 #endif
+        warmUpAutoMixForCurrentTrack()
+    }
+
+    /// A manual queue reorder (fix222 item 10
+    /// exception): re-arms one pick, resets the settle
+    /// gate, and exempts the play-next target so its
+    /// preparation starts immediately.
+    private func noteManualQueueReorder() {
+        autoMixCoordinator.noteManualReorder()
+        refreshManualExemptNextKey()
+        orderPickGeneration = -1
+        orderSettleDebounceTask?.cancel()
+        orderSettleDebounceTask = nil
+        orderSettled = false
+#if os(iOS)
+        CodaChainSourceResolver.shared.setPrefetchOrderSettled(
+            false, manualExemptKeys: manualExemptKeys())
+#endif
+        if !isPlaying {
+            settleOrderNow(reason: "暂停手动重排")
+        }
     }
 
     /// Moves the winning candidate to the first movable
@@ -5813,7 +6334,7 @@ final class PlayerService {
         let upcoming = peekUpcomingTracks(limit: limit)
             .map { $0.normalizedForLXPlayback() }
         let quality = SettingsManager.shared.effectiveAudioQuality
-        if let next = upcoming.first {
+        if let next = upcoming.first, orderGateAllows(next) {
             LXHostCoordinator.shared.schedulePreResolve(
                 next: next, quality: quality,
                 remaining: remainingSeconds, deckBAllowance: 12)
@@ -5844,7 +6365,9 @@ final class PlayerService {
             refreshLXPreResolves()
             return
         }
+        TaskLifecycleLedger.shared.begin("trackChangeSlice")
         trackChangeSliceTask = Task(priority: .utility) { [weak self] in
+            defer { TaskLifecycleLedger.shared.end("trackChangeSlice") }
             try? await Task.sleep(for: TrackChangeSlice.preResolveNext)
             guard !Task.isCancelled, let self,
                   generation == self.resolveGeneration else { return }
@@ -6028,6 +6551,12 @@ final class PlayerService {
         // mapping), so the preparation must be keyed — and resolved —
         // against the normalized identity.
         guard let next = peekNextTrack()?.normalizedForLXPlayback() else { return }
+        // fix222 item 9: next-track pre-resolve waits
+        // for the settled order (manual targets exempt);
+        // the settle deadline precedes the handoff lead,
+        // so this never delays the resolve past its
+        // window.
+        guard orderGateAllows(next) else { return }
         let key = next.playbackKey
 #if os(iOS)
         if let prepared = preparedNextResolved, prepared.trackKey == key, prepared.isFresh {
@@ -6054,7 +6583,9 @@ final class PlayerService {
             message: "开始预备下一首：《\(next.name)》",
             detail: String(format: "当前曲剩余 %.1f 秒，后台完成取链预备", remaining), runCategory: .source)
         let startedAt = Date()
+        TaskLifecycleLedger.shared.begin("nextPreResolve")
         preResolveTask = Task { [weak self] in
+            defer { TaskLifecycleLedger.shared.end("nextPreResolve") }
             guard let self else { return }
             await self.performPreResolve(next: next, startedAt: startedAt)
         }
@@ -6206,6 +6737,8 @@ final class PlayerService {
         handoffAwaitingFirstAudio = false
         NowPlayingManager.shared.updateElapsed(nowPlayingAnchorElapsed, rate: nowPlayingAnchorRate)
         endHandoffBackgroundTask(reason: "播放失败停下")
+        notePlaybackStoppedForLifecycle()
+        startBackgroundTail(reason: "播放失败停下")
     }
 
     /// Auto-advance failure fallback: skip to the next track and
@@ -6284,13 +6817,16 @@ final class PlayerService {
     private func beginHandoffBackgroundTask(reason: String) {
 #if os(iOS)
         guard handoffBackgroundTask == .invalid else { return }
-        handoffBatteryToken = BatteryUsageStore.shared.noteBackgroundTaskBegan()
+        handoffBeganAt = Date()
         handoffBackgroundTask = UIApplication.shared.beginBackgroundTask(
             withName: "TrackHandoff"
         ) { [weak self] in
             Task { @MainActor in
                 self?.endHandoffBackgroundTask(reason: "系统到期强制释放")
             }
+        }
+        if handoffBackgroundTask != .invalid {
+            TaskLifecycleLedger.shared.begin("handoffBGTask")
         }
         DiagnosticLogStore.shared.append(
             level: .info, category: "后台衔接",
@@ -6304,9 +6840,12 @@ final class PlayerService {
         guard handoffBackgroundTask != .invalid else { return }
         UIApplication.shared.endBackgroundTask(handoffBackgroundTask)
         handoffBackgroundTask = .invalid
-        if let token = handoffBatteryToken {
-            BatteryUsageStore.shared.noteBackgroundTaskEnded(token: token)
-            handoffBatteryToken = nil
+        TaskLifecycleLedger.shared.end("handoffBGTask")
+        if let beganAt = handoffBeganAt {
+            BatteryUsageStore.shared.recordBGTask(
+                bucket: .playback,
+                seconds: Date().timeIntervalSince(beganAt))
+            handoffBeganAt = nil
         }
         DiagnosticLogStore.shared.append(
             level: .info, category: "后台衔接",
@@ -6321,6 +6860,7 @@ final class PlayerService {
                               resumeAt: TimeInterval? = nil,
                               autoAdvance: Bool = false,
                               transitionEntry: Bool = false) {
+        cancelBackgroundTailForPlayback()
         // Every start path funnels here (fix166 review
         // S4): queue jumps and FM starts that skip the
         // play/toggle/next/previous entries still get the
@@ -6476,6 +7016,7 @@ final class PlayerService {
         resolveGeneration += 1
         let generation = resolveGeneration
         orderPickGeneration = -1
+        resetOrderSettle(manual: !autoAdvance)
         // Loading state from the moment the resolve starts: the
         // player shows buffering until the new item produces
         // audio (the position tick keeps it honest afterwards).
@@ -6994,76 +7535,231 @@ final class PlayerService {
 
     private func syncListeningFinish(seconds: Int, interrupted: Bool, final: Bool) {
         guard startScrobbled, let startTask = listeningStartTask else { return }
-#if os(iOS)
-        let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "ListeningFinish", expirationHandler: nil)
-        let batteryToken = BatteryUsageStore.shared.noteBackgroundTaskBegan()
-#endif
         listeningFinishTask = Task { [weak self] in
-#if os(iOS)
-            defer {
-                if backgroundTask != .invalid {
-                    UIApplication.shared.endBackgroundTask(backgroundTask)
-                }
-                BatteryUsageStore.shared.noteBackgroundTaskEnded(token: batteryToken)
-            }
-#endif
             guard let context = await startTask.value else {
                 ListeningSyncStore.shared.recordFailure()
                 return
             }
             // 切歌分片（#138 P8）：打卡收尾的网络上报
-            // 延后分片执行（后台任务断言已同步取得、
-            // 睡眠期间保持）；段捕获、待补队列与重试
-            // 口径不变，只改上报时机。
-            try? await Task.sleep(for: TrackChangeSlice.scrobbleFinish)
+            // 延后分片执行；段捕获与上报口径不变，只
+            // 改上报时机。暂停收尾不走分片睡眠，收尾
+            // 预算由后台收尾统一管理（fix222 第 16 项）。
+            if self?.isPlaying == true {
+                try? await Task.sleep(for: TrackChangeSlice.scrobbleFinish)
+            }
             guard AccountStore.shared.isLoggedIn else {
                 ListeningSyncStore.shared.markSignedOut()
                 return
             }
             guard let self else { return }
-            // Flush segments left over from earlier failures first;
-            // each gets one attempt here and stays queued on failure.
-            let pending = self.takePendingScrobbleSegments()
-            for var segment in pending {
-                let outcome = await self.reportListeningSegment(&segment)
-                if outcome != .failed {
-                    ListeningSyncStore.shared.record(seconds: segment.seconds)
-                    self.addDailyReportedSeconds(segment.seconds)
-                } else {
-                    self.queuePendingScrobbleSegment(segment)
-                }
-            }
             var segment = PendingScrobbleSegment(
                 context: context, seconds: seconds, interrupted: interrupted)
             segment.startAccepted = self.listeningStartAccepted
-            var outcome = await self.reportListeningSegment(&segment)
-            if outcome == .failed {
-                // One silent retry; the diagnostic log carries both
-                // attempts. No user-facing toast for a stats sync.
+            // fix222 item 16: persist before any send, so
+            // the segment survives process death; the
+            // flush removes it only on acceptance.
+            self.queuePendingScrobbleSegment(segment)
+            if self.isPlaying {
+                await self.flushReportingQueue(deadline: nil)
+            } else {
+                self.startBackgroundTail(reason: "上报收尾")
+            }
+        }
+    }
+
+    /// Flushes the persisted NCBL queue (and the QQ
+    /// reporter's pending queue) in order. Each segment
+    /// gets one attempt plus one silent retry when the
+    /// budget allows; failures stay queued. With a
+    /// deadline (background tail) the flush stops at
+    /// the budget and the remainder waits for the next
+    /// playback period or wake — execution is capped,
+    /// data is not dropped (fix222 item 16).
+    private func flushReportingQueue(deadline: Date?) async {
+        guard !reportingFlushInFlight else { return }
+        reportingFlushInFlight = true
+        defer { reportingFlushInFlight = false }
+        loadPendingScrobbleSegmentsIfNeeded()
+        let flushStartedAt = Date()
+#if os(iOS)
+        // During playback the flush holds its own short
+        // assertion; under the tail the tail's assertion
+        // covers it.
+        let assertion = deadline == nil
+            ? UIApplication.shared.beginBackgroundTask(
+                withName: "ListeningFinish", expirationHandler: nil)
+            : .invalid
+        defer {
+            if assertion != .invalid {
+                UIApplication.shared.endBackgroundTask(assertion)
+            }
+        }
+#endif
+        let attemptIDs = pendingScrobbleSegments.map(\.id)
+        for id in attemptIDs {
+            if Task.isCancelled { break }
+            if let deadline, Date() >= deadline { break }
+            guard let index = pendingScrobbleSegments.firstIndex(
+                where: { $0.id == id }) else { continue }
+            var segment = pendingScrobbleSegments[index]
+            var outcome = await reportListeningSegment(&segment)
+            updatePendingScrobbleSegment(segment)
+            if outcome == .failed,
+               deadline == nil || Date().addingTimeInterval(3) < deadline! {
+                // One silent retry; the diagnostic log
+                // carries both attempts. No user-facing
+                // toast for a stats sync.
                 try? await Task.sleep(for: .seconds(3))
-                if AccountStore.shared.isLoggedIn {
-                    outcome = await self.reportListeningSegment(&segment)
+                if AccountStore.shared.isLoggedIn, !Task.isCancelled {
+                    outcome = await reportListeningSegment(&segment)
+                    updatePendingScrobbleSegment(segment)
                 }
             }
             if outcome != .failed {
-                ListeningSyncStore.shared.record(seconds: seconds)
-                self.addDailyReportedSeconds(seconds)
-                if let uid = AccountStore.shared.profile?.userId {
-                    await ListeningSyncStore.shared.refreshRemoteRecords(uid: uid)
-                }
-                // Pause-settle keeps the session open: the
-                // resumed tail settles as its own `_pld`
-                // segment against the same start pairing, so
-                // no start re-arm is needed on the built-in
-                // channel.
+                removePendingScrobbleSegment(id: segment.id)
+                ListeningSyncStore.shared.record(seconds: segment.seconds)
+                addDailyReportedSeconds(segment.seconds)
             } else {
                 ListeningSyncStore.shared.recordFailure()
-                self.queuePendingScrobbleSegment(segment)
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "网易云时长",
-                    message: "听歌时长上报重试后仍未确认，已排队待补报",
-                    detail: "trackID=\(context.trackID) sourceId=\(context.sourceID) seconds=\(seconds) interrupted=\(interrupted)", runCategory: .network)
+                    message: "听歌时长上报未确认，已排队待补报",
+                    detail: "trackID=\(segment.trackID) sourceId=\(segment.sourceID) seconds=\(segment.seconds) interrupted=\(segment.interrupted)", runCategory: .network)
             }
+        }
+        await QQDurationReporter.shared.flushPendingForTail(deadline: deadline)
+        if pendingScrobbleSegments.isEmpty,
+           deadline == nil || Date().addingTimeInterval(10) < deadline!,
+           let uid = AccountStore.shared.profile?.userId {
+            await ListeningSyncStore.shared.refreshRemoteRecords(uid: uid)
+        }
+        let flushSeconds = Date().timeIntervalSince(flushStartedAt)
+        if flushSeconds > 0.5 {
+            BatteryUsageStore.shared.recordBGTask(
+                bucket: .reporting, seconds: flushSeconds)
+        }
+    }
+
+    // MARK: - Background tail (fix222 item 16)
+
+    /// Merged non-playback tail: reporting flush first,
+    /// then in-flight analysis may finish inside the
+    /// remaining budget, then cache maintenance — one
+    /// assertion, 60 s total. Work past the budget
+    /// defers: reporting segments stay in the persisted
+    /// queue, analysis keeps its per-segment cache, so
+    /// the cap bounds execution time, never data.
+    /// Playback stopped (fix222 lifecycle audit):
+    /// every prefetch-class task ends here instead of
+    /// running out its own deadline — LX pre-resolves,
+    /// the next-track pre-resolve ladder, AutoMix
+    /// preparation and the cover prefetch. Finished
+    /// work survives (prepared sources, cached
+    /// analyses, partial downloads); only in-flight
+    /// execution stops. The maintenance rings
+    /// (position ticker, lyric sampling) exit on
+    /// their idle condition within a tick.
+    private func notePlaybackStoppedForLifecycle() {
+#if os(iOS)
+        LXHostCoordinator.shared.cancelAllPreResolves()
+#endif
+        preResolveTask?.cancel()
+        preResolveTask = nil
+        preResolveTargetKey = nil
+        autoMixCoordinator.cancelPreparation()
+        NowPlayingManager.shared.cancelNextTrackPrefetch()
+    }
+
+    private func startBackgroundTail(reason: String) {
+        guard !isPlaying, backgroundTailTask == nil else { return }
+        TaskLifecycleLedger.shared.begin("backgroundTail")
+        let deadline = Date().addingTimeInterval(60)
+        backgroundTailDeadline = deadline
+#if os(iOS)
+        backgroundTailAssertion = UIApplication.shared.beginBackgroundTask(
+            withName: "BackgroundTail"
+        ) { [weak self] in
+            Task { @MainActor in
+                self?.finishBackgroundTail(reason: "系统到期")
+            }
+        }
+#endif
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "后台衔接",
+            message: "后台收尾开始（60 秒预算）",
+            detail: "原因：\(reason)", runCategory: .background)
+        backgroundTailTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.flushReportingQueue(deadline: deadline)
+            if Task.isCancelled { return }
+            let analysisStartedAt = Date()
+            while Date() < deadline,
+                  BatteryUsageStore.memoryContextFlags.analysisActive {
+                try? await Task.sleep(for: .milliseconds(500))
+                if Task.isCancelled { return }
+            }
+            if BatteryUsageStore.memoryContextFlags.analysisActive {
+                // Budget spent: stop the analysis; its
+                // finished segments stay cached for the
+                // next run.
+                self.autoMixCoordinator.cancelPreparation()
+                self.orderWarmTask?.cancel()
+            }
+            let analysisSeconds = Date().timeIntervalSince(analysisStartedAt)
+            if analysisSeconds > 0.5 {
+                BatteryUsageStore.shared.recordBGTask(
+                    bucket: .analysis, seconds: analysisSeconds)
+            }
+            if Date() < deadline {
+                let maintenanceStartedAt = Date()
+#if os(iOS)
+                await MusicCacheManager.shared.sweepExpiredPartials()
+#endif
+                let maintenanceSeconds =
+                    Date().timeIntervalSince(maintenanceStartedAt)
+                if maintenanceSeconds > 0.5 {
+                    BatteryUsageStore.shared.recordBGTask(
+                        bucket: .maintenance,
+                        seconds: maintenanceSeconds)
+                }
+            }
+            self.finishBackgroundTail(reason: reason)
+        }
+    }
+
+    private func finishBackgroundTail(reason: String) {
+        if backgroundTailTask != nil {
+            TaskLifecycleLedger.shared.end("backgroundTail")
+        }
+        backgroundTailTask?.cancel()
+        backgroundTailTask = nil
+        backgroundTailDeadline = nil
+#if os(iOS)
+        if backgroundTailAssertion != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTailAssertion)
+            backgroundTailAssertion = .invalid
+        }
+#endif
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "后台衔接",
+            message: "后台收尾结束",
+            detail: "原因：\(reason)", runCategory: .background)
+    }
+
+    /// Playback resumed: the tail's assertion is no
+    /// longer needed; queued reporting flushes under
+    /// playback instead.
+    private func cancelBackgroundTailForPlayback() {
+        guard backgroundTailTask != nil else { return }
+        finishBackgroundTail(reason: "恢复播放")
+        Task { @MainActor [weak self] in
+            // The cancelled tail flush unwinds first;
+            // then the playback flush takes over.
+            for _ in 0..<20 {
+                guard let self, self.reportingFlushInFlight else { break }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            await self?.flushReportingQueue(deadline: nil)
         }
     }
 
@@ -7090,18 +7786,79 @@ final class PlayerService {
         return outcome == .failed ? .failed : .accepted
     }
 
-    private func takePendingScrobbleSegments() -> [PendingScrobbleSegment] {
-        let segments = pendingScrobbleSegments
-        pendingScrobbleSegments = []
-        return segments
+    private static var pendingScrobbleFileURL: URL {
+        let support = FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask
+        ).first ?? FileManager.default.temporaryDirectory
+        return support
+            .appendingPathComponent("EchoMusic", isDirectory: true)
+            .appendingPathComponent("pending-scrobble.json")
+    }
+
+    private func loadPendingScrobbleSegmentsIfNeeded() {
+        guard !pendingScrobbleLoaded else { return }
+        pendingScrobbleLoaded = true
+        guard let data = try? Data(contentsOf: Self.pendingScrobbleFileURL),
+              let restored = try? JSONDecoder().decode(
+                [PersistedScrobbleSegment].self, from: data)
+        else { return }
+        pendingScrobbleSegments = restored.map {
+            PendingScrobbleSegment(restored: $0)
+        }
+        prunePendingScrobbleSegments()
+    }
+
+    private func persistPendingScrobbleSegments() {
+        let url = Self.pendingScrobbleFileURL
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        let persisted = pendingScrobbleSegments.map(\.persisted)
+        if let data = try? JSONEncoder().encode(persisted) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    /// Bounds the persisted queue by age and count
+    /// (fix222 item 16): segments older than 7 days
+    /// are dropped with a log line (a settle that old
+    /// no longer pairs with a live session), and the
+    /// queue caps at 100 segments.
+    private func prunePendingScrobbleSegments() {
+        let cutoff = Date().addingTimeInterval(-7 * 24 * 3600)
+        let before = pendingScrobbleSegments.count
+        pendingScrobbleSegments.removeAll { $0.queuedAt < cutoff }
+        if pendingScrobbleSegments.count > 100 {
+            pendingScrobbleSegments.removeFirst(
+                pendingScrobbleSegments.count - 100)
+        }
+        if pendingScrobbleSegments.count != before {
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "网易云时长",
+                message: "待补报队列修剪",
+                detail: "修剪前 \(before) 段，修剪后 \(pendingScrobbleSegments.count) 段",
+                runCategory: .network)
+            persistPendingScrobbleSegments()
+        }
     }
 
     private func queuePendingScrobbleSegment(_ segment: PendingScrobbleSegment) {
+        loadPendingScrobbleSegmentsIfNeeded()
         pendingScrobbleSegments.append(segment)
-        if pendingScrobbleSegments.count > 20 {
-            pendingScrobbleSegments.removeFirst(
-                pendingScrobbleSegments.count - 20)
-        }
+        prunePendingScrobbleSegments()
+        persistPendingScrobbleSegments()
+    }
+
+    private func updatePendingScrobbleSegment(_ segment: PendingScrobbleSegment) {
+        guard let index = pendingScrobbleSegments.firstIndex(
+            where: { $0.id == segment.id }) else { return }
+        pendingScrobbleSegments[index] = segment
+        persistPendingScrobbleSegments()
+    }
+
+    private func removePendingScrobbleSegment(id: UUID) {
+        pendingScrobbleSegments.removeAll { $0.id == id }
+        persistPendingScrobbleSegments()
     }
 
     // MARK: - Daily reporting ceiling

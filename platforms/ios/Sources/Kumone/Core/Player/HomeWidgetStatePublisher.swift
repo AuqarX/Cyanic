@@ -33,6 +33,35 @@ final class HomeWidgetStatePublisher {
     private var lastDuration: TimeInterval = 0
     private var routeObserver: NSObjectProtocol?
     private var volumeObservation: NSKeyValueObservation?
+    // fix222 面 C：300ms reload 合并窗（电池报告
+    // §3.1-3）。软变更（音量量化步、路由、下一首、
+    // 纯锚点重锚）在窗内只保留最新一份待发，窗尾
+    // 一次 flush；硬变更（切歌、播放态、封面指纹、
+    // 收藏、seek 跳变）即时 flush，不等窗（星星
+    // 即时翻、三键状态不延迟）。lastFlushed* 记录
+    // 上次真正落盘的签名分量，供硬/软判定。
+    private var lastFlushDate = Date.distantPast
+    private var lastFlushedTrackKey: String?
+    private var lastFlushedIsPlaying = false
+    private var lastFlushedFingerprint: String?
+    private var lastFlushedIsFavorite = false
+    private var pendingFlush: PendingFlush?
+    private var pendingFlushTask: Task<Void, Never>?
+
+    private struct PendingFlush {
+        let signature: String
+        let payloadData: Data
+        let fingerprint: String
+        let artworkData: Data?
+        let trackKey: String
+        let trackName: String
+        let isPlaying: Bool
+        let isFavorite: Bool
+        // fix221：心跳写只刷新共享区新鲜度，不重载
+        // timeline、不刷发布日志。
+        let suppressReload: Bool
+    }
+
     // fix221：播放中心跳——稳态播放时签名守卫挡住重写，
     // updatedEpoch 停在起播时刻，App 被划掉后台后小组件
     // 无从分辨「活着但安静」与「已死」、进度按
@@ -170,6 +199,17 @@ final class HomeWidgetStatePublisher {
         let clampedElapsed = min(safeElapsed,
                                  effectiveDuration > 0 ? effectiveDuration : safeElapsed)
 
+        // fix222 面 C：seek 跳变判定（硬变更）——同曲
+        // 同播放态下，新位置与旧锚点外推位置差 >1.5s
+        // 即 seek；republishCached 的重锚位置就是外推
+        // 值，差≈0，不误判。须在锚点更新前取旧值。
+        let extrapolatedElapsed = lastIsPlaying
+            ? anchorElapsed + now.timeIntervalSince(anchorDate)
+            : anchorElapsed
+        let isSeekJump = track.playbackKey == lastTrackKey
+            && isPlaying == lastIsPlaying
+            && abs(clampedElapsed - extrapolatedElapsed) > 1.5
+
         if reanchor || track.playbackKey != lastTrackKey || isPlaying != lastIsPlaying {
             anchorElapsed = clampedElapsed
             anchorDate = now
@@ -205,7 +245,11 @@ final class HomeWidgetStatePublisher {
             platform ?? "",
             isFavorite ? "1" : "0",
             route.kind + ":" + route.name,
-            String(format: "%.2f", volume)
+            // fix222 面 C：签名音量精度 0.01→0.05（电池
+            // 报告 §3.1-3）——签名按 0.05 步量化， payload
+            // 仍带原始音量，量化步内滑动不触发 reload，
+            // 落盘时音量条取最新原始值。
+            String(format: "%.2f", (volume / 0.05).rounded() * 0.05)
         ].joined(separator: "|")
         // 探针回读在签名守卫之前：停播后最后一首的探针也能进日志。
         // fix202 节流：原每行歌词的 publish 都遍历全部候选
@@ -217,7 +261,15 @@ final class HomeWidgetStatePublisher {
             lastProbeReadDate = now
             logExtensionProbeIfChanged()
         }
-        guard signature != lastSignature else { return }
+        guard signature != lastSignature else {
+            // fix222 面 C：状态已回到上次落盘签名（如
+            // 音量滑回原量化步），待发快照作废，避免
+            // 窗尾把中间态写成最终态。
+            pendingFlushTask?.cancel()
+            pendingFlushTask = nil
+            pendingFlush = nil
+            return
+        }
 
         var payload: [String: Any] = [
             "trackKey": track.playbackKey,
@@ -247,27 +299,73 @@ final class HomeWidgetStatePublisher {
             return
         }
 
+        // fix222 面 C：300ms 合并窗。硬变更即时 flush；
+        // 软变更距上次 flush 不足 300ms 时只更新待发
+        // 快照，窗尾由定时任务一次落盘 + reload。
+        let pending = PendingFlush(
+            signature: signature,
+            payloadData: data,
+            fingerprint: fingerprint,
+            artworkData: artworkData,
+            trackKey: track.playbackKey,
+            trackName: track.name,
+            isPlaying: isPlaying,
+            isFavorite: isFavorite,
+            suppressReload: suppressReload)
+        let isHardChange = isSeekJump
+            || pending.trackKey != lastFlushedTrackKey
+            || pending.isPlaying != lastFlushedIsPlaying
+            || pending.fingerprint != lastFlushedFingerprint
+            || pending.isFavorite != lastFlushedIsFavorite
+        if isHardChange || now.timeIntervalSince(lastFlushDate) >= 0.3 {
+            pendingFlushTask?.cancel()
+            pendingFlushTask = nil
+            pendingFlush = nil
+            flush(pending)
+        } else {
+            pendingFlush = pending
+            if pendingFlushTask == nil {
+                let delay = max(0.3 - now.timeIntervalSince(lastFlushDate), 0.01)
+                pendingFlushTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(delay))
+                    guard let self, !Task.isCancelled else { return }
+                    self.pendingFlushTask = nil
+                    if let pending = self.pendingFlush {
+                        self.pendingFlush = nil
+                        self.flush(pending)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 真正落盘 + reload（fix222 面 C 从 publish 尾部
+    /// 抽出，合并窗即时/窗尾共用）。写失败不消费
+    /// 签名，下一次 publish 自动重试（原语义）。
+    private func flush(_ pending: PendingFlush) {
         logGroupResolutionOnce()
-        writeArtworkIfNeeded(fingerprint: fingerprint, data: artworkData)
-        let writtenTargets = writeStateToCandidates(data)
+        writeArtworkIfNeeded(fingerprint: pending.fingerprint,
+                             data: pending.artworkData)
+        let writtenTargets = writeStateToCandidates(pending.payloadData)
         guard writtenTargets > 0 else {
-            // 写不进任何候选：不消费签名，下一次发布自动重试。
-            logPublishFailure("无可写 App Group 候选（\(track.name)）")
+            logPublishFailure("无可写 App Group 候选（\(pending.trackName)）")
             return
         }
-        lastSignature = signature
+        lastSignature = pending.signature
+        lastFlushedTrackKey = pending.trackKey
+        lastFlushedIsPlaying = pending.isPlaying
+        lastFlushedFingerprint = pending.fingerprint
+        lastFlushedIsFavorite = pending.isFavorite
+        lastFlushDate = Date()
         // fix221：心跳写不刷发布日志（每 30 秒一条无信息量，
-        // 失败日志不受影响照常出）。
-        if !suppressReload {
+        // 失败日志不受影响照常出）、不重载 timeline
+        // （小组件按新鲜度截止 policy 自行重读）。
+        if !pending.suppressReload {
             DiagnosticLogStore.shared.append(
                 level: .info,
                 category: "桌面小组件",
-                message: "已发布状态：\(track.name)（\(data.count) 字节，写入 \(writtenTargets) 个候选，group \(Self.groupID)）",
+                message: "已发布状态：\(pending.trackName)（\(pending.payloadData.count) 字节，写入 \(writtenTargets) 个候选，group \(Self.groupID)）",
                 runCategory: .playback)
-        }
-        // fix221：心跳写只刷新共享区新鲜度，不重载
-        // timeline（小组件按新鲜度截止 policy 自行重读）。
-        if !suppressReload {
             WidgetCenter.shared.reloadTimelines(ofKind: Self.widgetKind)
         }
     }

@@ -907,6 +907,27 @@ final class NowPlayingManager {
         publishNowPlayingInfo()
     }
 
+    /// The playback order settled (fix222 item 9):
+    /// schedule the next track's cover prefetch now.
+    /// The settle signal already includes the pick
+    /// decision plus fix202's 2 s debounce, so the
+    /// prefetch starts without a second debounce wait.
+    func noteOrderSettled() {
+        scheduleNextTrackPrefetch(settled: true)
+    }
+
+    /// Playback stopped (fix222 lifecycle audit):
+    /// cancel the next-track cover prefetch instead
+    /// of letting it run out its resolve deadline
+    /// for a seam that is not coming. The current
+    /// track's cover path is untouched, and the
+    /// next settle or track change re-schedules.
+    func cancelNextTrackPrefetch() {
+        prefetchDebounceTask?.cancel()
+        prefetchDebounceTask = nil
+        DynamicCoverResolver.cancelPrefetch()
+    }
+
     /// The AutoMix order pick replaced the next track
     /// (fix202): cancel any in-flight cover prefetch for
     /// the displaced track and re-schedule against the
@@ -932,10 +953,17 @@ final class NowPlayingManager {
     /// the dynamic-cover resolve stays gated on the
     /// switch. The resolver keeps just the newest
     /// prefetch alive.
-    private func scheduleNextTrackPrefetch() {
+    private func scheduleNextTrackPrefetch(settled: Bool = false) {
         guard #available(iOS 26.0, *),
               let next = player?.naturalNextTrack,
               next.playbackKey != currentTrack?.playbackKey else { return }
+        // fix222 item 9: cover prefetch waits for the
+        // settled order (manual targets exempt, judged
+        // by the player). `noteOrderSettled` re-enters
+        // here when the signal fires; the current
+        // track's own cover path is never gated.
+        guard settled || player?.nextTrackPrefetchSettled == true
+        else { return }
         refreshProtectedCoverURLs()
         let dynamicEnabled = SettingsManager.shared.lockScreenAnimatedArtworkAutoPlay
         let generation = artworkGeneration
@@ -949,8 +977,14 @@ final class NowPlayingManager {
         // 换来重排不再作废整笔合成（实证：26 秒合成
         // 完成 1.3 秒后被重排换掉）。
         prefetchDebounceTask?.cancel()
+        TaskLifecycleLedger.shared.begin("coverPrefetch")
         prefetchDebounceTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
+            defer { TaskLifecycleLedger.shared.end("coverPrefetch") }
+            // Settled entry already waited out the
+            // debounce inside the settle signal.
+            if !settled {
+                try? await Task.sleep(for: .seconds(2))
+            }
             guard let self, !Task.isCancelled,
                   self.artworkGeneration == generation,
                   self.player?.naturalNextTrack?.playbackKey == nextKey,

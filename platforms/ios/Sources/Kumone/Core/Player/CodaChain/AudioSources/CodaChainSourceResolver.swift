@@ -328,7 +328,25 @@ final class CodaChainSourceResolver {
     /// track. Fire-and-forget from the caller's side; failures only
     /// consume the slot.
     func prefetch(track: Track, quality: AudioQuality) async {
-        await prefetcher.prefetch(track: track, quality: quality)
+        await prefetcher.prefetch(
+            track: track, quality: quality,
+            sourceScope: SettingsManager.shared.playbackSourceMode.rawValue)
+    }
+
+    /// Drives the prefetcher's order-settled gate
+    /// (fix222 item 9): window work waits for the
+    /// smart-order pick to settle; manual targets are
+    /// exempt.
+    func setPrefetchOrderSettled(_ settled: Bool,
+                                 manualExemptKeys: Set<String> = []) {
+        prefetcher.setOrderSettled(
+            settled, manualExemptKeys: manualExemptKeys)
+    }
+
+    /// Power recovered (fix222): resume prefetch work
+    /// deferred by the low-power/thermal limit.
+    func notePowerRecovered() {
+        prefetcher.notePowerStateRecovered()
     }
 
     /// Offers a prefetch window (current + upcoming) to the bounded
@@ -340,6 +358,8 @@ final class CodaChainSourceResolver {
                 CodaChainPrefetchRequest(
                     currentKey: $0.playbackKey, upcoming: upcoming,
                     quality: quality,
+                    sourceScope: SettingsManager.shared
+                        .playbackSourceMode.rawValue,
                     pendingKeys: Set(DownloadManager.shared.activeDownloads.keys))
             },
             held: held)

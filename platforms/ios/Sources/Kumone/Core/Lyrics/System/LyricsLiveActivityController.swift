@@ -286,7 +286,10 @@ final class LyricsLiveActivityController {
     /// Minimum scroll travel (points) worth an ActivityKit update on
     /// its own. Smaller heartbeat steps accumulate against the last
     /// published distance until they cross this threshold.
-    private static let scrollPublishThresholdPoints = 4
+    // fix222 §3.1-2：阈值 4→12pt。心跳已降到 4s，
+    // 单步滚动距离变大，12pt 仍能在每步跨过阈值
+    // 推送，静止/微动步则继续累积不推。
+    private static let scrollPublishThresholdPoints = 12
 
     private func publish(
         _ publication: LyricsLiveActivityPublication,

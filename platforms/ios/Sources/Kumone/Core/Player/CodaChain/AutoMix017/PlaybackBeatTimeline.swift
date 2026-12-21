@@ -55,7 +55,7 @@ nonisolated struct PlaybackBeatTimeline:
             Self.onsetActivations(
                 from: analysis.normalizedEnergy
             )
-        vignetteTriggerActivations =
+        var triggers =
             PlaybackVignetteTriggerDecoder
                 .activations(
                 beats: beatActivations,
@@ -89,6 +89,28 @@ nonisolated struct PlaybackBeatTimeline:
                                 .accentedVignetteStrength
                     )
                 )
+        // fix222 item 11: seam analyses leave the middle
+        // undecoded, so the onset-based decoder finds no
+        // pulses there. The analysis carries a tempo grid
+        // across the gap; overlay its beats as estimated
+        // triggers so the vignette keeps pulsing (phase
+        // may drift on tempo-moving tracks, which the
+        // head/tail disagreement fallback re-analyzes in
+        // full).
+        if !analysis.analyzedRanges.isEmpty {
+            let downbeatSet = Set(analysis.downbeats)
+            for beat in analysis.beats where !analysis.covers(beat) {
+                let frame = Int(
+                    ((beat - regionStart) * Self.framesPerSecond)
+                        .rounded())
+                guard triggers.indices.contains(frame),
+                      triggers[frame] == 0 else { continue }
+                triggers[frame] = downbeatSet.contains(beat)
+                    ? Self.accentedVignetteStrength
+                    : Self.regularVignetteStrength
+            }
+        }
+        vignetteTriggerActivations = triggers
     }
 
     func vignettePulse(

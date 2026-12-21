@@ -1143,9 +1143,24 @@ enum KugouCatalogClient {
         headers.forEach { pair -> Void in
             request.setValue(pair.value, forHTTPHeaderField: pair.key)
         }
-        BatteryUsageStore.shared.noteNetworkRequest()
-        let (data, response) = try await session.data(for: request)
-        BatteryUsageStore.shared.noteNetworkBytes(up: 0, down: Int64(data.count))
+        // fix222 面 C：酷狗目录 API 归 other 桶（搜索
+        // 聚合源流量；新 API 一次记请求/字节/失败，
+        // 不再叠加 noteNetwork*）。2xx 后解析失败属
+        // 应用层，不记网络 failed。
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            let cancelled = error is CancellationError
+                || (error as? URLError)?.code == .cancelled
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .other, bytesIn: 0, bytesOut: 0, failed: !cancelled)
+            throw error
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: .other, bytesIn: Int64(data.count), bytesOut: 0,
+            failed: !(200..<300).contains(status))
         guard let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode) else {
             throw LXCatalogError.invalidResponse

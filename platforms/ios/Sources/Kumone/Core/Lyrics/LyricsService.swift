@@ -55,6 +55,12 @@ final class LyricsService {
         for song: LyricsSongMetadata,
         onUpdate: @MainActor (ResolvedLyrics) -> Void
     ) async throws -> ResolvedLyrics {
+        // fix222 面 C：取词并发计数（电池报告 §3.1-7
+        // 峰值上下文）——load 入口 +1、出口 -1（defer
+        // 覆盖全部 return/throw 路径，含缓存短路与
+        // 纯音乐判定内的补取）。
+        BatteryUsageStore.memoryContextFlags.adjustLyricsInFlight(by: 1)
+        defer { BatteryUsageStore.memoryContextFlags.adjustLyricsInFlight(by: -1) }
         lastLoadDeferredSupplemental = false
         let preference = settings.lyricsSourcePreference
         let manualSource = preference.source
@@ -64,12 +70,27 @@ final class LyricsService {
         var latestKey: PublishKey?
         switch cache.get(cacheKey) {
         case .resolved(let cached):
+            // fix222 面 C：取词缓存命中分桶（电池报告
+            // §3.1-5）。resolved 与 negative 都由缓存
+            // 直接应答（不发网络），记 hit；none 记 miss。
+            BatteryUsageStore.shared.recordLyricsCache(hit: true)
             latest = cached
             latestKey = await publishKey(forCached: cached, song: song)
             onUpdate(cached)
+            // fix222 面 C：逐字已达标短路——缓存胜者已
+            // 是 tier 0（逐字覆盖率 ≥0.85）时不再补抓
+            // 其余源整轮竞速（改前命中也整轮重跑五源）。
+            // 手动钉源时不短路：fix178 语义要求钉源
+            // 本轮新鲜应答强发布。缓存 TTL（30 天）
+            // 到期后自然重竞速升级。
+            if manualSource == nil, latestKey?.tier == 0 {
+                return cached
+            }
         case .negative:
+            BatteryUsageStore.shared.recordLyricsCache(hit: true)
             throw LyricSourceError.noLyrics
         case .none:
+            BatteryUsageStore.shared.recordLyricsCache(hit: false)
             break
         }
 
@@ -157,6 +178,23 @@ final class LyricsService {
             )
             try Task.checkCancellation()
 
+            // fix222 面 C：逐字达标短路（竞速中）——当前
+            // 最佳已 tier 0（覆盖率 ≥0.85）且网易云捐赠
+            // 层已落定（网易云已应答/未参加/已有候选，
+            // 翻译与罗马音补全不再等它）时，其余源不再
+            // 补抓。未应答源记 skipped（非 failed），
+            // 纯音乐门不受影响（已有逐字胜者时纯音乐
+            // 裁定本就不达）。改前五源恒跑满。
+            let donorSettled = !attempted.contains(.netease)
+                || outcomes[.netease] != .skipped
+                || candidates.contains { $0.source == .netease }
+            if lastRanked.first?.tier == 0 && donorSettled {
+                for source in remaining {
+                    outcomes[source] = .skipped
+                }
+                remaining = []
+            }
+
             // Background energy gate: when the own source
             // already supplied substantive lyrics, the
             // remaining cross-platform lookups are deferred
@@ -204,6 +242,18 @@ final class LyricsService {
                         fallbackFrom: fallbackFrom,
                         into: &latest, key: &latestKey, onUpdate: onUpdate
                     )
+                    // fix222 面 C：逐字达标短路（竞速中）——
+                    // 最佳已 tier 0 且网易云捐赠层落定时
+                    // 取消其余在飞源，不再等跑满。被取消
+                    // 源的事件不 apply（outcomes 保持
+                    // skipped），纯音乐门不误关。
+                    let donorSettled = !attempted.contains(.netease)
+                        || outcomes[.netease] != .skipped
+                        || candidates.contains { $0.source == .netease }
+                    if lastRanked.first?.tier == 0 && donorSettled {
+                        group.cancelAll()
+                        break
+                    }
                 }
             }
             try Task.checkCancellation()

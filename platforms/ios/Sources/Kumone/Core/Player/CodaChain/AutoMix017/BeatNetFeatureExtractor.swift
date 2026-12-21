@@ -91,194 +91,303 @@ nonisolated final class BeatNet017FeatureExtractor {
         vDSP_destroy_fftsetup(fftSetup)
     }
 
-    func extract(from inputSamples: [Float]) -> BeatNet017Features {
-        let requiredSamples =
-            Self.sampleRate * Int(Self.windowDuration)
-        var samples = Array(inputSamples.prefix(requiredSamples))
-        if samples.count < requiredSamples {
-            samples.append(
-                contentsOf: repeatElement(
-                    0,
-                    count: requiredSamples - samples.count
-                )
-            )
-        }
-
+    /// Per-frame working state shared by the batch and
+    /// streaming extraction paths (fix222 item 13).
+    private final class FrameState {
         var featureValues = [Float](
             repeating: 0,
-            count: Self.frameCount * Self.featureCount
+            count: BeatNet017FeatureExtractor.frameCount
+                * BeatNet017FeatureExtractor.featureCount
         )
         var rawEnergy = [Float](
             repeating: 0,
-            count: Self.frameCount
+            count: BeatNet017FeatureExtractor.frameCount
         )
-        var lowFrequencyRatios = rawEnergy
-        var midFrequencyRatios = rawEnergy
-        var highFrequencyRatios = rawEnergy
-        var rawSpectralFlux = rawEnergy
+        var lowFrequencyRatios = [Float](
+            repeating: 0,
+            count: BeatNet017FeatureExtractor.frameCount
+        )
+        var midFrequencyRatios = [Float](
+            repeating: 0,
+            count: BeatNet017FeatureExtractor.frameCount
+        )
+        var highFrequencyRatios = [Float](
+            repeating: 0,
+            count: BeatNet017FeatureExtractor.frameCount
+        )
+        var rawSpectralFlux = [Float](
+            repeating: 0,
+            count: BeatNet017FeatureExtractor.frameCount
+        )
         var previousBands = [Float](
             repeating: 0,
-            count: Self.bandCount
+            count: BeatNet017FeatureExtractor.bandCount
         )
         var fftInput = [Float](
             repeating: 0,
-            count: Self.fftSize
+            count: BeatNet017FeatureExtractor.fftSize
         )
         var real = [Float](
             repeating: 0,
-            count: Self.fftBinCount
+            count: BeatNet017FeatureExtractor.fftBinCount
         )
         var imaginary = [Float](
             repeating: 0,
-            count: Self.fftBinCount
+            count: BeatNet017FeatureExtractor.fftBinCount
         )
         var magnitudes = [Float](
             repeating: 0,
-            count: Self.fftBinCount
+            count: BeatNet017FeatureExtractor.fftBinCount
         )
+        var bandMagnitudes = [Float](
+            repeating: 0,
+            count: BeatNet017FeatureExtractor.bandCount
+        )
+        var bandDeltas = [Float](
+            repeating: 0,
+            count: BeatNet017FeatureExtractor.bandCount
+        )
+    }
 
-        var bandMagnitudes = [Float](repeating: 0, count: Self.bandCount)
-        var bandDeltas = [Float](repeating: 0, count: Self.bandCount)
+    /// Streaming feature extraction (fix222 item 13):
+    /// samples arrive in decode-sized chunks and each
+    /// 50 fps frame is computed as soon as its
+    /// 1411-sample window is covered, so PCM residency
+    /// stays at one chunk plus one frame window instead
+    /// of a whole 32 s window (705 600 floats, doubled
+    /// by the old batch path's padding copy). Frame math
+    /// is identical to the batch path: samples outside
+    /// the received range read as silence, input past
+    /// the window length is ignored, and `finish()`
+    /// zero-pads the tail exactly like the batch
+    /// padding did.
+    final class StreamingSession {
+        private let extractor: BeatNet017FeatureExtractor
+        private var pending: [Float] = []
+        private var pendingStart = 0
+        private var received = 0
+        private var nextFrame = 0
+        private var state = FrameState()
+
+        init(extractor: BeatNet017FeatureExtractor) {
+            self.extractor = extractor
+        }
+
+        func append(_ chunk: [Float]) {
+            append(chunk[...])
+        }
+
+        func append(_ buffer: UnsafeBufferPointer<Float>) {
+            let required =
+                BeatNet017FeatureExtractor.sampleRate
+                * Int(BeatNet017FeatureExtractor.windowDuration)
+            guard received < required, !buffer.isEmpty else { return }
+            let accepted = min(buffer.count, required - received)
+            pending.append(contentsOf: buffer.prefix(accepted))
+            received += accepted
+            emitReadyFrames(final: false)
+        }
+
+        func append(_ chunk: ArraySlice<Float>) {
+            let required =
+                BeatNet017FeatureExtractor.sampleRate
+                * Int(BeatNet017FeatureExtractor.windowDuration)
+            guard received < required, !chunk.isEmpty else { return }
+            let accepted = min(chunk.count, required - received)
+            pending.append(contentsOf: chunk.prefix(accepted))
+            received += accepted
+            emitReadyFrames(final: false)
+        }
+
+        func finish() -> BeatNet017Features {
+            emitReadyFrames(final: true)
+            return extractor.makeFeatures(state: state)
+        }
+
+        private func emitReadyFrames(final: Bool) {
+            while nextFrame < BeatNet017FeatureExtractor.frameCount {
+                let frameStart =
+                    nextFrame * BeatNet017FeatureExtractor.hopSize
+                    - BeatNet017FeatureExtractor.frameSize / 2
+                let frameEnd =
+                    frameStart + BeatNet017FeatureExtractor.frameSize
+                guard final || received >= frameEnd else { break }
+                extractor.processFrame(
+                    nextFrame, samples: pending,
+                    sampleBase: pendingStart, state: state)
+                nextFrame += 1
+                // Drop samples no future frame can read.
+                let nextStart =
+                    nextFrame * BeatNet017FeatureExtractor.hopSize
+                    - BeatNet017FeatureExtractor.frameSize / 2
+                let drop = min(
+                    max(nextStart - pendingStart, 0), pending.count)
+                if drop > 0 {
+                    pending.removeFirst(drop)
+                    pendingStart += drop
+                }
+            }
+        }
+    }
+
+    func makeStreamingSession() -> StreamingSession {
+        StreamingSession(extractor: self)
+    }
+
+    func extract(from inputSamples: [Float]) -> BeatNet017Features {
+        let session = StreamingSession(extractor: self)
+        session.append(inputSamples)
+        return session.finish()
+    }
+
+    private func makeFeatures(state: FrameState) -> BeatNet017Features {
+        let normalizedEnergy =
+            Self.normalizeEnergy(state.rawEnergy)
+        return BeatNet017Features(
+            values: state.featureValues,
+            normalizedEnergy: normalizedEnergy,
+            loudnessDecibels:
+                state.rawEnergy.map(Self.decibels),
+            lowFrequencyRatios:
+                state.lowFrequencyRatios,
+            midFrequencyRatios:
+                state.midFrequencyRatios,
+            highFrequencyRatios:
+                state.highFrequencyRatios,
+            spectralNovelty:
+                Self.makeSpectralNovelty(
+                    spectralFlux:
+                        state.rawSpectralFlux,
+                    normalizedEnergy:
+                        normalizedEnergy
+                )
+        )
+    }
+
+    /// Computes one 50 fps frame. `samples` holds the
+    /// received PCM starting at absolute sample index
+    /// `sampleBase`; indices outside the received range
+    /// read as silence, exactly like the batch path's
+    /// zero padding.
+    private func processFrame(
+        _ frameIndex: Int,
+        samples: [Float],
+        sampleBase: Int,
+        state: FrameState
+    ) {
         let bandCount = Self.bandCount
         let bandLength = vDSP_Length(bandCount)
         let lowBands = filterGroups.low
         let midBands = filterGroups.mid
         let highBands = bandCount - lowBands - midBands
-
-        // Whole-frame vector operations: this runs 1,600 frames per 32-second
-        // window, and per-sample Swift loops dominated the analysis.
-        for frameIndex in 0..<Self.frameCount {
-            let referenceSample = frameIndex * Self.hopSize
-            let startSample =
-                referenceSample - Self.frameSize / 2
-            // The part of the frame that lies inside the samples; the rest
-            // stays zero, as samples outside the window read as silence.
-            let first = max(startSample, 0)
-            let last = min(startSample + Self.frameSize, samples.count)
-            var energy: Float = 0
-            fftInput.withUnsafeMutableBufferPointer { input in
-                vDSP_vclr(input.baseAddress!, 1, vDSP_Length(input.count))
-                guard last > first else { return }
-                let count = vDSP_Length(last - first)
-                samples.withUnsafeBufferPointer { source in
-                    window.withUnsafeBufferPointer { window in
-                        vDSP_vmul(source.baseAddress! + first, 1,
-                                  window.baseAddress! + (first - startSample), 1,
-                                  input.baseAddress! + (first - startSample), 1, count)
-                        vDSP_svesq(source.baseAddress! + first, 1, &energy, count)
-                    }
+        let referenceSample = frameIndex * Self.hopSize
+        let startSample =
+            referenceSample - Self.frameSize / 2
+        // The part of the frame that lies inside the samples; the rest
+        // stays zero, as samples outside the window read as silence.
+        let first = max(startSample, 0)
+        let last = min(startSample + Self.frameSize, sampleBase + samples.count)
+        var energy: Float = 0
+        state.fftInput.withUnsafeMutableBufferPointer { input in
+            vDSP_vclr(input.baseAddress!, 1, vDSP_Length(input.count))
+            guard last > first else { return }
+            let count = vDSP_Length(last - first)
+            samples.withUnsafeBufferPointer { source in
+                window.withUnsafeBufferPointer { window in
+                    vDSP_vmul(source.baseAddress! + (first - sampleBase), 1,
+                              window.baseAddress! + (first - startSample), 1,
+                              input.baseAddress! + (first - startSample), 1, count)
+                    vDSP_svesq(source.baseAddress! + (first - sampleBase), 1, &energy, count)
                 }
             }
-            rawEnergy[frameIndex] =
-                sqrt(energy / Float(Self.frameSize))
+        }
+        state.rawEnergy[frameIndex] =
+            sqrt(energy / Float(Self.frameSize))
 
-            transform(
-                input: &fftInput,
-                real: &real,
-                imaginary: &imaginary,
-                magnitudes: &magnitudes
-            )
+        transform(
+            input: &state.fftInput,
+            real: &state.real,
+            imaginary: &state.imaginary,
+            magnitudes: &state.magnitudes
+        )
 
-            let featureOffset =
-                frameIndex * Self.featureCount
-            var spectralFlux: Float = 0
-            var lowMagnitude: Float = 0
-            var midMagnitude: Float = 0
-            var highMagnitude: Float = 0
-            magnitudes.withUnsafeBufferPointer { magnitudes in
-                filterWeights.withUnsafeBufferPointer { weights in
-                    bandMagnitudes.withUnsafeMutableBufferPointer { bands in
-                        filterSpans.withUnsafeBufferPointer { spans in
-                            for band in 0..<bandCount {
-                                let span = spans[band]
-                                var value: Float = 0
-                                if span.count > 0 {
-                                    vDSP_dotpr(magnitudes.baseAddress! + span.bin, 1,
-                                               weights.baseAddress! + span.weight, 1,
-                                               &value, vDSP_Length(span.count))
-                                }
-                                bands[band] = value + 1
+        let featureOffset =
+            frameIndex * Self.featureCount
+        var spectralFlux: Float = 0
+        var lowMagnitude: Float = 0
+        var midMagnitude: Float = 0
+        var highMagnitude: Float = 0
+        state.magnitudes.withUnsafeBufferPointer { magnitudes in
+            filterWeights.withUnsafeBufferPointer { weights in
+                state.bandMagnitudes.withUnsafeMutableBufferPointer { bands in
+                    filterSpans.withUnsafeBufferPointer { spans in
+                        for band in 0..<bandCount {
+                            let span = spans[band]
+                            var value: Float = 0
+                            if span.count > 0 {
+                                vDSP_dotpr(magnitudes.baseAddress! + span.bin, 1,
+                                           weights.baseAddress! + span.weight, 1,
+                                           &value, vDSP_Length(span.count))
                             }
+                            bands[band] = value + 1
                         }
                     }
                 }
             }
-            featureValues.withUnsafeMutableBufferPointer { features in
-                bandMagnitudes.withUnsafeMutableBufferPointer { bands in
-                    bandDeltas.withUnsafeMutableBufferPointer { deltas in
-                        previousBands.withUnsafeMutableBufferPointer { previous in
-                            let logarithms = features.baseAddress! + featureOffset
-                            let positive = logarithms + bandCount
-                            var count = Int32(bandCount)
-                            vvlog10f(logarithms, bands.baseAddress!, &count)
-                            // max(log - previous, 0)
-                            vDSP_vsub(previous.baseAddress!, 1, logarithms, 1,
-                                      deltas.baseAddress!, 1, bandLength)
-                            var zero: Float = 0
-                            vDSP_vthres(deltas.baseAddress!, 1, &zero, positive, 1, bandLength)
-                            vDSP_sve(positive, 1, &spectralFlux, bandLength)
-                            previous.baseAddress!.update(from: logarithms, count: bandCount)
-                            if lowBands > 0 {
-                                vDSP_sve(logarithms, 1, &lowMagnitude, vDSP_Length(lowBands))
-                            }
-                            if midBands > 0 {
-                                vDSP_sve(logarithms + lowBands, 1, &midMagnitude, vDSP_Length(midBands))
-                            }
-                            if highBands > 0 {
-                                vDSP_sve(logarithms + lowBands + midBands, 1, &highMagnitude,
-                                         vDSP_Length(highBands))
-                            }
+        }
+        state.featureValues.withUnsafeMutableBufferPointer { features in
+            state.bandMagnitudes.withUnsafeMutableBufferPointer { bands in
+                state.bandDeltas.withUnsafeMutableBufferPointer { deltas in
+                    state.previousBands.withUnsafeMutableBufferPointer { previous in
+                        let logarithms = features.baseAddress! + featureOffset
+                        let positive = logarithms + bandCount
+                        var count = Int32(bandCount)
+                        vvlog10f(logarithms, bands.baseAddress!, &count)
+                        // max(log - previous, 0)
+                        vDSP_vsub(previous.baseAddress!, 1, logarithms, 1,
+                                  deltas.baseAddress!, 1, bandLength)
+                        var zero: Float = 0
+                        vDSP_vthres(deltas.baseAddress!, 1, &zero, positive, 1, bandLength)
+                        vDSP_sve(positive, 1, &spectralFlux, bandLength)
+                        previous.baseAddress!.update(from: logarithms, count: bandCount)
+                        if lowBands > 0 {
+                            vDSP_sve(logarithms, 1, &lowMagnitude, vDSP_Length(lowBands))
+                        }
+                        if midBands > 0 {
+                            vDSP_sve(logarithms + lowBands, 1, &midMagnitude, vDSP_Length(midBands))
+                        }
+                        if highBands > 0 {
+                            vDSP_sve(logarithms + lowBands + midBands, 1, &highMagnitude,
+                                     vDSP_Length(highBands))
                         }
                     }
                 }
             }
-
-            let lowAverage =
-                lowMagnitude
-                    / Float(max(lowBands, 1))
-            let midAverage =
-                midMagnitude
-                    / Float(max(midBands, 1))
-            let highAverage =
-                highMagnitude
-                    / Float(max(highBands, 1))
-            let spectralTotal = max(
-                lowAverage + midAverage + highAverage,
-                .leastNonzeroMagnitude
-            )
-            lowFrequencyRatios[frameIndex] =
-                lowAverage / spectralTotal
-            midFrequencyRatios[frameIndex] =
-                midAverage / spectralTotal
-            highFrequencyRatios[frameIndex] =
-                highAverage / spectralTotal
-            rawSpectralFlux[frameIndex] =
-                frameIndex == 0
-                ? 0
-                : spectralFlux
         }
 
-        let normalizedEnergy =
-            Self.normalizeEnergy(rawEnergy)
-        return BeatNet017Features(
-            values: featureValues,
-            normalizedEnergy: normalizedEnergy,
-            loudnessDecibels:
-                rawEnergy.map(Self.decibels),
-            lowFrequencyRatios:
-                lowFrequencyRatios,
-            midFrequencyRatios:
-                midFrequencyRatios,
-            highFrequencyRatios:
-                highFrequencyRatios,
-            spectralNovelty:
-                Self.makeSpectralNovelty(
-                    spectralFlux:
-                        rawSpectralFlux,
-                    normalizedEnergy:
-                        normalizedEnergy
-                )
+        let lowAverage =
+            lowMagnitude
+                / Float(max(lowBands, 1))
+        let midAverage =
+            midMagnitude
+                / Float(max(midBands, 1))
+        let highAverage =
+            highMagnitude
+                / Float(max(highBands, 1))
+        let spectralTotal = max(
+            lowAverage + midAverage + highAverage,
+            .leastNonzeroMagnitude
         )
+        state.lowFrequencyRatios[frameIndex] =
+            lowAverage / spectralTotal
+        state.midFrequencyRatios[frameIndex] =
+            midAverage / spectralTotal
+        state.highFrequencyRatios[frameIndex] =
+            highAverage / spectralTotal
+        state.rawSpectralFlux[frameIndex] =
+            frameIndex == 0
+            ? 0
+            : spectralFlux
     }
 
     private func transform(

@@ -31,8 +31,23 @@ private enum NotificationArtworkImageCoder {
             forHTTPHeaderField: "Accept"
         )
 
-        let (data, response) =
-            try await URLSession.shared.data(for: request)
+        // fix222 面 C：通知封面直取归 cover 桶（改前
+        // 此路径无网络计数；只加计数，不改取图逻辑）。
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) =
+                try await URLSession.shared.data(for: request)
+        } catch {
+            let cancelled = error is CancellationError
+                || (error as? URLError)?.code == .cancelled
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .cover, bytesIn: 0, bytesOut: 0, failed: !cancelled)
+            throw error
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: .cover, bytesIn: Int64(data.count), bytesOut: 0,
+            failed: !(200..<300).contains(status) || data.isEmpty)
         guard let response = response as? HTTPURLResponse,
               (200..<300).contains(response.statusCode),
               !data.isEmpty else {

@@ -110,9 +110,35 @@ enum AutoMix017QueueOrder {
 
     private static func meanProfile(_ analysis: AutoMix017TrackAnalysis)
         -> (low: Double, mid: Double, high: Double) {
+        // fix222 item 11: seam analyses interpolate the
+        // unanalyzed middle; the spectral mean must read
+        // decoded frames only, or the interpolation drags
+        // every candidate's profile toward its edge
+        // values. Empty ranges mean full coverage.
+        let frameRanges: [Range<Int>]
+        if analysis.analyzedRanges.isEmpty {
+            frameRanges = [0..<analysis.lowFrequencyRatios.count]
+        } else {
+            frameRanges = analysis.analyzedRanges.compactMap { range in
+                let lower = max(
+                    Int(((range.start - analysis.regionStart) * 50).rounded()), 0)
+                let upper = min(
+                    Int(((range.end - analysis.regionStart) * 50).rounded()),
+                    analysis.lowFrequencyRatios.count)
+                return upper > lower ? lower..<upper : nil
+            }
+        }
         func mean(_ values: [Float]) -> Double {
-            guard !values.isEmpty else { return 0 }
-            return Double(values.reduce(0, +)) / Double(values.count)
+            var sum = 0.0
+            var count = 0
+            for range in frameRanges {
+                for index in range where values.indices.contains(index) {
+                    sum += Double(values[index])
+                    count += 1
+                }
+            }
+            guard count > 0 else { return 0 }
+            return sum / Double(count)
         }
         return (mean(analysis.lowFrequencyRatios),
                 mean(analysis.midFrequencyRatios),

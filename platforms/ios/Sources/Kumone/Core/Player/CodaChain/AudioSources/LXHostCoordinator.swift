@@ -1270,7 +1270,9 @@ final class LXHostCoordinator {
         guard remaining <= lead else { return }
         let key = preResolveKey(track: next, quality: quality)
         guard preResolveTasks[key] == nil, preResolved[key] == nil else { return }
+        TaskLifecycleLedger.shared.begin("lxPreResolve")
         preResolveTasks[key] = Task { @MainActor [weak self] in
+            defer { TaskLifecycleLedger.shared.end("lxPreResolve") }
             let resolved = try? await CodaChainCustomSourcePriority.$current
                 .withValue(.prefetch) {
                     try await CodaChainSourceResolver.shared.resolve(
@@ -1341,6 +1343,29 @@ final class LXHostCoordinator {
         preResolveTasks[key] = nil
         preResolved[key] = nil
         preResolvedOrder.removeAll { $0 == key }
+    }
+
+    /// Cancels pre-resolves for tracks no longer in
+    /// the keep set (fix222 lifecycle audit): a track
+    /// change used to leave the displaced next
+    /// track's resolve running to its race deadline
+    /// for a seam that will not happen. Cancelled
+    /// tasks still end through their own completion,
+    /// so the lifecycle counts stay paired.
+    func cancelStalePreResolves(
+        keeping: [(track: Track, quality: AudioQuality)]
+    ) {
+        let keepKeys = Set(keeping.map {
+            preResolveKey(track: $0.track, quality: $0.quality)
+        })
+        for (key, task) in preResolveTasks where !keepKeys.contains(key) {
+            task.cancel()
+            preResolveTasks[key] = nil
+        }
+        for key in preResolved.keys where !keepKeys.contains(key) {
+            preResolved[key] = nil
+            preResolvedOrder.removeAll { $0 == key }
+        }
     }
 
     func cancelAllPreResolves() {

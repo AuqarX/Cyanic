@@ -24,6 +24,18 @@ nonisolated struct AutoMix017SpectralProfile: Sendable {
     let high: Float
 }
 
+/// One analyzed span of a track (fix222 item 11): seam
+/// analyses cover the head and tail only, and consumers
+/// that average over the whole track (smart-order spectral
+/// profile) must restrict themselves to these spans
+/// instead of reading the interpolated middle as data.
+/// An empty list means full coverage (legacy records and
+/// self-check fixtures).
+nonisolated struct AutoMix017AnalyzedRange: Codable, Sendable, Equatable {
+    let start: TimeInterval
+    let end: TimeInterval
+}
+
 nonisolated struct AutoMix017TrackAnalysis: Codable, Sendable {
     let bpm: Double
     let confidence: Double
@@ -41,6 +53,16 @@ nonisolated struct AutoMix017TrackAnalysis: Codable, Sendable {
     let featureStatistics: BeatNet017FeatureStatistics
     let finalAllZeroSegmentCount: Int
     let analyzedSegmentCount: Int
+    /// Spans actually decoded and run through BeatNet
+    /// (fix222 item 11). Empty means full coverage.
+    var analyzedRanges: [AutoMix017AnalyzedRange] = []
+
+    /// Whether `time` lies inside a decoded span (or the
+    /// analysis claims full coverage).
+    func covers(_ time: TimeInterval) -> Bool {
+        analyzedRanges.isEmpty
+            || analyzedRanges.contains { time >= $0.start && time < $0.end }
+    }
 
     func energy(at absoluteTime: TimeInterval) -> Float {
         value(
@@ -244,6 +266,11 @@ actor AutoMix017AudioAnalyzer {
     /// per track now serves every waiter.
     private var inFlightFullTrackAnalyses:
         [String: (token: UUID, task: Task<AutoMix017TrackAnalysis, Error>)] = [:]
+    /// Analyses currently decoding/running BeatNet, for
+    /// the battery report's memory-peak context flag
+    /// (fix222 item 16): pair analyses overlap, so the
+    /// flag follows the count, not a single analysis.
+    private var activeAnalysisCount = 0
     private var stagedSourceURLs: [String: URL] = [:]
     private var stagedSourceOrder: [String] = []
     private var model: MLModel?
@@ -347,50 +374,96 @@ actor AutoMix017AudioAnalyzer {
         // fix204 电池用量：只计磁盘未命中的真分析（解码 +
         // BeatNet），缓存命中不耗 CPU 不计。
         let analysisStartedAt = Date()
-        if !request.source.url.isFileURL {
-            _ = try await stagedSourceURL(
-                for: request
-            )
-            try Task.checkCancellation()
+        activeAnalysisCount += 1
+        BatteryUsageStore.memoryContextFlags.analysisActive = true
+        TaskLifecycleLedger.shared.begin("automixAnalysis")
+        defer {
+            TaskLifecycleLedger.shared.end("automixAnalysis")
+            activeAnalysisCount -= 1
+            if activeAnalysisCount == 0 {
+                BatteryUsageStore.memoryContextFlags.analysisActive = false
+            }
         }
+        // fix222 item 11: no whole-file staging up front.
+        // Head/tail windows decode directly from the
+        // remote asset (range reads where the server
+        // allows); the staged download remains the
+        // fallback inside `extractFeatures` when direct
+        // decode fails.
 
-        let windowDuration =
-            BeatNet017FeatureExtractor.windowDuration
-        let segmentCount = max(
-            Int(
-                ceil(
-                    max(duration, 0.1)
-                        / windowDuration
-                )
-            ),
-            1
-        )
+        // Seam coverage (fix222 item 11): the planner only
+        // ever reads the outgoing tail and the incoming
+        // head (incoming candidates cap at 48 s, outgoing
+        // candidates sit in the last transition window),
+        // so tracks of 120 s and longer analyze the first
+        // and last two 32 s windows (64 s each side,
+        // window-aligned to the nominal 60 s) instead of
+        // every window. Shorter tracks analyze in full.
         var segments: [AutoMix017TrackAnalysis] = []
-        segments.reserveCapacity(segmentCount)
-
-        for segmentIndex in 0..<segmentCount {
+        for start in Self.seamWindowStarts(duration: duration) {
             try Task.checkCancellation()
-            let startTime =
-                Double(segmentIndex)
-                    * windowDuration
-            let region: Region =
-                segmentIndex == 0
-                ? .head
-                : .window(
-                    startMilliseconds: Int(
-                        (startTime * 1_000)
-                            .rounded()
-                    )
-                )
             segments.append(
                 try await analyze(
                     request,
-                    region: region
+                    region: start == 0
+                        ? .head
+                        : .window(
+                            startMilliseconds: Int(
+                                (start * 1_000).rounded()
+                            )
+                        )
                 )
             )
         }
+        segments.sort { $0.regionStart < $1.regionStart }
 
-        let analysis = mergeFullTrackSegments(
+        // Head/tail disagreement fallback: a tempo that
+        // moves between intro and outro (or a merged
+        // confidence under the planner's default floor)
+        // means the seam evidence is not representative,
+        // so the middle windows run too and the analysis
+        // becomes a full one. Bounded to the old cost and
+        // expected to be rare.
+        if duration >= 120 {
+            let stats = Self.weightedStats(
+                segments, duration: duration)
+            let headStats = Self.weightedStats(
+                Array(segments.prefix(2)), duration: duration)
+            let tailStats = Self.weightedStats(
+                Array(segments.suffix(2)), duration: duration)
+            let bpmDisagrees =
+                headStats.bpm > 0 && tailStats.bpm > 0
+                && abs(headStats.bpm - tailStats.bpm)
+                    / max(headStats.bpm, tailStats.bpm) > 0.06
+            if bpmDisagrees || stats.confidence < 0.42 {
+                let windowDuration =
+                    BeatNet017FeatureExtractor.windowDuration
+                let covered = Set(segments.map {
+                    Int(($0.regionStart * 1_000).rounded())
+                })
+                var start = 2 * windowDuration
+                while start < duration {
+                    try Task.checkCancellation()
+                    if !covered.contains(
+                        Int((start * 1_000).rounded())) {
+                        segments.append(
+                            try await analyze(
+                                request,
+                                region: .window(
+                                    startMilliseconds: Int(
+                                        (start * 1_000).rounded()
+                                    )
+                                )
+                            )
+                        )
+                    }
+                    start += windowDuration
+                }
+                segments.sort { $0.regionStart < $1.regionStart }
+            }
+        }
+
+        let analysis = mergeSegments(
             segments,
             duration: duration
         )
@@ -409,6 +482,72 @@ actor AutoMix017AudioAnalyzer {
         cachedAnalyses = cachedAnalyses.filter { $0.key.trackKey != request.trackKey }
         cachedAnalysisOrder.removeAll { $0.trackKey == request.trackKey }
         return analysis
+    }
+
+    /// Window starts for seam coverage (fix222 item 11):
+    /// every window under 120 s; the first two and last
+    /// two 32 s windows at or above it. Tail starts are
+    /// aligned to the 50 fps frame grid so merged beat
+    /// times keep frame accuracy, and overlapping starts
+    /// (120–128 s tracks) are dropped.
+    private static func seamWindowStarts(
+        duration: TimeInterval
+    ) -> [TimeInterval] {
+        let window = BeatNet017FeatureExtractor.windowDuration
+        func frameAligned(_ time: TimeInterval) -> TimeInterval {
+            (time * 50).rounded() / 50
+        }
+        var starts: [TimeInterval]
+        if duration < 120 {
+            let count = max(
+                Int(ceil(max(duration, 0.1) / window)), 1)
+            starts = (0..<count).map { Double($0) * window }
+        } else {
+            starts = [
+                0, window,
+                frameAligned(duration - 2 * window),
+                frameAligned(duration - window),
+            ]
+        }
+        var result: [TimeInterval] = []
+        for start in starts.sorted() {
+            if let last = result.last, start < last + window - 0.001 {
+                continue
+            }
+            result.append(start)
+        }
+        return result
+    }
+
+    /// Duration-and-confidence weighted BPM/confidence
+    /// over segments, mirroring the merge weighting; used
+    /// by the head/tail disagreement fallback.
+    private static func weightedStats(
+        _ segments: [AutoMix017TrackAnalysis],
+        duration: TimeInterval
+    ) -> (bpm: Double, confidence: Double) {
+        var bpmWeightedSum = 0.0
+        var bpmWeight = 0.0
+        var confidenceWeightedSum = 0.0
+        var confidenceWeight = 0.0
+        for segment in segments {
+            let segmentEnd = min(
+                segment.regionStart
+                    + BeatNet017FeatureExtractor.windowDuration,
+                duration)
+            let covered = max(segmentEnd - segment.regionStart, 0)
+            let confidence = min(max(segment.confidence, 0), 1)
+            let weight = covered * (0.25 + confidence * 0.75)
+            bpmWeightedSum += segment.bpm * weight
+            bpmWeight += weight
+            confidenceWeightedSum += confidence * covered
+            confidenceWeight += covered
+        }
+        return (
+            bpm: bpmWeight > 0 ? bpmWeightedSum / bpmWeight : 0,
+            confidence: confidenceWeight > 0
+                ? confidenceWeightedSum / confidenceWeight : 0
+        )
     }
 
     private func analyze(
@@ -438,7 +577,10 @@ actor AutoMix017AudioAnalyzer {
                 TimeInterval(startMilliseconds)
                     / 1_000
         }
-        let samples = try await decodeSamples(
+        // fix222 item 13: chunked streaming decode feeds
+        // the extractor frame by frame; no whole-window
+        // PCM array is materialized.
+        let features = try await extractFeatures(
             for: request,
             startTime: regionStart,
             duration: min(
@@ -447,7 +589,6 @@ actor AutoMix017AudioAnalyzer {
             )
         )
         try Task.checkCancellation()
-        let features = try loadFeatureExtractor().extract(from: samples)
         let activations = try predict(features.values)
         let analysis = BeatNetTemporalDecoder.decode(
             activations: activations,
@@ -483,7 +624,7 @@ actor AutoMix017AudioAnalyzer {
         return analysis
     }
 
-    private func mergeFullTrackSegments(
+    private func mergeSegments(
         _ segments: [AutoMix017TrackAnalysis],
         duration: TimeInterval
     ) -> AutoMix017TrackAnalysis {
@@ -603,11 +744,40 @@ actor AutoMix017AudioAnalyzer {
             confidenceWeight += coveredDuration
         }
 
+        let mergedBPM =
+            bpmWeight > 0
+            ? bpmWeightedSum / bpmWeight
+            : segments.first?.bpm ?? 120
+        let analyzedRanges = Self.mergedRanges(
+            segments: segments, duration: duration)
+        // Seam coverage gap (fix222 item 11): frames
+        // between the head and tail spans are interpolated
+        // so whole-track readers see plausible levels
+        // instead of silence, and a regular beat grid at
+        // the merged tempo carries beat indices (phrase
+        // alignment) and the beat timeline across the
+        // unanalyzed middle. Seam scoring itself only
+        // reads inside the analyzed spans: outgoing
+        // candidates sit in the tail span, incoming
+        // candidates in the head span, and grid beats
+        // score on interpolated frames, which carry no
+        // boundary novelty, so they lose to real beats.
+        if analyzedRanges.count > 1, mergedBPM > 0 {
+            Self.fillCoverageGap(
+                ranges: analyzedRanges,
+                bpm: mergedBPM,
+                frameCount: frameCount,
+                energy: &energy,
+                loudnessDecibels: &loudnessDecibels,
+                lowFrequencyRatios: &lowFrequencyRatios,
+                midFrequencyRatios: &midFrequencyRatios,
+                highFrequencyRatios: &highFrequencyRatios,
+                beats: &beats,
+                downbeats: &downbeats)
+        }
+
         return AutoMix017TrackAnalysis(
-            bpm:
-                bpmWeight > 0
-                ? bpmWeightedSum / bpmWeight
-                : segments.first?.bpm ?? 120,
+            bpm: mergedBPM,
             confidence:
                 confidenceWeight > 0
                 ? confidenceWeightedSum
@@ -647,8 +817,99 @@ actor AutoMix017AudioAnalyzer {
             analyzedSegmentCount:
                 segments.reduce(0) {
                     $0 + $1.analyzedSegmentCount
-                }
+                },
+            analyzedRanges: analyzedRanges
         )
+    }
+
+    /// Contiguous decoded spans from the segment list.
+    private static func mergedRanges(
+        segments: [AutoMix017TrackAnalysis],
+        duration: TimeInterval
+    ) -> [AutoMix017AnalyzedRange] {
+        var ranges: [AutoMix017AnalyzedRange] = []
+        for segment in segments.sorted(by: { $0.regionStart < $1.regionStart }) {
+            let start = segment.regionStart
+            let end = min(
+                start + BeatNet017FeatureExtractor.windowDuration,
+                duration)
+            guard end > start else { continue }
+            if let last = ranges.last, start <= last.end + 0.001 {
+                ranges[ranges.count - 1] = AutoMix017AnalyzedRange(
+                    start: last.start, end: max(last.end, end))
+            } else {
+                ranges.append(AutoMix017AnalyzedRange(
+                    start: start, end: end))
+            }
+        }
+        return ranges
+    }
+
+    /// Fills the unanalyzed middle of a seam analysis:
+    /// linear interpolation for the level/profile frames
+    /// and a tempo grid for beats/downbeats anchored on
+    /// the head span's last beat and downbeat phase.
+    private static func fillCoverageGap(
+        ranges: [AutoMix017AnalyzedRange],
+        bpm: Double,
+        frameCount: Int,
+        energy: inout [Float],
+        loudnessDecibels: inout [Float],
+        lowFrequencyRatios: inout [Float],
+        midFrequencyRatios: inout [Float],
+        highFrequencyRatios: inout [Float],
+        beats: inout [TimeInterval],
+        downbeats: inout [TimeInterval]
+    ) {
+        let framesPerSecond = 50.0
+        func interpolate(_ values: inout [Float], from: Int, to: Int) {
+            guard from >= 0, to < values.count, to > from + 1 else { return }
+            let startValue = values[from]
+            let endValue = values[to]
+            for frame in (from + 1)..<to {
+                let progress = Float(frame - from) / Float(to - from)
+                values[frame] = startValue + (endValue - startValue) * progress
+            }
+        }
+        for index in 0..<(ranges.count - 1) {
+            let gapStart = ranges[index].end
+            let gapEnd = ranges[index + 1].start
+            guard gapEnd > gapStart else { continue }
+            let fromFrame = min(
+                max(Int((gapStart * framesPerSecond).rounded()) - 1, 0),
+                frameCount - 1)
+            let toFrame = min(
+                max(Int((gapEnd * framesPerSecond).rounded()), 0),
+                frameCount - 1)
+            interpolate(&energy, from: fromFrame, to: toFrame)
+            interpolate(&loudnessDecibels, from: fromFrame, to: toFrame)
+            interpolate(&lowFrequencyRatios, from: fromFrame, to: toFrame)
+            interpolate(&midFrequencyRatios, from: fromFrame, to: toFrame)
+            interpolate(&highFrequencyRatios, from: fromFrame, to: toFrame)
+
+            // Beat grid: continue the head span's beat
+            // count so phrase indices (beatIndex % 16)
+            // stay approximately aligned at the seam.
+            let sortedBeats = beats.sorted()
+            guard let anchor = sortedBeats.last(where: { $0 < gapStart }),
+                  let anchorIndex = sortedBeats.firstIndex(of: anchor)
+            else { continue }
+            let headDownbeats = downbeats.filter { $0 < gapStart }
+            let phase = headDownbeats.last
+                .flatMap { sortedBeats.firstIndex(of: $0) }
+                .map { $0 % 4 } ?? 0
+            let period = 60 / bpm
+            var beatIndex = anchorIndex + 1
+            var time = anchor + period
+            while time < gapEnd - 0.001 {
+                beats.append(time)
+                if beatIndex % 4 == phase {
+                    downbeats.append(time)
+                }
+                beatIndex += 1
+                time += period
+            }
+        }
     }
 
     private func copy(
@@ -824,17 +1085,23 @@ actor AutoMix017AudioAnalyzer {
         }
     }
 
-    private func decodeSamples(
+    /// Features for one window, decoded in chunks
+    /// (fix222 item 13). A staged file answers first;
+    /// otherwise the source decodes directly (remote
+    /// assets range-read the window where the server
+    /// allows) and only a direct-decode failure pays
+    /// the whole-file staging download.
+    private func extractFeatures(
         for request: AutoMix017AnalysisRequest,
         startTime: TimeInterval,
         duration: TimeInterval
-    ) async throws -> [Float] {
+    ) async throws -> BeatNet017Features {
         if let stagedURL =
             stagedSourceURLs[request.trackKey],
            FileManager.default.fileExists(
                atPath: stagedURL.path
            ) {
-            return try await decodeSamples(
+            return try await extractFeatures(
                 from: stagedURL,
                 startTime: startTime,
                 duration: duration
@@ -842,7 +1109,7 @@ actor AutoMix017AudioAnalyzer {
         }
 
         do {
-            return try await decodeSamples(
+            return try await extractFeatures(
                 from: request.source.url,
                 startTime: startTime,
                 duration: duration
@@ -857,7 +1124,7 @@ actor AutoMix017AudioAnalyzer {
                 for: request
             )
             try Task.checkCancellation()
-            return try await decodeSamples(
+            return try await extractFeatures(
                 from: stagedURL,
                 startTime: startTime,
                 duration: duration
@@ -886,6 +1153,13 @@ actor AutoMix017AudioAnalyzer {
         } catch let error as URLError
             where error.code == .cancelled {
             throw CancellationError()
+        } catch {
+            // fix222: analysis staging downloads count in
+            // the analysisDownload bucket (face A API).
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .analysisDownload,
+                bytesIn: 0, bytesOut: 0, failed: true)
+            throw error
         }
         try Task.checkCancellation()
 
@@ -932,6 +1206,12 @@ actor AutoMix017AudioAnalyzer {
             throw error
         }
 
+        let stagedBytes = Int64(
+            (try? destinationURL.resourceValues(
+                forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: .analysisDownload,
+            bytesIn: stagedBytes, bytesOut: 0, failed: false)
         stagedSourceURLs[request.trackKey] =
             destinationURL
         stagedSourceOrder.removeAll {
@@ -958,11 +1238,16 @@ actor AutoMix017AudioAnalyzer {
         }
     }
 
-    private func decodeSamples(
+    /// Streams one window through the feature extractor
+    /// (fix222 item 13): each sample buffer's PCM is fed
+    /// to the streaming session and released, so peak
+    /// PCM residency is one buffer plus one frame window
+    /// instead of the whole 32 s window.
+    private func extractFeatures(
         from url: URL,
         startTime: TimeInterval,
         duration: TimeInterval
-    ) async throws -> [Float] {
+    ) async throws -> BeatNet017Features {
         let asset = AVURLAsset(url: url)
         let tracks = try await asset.loadTracks(
             withMediaType: .audio
@@ -1008,13 +1293,9 @@ actor AutoMix017AudioAnalyzer {
             }
         }
 
-        let maximumSampleCount =
-            BeatNet017FeatureExtractor.sampleRate
-                * Int(BeatNet017FeatureExtractor.windowDuration)
-        var samples: [Float] = []
-        samples.reserveCapacity(maximumSampleCount)
-        while reader.status == .reading,
-              samples.count < maximumSampleCount {
+        let session = try loadFeatureExtractor().makeStreamingSession()
+        var receivedSamples = 0
+        while reader.status == .reading {
             try Task.checkCancellation()
             guard let sampleBuffer =
                 output.copyNextSampleBuffer() else {
@@ -1041,19 +1322,13 @@ actor AutoMix017AudioAnalyzer {
                   let dataPointer else {
                 throw AutoMix017AnalysisError.invalidAudioBuffer
             }
-            let availableCount =
-                totalLength / MemoryLayout<Float>.stride
-            let remainingCount =
-                maximumSampleCount - samples.count
-            let count = min(availableCount, remainingCount)
+            let count = totalLength / MemoryLayout<Float>.stride
+            guard count > 0 else { continue }
+            receivedSamples += count
             let floats = UnsafeRawPointer(dataPointer)
                 .assumingMemoryBound(to: Float.self)
-            samples.append(
-                contentsOf: UnsafeBufferPointer(
-                    start: floats,
-                    count: count
-                )
-            )
+            session.append(UnsafeBufferPointer(
+                start: floats, count: count))
         }
         try Task.checkCancellation()
         if reader.status == .cancelled {
@@ -1064,10 +1339,10 @@ actor AutoMix017AudioAnalyzer {
                 reader.error
             )
         }
-        guard !samples.isEmpty else {
+        guard receivedSamples > 0 else {
             throw AutoMix017AnalysisError.invalidAudioBuffer
         }
-        return samples
+        return session.finish()
     }
 }
 

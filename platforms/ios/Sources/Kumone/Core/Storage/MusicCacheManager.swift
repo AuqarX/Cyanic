@@ -637,53 +637,65 @@ actor MusicCacheManager {
         for (field, value) in headers {
             request.setValue(value, forHTTPHeaderField: field)
         }
-        let temporary: URL
-        let response: URLResponse
+        // fix222 item 4: resumable partial download. A
+        // prefetch cancelled by a reorder keeps the
+        // bytes it already fetched; the next attempt for
+        // the same entry resumes with a Range request
+        // instead of discarding them (the old whole-file
+        // `download(for:)` threw partials away).
+        let partial = BackgroundDownloadService.partialURL(entryID: id)
+        let partialSidecar = BackgroundDownloadService.partialSidecarURL(entryID: id)
+        let outcome: PrefetchPartialDownload.Outcome
         do {
-            (temporary, response) = try await URLSession.shared.download(for: request)
-        } catch {
+            outcome = try await PrefetchPartialDownload.download(
+                request: request, partialURL: partial,
+                sidecarURL: partialSidecar)
+        } catch let partialError as PrefetchPartialDownload.Failure {
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .prefetch,
+                bytesIn: partialError.receivedBytes, bytesOut: 0,
+                failed: !(partialError.underlying is CancellationError))
             pendingDownloads[id] = nil
             savePending()
-            throw error
+            throw partialError.underlying
         }
-        defer { try? fileManager.removeItem(at: temporary) }
-        BatteryUsageStore.shared.noteNetworkRequest()
-        BatteryUsageStore.shared.noteNetworkBytes(
-            up: 0, down: max(0, response.expectedContentLength))
-        let downloadedSize = (try? fileManager.attributesOfItem(atPath: temporary.path))?[.size] as? NSNumber
-        if let downloadedSize {
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: .prefetch,
+            bytesIn: outcome.receivedBytes, bytesOut: 0, failed: false)
+        // fix222 面 C：noteDownloadCompleted 为下载专项
+        // 计数（非网络总计数），保留旧口径按落盘总
+        // 大小记（续传时含此前已下字节）。
+        if let downloadedSize = (try? fileManager.attributesOfItem(atPath: partial.path))?[.size] as? NSNumber {
             BatteryUsageStore.shared.noteDownloadCompleted(bytes: downloadedSize.int64Value)
         }
         guard generation == startGeneration else {
+            try? fileManager.removeItem(at: partial)
+            try? fileManager.removeItem(at: partialSidecar)
             pendingDownloads[id] = nil
             savePending()
             return nil
         }
-        guard let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode) else {
-            pendingDownloads[id] = nil
-            savePending()
-            throw URLError(.badServerResponse)
-        }
-        // Atomic commit: the download lands in the `.part`
-        // staging file first; only the validated move in
-        // `finalizeBackgroundDownload` makes it a cache
-        // entry, so a reader never sees a partial file.
+        // Atomic commit: the completed download lands in
+        // the `.part` staging file first; only the
+        // validated move in `finalizeBackgroundDownload`
+        // makes it a cache entry, so a reader never sees
+        // a partial file.
         let staging = BackgroundDownloadService.stagingURL(entryID: id)
         try? fileManager.createDirectory(
             at: BackgroundDownloadService.stagingDirectory,
             withIntermediateDirectories: true)
         try? fileManager.removeItem(at: staging)
         do {
-            try fileManager.moveItem(at: temporary, to: staging)
+            try fileManager.moveItem(at: partial, to: staging)
         } catch {
             pendingDownloads[id] = nil
             savePending()
             return nil
         }
+        try? fileManager.removeItem(at: partialSidecar)
         let sidecar: [String: String] = [
-            "statusCode": String(http.statusCode),
-            "mimeType": http.mimeType ?? "",
+            "statusCode": "200",
+            "mimeType": outcome.mimeType,
             "url": streamURL.absoluteString
         ]
         if let data = try? JSONEncoder().encode(sidecar) {
@@ -860,11 +872,45 @@ actor MusicCacheManager {
         await enqueueFallbackDownload(pending: mirror.pending)
     }
 
+    /// fix222 item 4: partial downloads older than a
+    /// day (or beyond a 200 MB total) are dropped; a
+    /// partial whose entry was cached meanwhile is
+    /// dropped too. Called from reconciliation and
+    /// from the background-tail maintenance step.
+    func sweepExpiredPartials() {
+        let directory = BackgroundDownloadService.stagingDirectory
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]) else { return }
+        var partials: [(url: URL, modified: Date, size: Int64)] = []
+        var total: Int64 = 0
+        for url in urls where url.pathExtension == "partial" {
+            let values = try? url.resourceValues(
+                forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let size = Int64(values?.fileSize ?? 0)
+            partials.append((url, values?.contentModificationDate ?? .distantPast, size))
+            total += size
+        }
+        partials.sort { $0.modified < $1.modified }
+        let dayAgo = Date().addingTimeInterval(-24 * 3600)
+        for partial in partials {
+            let expired = partial.modified < dayAgo
+            let overCap = total > 200 * 1024 * 1024
+            guard expired || overCap else { continue }
+            try? fileManager.removeItem(at: partial.url)
+            try? fileManager.removeItem(
+                at: partial.url.appendingPathExtension("json"))
+            total -= partial.size
+        }
+    }
+
     /// 待入册对账（复核 P1-3）：暂存已到位的立即
     /// 入册；无暂存且无在途任务的重新入队（直链
     /// 过期会在入册校验被拒后自愈）；超过 24 小时
     /// 的丢弃。
     private func reconcilePendingDownloads() async {
+        sweepExpiredPartials()
         guard !pendingDownloads.isEmpty else { return }
         let live = await BackgroundDownloadService.shared.liveMusicCacheEntryIDs()
         var changed = false
@@ -1234,4 +1280,273 @@ actor MusicCacheManager {
         }
     }
 }
+
+/// Resumable prefetch download (fix222 item 4):
+/// streams the response into the entry's `.partial`
+/// file in delegate-sized chunks. Cancellation or a
+/// transport failure keeps the partial plus a sidecar
+/// (source URL, expected length, ETag); the next
+/// attempt resumes with `Range` + `If-Range`, falls
+/// back to a clean restart when the server answers
+/// 200, and discards the partial only when the server
+/// refuses the address outright (expired signature),
+/// where the retained bytes could never complete.
+private enum PrefetchPartialDownload {
+    struct Outcome {
+        /// Bytes transferred by this attempt (a resume
+        /// counts only its new bytes).
+        var receivedBytes: Int64
+        var mimeType: String
+    }
+
+    struct Failure: Error {
+        var receivedBytes: Int64
+        var underlying: Error
+    }
+
+    struct Sidecar: Codable {
+        var url: String
+        var expectedLength: Int64?
+        var etag: String?
+        var mimeType: String = ""
+    }
+
+    static func download(
+        request: URLRequest,
+        partialURL: URL,
+        sidecarURL: URL
+    ) async throws -> Outcome {
+        let fileManager = FileManager.default
+        guard let sourceURL = request.url else {
+            throw Failure(receivedBytes: 0, underlying: URLError(.badURL))
+        }
+        var sidecar = (try? Data(contentsOf: sidecarURL))
+            .flatMap { try? JSONDecoder().decode(Sidecar.self, from: $0) }
+        var existingBytes: Int64 = 0
+        if let size = (try? partialURL.resourceValues(
+            forKeys: [.fileSizeKey]))?.fileSize {
+            existingBytes = Int64(size)
+        }
+        if sidecar?.url != sourceURL.absoluteString {
+            sidecar = Sidecar(
+                url: sourceURL.absoluteString,
+                expectedLength: nil, etag: nil)
+            existingBytes = 0
+            try? fileManager.removeItem(at: partialURL)
+        }
+        if let expected = sidecar?.expectedLength,
+           existingBytes > expected {
+            existingBytes = 0
+            try? fileManager.removeItem(at: partialURL)
+        }
+        if let expected = sidecar?.expectedLength,
+           existingBytes == expected, existingBytes > 0 {
+            return Outcome(
+                receivedBytes: 0, mimeType: sidecar?.mimeType ?? "")
+        }
+
+        var attempt = request
+        if existingBytes > 0 {
+            attempt.setValue(
+                "bytes=\(existingBytes)-", forHTTPHeaderField: "Range")
+            if let etag = sidecar?.etag {
+                attempt.setValue(etag, forHTTPHeaderField: "If-Range")
+            }
+        }
+
+        let delegate = Delegate(
+            partialURL: partialURL, sidecarURL: sidecarURL,
+            sourceURL: sourceURL, existingBytes: existingBytes,
+            priorSidecar: sidecar)
+        let session = URLSession(
+            configuration: .default, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let task = session.dataTask(with: attempt)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.continuation = continuation
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private final class Delegate: NSObject, URLSessionDataDelegate {
+        var continuation: CheckedContinuation<Outcome, Error>?
+        private let partialURL: URL
+        private let sidecarURL: URL
+        private let sourceURL: URL
+        private var existingBytes: Int64
+        private let priorSidecar: Sidecar?
+        private var handle: FileHandle?
+        private var received: Int64 = 0
+        private var totalLength: Int64?
+        private var etag: String?
+        private var mimeType = ""
+        private var refusal: Error?
+
+        init(partialURL: URL, sidecarURL: URL, sourceURL: URL,
+             existingBytes: Int64, priorSidecar: Sidecar?) {
+            self.partialURL = partialURL
+            self.sidecarURL = sidecarURL
+            self.sourceURL = sourceURL
+            self.existingBytes = existingBytes
+            self.priorSidecar = priorSidecar
+            self.totalLength = priorSidecar?.expectedLength
+            self.etag = priorSidecar?.etag
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let http = response as? HTTPURLResponse else {
+                refusal = URLError(.badServerResponse)
+                completionHandler(.cancel)
+                return
+            }
+            mimeType = http.mimeType ?? ""
+            etag = http.value(forHTTPHeaderField: "ETag") ?? etag
+            var appends = false
+            switch http.statusCode {
+            case 206:
+                appends = existingBytes > 0
+                totalLength = Self.contentRangeTotal(http)
+                    ?? (existingBytes + max(http.expectedContentLength, 0))
+            case 200..<300:
+                appends = false
+                existingBytes = 0
+                totalLength = http.expectedContentLength > 0
+                    ? http.expectedContentLength : nil
+            case 416:
+                if let expected = priorSidecar?.expectedLength,
+                   existingBytes == expected, existingBytes > 0 {
+                    finish(.success(Outcome(
+                        receivedBytes: 0,
+                        mimeType: mimeType.isEmpty
+                            ? (priorSidecar?.mimeType ?? "") : mimeType)))
+                } else {
+                    discardPartial()
+                    refusal = URLError(.badServerResponse)
+                }
+                completionHandler(.cancel)
+                return
+            default:
+                // The address itself was refused (expired
+                // signature): retained bytes can never
+                // complete under it.
+                discardPartial()
+                refusal = URLError(.badServerResponse)
+                completionHandler(.cancel)
+                return
+            }
+            do {
+                let fileManager = FileManager.default
+                try fileManager.createDirectory(
+                    at: partialURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
+                if !fileManager.fileExists(atPath: partialURL.path) {
+                    _ = fileManager.createFile(
+                        atPath: partialURL.path, contents: nil)
+                }
+                let opened = try FileHandle(forWritingTo: partialURL)
+                if appends {
+                    _ = try opened.seekToEnd()
+                } else {
+                    try opened.truncate(atOffset: 0)
+                }
+                handle = opened
+                completionHandler(.allow)
+            } catch {
+                refusal = error
+                completionHandler(.cancel)
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask,
+            didReceive data: Data
+        ) {
+            guard let handle else { return }
+            do {
+                try handle.write(contentsOf: data)
+                received += Int64(data.count)
+            } catch {
+                refusal = error
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            didCompleteWithError error: Error?
+        ) {
+            try? handle?.close()
+            handle = nil
+            if let refusal {
+                finish(.failure(Failure(
+                    receivedBytes: received, underlying: refusal)))
+                return
+            }
+            if let error {
+                // Cancellation or transport failure: keep
+                // the partial for the next attempt. The
+                // next attempt re-reads the file size, so
+                // bookkeeping cannot drift from the bytes
+                // actually on disk.
+                writeSidecar()
+                let underlying = (error as? URLError)?.code == .cancelled
+                    ? CancellationError() : error
+                finish(.failure(Failure(
+                    receivedBytes: received, underlying: underlying)))
+                return
+            }
+            let finalBytes = existingBytes + received
+            if let totalLength, finalBytes != totalLength {
+                writeSidecar()
+                finish(.failure(Failure(
+                    receivedBytes: received,
+                    underlying: URLError(.networkConnectionLost))))
+                return
+            }
+            totalLength = totalLength ?? finalBytes
+            writeSidecar()
+            finish(.success(Outcome(
+                receivedBytes: received, mimeType: mimeType)))
+        }
+
+        private func discardPartial() {
+            try? FileManager.default.removeItem(at: partialURL)
+            try? FileManager.default.removeItem(at: sidecarURL)
+        }
+
+        private func writeSidecar() {
+            let sidecar = Sidecar(
+                url: sourceURL.absoluteString,
+                expectedLength: totalLength, etag: etag,
+                mimeType: mimeType.isEmpty
+                    ? (priorSidecar?.mimeType ?? "") : mimeType)
+            if let data = try? JSONEncoder().encode(sidecar) {
+                try? data.write(to: sidecarURL, options: .atomic)
+            }
+        }
+
+        private func finish(_ result: Result<Outcome, Error>) {
+            let continuation = continuation
+            self.continuation = nil
+            continuation?.resume(with: result)
+        }
+
+        private static func contentRangeTotal(
+            _ http: HTTPURLResponse
+        ) -> Int64? {
+            guard let range = http.value(forHTTPHeaderField: "Content-Range"),
+                  let slash = range.lastIndex(of: "/") else { return nil }
+            return Int64(range[range.index(after: slash)...])
+        }
+    }
+}
+
 #endif

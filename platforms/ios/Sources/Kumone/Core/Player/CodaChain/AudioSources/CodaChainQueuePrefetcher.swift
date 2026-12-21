@@ -44,6 +44,11 @@ struct CodaChainPrefetchRequest: Equatable, Sendable {
     let currentKey: String
     let upcoming: [Track]
     let quality: AudioQuality
+    /// The source scope the window resolves under
+    /// (playback source mode, fix222 item 4): part of
+    /// the resolution cache key, so an answer resolved
+    /// under one mode is never reused under another.
+    var sourceScope: String = "" 
     /// Tracks with an explicit download in flight: the background
     /// download owns them, the window skips them (Coda
     /// `pendingDownloadTrackIDs`). Not part of `==`: a pending
@@ -54,6 +59,7 @@ struct CodaChainPrefetchRequest: Equatable, Sendable {
         lhs.currentKey == rhs.currentKey
             && lhs.upcoming.map(\.playbackKey) == rhs.upcoming.map(\.playbackKey)
             && lhs.quality == rhs.quality
+            && lhs.sourceScope == rhs.sourceScope
     }
 }
 
@@ -94,10 +100,29 @@ final class CodaChainQueuePrefetcher {
     private var held = false
     private var resolutions: [ResolutionKey: Resolution] = [:]
     private(set) var completedKeys: [String] = []
+    /// Order-settled gate (fix222 item 9): while the
+    /// smart-order pick for the current track is still
+    /// undecided, window work for non-exempt tracks
+    /// waits, so a pick cannot discard downloads that
+    /// were started for the displaced next track.
+    /// Manual targets (play-next) are exempt. Defaults
+    /// to settled so callers that never drive the gate
+    /// keep the old behaviour.
+    private(set) var orderSettled = true
+    private var manualExemptKeys: Set<String> = []
+    private var deferredSingles:
+        [(track: Track, quality: AudioQuality, sourceScope: String)] = []
+    /// Window identity whose power deferral was
+    /// already counted, so worker restarts against
+    /// the same window do not inflate the count.
+    private var powerDeferralRecordedKey: String?
 
     private struct ResolutionKey: Hashable {
         let playbackKey: String
         let quality: String
+        /// Source scope (fix222 item 4): track + quality
+        /// + source identify a reusable answer.
+        let sourceScope: String
     }
 
     /// One song's answer from the sources, shared by every worker
@@ -105,15 +130,34 @@ final class CodaChainQueuePrefetcher {
     /// platforms at once; one cut short by a seek, a song change
     /// or buffering would otherwise start over from scratch.
     private enum Resolution {
-        case running(Task<CodaChainPrefetchSource?, Never>)
-        case finished(CodaChainPrefetchSource?, at: TimeInterval)
+        case running(Task<CodaChainPrefetchSource?, Never>, startedAt: TimeInterval)
+        case finished(CodaChainPrefetchSource?, deadline: TimeInterval)
     }
 
-    /// How long an answer is reused. A stream address expires, so
-    /// a found one is kept briefly; a song no source can prefetch
-    /// is not asked again soon.
-    static let foundLifetime: TimeInterval = 3 * 60
+    /// How long an answer is reused (fix222 item 4).
+    /// Signed stream addresses from the platform CDNs
+    /// and LX sources typically stay valid for one to
+    /// several hours; when the source states an expiry
+    /// the answer is kept until 30 s before it, capped
+    /// at 30 minutes so a stale pin never outlives a
+    /// listening session's source state. Without a
+    /// stated expiry the conservative default is
+    /// 10 minutes. A song no source can prefetch is not
+    /// asked again for 10 minutes. A download refused
+    /// as a bad response drops the answer immediately
+    /// (signature expiry), so reuse never loops on a
+    /// dead address.
+    static let foundLifetime: TimeInterval = 10 * 60
+    static let foundLifetimeCap: TimeInterval = 30 * 60
     static let missingLifetime: TimeInterval = 10 * 60
+    /// Retained answers cap (fix222 item 4): answers
+    /// for tracks that left the window stay reusable
+    /// across reorder churn, bounded so a long session
+    /// cannot accumulate them without limit.
+    static let maximumRetainedResolutions = 32
+    /// Running resolves kept alive across a window
+    /// change; older ones are cancelled.
+    static let maximumRetainedRunning = 4
 
     private let pathMonitor = NWPathMonitor()
     private var pathConnected = true
@@ -193,10 +237,37 @@ final class CodaChainQueuePrefetcher {
         visitedKeys = next.map { Set([$0.currentKey]) } ?? []
         windowStopped = false
         guard let next else { return }
-        forgetResolutions(
-            keeping: Set(next.upcoming.map(\.playbackKey)), quality: next.quality)
+        retainResolutions(
+            keeping: Set(next.upcoming.map(\.playbackKey)),
+            quality: next.quality, sourceScope: next.sourceScope)
         guard !held else { return }
         startWorker(next)
+    }
+
+    /// Drives the order-settled gate (fix222 item 9).
+    /// Settling restarts a gated window and drains
+    /// deferred single-track prefetches.
+    func setOrderSettled(_ settled: Bool,
+                         manualExemptKeys: Set<String> = []) {
+        orderSettled = settled
+        self.manualExemptKeys = manualExemptKeys
+        guard settled else { return }
+        let singles = deferredSingles
+        deferredSingles = []
+        for single in singles {
+            Task { [weak self] in
+                await self?.prefetch(
+                    track: single.track, quality: single.quality,
+                    sourceScope: single.sourceScope)
+            }
+        }
+        if let request, worker == nil, !windowStopped, !held {
+            startWorker(request)
+        }
+    }
+
+    private func gateAllows(_ track: Track) -> Bool {
+        orderSettled || manualExemptKeys.contains(track.playbackKey)
     }
 
     func cancel() {
@@ -209,24 +280,57 @@ final class CodaChainQueuePrefetcher {
     /// Single-track prefetch (the contract's `prefetch`): resolve
     /// and store one song now, through the same answer cache the
     /// window uses.
-    func prefetch(track: Track, quality: AudioQuality) async {
+    func prefetch(track: Track, quality: AudioQuality,
+                  sourceScope: String = "") async {
         startPathMonitorIfNeeded()
         guard permitsNow, !isDownloaded(track) else { return }
+        if !gateAllows(track) {
+            // fix222 item 9: explicit single prefetches
+            // for a not-yet-settled next track wait for
+            // the settled signal instead of racing the
+            // pick.
+            if !deferredSingles.contains(where: {
+                $0.track.playbackKey == track.playbackKey
+            }), deferredSingles.count < 8 {
+                deferredSingles.append(
+                    (track: track, quality: quality,
+                     sourceScope: sourceScope))
+            }
+            return
+        }
         if await CodaChainCacheBridge.shared.prefetchCachedBytes(
             track: track, goal: Self.goal(quality)) != nil {
             return
         }
-        guard let source = await resolve(track, quality: quality) else { return }
+        guard let source = await resolve(
+            track, quality: quality, sourceScope: sourceScope)
+        else { return }
         _ = try? await store(source, track: track, quality: quality)
     }
 
     private func startWorker(_ request: CodaChainPrefetchRequest) {
         let ticket = generation
+        TaskLifecycleLedger.shared.begin("prefetchWorker")
         worker = Task { [weak self] in
+            defer { TaskLifecycleLedger.shared.end("prefetchWorker") }
             guard let self, self.isCurrent(ticket) else { return }
             await self.run(request, ticket: ticket)
             if self.isCurrent(ticket) { self.worker = nil }
         }
+    }
+
+    /// Power recovered (fix222): resume a window that
+    /// stopped at the beyond-next power limit.
+    func notePowerStateRecovered() {
+        if let request, worker == nil, !windowStopped, !held {
+            startWorker(request)
+        }
+    }
+
+    private var powerConstrained: Bool {
+        ProcessInfo.processInfo.isLowPowerModeEnabled
+            || ProcessInfo.processInfo.thermalState.rawValue
+            >= ProcessInfo.ThermalState.serious.rawValue
     }
 
     private func isCurrent(_ ticket: Int) -> Bool {
@@ -235,42 +339,119 @@ final class CodaChainQueuePrefetcher {
 
     /// The song's answer: a recent one, the one already being asked
     /// for, or a new resolve that outlives the worker that started it.
-    private func resolve(_ track: Track, quality: AudioQuality) async -> CodaChainPrefetchSource? {
-        let key = ResolutionKey(playbackKey: track.playbackKey, quality: quality.menuTier.rawValue)
+    private func resolve(_ track: Track, quality: AudioQuality,
+                         sourceScope: String) async -> CodaChainPrefetchSource? {
+        let key = ResolutionKey(
+            playbackKey: track.playbackKey,
+            quality: quality.menuTier.rawValue,
+            sourceScope: sourceScope)
         let now = ProcessInfo.processInfo.systemUptime
         let task: Task<CodaChainPrefetchSource?, Never>
         switch resolutions[key] {
-        case .finished(let source, let time)?
-            where now - time < (source == nil ? Self.missingLifetime : Self.foundLifetime):
+        case .finished(let source, let deadline)? where now < deadline:
             return source
-        case .running(let running)?:
+        case .running(let running, _)?:
             task = running
         default:
             let resolver = resolver
             task = Task { await resolver(track, quality) }
-            resolutions[key] = .running(task)
+            resolutions[key] = .running(task, startedAt: now)
         }
         let source = await task.value
-        if case .running(let running)? = resolutions[key], running == task {
-            resolutions[key] = .finished(source, at: ProcessInfo.processInfo.systemUptime)
+        if case .running(let running, _)? = resolutions[key], running == task {
+            resolutions[key] = .finished(
+                source,
+                deadline: ProcessInfo.processInfo.systemUptime
+                    + Self.lifetime(of: source))
         }
         return source
     }
 
-    /// An address that failed to download is not offered again.
-    private func forgetResolution(of track: Track, quality: AudioQuality) {
-        resolutions[ResolutionKey(
-            playbackKey: track.playbackKey, quality: quality.menuTier.rawValue)] = nil
+    /// Reuse lifetime for one answer (fix222 item 4):
+    /// the source's stated expiry minus a 30 s safety
+    /// margin, capped; the conservative default when
+    /// no expiry is stated.
+    private static func lifetime(
+        of source: CodaChainPrefetchSource?
+    ) -> TimeInterval {
+        guard let source else { return missingLifetime }
+        guard let expiresAt = source.expiresAt else {
+            return foundLifetime
+        }
+        let remaining = expiresAt.timeIntervalSinceNow - 30
+        return min(max(remaining, 0), foundLifetimeCap)
     }
 
-    /// Drops the answers for songs that left the window, stopping
-    /// those still being asked for: the queue moved on without them.
-    private func forgetResolutions(keeping playbackKeys: Set<String>, quality: AudioQuality) {
-        for (key, resolution) in resolutions
-        where !playbackKeys.contains(key.playbackKey)
-            || key.quality != quality.menuTier.rawValue {
-            if case .running(let task) = resolution { task.cancel() }
-            resolutions[key] = nil
+    /// An address the CDN refused is not offered again
+    /// (signature expiry); transient network failures
+    /// keep the answer for the next window.
+    private func forgetResolution(of track: Track, quality: AudioQuality,
+                                  sourceScope: String) {
+        resolutions[ResolutionKey(
+            playbackKey: track.playbackKey,
+            quality: quality.menuTier.rawValue,
+            sourceScope: sourceScope)] = nil
+    }
+
+    /// fix222 item 4: answers for songs that left the
+    /// window are retained for reuse instead of being
+    /// discarded — a reorder that displaces a track and
+    /// a later reorder (or the next track's window)
+    /// that brings it back reuses the resolved address
+    /// within its TTL instead of paying a second
+    /// resolve. Expired answers prune here; running
+    /// resolves finish into the cache (bounded), so a
+    /// resolve cut short by a reorder is not restarted
+    /// from scratch.
+    private func retainResolutions(keeping playbackKeys: Set<String>,
+                                   quality: AudioQuality,
+                                   sourceScope: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        for (key, resolution) in resolutions {
+            if case .finished(_, let deadline) = resolution,
+               now >= deadline {
+                resolutions[key] = nil
+            }
+        }
+        let retainedRunning = resolutions
+            .filter { key, resolution in
+                if case .running = resolution {
+                    return !playbackKeys.contains(key.playbackKey)
+                        || key.sourceScope != sourceScope
+                }
+                return false
+            }
+            .sorted { lhs, rhs in
+                guard case .running(_, let lhsAt) = lhs.value,
+                      case .running(_, let rhsAt) = rhs.value
+                else { return false }
+                return lhsAt < rhsAt
+            }
+        if retainedRunning.count > Self.maximumRetainedRunning {
+            for (key, resolution) in retainedRunning
+                .prefix(retainedRunning.count - Self.maximumRetainedRunning) {
+                if case .running(let task, _) = resolution {
+                    task.cancel()
+                }
+                resolutions[key] = nil
+            }
+        }
+        if resolutions.count > Self.maximumRetainedResolutions {
+            let finishedOldest = resolutions
+                .filter { _, resolution in
+                    if case .finished = resolution { return true }
+                    return false
+                }
+                .sorted { lhs, rhs in
+                    guard case .finished(_, let lhsDeadline) = lhs.value,
+                          case .finished(_, let rhsDeadline) = rhs.value
+                    else { return false }
+                    return lhsDeadline < rhsDeadline
+                }
+            for (key, _) in finishedOldest
+                .prefix(resolutions.count - Self.maximumRetainedResolutions) {
+                resolutions[key] = nil
+            }
         }
     }
 
@@ -282,6 +463,31 @@ final class CodaChainQueuePrefetcher {
             guard isCurrent(ticket) else { return }
             // Held: the next song waits for the release (`update`).
             guard !held else { return }
+            // fix222 item 9: the order pick for the
+            // current track is still undecided — leave
+            // this track unvisited; settling restarts
+            // the worker against the settled order.
+            guard gateAllows(track) else { return }
+            // fix222 power deferral: under low-power /
+            // serious thermal state only the next
+            // track's bytes are essential; beyond-next
+            // warming waits for recovery (the track
+            // stays unvisited, recovery restarts the
+            // worker). The next track itself is never
+            // deferred — continuity is playback.
+            if powerConstrained,
+               track.playbackKey != request.upcoming.first?.playbackKey {
+                let windowKey = request.currentKey + "|"
+                    + request.upcoming.map(\.playbackKey)
+                        .joined(separator: ",")
+                if powerDeferralRecordedKey != windowKey {
+                    powerDeferralRecordedKey = windowKey
+                    BatteryUsageStore.shared.recordAnalysisDeferred(
+                        lowPower: ProcessInfo.processInfo
+                            .isLowPowerModeEnabled)
+                }
+                return
+            }
             visitedKeys.insert(track.playbackKey)
             if isDownloaded(track) { continue }
             if let cached = await CodaChainCacheBridge.shared.prefetchCachedBytes(
@@ -295,7 +501,9 @@ final class CodaChainQueuePrefetcher {
                 continue
             }
             guard isCurrent(ticket) else { return }
-            guard let source = await resolve(track, quality: request.quality) else { continue }
+            guard let source = await resolve(
+                track, quality: request.quality,
+                sourceScope: request.sourceScope) else { continue }
             guard isCurrent(ticket) else { return }
             // A better copy is already cached: nothing to fetch.
             guard await CodaChainCacheBridge.shared.prefetchKeeps(
@@ -317,7 +525,17 @@ final class CodaChainQueuePrefetcher {
                 completedKeys.append(track.playbackKey)
             } catch {
                 guard isCurrent(ticket) else { return }
-                forgetResolution(of: track, quality: request.quality)
+                // fix222 item 4: only a refused address
+                // (bad response: expired signature) drops
+                // the retained answer; a transient
+                // transport failure keeps it for the next
+                // window.
+                if let urlError = error as? URLError,
+                   urlError.code == .badServerResponse {
+                    forgetResolution(
+                        of: track, quality: request.quality,
+                        sourceScope: request.sourceScope)
+                }
                 // Network trouble ends this window rather than
                 // retrying on a playback timer; the next track's
                 // window is the retry.

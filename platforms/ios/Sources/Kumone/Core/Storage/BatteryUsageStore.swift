@@ -59,6 +59,28 @@ struct BatteryDailySnapshot: Codable, Sendable {
     var jsPeakPerMinuteLX = 0
     var jsPeakPerMinutePlugin = 0
     var tickPeakPerSecond: Double = 0
+    // fix222 面 A：后台 tick 全天均值口径（后台 tick 总数 /
+    // 后台墙钟秒数）与分桶计数。字段只增，旧快照缺失按 0。
+    var backgroundTickCount = 0
+    var backgroundTickSeconds: Double = 0
+    var bgTaskPlaybackStarts = 0
+    var bgTaskPlaybackSeconds: Double = 0
+    var bgTaskAnalysisStarts = 0
+    var bgTaskAnalysisSeconds: Double = 0
+    var bgTaskReportingStarts = 0
+    var bgTaskReportingSeconds: Double = 0
+    var bgTaskMaintenanceStarts = 0
+    var bgTaskMaintenanceSeconds: Double = 0
+    var networkBuckets: [String: NetworkBucketStats] = [:]
+    var lyricCacheHits = 0
+    var lyricCacheMisses = 0
+    var memoryPeakContextText = ""
+    var batteryDrainSteps = 0
+    // fix222 整合：低电量/热延迟计数与任务级 start/end
+    // 配对计数（悬挂任务在电池报告可见）。
+    var analysisDeferredLowPower = 0
+    var analysisDeferredThermal = 0
+    var taskLifecycle: [String: TaskLifecycleStats] = [:]
     var bgTaskStarts = 0
     var bgTaskSeconds: Double = 0
     var backgroundWakes = 0
@@ -104,6 +126,20 @@ struct BatteryDailySnapshot: Codable, Sendable {
         return Double(lyricAbnormalFrames) / Double(lyricFrames) * 100
     }
 
+    /// fix222：后台 tick 全天均值（后台 tick 总数 / 后台
+    /// 墙钟秒数）。后台累计不足 60 秒样本太小，返回 nil。
+    var backgroundTickAveragePerSecond: Double? {
+        guard backgroundTickSeconds >= 60 else { return nil }
+        return Double(backgroundTickCount) / backgroundTickSeconds
+    }
+
+    /// fix222：取词缓存命中率。无样本返回 nil。
+    var lyricCacheHitPercent: Double? {
+        let total = lyricCacheHits + lyricCacheMisses
+        guard total > 0 else { return nil }
+        return Double(lyricCacheHits) / Double(total) * 100
+    }
+
     init() {}
 }
 
@@ -130,6 +166,24 @@ extension BatteryDailySnapshot {
         jsPeakPerMinuteLX = try container.decodeIfPresent(Int.self, forKey: .jsPeakPerMinuteLX) ?? 0
         jsPeakPerMinutePlugin = try container.decodeIfPresent(Int.self, forKey: .jsPeakPerMinutePlugin) ?? 0
         tickPeakPerSecond = try container.decodeIfPresent(Double.self, forKey: .tickPeakPerSecond) ?? 0
+        backgroundTickCount = try container.decodeIfPresent(Int.self, forKey: .backgroundTickCount) ?? 0
+        backgroundTickSeconds = try container.decodeIfPresent(Double.self, forKey: .backgroundTickSeconds) ?? 0
+        bgTaskPlaybackStarts = try container.decodeIfPresent(Int.self, forKey: .bgTaskPlaybackStarts) ?? 0
+        bgTaskPlaybackSeconds = try container.decodeIfPresent(Double.self, forKey: .bgTaskPlaybackSeconds) ?? 0
+        bgTaskAnalysisStarts = try container.decodeIfPresent(Int.self, forKey: .bgTaskAnalysisStarts) ?? 0
+        bgTaskAnalysisSeconds = try container.decodeIfPresent(Double.self, forKey: .bgTaskAnalysisSeconds) ?? 0
+        bgTaskReportingStarts = try container.decodeIfPresent(Int.self, forKey: .bgTaskReportingStarts) ?? 0
+        bgTaskReportingSeconds = try container.decodeIfPresent(Double.self, forKey: .bgTaskReportingSeconds) ?? 0
+        bgTaskMaintenanceStarts = try container.decodeIfPresent(Int.self, forKey: .bgTaskMaintenanceStarts) ?? 0
+        bgTaskMaintenanceSeconds = try container.decodeIfPresent(Double.self, forKey: .bgTaskMaintenanceSeconds) ?? 0
+        networkBuckets = try container.decodeIfPresent([String: NetworkBucketStats].self, forKey: .networkBuckets) ?? [:]
+        lyricCacheHits = try container.decodeIfPresent(Int.self, forKey: .lyricCacheHits) ?? 0
+        lyricCacheMisses = try container.decodeIfPresent(Int.self, forKey: .lyricCacheMisses) ?? 0
+        memoryPeakContextText = try container.decodeIfPresent(String.self, forKey: .memoryPeakContextText) ?? ""
+        batteryDrainSteps = try container.decodeIfPresent(Int.self, forKey: .batteryDrainSteps) ?? 0
+        analysisDeferredLowPower = try container.decodeIfPresent(Int.self, forKey: .analysisDeferredLowPower) ?? 0
+        analysisDeferredThermal = try container.decodeIfPresent(Int.self, forKey: .analysisDeferredThermal) ?? 0
+        taskLifecycle = try container.decodeIfPresent([String: TaskLifecycleStats].self, forKey: .taskLifecycle) ?? [:]
         bgTaskStarts = try container.decodeIfPresent(Int.self, forKey: .bgTaskStarts) ?? 0
         bgTaskSeconds = try container.decodeIfPresent(Double.self, forKey: .bgTaskSeconds) ?? 0
         backgroundWakes = try container.decodeIfPresent(Int.self, forKey: .backgroundWakes) ?? 0
@@ -225,8 +279,188 @@ enum BatteryResolutionBucket: Sendable {
     case plugin
 }
 
+// MARK: - fix222 面 A 计数 API（面 B/C 按此签名调用）
+
+/// BGTask 分用途桶（fix222 §3.1-7）：非播放后台 1:39 的
+/// 构成定量。playback = 播放保活/衔接任务，analysis =
+/// AutoMix 分析，reporting = NCBL/QQ 上报批次，
+/// maintenance = 缓存清扫/维护类。
+enum BGTaskBucket: String, CaseIterable, Sendable {
+    case playback
+    case analysis
+    case reporting
+    case maintenance
+
+    var label: String {
+        switch self {
+        case .playback: return "播放"
+        case .analysis: return "分析"
+        case .reporting: return "上报"
+        case .maintenance: return "维护"
+        }
+    }
+}
+
+/// 网络分桶（fix222 §3.1-5）：8GB 流量构成定量。
+enum NetworkBucket: String, CaseIterable, Sendable {
+    case streaming
+    case analysisDownload
+    case prefetch
+    case cover
+    case lyrics
+    case plugin
+    case reporting
+    case other
+
+    var label: String {
+        switch self {
+        case .streaming: return "流媒体"
+        case .analysisDownload: return "分析下载"
+        case .prefetch: return "预取"
+        case .cover: return "封面"
+        case .lyrics: return "歌词"
+        case .plugin: return "插件"
+        case .reporting: return "上报"
+        case .other: return "其他"
+        }
+    }
+}
+
+/// 单个网络桶的当日累计（请求数/失败数/上下行字节）。
+struct NetworkBucketStats: Codable, Sendable {
+    var requests = 0
+    var failures = 0
+    var bytesIn: Int64 = 0
+    var bytesOut: Int64 = 0
+}
+
+/// fix222：单类后台任务的当日 start/end 配对计数。
+/// began 与 ended 不配平即有任务悬挂或漏计，电池
+/// 报告「任务生命周期」行逐类显示。
+struct TaskLifecycleStats: Codable, Sendable {
+    var began = 0
+    var ended = 0
+    var inFlight: Int { max(0, began - ended) }
+}
+
+/// fix222：任务生命周期事件（面 B TaskLifecycleLedger
+/// 转发至 store 计数，电池报告可见悬挂任务）。
+enum TaskLifecycleEvent: Sendable {
+    case began
+    case ended
+}
+
+/// 内存峰值上下文分类（fix222 §3.1-7）：峰值采样时由
+/// 当前 MemoryContextFlags 归类，拼成上下文串存入当日
+/// 峰值记录，电池页与导出同显。
+enum MemoryPeakContext: String, Sendable {
+    case foregroundIdle
+    case foregroundAnalysis
+    case foregroundLyrics
+    case backgroundAnalysis
+    case backgroundLyrics
+    case backgroundIdle
+    case mixed
+
+    static func classify(_ flags: MemoryContextFlags) -> MemoryPeakContext {
+        let analysis = flags.analysisActive
+        let lyrics = flags.lyricsInFlight > 0
+        if analysis && lyrics { return .mixed }
+        if flags.isForeground {
+            if analysis { return .foregroundAnalysis }
+            if lyrics { return .foregroundLyrics }
+            return .foregroundIdle
+        }
+        if analysis { return .backgroundAnalysis }
+        if lyrics { return .backgroundLyrics }
+        return .backgroundIdle
+    }
+
+    /// 上下文串：分类 + 原始标志，报告里可直接读。
+    func summaryText(flags: MemoryContextFlags) -> String {
+        var parts: [String] = [flags.isForeground ? "前台" : "后台"]
+        if flags.analysisActive { parts.append("分析中") }
+        if flags.lyricsInFlight > 0 {
+            parts.append("取词并发 \(flags.lyricsInFlight)")
+        }
+        if parts.count == 1 { parts.append("无分析/取词") }
+        return parts.joined(separator: "·")
+    }
+}
+
+/// 内存峰值上下文标志（fix222）：面 B/C 在分析开始/结束、
+/// 取词入飞/完成时更新；isForeground 由本 store 的
+/// 前后台通知维护，调用方无需手动同步。线程安全。
+struct MemoryContextFlags: Sendable {
+    var analysisActive = false
+    var lyricsInFlight = 0
+    var isForeground = true
+}
+
+final class MemoryContextFlagsStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flags = MemoryContextFlags()
+
+    // fix222 整合：面 B/C 调用点使用属性语法
+    // （analysisActive = true / lyricsInFlight += 1 /
+    // 读取 analysisActive），与下方方法入口同锁同义。
+    var analysisActive: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return flags.analysisActive
+        }
+        set { setAnalysisActive(newValue) }
+    }
+
+    var lyricsInFlight: Int {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return flags.lyricsInFlight
+        }
+        set { setLyricsInFlight(newValue) }
+    }
+
+    func setAnalysisActive(_ active: Bool) {
+        lock.lock()
+        flags.analysisActive = active
+        lock.unlock()
+    }
+
+    func setLyricsInFlight(_ count: Int) {
+        lock.lock()
+        flags.lyricsInFlight = max(0, count)
+        lock.unlock()
+    }
+
+    func adjustLyricsInFlight(by delta: Int) {
+        lock.lock()
+        flags.lyricsInFlight = max(0, flags.lyricsInFlight + delta)
+        lock.unlock()
+    }
+
+    func setForeground(_ foreground: Bool) {
+        lock.lock()
+        flags.isForeground = foreground
+        lock.unlock()
+    }
+
+    func snapshot() -> MemoryContextFlags {
+        lock.lock()
+        defer { lock.unlock() }
+        return flags
+    }
+}
+
 final class BatteryUsageStore: @unchecked Sendable {
     static let shared = BatteryUsageStore()
+
+    /// fix222：内存峰值上下文标志的静态入口。面 B/C 调用
+    /// `BatteryUsageStore.memoryContextFlags.setAnalysisActive(_:)`
+    /// / `adjustLyricsInFlight(by:)` 更新；前台标志由本
+    /// store 的生命周期通知同步。
+    static let memoryContextFlags = MemoryContextFlagsStore()
 
     private let lock = NSLock()
     private var days: [String: BatteryDailySnapshot] = [:]
@@ -258,6 +492,11 @@ final class BatteryUsageStore: @unchecked Sendable {
     private var jsMinuteCountPlugin = 0
     private var tickBuckets: [Int: Int] = [:]
     private var backgroundEnteredSecond = 0
+    // fix222：后台墙钟段起点（均值分母）。进入后台时记，
+    // 回前台/终止时结算进当日 backgroundTickSeconds，
+    // 跨午夜按天切分；报告生成时把进行中段的今日部分
+    // 临时并入快照副本，不落盘重复计。
+    private var backgroundSpanStart: Date?
 
     // 电量采样：系统通知驱动、零轮询。充电时重置基线。
     private var lastBatteryLevel: Double = -1
@@ -329,6 +568,8 @@ final class BatteryUsageStore: @unchecked Sendable {
     private func handleForeground() {
         lock.lock()
         settleSegmentLocked(to: Date())
+        settleBackgroundSpanLocked(to: Date())
+        Self.memoryContextFlags.setForeground(true)
         if !appInForeground {
             appInForeground = true
             withTodayLocked { $0.backgroundWakes += 1 }
@@ -343,7 +584,9 @@ final class BatteryUsageStore: @unchecked Sendable {
         lock.lock()
         settleSegmentLocked(to: Date())
         appInForeground = false
+        Self.memoryContextFlags.setForeground(false)
         backgroundEnteredSecond = Int(ProcessInfo.processInfo.systemUptime)
+        backgroundSpanStart = Date()
         segmentKind = kindLocked()
         saveLocked(force: true)
         lock.unlock()
@@ -352,6 +595,7 @@ final class BatteryUsageStore: @unchecked Sendable {
     private func handleTerminate() {
         lock.lock()
         settleSegmentLocked(to: Date())
+        settleBackgroundSpanLocked(to: Date())
         saveLocked(force: true)
         lock.unlock()
     }
@@ -406,6 +650,7 @@ final class BatteryUsageStore: @unchecked Sendable {
             withTodayLocked {
                 $0.batteryDrainPercent += drain * 100
                 $0.batteryPlaySecondsAtDrain += playDelta
+                $0.batteryDrainSteps += 1
             }
         }
         lastBatteryLevel = level
@@ -529,8 +774,14 @@ final class BatteryUsageStore: @unchecked Sendable {
             if tickBuckets.count > 240 {
                 tickBuckets = tickBuckets.filter { $0.key > second - 120 }
             }
+            // fix222：峰值分母固定 60s，后台不足 60s 不计
+            // 峰值（短窗爆发不再放大成假峰值）；全天均值
+            // 另行累计后台 tick 总数。
             let rate = trailingTickRateLocked(nowSecond: second)
-            withTodayLocked { if rate > $0.tickPeakPerSecond { $0.tickPeakPerSecond = rate } }
+            withTodayLocked {
+                $0.backgroundTickCount += 1
+                if rate > $0.tickPeakPerSecond { $0.tickPeakPerSecond = rate }
+            }
         }
         lock.unlock()
     }
@@ -561,6 +812,117 @@ final class BatteryUsageStore: @unchecked Sendable {
         noteCallCount += 1
         withTodayLocked { $0.liveActivityPushes += 1 }
         lock.unlock()
+    }
+
+    // MARK: - fix222 分桶计数 API（面 B/C 调用）
+
+    /// BGTask 分用途计数（fix222 §3.1-7）：任务结束时以
+    /// 实际时长调用一次（计 1 次 + 秒数）。同时并入旧
+    /// 总计数 bgTaskStarts/bgTaskSeconds 保持总行连续；
+    /// 已迁移到本 API 的站点不要再叠加
+    /// noteBackgroundTaskBegan/Ended 的旧计数。
+    func recordBGTask(bucket: BGTaskBucket, seconds: Double) {
+        lock.lock()
+        noteCallCount += 1
+        let clamped = max(0, seconds)
+        withTodayLocked {
+            $0.bgTaskStarts += 1
+            $0.bgTaskSeconds += clamped
+            switch bucket {
+            case .playback:
+                $0.bgTaskPlaybackStarts += 1
+                $0.bgTaskPlaybackSeconds += clamped
+            case .analysis:
+                $0.bgTaskAnalysisStarts += 1
+                $0.bgTaskAnalysisSeconds += clamped
+            case .reporting:
+                $0.bgTaskReportingStarts += 1
+                $0.bgTaskReportingSeconds += clamped
+            case .maintenance:
+                $0.bgTaskMaintenanceStarts += 1
+                $0.bgTaskMaintenanceSeconds += clamped
+            }
+        }
+        lock.unlock()
+    }
+
+    /// 网络分桶计数（fix222 §3.1-5）：一次请求完成时
+    /// 调用（请求数 +1，failed 时失败数 +1，字节按
+    /// 实际上下行）。同时并入旧总计数
+    /// networkRequests/networkFailures/上下行字节保持
+    /// 总行连续；已迁移站点不要再叠加旧
+    /// noteNetworkRequest/noteNetworkBytes/noteNetworkFailure。
+    func recordNetwork(bucket: NetworkBucket, bytesIn: Int64, bytesOut: Int64, failed: Bool) {
+        lock.lock()
+        noteCallCount += 1
+        let down = max(0, bytesIn)
+        let up = max(0, bytesOut)
+        withTodayLocked {
+            $0.networkRequests += 1
+            if failed { $0.networkFailures += 1 }
+            $0.networkDownBytes += down
+            $0.networkUpBytes += up
+            var stats = $0.networkBuckets[bucket.rawValue] ?? NetworkBucketStats()
+            stats.requests += 1
+            if failed { stats.failures += 1 }
+            stats.bytesIn += down
+            stats.bytesOut += up
+            $0.networkBuckets[bucket.rawValue] = stats
+        }
+        lock.unlock()
+    }
+
+    /// 取词缓存命中计数（fix222 §3.1-5 附带）：每次取词
+    /// 查缓存时调用，命中 true / 未命中走网络 false。
+    func recordLyricsCache(hit: Bool) {
+        lock.lock()
+        noteCallCount += 1
+        withTodayLocked {
+            if hit { $0.lyricCacheHits += 1 } else { $0.lyricCacheMisses += 1 }
+        }
+        lock.unlock()
+    }
+
+    /// 低电量/热延迟计数（fix222，用户 23:44 拍板）：
+    /// 非必要分析因低电量模式或热状态 serious+ 被延迟
+    /// 时调用（lowPower=true 为低电量、false 为纯热）。
+    func recordAnalysisDeferred(lowPower: Bool) {
+        lock.lock()
+        noteCallCount += 1
+        withTodayLocked {
+            if lowPower {
+                $0.analysisDeferredLowPower += 1
+            } else {
+                $0.analysisDeferredThermal += 1
+            }
+        }
+        lock.unlock()
+    }
+
+    /// 任务级 start/end 配对计数（fix222，用户 23:43
+    /// 点名核查）：面 B TaskLifecycleLedger 的 begin/end
+    /// 转发至此，电池报告「任务生命周期」行逐类显示
+    /// 开始/结束/在飞，悬挂任务可见。
+    func recordTaskLifecycle(name: String, event: TaskLifecycleEvent) {
+        lock.lock()
+        noteCallCount += 1
+        withTodayLocked {
+            var stats = $0.taskLifecycle[name] ?? TaskLifecycleStats()
+            switch event {
+            case .began: stats.began += 1
+            case .ended: stats.ended += 1
+            }
+            $0.taskLifecycle[name] = stats
+        }
+        lock.unlock()
+    }
+
+    /// 当日任务生命周期快照（电池页/导出读取）。
+    func taskLifecycleSnapshot() -> [String: TaskLifecycleStats] {
+        lock.lock()
+        defer { lock.unlock() }
+        loadLockedIfNeeded()
+        return days[Self.dayKey(for: Date())]?.taskLifecycle ?? [:]
     }
 
     // MARK: - Cover & lyrics
@@ -681,8 +1043,18 @@ final class BatteryUsageStore: @unchecked Sendable {
     func sampleMemory() {
         let megabytes = Self.physFootprintMB()
         guard megabytes > 0 else { return }
+        // fix222：峰值刷新时拼上下文串（分析中/取词并发/
+        // 前后台）存入当日峰值记录，电池页与导出同显。
+        let flags = Self.memoryContextFlags.snapshot()
+        let context = MemoryPeakContext.classify(flags)
+        let contextText = context.summaryText(flags: flags)
         lock.lock()
-        withTodayLocked { if megabytes > $0.memoryPeakMB { $0.memoryPeakMB = megabytes } }
+        withTodayLocked {
+            if megabytes > $0.memoryPeakMB {
+                $0.memoryPeakMB = megabytes
+                $0.memoryPeakContextText = contextText
+            }
+        }
         lock.unlock()
     }
 
@@ -699,7 +1071,9 @@ final class BatteryUsageStore: @unchecked Sendable {
         lock.lock()
         settleSegmentLocked(to: Date())
         ingestWidgetCountersLocked()
-        let today = days[Self.dayKey(for: Date())] ?? BatteryDailySnapshot()
+        var today = days[Self.dayKey(for: Date())] ?? BatteryDailySnapshot()
+        today.backgroundTickSeconds += liveBackgroundSecondsLocked(
+            todayKey: Self.dayKey(for: Date()), now: Date())
         let charging = batteryCharging
         lock.unlock()
         let abnormalCount = Self.evaluate(today: today, charging: charging)
@@ -723,10 +1097,18 @@ final class BatteryUsageStore: @unchecked Sendable {
         }
         settleSegmentLocked(to: now)
         ingestWidgetCountersLocked()
-        let daysCopy = days
+        var daysCopy = days
         let charging = batteryCharging
         let calls = noteCallCount
         let aggregationBefore = aggregationMsTotal
+        // fix222：进行中后台段的今日部分并入副本，均值
+        // 分母实时出数（不落盘，结算时再正式入账）。
+        let liveBackgroundSeconds = liveBackgroundSecondsLocked(todayKey: todayKey, now: now)
+        if liveBackgroundSeconds > 0 {
+            var liveToday = daysCopy[todayKey] ?? BatteryDailySnapshot()
+            liveToday.backgroundTickSeconds += liveBackgroundSeconds
+            daysCopy[todayKey] = liveToday
+        }
         lock.unlock()
 
         let today = daysCopy[todayKey] ?? BatteryDailySnapshot()
@@ -809,6 +1191,42 @@ final class BatteryUsageStore: @unchecked Sendable {
         let inconclusiveStatus: BatteryMetricStatus =
             today.coverInconclusiveTracksAtLimit >= 1 ? .critical
             : (today.coverInconclusiveAttempts >= 3 ? .warning : .normal)
+        // fix222：三环均值与分桶行的展示串。
+        let tickAverage = today.backgroundTickAveragePerSecond
+        let bgTaskBucketText = [
+            "播放 \(today.bgTaskPlaybackStarts) 次·\(formatSeconds(today.bgTaskPlaybackSeconds))",
+            "分析 \(today.bgTaskAnalysisStarts) 次·\(formatSeconds(today.bgTaskAnalysisSeconds))",
+            "上报 \(today.bgTaskReportingStarts) 次·\(formatSeconds(today.bgTaskReportingSeconds))",
+            "维护 \(today.bgTaskMaintenanceStarts) 次·\(formatSeconds(today.bgTaskMaintenanceSeconds))",
+        ].joined(separator: " / ")
+        let networkBucketText: String = {
+            let parts = NetworkBucket.allCases.compactMap { bucket -> String? in
+                guard let stats = today.networkBuckets[bucket.rawValue],
+                      stats.requests > 0 else { return nil }
+                return "\(bucket.label) \(formatCount(stats.requests)) 次 ↓\(formatMB(stats.bytesIn)) ↑\(formatMB(stats.bytesOut))（失败 \(stats.failures)）"
+            }
+            return parts.isEmpty ? "—" : parts.joined(separator: " · ")
+        }()
+        let lyricCacheText = today.lyricCacheHitPercent.map {
+            String(format: "命中率 %.0f%%（命中 %d / 未命中 %d）", $0, today.lyricCacheHits, today.lyricCacheMisses)
+        } ?? "—"
+        // fix222 整合：任务生命周期行（逐类开始/结束/
+        // 在飞）与低电量/热延迟行。
+        let taskLifecycleInFlight = today.taskLifecycle.values.reduce(0) { $0 + $1.inFlight }
+        let taskLifecycleText: String = {
+            let parts = today.taskLifecycle.keys.sorted().compactMap { name -> String? in
+                guard let stats = today.taskLifecycle[name], stats.began > 0 else { return nil }
+                return "\(name) 开始 \(stats.began) / 结束 \(stats.ended) / 在飞 \(stats.inFlight)"
+            }
+            return parts.isEmpty ? "—" : parts.joined(separator: "；")
+        }()
+        let memoryPeakText: String = {
+            guard today.memoryPeakMB > 0 else { return "—" }
+            let base = "\(Int(today.memoryPeakMB.rounded()))MB"
+            return today.memoryPeakContextText.isEmpty
+                ? base
+                : "\(base)（\(today.memoryPeakContextText)）"
+        }()
 
         return [
             // 播放链
@@ -848,22 +1266,45 @@ final class BatteryUsageStore: @unchecked Sendable {
             // 后台与系统
             row("jsLX", .background, "JS 定时器 LX",
                 "\(today.jsPeakPerMinuteLX)/分钟",
-                Double(today.jsPeakPerMinuteLX) / 240, 0.5,
-                graded(Double(today.jsPeakPerMinuteLX), warning: 60, critical: 120),
-                "后台 1s 下限未生效或脚本在后台高频轮询"),
+                Double(today.jsPeakPerMinuteLX) / 120, 0.5,
+                graded(Double(today.jsPeakPerMinuteLX), warning: 30, critical: 60),
+                "后台 5s 下限未生效，或解析期豁免窗口过长、脚本在后台高频轮询"),
             row("jsPlugin", .background, "JS 定时器插件",
                 "\(today.jsPeakPerMinutePlugin)/分钟",
-                Double(today.jsPeakPerMinutePlugin) / 240, 0.5,
-                graded(Double(today.jsPeakPerMinutePlugin), warning: 60, critical: 120),
-                "后台 1s 下限未生效或插件在后台高频轮询"),
-            row("tickRate", .background, "三环 tick/s",
+                Double(today.jsPeakPerMinutePlugin) / 120, 0.5,
+                graded(Double(today.jsPeakPerMinutePlugin), warning: 30, critical: 60),
+                "后台 5s 下限未生效，或解析期豁免窗口过长、插件在后台高频轮询"),
+            // fix222：峰值为满 60s 窗口径，曲末 10s 快速道
+            // 窗口设计内可超稳态参考线，故峰值行按快速道
+            // 窗口单独定线（临界 2.8 / 超线 4.0）；稳态
+            // 参考线（1.2 / 2.0）改由全天均值行判定。
+            row("tickRate", .background, "三环 tick/s（峰值）",
                 String(format: "%.2f/s", today.tickPeakPerSecond),
-                today.tickPeakPerSecond / 2.4, 0.5,
-                graded(today.tickPeakPerSecond, warning: 1.2, critical: 2.0),
-                "三环未对齐 1s 网格，后台唤醒偏密"),
+                today.tickPeakPerSecond / 5.6, 0.5,
+                graded(today.tickPeakPerSecond, warning: 2.8, critical: 4.0),
+                "满 60s 窗峰值超快速道窗口设计线，检查快速道是否被 seek/回退武装长期占用"),
+            row("tickAverage", .background, "三环 tick/s（后台全天均值）",
+                tickAverage.map { String(format: "%.2f/s", $0) } ?? "—",
+                (tickAverage ?? 0) / 2.4, 0.5,
+                tickAverage.map { graded($0, warning: 1.2, critical: 2.0) } ?? .normal,
+                "后台全天均值超稳态参考线，三环未对齐 1s 网格或后台唤醒偏密"),
             row("bgTasks", .background, "BGTask",
                 "\(today.bgTaskStarts) 次 · \(formatSeconds(today.bgTaskSeconds))",
                 Double(today.bgTaskStarts) / 40, nil, .normal, nil),
+            row("bgTaskBuckets", .background, "BGTask 分用途",
+                bgTaskBucketText,
+                Double(today.bgTaskPlaybackStarts + today.bgTaskAnalysisStarts
+                    + today.bgTaskReportingStarts + today.bgTaskMaintenanceStarts) / 40,
+                nil, .normal, nil),
+            row("taskLifecycle", .background, "任务生命周期",
+                taskLifecycleText,
+                Double(taskLifecycleInFlight) / 4, 0.5,
+                taskLifecycleInFlight > 0 ? .warning : .normal,
+                "有后台任务在飞（播放中属正常；暂停 5 分钟后应归零，未归零即任务悬挂）"),
+            row("analysisDeferred", .background, "低电量/热延迟",
+                "低电量 \(today.analysisDeferredLowPower) 次 · 热状态 \(today.analysisDeferredThermal) 次",
+                Double(today.analysisDeferredLowPower + today.analysisDeferredThermal) / 20,
+                nil, .normal, nil),
             row("backgroundWakes", .background, "后台唤醒",
                 "\(today.backgroundWakes) 次",
                 Double(today.backgroundWakes) / 30, nil, .normal, nil),
@@ -896,6 +1337,9 @@ final class BatteryUsageStore: @unchecked Sendable {
             row("lyricFetches", .coverLyrics, "取词请求",
                 "\(today.lyricFetches) 次",
                 Double(today.lyricFetches) / 300, nil, .normal, nil),
+            row("lyricCache", .coverLyrics, "取词缓存命中",
+                lyricCacheText,
+                (today.lyricCacheHitPercent ?? 0) / 100, nil, .normal, nil),
             row("lyricAbnormal", .coverLyrics, "逐字渲染异常帧",
                 lyricAbnormal.map { String(format: "%.1f%%", $0) } ?? "—",
                 (lyricAbnormal ?? 0) / 4, 0.5,
@@ -908,6 +1352,10 @@ final class BatteryUsageStore: @unchecked Sendable {
             row("networkTraffic", .networkStorage, "流量",
                 "↓\(formatMB(today.networkDownBytes)) ↑\(formatMB(today.networkUpBytes))",
                 Double(today.networkDownBytes) / (500 * 1_048_576), nil, .normal, nil),
+            row("networkBuckets", .networkStorage, "网络分桶",
+                networkBucketText,
+                Double(today.networkBuckets.values.reduce(0) { $0 + $1.requests }) / 3000,
+                nil, .normal, nil),
             row("networkRetries", .networkStorage, "失败重试",
                 "\(today.networkRetries) 次",
                 Double(today.networkRetries) / 20, nil, .normal, nil),
@@ -918,10 +1366,10 @@ final class BatteryUsageStore: @unchecked Sendable {
                 "清扫 \(today.cacheSweepFiles) 文件 · 淘汰 \(formatMB(today.cacheEvictBytes))",
                 Double(today.cacheEvictBytes) / (500 * 1_048_576), nil, .normal, nil),
             row("memoryPeak", .networkStorage, "内存峰值",
-                today.memoryPeakMB > 0 ? "\(Int(today.memoryPeakMB.rounded()))MB" : "—",
+                memoryPeakText,
                 today.memoryPeakMB / 1200, 0.5,
                 graded(today.memoryPeakMB, warning: 540, critical: 600),
-                "内存峰值偏高，封面交付或分析缓存占用大"),
+                "内存峰值偏高，结合峰值上下文（分析中/取词并发/前后台）定位占用来源"),
         ]
     }
 
@@ -939,7 +1387,11 @@ final class BatteryUsageStore: @unchecked Sendable {
         case "jsLX": return Double(snapshot.jsPeakPerMinuteLX)
         case "jsPlugin": return Double(snapshot.jsPeakPerMinutePlugin)
         case "tickRate": return snapshot.tickPeakPerSecond
+        case "tickAverage": return snapshot.backgroundTickAveragePerSecond ?? 0
         case "bgTasks": return Double(snapshot.bgTaskStarts)
+        case "bgTaskBuckets":
+            return Double(snapshot.bgTaskPlaybackStarts + snapshot.bgTaskAnalysisStarts
+                + snapshot.bgTaskReportingStarts + snapshot.bgTaskMaintenanceStarts)
         case "backgroundWakes": return Double(snapshot.backgroundWakes)
         case "widgetRefreshes": return Double(snapshot.widgetRefreshes)
         case "liveActivity": return Double(snapshot.liveActivityPushes)
@@ -948,13 +1400,20 @@ final class BatteryUsageStore: @unchecked Sendable {
         case "coverInconclusive": return Double(snapshot.coverInconclusiveAttempts)
         case "coverWallRatio": return snapshot.coverWallRatioPercent ?? 0
         case "lyricFetches": return Double(snapshot.lyricFetches)
+        case "lyricCache": return snapshot.lyricCacheHitPercent ?? 0
         case "lyricAbnormal": return snapshot.lyricAbnormalPercent ?? 0
         case "networkRequests": return Double(snapshot.networkRequests)
         case "networkTraffic": return Double(snapshot.networkDownBytes) / 1_048_576
+        case "networkBuckets":
+            return Double(snapshot.networkBuckets.values.reduce(0) { $0 + $1.requests })
         case "networkRetries": return Double(snapshot.networkRetries)
         case "downloads": return Double(snapshot.downloadBytes) / 1_048_576
         case "cacheMaintenance": return Double(snapshot.cacheEvictBytes) / 1_048_576
         case "memoryPeak": return snapshot.memoryPeakMB
+        case "taskLifecycle":
+            return Double(snapshot.taskLifecycle.values.reduce(0) { $0 + $1.inFlight })
+        case "analysisDeferred":
+            return Double(snapshot.analysisDeferredLowPower + snapshot.analysisDeferredThermal)
         default: return 0
         }
     }
@@ -965,7 +1424,11 @@ final class BatteryUsageStore: @unchecked Sendable {
         case "playDuration": return String(format: "近 7 天最高 %.1f 小时/日", peak)
         case "buffering": return "近 7 天最高 \(formatSeconds(peak))/日"
         case "jsLX", "jsPlugin": return "近 7 天最高 \(Int(peak))/分钟"
-        case "tickRate": return String(format: "近 7 天最高 %.2f/s", peak)
+        case "tickRate":
+            return String(format: "近 7 天最高 %.2f/s · 满 60s 窗峰值，曲末 10s 快速道窗口设计内可超稳态参考线", peak)
+        case "tickAverage":
+            return String(format: "近 7 天最高 %.2f/s · 后台全天均值，按稳态参考线（1.2/2.0）判定", peak)
+        case "lyricCache": return String(format: "近 7 天最高命中率 %.0f%%", peak)
         case "coverWallRatio", "lyricAbnormal": return String(format: "近 7 天最高 %.1f%%", peak)
         case "networkTraffic", "downloads", "cacheMaintenance":
             return String(format: "近 7 天最高 %.0fMB/日", peak)
@@ -976,11 +1439,19 @@ final class BatteryUsageStore: @unchecked Sendable {
 
     static func estimateText(today: BatteryDailySnapshot, charging: Bool) -> String {
         if charging { return "充电中，估算暂停" }
-        guard today.batteryPlaySecondsAtDrain >= 600, today.batteryDrainPercent > 0 else {
-            return "数据不足"
+        // fix222 §3.2-14：累计电量下降 <5% 时台阶归因
+        // 误差过大，不出估算；估算行标注样本电量步数与
+        // 累计下降，避免把粗台阶折算当绝对值读。
+        guard today.batteryDrainPercent >= 5,
+              today.batteryPlaySecondsAtDrain >= 600 else {
+            return String(
+                format: "样本不足（累计下降 %.1f%% · %d 步，需 ≥5%%）",
+                today.batteryDrainPercent, today.batteryDrainSteps)
         }
         let perHour = today.batteryDrainPercent / (today.batteryPlaySecondsAtDrain / 3600)
-        return String(format: "约 %.1f%%/小时（估算）", perHour)
+        return String(
+            format: "约 %.1f%%/小时（估算 · 样本 %d 步 · 累计下降 %.1f%%）",
+            perHour, today.batteryDrainSteps, today.batteryDrainPercent)
     }
 
     // MARK: - Export
@@ -998,9 +1469,13 @@ final class BatteryUsageStore: @unchecked Sendable {
         lines.append("Cyanic 电池用量报告 · \(stampFormatter.string(from: now))")
         lines.append("今日播放 \(formatDuration(today.totalPlaySeconds))（前台 \(formatDuration(today.foregroundPlaySeconds)) · 后台 \(formatDuration(today.backgroundPlaySeconds))）· 每播放小时电量估算 \(estimate)")
         lines.append("播放链：播放时长 \(value("playDuration")) · 切歌 \(value("trackChanges")) · 缓冲等待 \(value("buffering")) · AutoMix 分析 \(value("autoMixAnalysis")) · 智能顺序重排 \(value("orderPicks")) · 预取作废 \(value("prefetchDiscards")) · 解析 LX \(value("lxResolutions")) · 解析插件 \(value("pluginResolutions"))（含宿主平台源）· 解析失败重试 \(value("resolutionRetries"))")
-        lines.append("后台与系统：JS 定时器 LX \(value("jsLX")) · 插件 \(value("jsPlugin")) · 三环 \(value("tickRate")) · BGTask \(value("bgTasks")) · 后台唤醒 \(value("backgroundWakes")) · 小组件刷新 \(value("widgetRefreshes"))（解码 \(today.widgetDecodes)）· Live Activity \(value("liveActivity"))")
-        lines.append("封面与歌词：真动态命中·合成 \(value("coverHits")) · 熔断 \(value("coverCircuit")) · 未确证重试 \(value("coverInconclusive")) · 封面墙钟占比 \(value("coverWallRatio")) · 取词请求 \(value("lyricFetches")) · 逐字异常帧 \(value("lyricAbnormal"))")
+        lines.append("后台与系统：JS 定时器 LX \(value("jsLX")) · 插件 \(value("jsPlugin")) · 三环峰值 \(value("tickRate")) · 三环后台全天均值 \(value("tickAverage")) · BGTask \(value("bgTasks")) · 后台唤醒 \(value("backgroundWakes")) · 小组件刷新 \(value("widgetRefreshes"))（解码 \(today.widgetDecodes)）· Live Activity \(value("liveActivity"))")
+        lines.append("BGTask 分用途：\(value("bgTaskBuckets"))")
+        lines.append("任务生命周期：\(value("taskLifecycle"))")
+        lines.append("低电量/热延迟：\(value("analysisDeferred"))")
+        lines.append("封面与歌词：真动态命中·合成 \(value("coverHits")) · 熔断 \(value("coverCircuit")) · 未确证重试 \(value("coverInconclusive")) · 封面墙钟占比 \(value("coverWallRatio")) · 取词请求 \(value("lyricFetches")) · 取词缓存 \(value("lyricCache")) · 逐字异常帧 \(value("lyricAbnormal"))")
         lines.append("网络与存储：请求 \(value("networkRequests"))（失败 \(today.networkFailures)）· 流量 \(value("networkTraffic")) · 失败重试 \(value("networkRetries")) · 下载 \(value("downloads")) · 缓存清扫·淘汰 \(value("cacheMaintenance")) · 内存峰值 \(value("memoryPeak"))")
+        lines.append("网络分桶：\(value("networkBuckets"))")
         let abnormal = rows.filter { $0.status == .critical }
         if abnormal.isEmpty {
             lines.append("超参考线项：无")
@@ -1015,7 +1490,7 @@ final class BatteryUsageStore: @unchecked Sendable {
         }.joined(separator: " · ")
         lines.append("近 7 天后台播放（小时）：\(trendText)")
         lines.append(overheadText)
-        lines.append("口径：JS/三环速率为后台峰值；封面墙钟占比 = 后台封面墙钟/后台播放；电量估算由系统电量变化采样折算，非系统全天占比。")
+        lines.append("口径：JS 速率为后台峰值（非解析期 5s 下限）；三环峰值为满 60s 窗口径（后台不足 60s 不计峰值，曲末 10s 快速道窗口设计内可超稳态参考线），三环均值为后台全天 tick/后台时长并按稳态参考线判定；封面墙钟占比 = 后台封面墙钟/后台播放；电量估算由系统电量变化采样折算，累计下降 <5% 不出估算，非系统全天占比。")
         return lines.joined(separator: "\n")
     }
 
@@ -1025,7 +1500,7 @@ final class BatteryUsageStore: @unchecked Sendable {
         var abnormal = BatteryDailySnapshot()
         abnormal.backgroundPlaySeconds = 3600
         abnormal.coverWallMsBackground = 774_000
-        abnormal.tickPeakPerSecond = 1.47
+        abnormal.tickPeakPerSecond = 3.2
         abnormal.coverInconclusiveAttempts = 3
         abnormal.coverInconclusiveTracksAtLimit = 1
         let abnormalRows = Self.evaluate(today: abnormal, charging: false)
@@ -1044,7 +1519,7 @@ final class BatteryUsageStore: @unchecked Sendable {
             level: passed ? .info : .warning,
             category: "能耗计数",
             message: "电池用量自检\(passed ? "通过" : "未通过")",
-            detail: "异常注入：封面占比 21.5% → \(coverRow?.status.label ?? "缺行")，三环 1.47/s → \(tickRow?.status.label ?? "缺行")；正常样本 4.3% → \(normalCover?.status.label ?? "缺行")",
+            detail: "异常注入：封面占比 21.5% → \(coverRow?.status.label ?? "缺行")，三环峰值 3.2/s → \(tickRow?.status.label ?? "缺行")；正常样本 4.3% → \(normalCover?.status.label ?? "缺行")",
             runCategory: .energy)
     }
 
@@ -1089,15 +1564,54 @@ final class BatteryUsageStore: @unchecked Sendable {
         segmentStart = now
     }
 
+    /// fix222：滑窗分母固定 60s。进入后台不足 60s 时
+    /// 返回 0（不计峰值），满 60s 后按 trailing 60s
+    /// 桶和 / 60 计。
     private func trailingTickRateLocked(nowSecond: Int) -> Double {
-        let elapsed = max(1, nowSecond - backgroundEnteredSecond + 1)
-        let window = min(60, elapsed)
-        let floor = nowSecond - window
+        let elapsed = nowSecond - backgroundEnteredSecond + 1
+        guard elapsed >= 60 else { return 0 }
+        let floor = nowSecond - 60
         var sum = 0
         for (second, count) in tickBuckets where second > floor && second <= nowSecond {
             sum += count
         }
-        return Double(sum) / Double(window)
+        return Double(sum) / 60
+    }
+
+    /// fix222：结算一段后台墙钟进各日 backgroundTickSeconds
+    /// （均值分母），跨午夜按天切分，口径同段落会计。
+    private func settleBackgroundSpanLocked(to now: Date) {
+        guard let start = backgroundSpanStart else { return }
+        backgroundSpanStart = nil
+        loadLockedIfNeeded()
+        var cursor = start
+        let calendar = Calendar.current
+        while cursor < now {
+            let key = Self.dayKey(for: cursor)
+            let startOfDay = calendar.startOfDay(for: cursor)
+            let nextMidnight = calendar.date(byAdding: .day, value: 1, to: startOfDay) ?? now
+            let portionEnd = min(now, nextMidnight)
+            let seconds = portionEnd.timeIntervalSince(cursor)
+            if seconds > 0 {
+                var snapshot = days[key] ?? BatteryDailySnapshot()
+                snapshot.backgroundTickSeconds += seconds
+                days[key] = snapshot
+                dirty = true
+            }
+            cursor = portionEnd
+        }
+    }
+
+    /// fix222：报告用快照——把进行中后台段的今日部分
+    /// 并入副本的 backgroundTickSeconds（不落盘），
+    /// 使全天均值在后台打开报告时也出数。
+    private func liveBackgroundSecondsLocked(todayKey: String, now: Date) -> Double {
+        guard let start = backgroundSpanStart else { return 0 }
+        let calendar = Calendar.current
+        let todayStart = calendar.startOfDay(for: now)
+        let effectiveStart = max(start, todayStart)
+        guard Self.dayKey(for: now) == todayKey, now > effectiveStart else { return 0 }
+        return now.timeIntervalSince(effectiveStart)
     }
 
     #if os(iOS)

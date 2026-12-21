@@ -1,5 +1,7 @@
 import SwiftUI
 import WidgetKit
+import CoreImage
+import ImageIO
 
 /// 桌面播放器小组件（fix192 v5 改版，用户 2026-12-21 定版）：
 /// 小尺寸封面下移 + 进度沿下凹弧描边自走 + 三键定高；
@@ -51,12 +53,19 @@ struct NowPlayingEntry: TimelineEntry {
     /// 前景取深色（fix197）：封面背景偏亮时为 true，
     /// 视图据此在深/浅前景间切换（见 provider 判定）。
     let prefersDarkForeground: Bool
+    /// fix222 面 C：预渲染封面（512 档）与预渲染模糊底，
+    /// 由 provider 经 WidgetArtworkPrerenderCache 取数；
+    /// 视图只上屏预渲染图，不再逐 reload 解 1000 档原图
+    /// + 全幅 blur。nil 时视图走占位（与改前无封面一致）。
+    let coverImage: UIImage?
+    let washImage: UIImage?
 }
 
 struct NowPlayingProvider: TimelineProvider {
     func placeholder(in context: Context) -> NowPlayingEntry {
         NowPlayingEntry(date: Date(), state: nil, artworkData: nil,
-                        prefersDarkForeground: false)
+                        prefersDarkForeground: false,
+                        coverImage: nil, washImage: nil)
     }
 
     func getSnapshot(in context: Context,
@@ -90,7 +99,9 @@ struct NowPlayingProvider: TimelineProvider {
                     date: deadline,
                     state: state.frozenPaused(at: deadline),
                     artworkData: entry.artworkData,
-                    prefersDarkForeground: entry.prefersDarkForeground)
+                    prefersDarkForeground: entry.prefersDarkForeground,
+                    coverImage: entry.coverImage,
+                    washImage: entry.washImage)
                 completion(Timeline(entries: [entry, pausedEntry],
                                     policy: .after(deadline)))
             } else {
@@ -123,12 +134,20 @@ struct NowPlayingProvider: TimelineProvider {
                 ? loaded.frozenPaused(at: loaded.updatedDate)
                 : loaded
         }
+        // fix222 面 C：封面先经预渲染缓存（指纹键）取
+        // 512 档 + 模糊底，命中时零原图解码；亮度判定
+        // 改吃预渲染图/缓存亮度，不再逐 reload 解原图。
+        let prerender = WidgetArtworkPrerenderCache.prerender(
+            fingerprint: state?.artworkFingerprint,
+            artworkData: artworkData)
         return NowPlayingEntry(
             date: now,
             state: state,
             artworkData: artworkData,
             prefersDarkForeground: Self.resolvePrefersDarkForeground(
-                state: state, artworkData: artworkData))
+                state: state, luminance: prerender?.luminance),
+            coverImage: prerender?.cover,
+            washImage: prerender?.wash)
     }
 
     /// 前景配色迟滞存储键（fix197）：按封面指纹记住上次
@@ -143,8 +162,8 @@ struct NowPlayingProvider: TimelineProvider {
     /// 为迟滞带：同指纹已有决策时沿用。无封面走浅色
     /// 前景（默认深色渐变底）。
     private static func resolvePrefersDarkForeground(
-        state: NowPlayingWidgetState?, artworkData: Data?) -> Bool {
-        guard let luminance = averageLuminance(of: artworkData) else {
+        state: NowPlayingWidgetState?, luminance: Double?) -> Bool {
+        guard let luminance else {
             return false
         }
         let effective = luminance * 0.55
@@ -167,13 +186,13 @@ struct NowPlayingProvider: TimelineProvider {
     }
 
     /// 封面平均感知亮度（0...1，gamma 空间加权）：
-    /// 1×1 缩放取均值，扩展进程内开销可忽略。
-    private static func averageLuminance(of data: Data?) -> Double? {
-        guard let data, let image = UIImage(data: data),
-              let cgImage = image.cgImage else {
+    /// 1×1 缩放取均值。fix222 面 C：只在预渲染缓存
+    /// 未命中时对 512 档预渲染图调用（结果随指纹入
+    /// 磁盘缓存 sidecar），命中路径零解码取亮度。
+    static func averageLuminance(of image: UIImage) -> Double? {
+        guard let cgImage = image.cgImage else {
             return nil
         }
-        NowPlayingWidgetStore.noteBatteryWidgetDecode()
         var pixel: [UInt8] = [0, 0, 0, 0]
         guard let context = CGContext(
             data: &pixel, width: 1, height: 1, bitsPerComponent: 8,
@@ -190,12 +209,243 @@ struct NowPlayingProvider: TimelineProvider {
     }
 }
 
+/// 小组件封面预渲染缓存（fix222 面 C，电池报告 §3.1-3）。
+///
+/// 改前每次 reload 扩展侧都要解 1000 档封面原图（亮度
+/// 判定一次、视图上屏再解、背景再全幅 blur），372 次
+/// reload 对应解码 310 次。改后按封面指纹缓存两份
+/// 预渲染产物：512 档封面图与 256 档预模糊底，视图
+/// 只上屏预渲染图。两级存储：内存 NSCache（进程内
+/// 热命中）+ App Group 容器磁盘（扩展进程短命，跨
+/// reload 的命中靠磁盘级；JPEG 落盘，亮度随 sidecar
+/// 文本一并缓存）。磁盘级只留最近数个指纹（当前 +
+/// 上一首量级），写入时修剪。
+///
+/// 解码计数口径不变：电池「解码」只在缓存未命中、
+/// 真正解原图做预渲染时记一次（noteBatteryWidgetDecode
+/// 调用点从亮度判定挪到此处未命中分支）；命中时读
+/// ≤512 档 JPEG 的小解码不记（非原图解码）。预期
+/// 解码数降至约曲目数。
+///
+/// 扩展自有代码：只依赖 Foundation/UIKit/CoreImage/
+/// ImageIO 与共享层 NowPlayingWidgetStore（容器路径），
+/// 不引用 KumoneCore 类型（跨 target 约束）。
+enum WidgetArtworkPrerenderCache {
+    struct Prerender {
+        let cover: UIImage
+        let wash: UIImage
+        let luminance: Double?
+    }
+
+    /// 封面预渲染长边（电池报告定版 512 档；超大尺寸
+    /// 封面约 310pt，512 档在 3x 下轻微放大，模糊底
+    /// 不受影响，验收点见 NOTES-C）。
+    private static let coverMaxPixel = 512
+    /// 模糊底预渲染长边：背景本就重模糊，256 档足够。
+    private static let washMaxPixel = 256
+    /// 模糊底高斯半径（256 档像素）：对应改前 1000 档
+    /// 上 blur 26 的视觉强度量级。
+    private static let washBlurRadius: Double = 14
+    /// 磁盘保留指纹数（当前 + 近曲，防切歌回退冷解码）。
+    private static let diskKeepFingerprints = 4
+
+    private static let memory = NSCache<NSString, PrerenderBox>()
+    // 默认上下文（GPU 不可用时系统自行回落软件渲染，
+    // 扩展进程不强制 GPU，避免模糊失败落锐利底图）。
+    private static let ciContext = CIContext()
+
+    private final class PrerenderBox {
+        let value: Prerender
+        init(_ value: Prerender) { self.value = value }
+    }
+
+    /// 按指纹取预渲染产物：内存 → 磁盘 → 原图预渲染
+    /// （未命中记一次解码并回填两级）。无封面数据或
+    /// 预渲染失败返回 nil，视图走占位（与改前一致）。
+    static func prerender(fingerprint: String?, artworkData: Data?) -> Prerender? {
+        guard let artworkData, !artworkData.isEmpty else { return nil }
+        let key = cacheKey(fingerprint: fingerprint, artworkData: artworkData)
+        if let hit = memory.object(forKey: key as NSString) {
+            return hit.value
+        }
+        if let diskHit = loadFromDisk(key: key) {
+            memory.setObject(PrerenderBox(diskHit), forKey: key as NSString)
+            return diskHit
+        }
+        guard let rendered = render(from: artworkData) else { return nil }
+        NowPlayingWidgetStore.noteBatteryWidgetDecode()
+        memory.setObject(PrerenderBox(rendered), forKey: key as NSString)
+        storeToDisk(rendered, key: key)
+        return rendered
+    }
+
+    // MARK: - 键
+
+    /// 缓存键 = 封面指纹（状态自带，曲目 key + 内容
+    /// 哈希）；状态缺指纹时按内容 FNV 哈希兜底，与
+    /// App 侧 artworkFingerprint 同算法形态。文件名
+    /// 再做安全化（只留字母数字与连字符）+ 全键哈希
+    /// 后缀防撞。
+    private static func cacheKey(fingerprint: String?, artworkData: Data) -> String {
+        let raw: String
+        if let fingerprint, !fingerprint.isEmpty, !fingerprint.hasPrefix("none-") {
+            raw = fingerprint
+        } else {
+            var hash: UInt64 = 0xcbf29ce484222325
+            for byte in artworkData {
+                hash ^= UInt64(byte)
+                hash = hash &* 0x100000001b3
+            }
+            raw = "data-\(artworkData.count)-\(String(hash, radix: 16))"
+        }
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in raw.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        let safe = raw.map { character -> Character in
+            character.isLetter || character.isNumber || character == "-"
+                ? character : "_"
+        }
+        return String(safe.prefix(80)) + "-" + String(hash, radix: 16)
+    }
+
+    // MARK: - 预渲染
+
+    private static func render(from data: Data) -> Prerender? {
+        guard let cover = downsampled(data: data, maxPixel: coverMaxPixel) else {
+            return nil
+        }
+        let washBase = downsampled(data: data, maxPixel: washMaxPixel) ?? cover
+        let wash = blurred(washBase) ?? washBase
+        let luminance = NowPlayingProvider.averageLuminance(of: cover)
+        return Prerender(cover: cover, wash: wash, luminance: luminance)
+    }
+
+    /// ImageIO 缩略图直解目标档（不全解原图再缩放）。
+    private static func downsampled(data: Data, maxPixel: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(
+            source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: thumbnail)
+    }
+
+    private static func blurred(_ image: UIImage) -> UIImage? {
+        guard let cgImage = image.cgImage else { return nil }
+        let input = CIImage(cgImage: cgImage)
+        // 先钳边再模糊，避免边缘透明化在铺满时露边。
+        let clamped = input.clampedToExtent()
+        guard let filter = CIFilter(name: "CIGaussianBlur") else { return nil }
+        filter.setValue(clamped, forKey: kCIInputImageKey)
+        filter.setValue(washBlurRadius, forKey: kCIInputRadiusKey)
+        guard let output = filter.outputImage,
+              let rendered = ciContext.createCGImage(output, from: input.extent) else {
+            return nil
+        }
+        return UIImage(cgImage: rendered)
+    }
+
+    // MARK: - 磁盘级（App Group 容器）
+
+    private static let diskDirectoryName = "NowPlayingWidget/prerender"
+
+    private static func diskDirectory(for container: URL) -> URL {
+        container.appendingPathComponent(diskDirectoryName, isDirectory: true)
+    }
+
+    private static func loadFromDisk(key: String) -> Prerender? {
+        for id in NowPlayingWidgetStore.candidateGroupIDs {
+            guard let container = NowPlayingWidgetStore.containerURL(for: id) else {
+                continue
+            }
+            let directory = diskDirectory(for: container)
+            let coverURL = directory.appendingPathComponent(key + "-cover.jpg")
+            let washURL = directory.appendingPathComponent(key + "-wash.jpg")
+            guard let coverData = try? Data(contentsOf: coverURL),
+                  let washData = try? Data(contentsOf: washURL),
+                  let cover = UIImage(data: coverData),
+                  let wash = UIImage(data: washData) else {
+                continue
+            }
+            let luminanceText = try? String(
+                contentsOf: directory.appendingPathComponent(key + "-lum.txt"),
+                encoding: .utf8)
+            let luminance = luminanceText.flatMap { Double($0) }
+            return Prerender(cover: cover, wash: wash, luminance: luminance)
+        }
+        return nil
+    }
+
+    private static func storeToDisk(_ prerender: Prerender, key: String) {
+        guard let container = NowPlayingWidgetStore.containerURL else { return }
+        let directory = diskDirectory(for: container)
+        try? FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        if let coverData = prerender.cover.jpegData(compressionQuality: 0.85) {
+            try? coverData.write(
+                to: directory.appendingPathComponent(key + "-cover.jpg"),
+                options: .atomic)
+        }
+        if let washData = prerender.wash.jpegData(compressionQuality: 0.85) {
+            try? washData.write(
+                to: directory.appendingPathComponent(key + "-wash.jpg"),
+                options: .atomic)
+        }
+        if let luminance = prerender.luminance {
+            try? String(luminance).write(
+                to: directory.appendingPathComponent(key + "-lum.txt"),
+                atomically: true, encoding: .utf8)
+        }
+        pruneDisk(directory: directory, keeping: key)
+    }
+
+    /// 只留最近 diskKeepFingerprints 个指纹的产物：
+    /// 按 cover 文件修改时间倒序，超额指纹整组删除。
+    private static func pruneDisk(directory: URL, keeping key: String) {
+        let fileManager = FileManager.default
+        guard let names = try? fileManager.contentsOfDirectory(
+            atPath: directory.path) else { return }
+        var coverFiles: [(key: String, modified: Date)] = []
+        for name in names where name.hasSuffix("-cover.jpg") {
+            let fileKey = String(name.dropLast("-cover.jpg".count))
+            let url = directory.appendingPathComponent(name)
+            let modified = (try? url.resourceValues(
+                forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            coverFiles.append((key: fileKey, modified: modified))
+        }
+        guard coverFiles.count > diskKeepFingerprints else { return }
+        let sorted = coverFiles.sorted { $0.modified > $1.modified }
+        for entry in sorted.dropFirst(diskKeepFingerprints)
+        where entry.key != key {
+            for suffix in ["-cover.jpg", "-wash.jpg", "-lum.txt"] {
+                try? fileManager.removeItem(
+                    at: directory.appendingPathComponent(entry.key + suffix))
+            }
+        }
+    }
+}
+
 struct NowPlayingWidgetView: View {
     let entry: NowPlayingEntry
     @Environment(\.widgetFamily) private var family
 
+    /// fix222 面 C：上屏图改吃 provider 预渲染的 512
+    /// 档（entry.coverImage），不再在视图层逐渲染解
+    /// 原图。预渲染缺失（无封面/失败）时回退原图解码，
+    /// 保底行为与改前一致。
     private var artwork: UIImage? {
-        entry.artworkData.flatMap(UIImage.init(data:))
+        entry.coverImage ?? entry.artworkData.flatMap(UIImage.init(data:))
     }
 
     /// 前景主色（fix197）：按封面背景亮度自适应——亮底
@@ -708,10 +958,18 @@ struct NowPlayingWidgetView: View {
 
     /// 背景取封面渐隐色：封面重模糊铺底 + 渐变罩
     /// （fix197 罩色随前景方案：浅色前景压暗罩、深色
-    /// 前景提亮罩，保证文字对比度）。
+    /// 前景提亮罩，保证文字对比度）。fix222 面 C：
+    /// 模糊底改吃预渲染图（entry.washImage，已高斯
+    /// 模糊），视图层不再逐渲染跑全幅 blur；预渲染
+    /// 缺失时回退原图 + 视图 blur（改前形态）。
     private var coverWashBackground: some View {
         ZStack {
-            if let artwork {
+            if let washImage = entry.washImage {
+                Image(uiImage: washImage)
+                    .resizable()
+                    .scaledToFill()
+                    .clipped()
+            } else if let artwork {
                 Image(uiImage: artwork)
                     .resizable()
                     .scaledToFill()

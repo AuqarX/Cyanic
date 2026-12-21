@@ -1609,9 +1609,17 @@ enum LXCatalogService {
         do {
             (data, response) = try await session.data(for: request)
         } catch {
+            // fix222 面 C：QQ 目录 musicu 归 other 桶
+            // （改前此路径无网络计数）。
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .other, bytesIn: 0, bytesOut: 0,
+                failed: !Task.isCancelled)
             if Task.isCancelled { throw CancellationError() }
             throw LXCatalogError.unavailable
         }
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: .other, bytesIn: Int64(data.count), bytesOut: 0,
+            failed: (response as? HTTPURLResponse)?.statusCode != 200)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               int(root["code"]) == 0,
@@ -1846,7 +1854,24 @@ enum LXCatalogService {
         request.setValue("https://music.163.com", forHTTPHeaderField: "Referer")
         request.setValue(NeteaseCookieJar.shared.webCookieHeader(), forHTTPHeaderField: "Cookie")
         request.httpBody = Data("songId=\(songID)".utf8)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        // fix222 面 C：网易云动态封面接口归 cover 桶。
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            let cancelled = error is CancellationError
+                || (error as? URLError)?.code == .cancelled
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .cover, bytesIn: 0,
+                bytesOut: Int64(request.httpBody?.count ?? 0),
+                failed: !cancelled)
+            throw error
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: .cover, bytesIn: Int64(data.count),
+            bytesOut: Int64(request.httpBody?.count ?? 0),
+            failed: !(200..<300).contains(status))
         guard let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode) else {
             throw LXCatalogError.unavailable
@@ -2314,11 +2339,20 @@ enum LXCatalogService {
         do {
             (data, response) = try await session.data(for: request)
         } catch {
+            // fix222 面 C：QQ 动态封面查询归 cover 桶。
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .cover, bytesIn: 0,
+                bytesOut: Int64(body.count),
+                failed: !Task.isCancelled)
             if Task.isCancelled { throw CancellationError() }
             throw QQDynamicCoverLookupError(stage: stage, code: nil,
                                             detail: "网络请求失败")
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: .cover, bytesIn: Int64(data.count),
+            bytesOut: Int64(body.count),
+            failed: status != 200)
         guard status == 200 else {
             throw QQDynamicCoverLookupError(stage: stage, code: nil,
                                             detail: "HTTP \(status)")

@@ -104,6 +104,20 @@ final class AutoMix017PlaybackCoordinator {
     private var feedbackBias = 0.0
     /// Smart-order aging (item ⑨).
     private var orderLostRounds: [String: Int] = [:]
+    /// fix222 item 10: at most one pick per outgoing
+    /// track. A repeat call for the same outgoing track
+    /// returns the cached winner without re-aging the
+    /// losers; a manual queue reorder re-arms one pick.
+    private var lastPickOutgoingKey: String?
+    private var lastPickWinnerKey: String?
+    private var pickRearmedByManualReorder = false
+
+    /// The listener reordered the queue by hand: the
+    /// next pick for the current outgoing track is a
+    /// fresh decision (fix222 item 10 exception).
+    func noteManualReorder() {
+        pickRearmedByManualReorder = true
+    }
     private var lastConfiguration: AutoMix017Configuration?
 
     init(engine: AutoMix017Engine, analyzer: AutoMix017AudioAnalyzer,
@@ -233,9 +247,15 @@ final class AutoMix017PlaybackCoordinator {
         decodeRetryUsed = false
         preparationGeneration += 1
         let generation = preparationGeneration
+        TaskLifecycleLedger.shared.begin("automixPlanning")
         planningTask = Task(priority: .utility) { @MainActor [weak self] in
+            defer {
+                TaskLifecycleLedger.shared.end("automixPlanning")
+                if let self, generation == self.preparationGeneration {
+                    self.planningTask = nil
+                }
+            }
             guard let self else { return }
-            defer { if generation == self.preparationGeneration { self.planningTask = nil } }
             var resolved: AutoMix017IncomingSource?
             do {
                 let incomingSource = try await self.resolve(incoming)
@@ -335,9 +355,15 @@ final class AutoMix017PlaybackCoordinator {
         // shifts the start point. Calibration recording
         // continues for the journal.
         let seamCompensation: TimeInterval = 0
+        TaskLifecycleLedger.shared.begin("automixDeckPrep")
         deckPreparationTask = Task { @MainActor [weak self] in
+            defer {
+                TaskLifecycleLedger.shared.end("automixDeckPrep")
+                if let self, generation == self.preparationGeneration {
+                    self.deckPreparationTask = nil
+                }
+            }
             guard let self else { return }
-            defer { if generation == self.preparationGeneration { self.deckPreparationTask = nil } }
             await self.engine.prepareAutoMix(
                 incoming.source,
                 identifier: plannedTransition.context.incoming.playbackKey,
@@ -478,6 +504,11 @@ final class AutoMix017PlaybackCoordinator {
     ) async -> String? {
         guard configuration.orderEnabled, let outgoingAnalysis,
               candidates.count > 1 else { return nil }
+        if lastPickOutgoingKey == outgoing.playbackKey,
+           !pickRearmedByManualReorder {
+            return lastPickWinnerKey
+        }
+        pickRearmedByManualReorder = false
         let keys = Set(candidates.map(\.playbackKey))
         let stored = await AutoMix017AnalysisDiskStore.shared.analyses(forTrackKeys: keys)
         let pool = candidates.map { track in
@@ -487,7 +518,13 @@ final class AutoMix017PlaybackCoordinator {
                 lostRounds: orderLostRounds[track.playbackKey] ?? 0)
         }
         guard let winner = AutoMix017QueueOrder.pick(
-            outgoing: outgoingAnalysis, candidates: pool) else { return nil }
+            outgoing: outgoingAnalysis, candidates: pool) else {
+            lastPickOutgoingKey = outgoing.playbackKey
+            lastPickWinnerKey = nil
+            return nil
+        }
+        lastPickOutgoingKey = outgoing.playbackKey
+        lastPickWinnerKey = winner.trackKey
         for candidate in pool where candidate.trackKey != winner.trackKey {
             orderLostRounds[candidate.trackKey, default: 0] += 1
         }
@@ -665,9 +702,15 @@ final class AutoMix017PlaybackCoordinator {
     /// and re-prepare the deck under the existing plan.
     private func retryPreparation(context: PreparedAutoMix017Context, attempt: Attempt) {
         let generation = preparationGeneration
+        TaskLifecycleLedger.shared.begin("automixDeckPrep")
         deckPreparationTask = Task { @MainActor [weak self] in
+            defer {
+                TaskLifecycleLedger.shared.end("automixDeckPrep")
+                if let self, generation == self.preparationGeneration {
+                    self.deckPreparationTask = nil
+                }
+            }
             guard let self else { return }
-            defer { if generation == self.preparationGeneration { self.deckPreparationTask = nil } }
             do {
                 let fresh = try await self.resolve(context.incoming)
                 try Task.checkCancellation()

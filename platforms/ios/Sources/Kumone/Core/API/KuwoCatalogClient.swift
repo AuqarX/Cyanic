@@ -466,8 +466,15 @@ enum KuwoCatalogClient {
         var headRequest = URLRequest(url: url)
         headRequest.httpMethod = "HEAD"
         headRequest.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
-        BatteryUsageStore.shared.noteNetworkRequest()
-        if let (_, response) = try? await session.data(for: headRequest),
+        // fix222 面 C：酷我解析探针归 other 桶（HEAD/
+        // Range 探针无正文字节，bytesIn 记 0；新 API
+        // 一次记请求/失败，不再叠加 noteNetwork*）。
+        let headResult = try? await session.data(for: headRequest)
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: .other, bytesIn: 0, bytesOut: 0,
+            failed: !((headResult?.1 as? HTTPURLResponse)
+                .map { (200..<300).contains($0.statusCode) } ?? false))
+        if let (_, response) = headResult,
            let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
             if http.expectedContentLength > 0 { return http.expectedContentLength }
             if let header = http.value(forHTTPHeaderField: "Content-Length"),
@@ -478,8 +485,13 @@ enum KuwoCatalogClient {
         var rangeRequest = URLRequest(url: url)
         rangeRequest.setValue("bytes=0-0", forHTTPHeaderField: "Range")
         rangeRequest.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
-        BatteryUsageStore.shared.noteNetworkRequest()
-        guard let (_, response) = try? await session.data(for: rangeRequest),
+        let rangeResult = try? await session.data(for: rangeRequest)
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: .other,
+            bytesIn: Int64(rangeResult?.0.count ?? 0), bytesOut: 0,
+            failed: !((rangeResult?.1 as? HTTPURLResponse)
+                .map { (200..<300).contains($0.statusCode) } ?? false))
+        guard let (_, response) = rangeResult,
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             return nil
         }
@@ -728,10 +740,15 @@ enum KuwoCatalogClient {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
-        BatteryUsageStore.shared.noteNetworkRequest()
+        // fix222 面 C：酷我目录 API 归 other 桶迁移
+        // （新 API 一次记请求/字节/失败；LXCatalogError
+        // 分支已在响应处记过，不重复记）。
         do {
             let (data, response) = try await session.data(for: request)
-            BatteryUsageStore.shared.noteNetworkBytes(up: 0, down: Int64(data.count))
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .other, bytesIn: Int64(data.count), bytesOut: 0,
+                failed: !(200..<300).contains(status))
             guard let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode) else {
                 throw LXCatalogError.invalidResponse
@@ -740,10 +757,16 @@ enum KuwoCatalogClient {
         } catch let error as LXCatalogError {
             throw error
         } catch is CancellationError {
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .other, bytesIn: 0, bytesOut: 0, failed: false)
             throw CancellationError()
         } catch let error as URLError where error.code == .cancelled {
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .other, bytesIn: 0, bytesOut: 0, failed: false)
             throw CancellationError()
         } catch {
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .other, bytesIn: 0, bytesOut: 0, failed: true)
             throw LXCatalogError.unavailable
         }
     }

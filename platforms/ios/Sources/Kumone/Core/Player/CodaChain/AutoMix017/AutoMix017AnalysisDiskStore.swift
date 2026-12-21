@@ -23,7 +23,10 @@ actor AutoMix017AnalysisDiskStore {
     static let shared = AutoMix017AnalysisDiskStore()
 
     /// Bump when the analysis semantics change; older files miss.
-    static let currentVersion = 1
+    /// Version 2 (fix222 item 11): seam coverage — head/tail
+    /// spans with `analyzedRanges`; version 1 full-track
+    /// records re-analyze once under the cheaper coverage.
+    static let currentVersion = 2
 
     struct Record: Codable, Sendable {
         var version: Int

@@ -96,6 +96,22 @@ final class BackgroundDownloadService: NSObject, URLSessionDownloadDelegate, @un
         stagingDirectory.appendingPathComponent("\(Self.stableHash(entryID)).json")
     }
 
+    /// Resumable partial download (fix222 item 4): bytes
+    /// a cancelled prefetch already fetched stay here
+    /// with a sidecar naming their source URL, expected
+    /// length and ETag, so the next attempt resumes
+    /// with a Range request instead of re-downloading
+    /// from byte zero. Distinct from the `.part`
+    /// staging file, which only ever holds a complete,
+    /// ready-to-validate download.
+    static func partialURL(entryID: String) -> URL {
+        stagingDirectory.appendingPathComponent("\(Self.stableHash(entryID)).partial")
+    }
+
+    static func partialSidecarURL(entryID: String) -> URL {
+        stagingDirectory.appendingPathComponent("\(Self.stableHash(entryID)).partial.json")
+    }
+
     private static func stableHash(_ string: String) -> String {
         var hash: UInt64 = 0xcbf29ce484222325
         for byte in string.utf8 {
@@ -237,9 +253,14 @@ final class BackgroundDownloadService: NSObject, URLSessionDownloadDelegate, @un
             if let data = try? JSONEncoder().encode(sidecar) {
                 try? data.write(to: Self.stagingSidecarURL(entryID: entryID), options: .atomic)
             }
-            BatteryUsageStore.shared.noteNetworkRequest()
-            BatteryUsageStore.shared.noteNetworkBytes(
-                up: 0, down: downloadTask.countOfBytesReceived)
+            // fix222 面 C：后台缓存填充归 prefetch 桶
+            // 迁移（新 API 一次记请求/字节；下载专项
+            // 计数 noteDownloadCompleted 保留）。
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .prefetch,
+                bytesIn: downloadTask.countOfBytesReceived,
+                bytesOut: 0,
+                failed: false)
             BatteryUsageStore.shared.noteDownloadCompleted(
                 bytes: downloadTask.countOfBytesReceived)
             Task {
@@ -254,9 +275,13 @@ final class BackgroundDownloadService: NSObject, URLSessionDownloadDelegate, @un
             if ok {
                 try? FileManager.default.moveItem(at: location, to: resultURL)
             }
-            BatteryUsageStore.shared.noteNetworkRequest()
-            BatteryUsageStore.shared.noteNetworkBytes(
-                up: 0, down: downloadTask.countOfBytesReceived)
+            // fix222 面 C：通用后台 fetch 归 other 桶
+            // 迁移（非 2xx 记 failed）。
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .other,
+                bytesIn: downloadTask.countOfBytesReceived,
+                bytesOut: 0,
+                failed: !ok)
             lock.lock()
             let continuations = fetchContinuations.removeValue(forKey: key) ?? []
             lock.unlock()
@@ -270,6 +295,13 @@ final class BackgroundDownloadService: NSObject, URLSessionDownloadDelegate, @un
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let error, let description = task.taskDescription else { return }
+        // fix222 面 C：后台下载失败分桶（改前此路径无
+        // 网络计数；fetch→other、musiccache→prefetch）。
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: description.hasPrefix("fetch|") ? .other : .prefetch,
+            bytesIn: task.countOfBytesReceived,
+            bytesOut: 0,
+            failed: true)
         if description.hasPrefix("fetch|") {
             let key = String(description.dropFirst("fetch|".count))
             lock.lock()

@@ -403,10 +403,16 @@ nonisolated enum CyanicLyricsFetchers {
             "application/ttml+xml, application/xml;q=0.9, text/xml;q=0.8",
             forHTTPHeaderField: "Accept"
         )
-        BatteryUsageStore.shared.noteNetworkRequest()
+        // fix222 面 C：歌词分桶（lyrics）迁移——新 API
+        // 一次记请求/字节/失败并入总计数，不再叠加
+        // noteNetwork*。404 为「无条目」正常应答，
+        // 不记 failed；取消不记 failed（请求已计）。
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            BatteryUsageStore.shared.noteNetworkBytes(up: 0, down: Int64(data.count))
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .lyrics, bytesIn: Int64(data.count), bytesOut: 0,
+                failed: !(200..<300).contains(status) && status != 404)
             try Task.checkCancellation()
             guard let http = response as? HTTPURLResponse else { return .hardFailure }
             if http.statusCode == 404 { return .noEntry }
@@ -416,8 +422,12 @@ nonisolated enum CyanicLyricsFetchers {
             guard source.contains("<tt"), trimmed != "歌词不存在" else { return .noEntry }
             return .found(source)
         } catch is CancellationError {
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .lyrics, bytesIn: 0, bytesOut: 0, failed: false)
             return .hardFailure
         } catch {
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .lyrics, bytesIn: 0, bytesOut: 0, failed: true)
             return .hardFailure
         }
     }
@@ -430,10 +440,13 @@ nonisolated enum CyanicLyricsFetchers {
         }
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.setValue("text/plain", forHTTPHeaderField: "Accept")
-        BatteryUsageStore.shared.noteNetworkRequest()
+        // fix222 面 C：歌词分桶迁移（口径同 fetchAMLLTTML）。
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            BatteryUsageStore.shared.noteNetworkBytes(up: 0, down: Int64(data.count))
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .lyrics, bytesIn: Int64(data.count), bytesOut: 0,
+                failed: !(200..<300).contains(status) && status != 404)
             try Task.checkCancellation()
             guard let http = response as? HTTPURLResponse else { return .hardFailure }
             if http.statusCode == 404 { return .noEntry }
@@ -442,8 +455,12 @@ nonisolated enum CyanicLyricsFetchers {
             guard let yrc = convertLYSToYRC(lys) else { return .noEntry }
             return .found(yrc)
         } catch is CancellationError {
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .lyrics, bytesIn: 0, bytesOut: 0, failed: false)
             return .hardFailure
         } catch {
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .lyrics, bytesIn: 0, bytesOut: 0, failed: true)
             return .hardFailure
         }
     }
@@ -604,9 +621,24 @@ nonisolated enum CyanicLyricsFetchers {
     private static func lrclibData(_ url: URL) async throws -> Data? {
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.setValue("Cyanic (iOS music player)", forHTTPHeaderField: "User-Agent")
-        BatteryUsageStore.shared.noteNetworkRequest()
-        let (data, response) = try await URLSession.shared.data(for: request)
-        BatteryUsageStore.shared.noteNetworkBytes(up: 0, down: Int64(data.count))
+        // fix222 面 C：歌词分桶迁移。lrclibData 以 throw
+        // 表达失败：传输 throw 在 catch 内记 failed 后
+        // 原样上抛；拿到响应后按状态记一次（404 记
+        // 非 failed，与 AMLL 两路同口径）。
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            let cancelled = error is CancellationError
+                || (error as? URLError)?.code == .cancelled
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .lyrics, bytesIn: 0, bytesOut: 0, failed: !cancelled)
+            throw error
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: .lyrics, bytesIn: Int64(data.count), bytesOut: 0,
+            failed: !(200..<300).contains(status) && status != 404)
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else {
             throw LyricSourceError.invalidResponse
