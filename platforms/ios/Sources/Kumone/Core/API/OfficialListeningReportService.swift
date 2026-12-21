@@ -342,9 +342,9 @@ enum OfficialJSON {
         return min(max(seconds, 0), 40 * 366 * 24 * 3_600)
     }
 
-    static func dictArrays(in value: Any, depth: Int = 0) -> [[String: Any]] {
+    static func dictArrays(in value: Any, depth: Int = 0) -> [[[String: Any]]] {
         guard depth <= 5 else { return [] }
-        var result: [[String: Any]] = []
+        var result: [[[String: Any]]] = []
         if let dict = value as? [String: Any] {
             for child in dict.values {
                 result.append(contentsOf: dictArrays(in: child, depth: depth + 1))
