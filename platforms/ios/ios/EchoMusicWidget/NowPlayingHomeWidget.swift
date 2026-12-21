@@ -67,33 +67,24 @@ struct NowPlayingProvider: TimelineProvider {
     func getTimeline(in context: Context,
                      completion: @escaping (Timeline<NowPlayingEntry>) -> Void) {
         let entry = loadEntry()
-        // fix192：播放中按秒排 entry 驱动弧形进度与大尺寸
-        // 时间标签（单条 timeline 内 entry 不吃刷新预算，
-        // 与 CodaTweak 转动唱片同招）；长曲步长放大封顶
-        // 约 600 条。非播放态维持 15 分钟兜底重读。
+        // fix201：单 entry 自走——进度条/时间文本/弧形进度
+        // 全部由 timerInterval 系统驱动（见 progressBar 与
+        // ArcProgressStyle），不再逐秒排 entry。fix192 的
+        // 逐秒 entry 每秒整视图重渲染（封面模糊重算），
+        // 与 timerInterval 双驱动致跑秒卡顿跳秒（用户
+        // 2026-12-21 10:38 实测）。播放中 policy 定在曲终
+        // 时刻重读（切歌/暂停/seek 由 app 侧签名变化主动
+        // reloadTimelines，不靠本 policy）；状态已过期
+        // （曲终已过而 app 未发布新状态）时 60 秒后重读
+        // 兜底。非播放态维持 15 分钟兜底重读。
         if let state = entry.state, state.isPlaying, state.duration > 0 {
             let now = Date()
             let end = state.virtualStartDate.addingTimeInterval(state.duration)
-            if end > now {
-                let step = max(1.0, state.duration / 600)
-                var entries: [NowPlayingEntry] = []
-                var cursor = now
-                while cursor < end {
-                    entries.append(NowPlayingEntry(
-                        date: cursor,
-                        state: state,
-                        artworkData: entry.artworkData,
-                        prefersDarkForeground: entry.prefersDarkForeground))
-                    cursor = cursor.addingTimeInterval(step)
-                }
-                entries.append(NowPlayingEntry(
-                    date: end,
-                    state: state,
-                    artworkData: entry.artworkData,
-                    prefersDarkForeground: entry.prefersDarkForeground))
-                completion(Timeline(entries: entries, policy: .atEnd))
-                return
-            }
+            let policy: TimelineReloadPolicy = end > now
+                ? .after(end)
+                : .after(now.addingTimeInterval(60))
+            completion(Timeline(entries: [entry], policy: policy))
+            return
         }
         let policy: TimelineReloadPolicy = .after(Date().addingTimeInterval(900))
         completion(Timeline(entries: [entry], policy: policy))
@@ -284,15 +275,30 @@ struct NowPlayingWidgetView: View {
                 .clipped()
                 .clipShape(CoverArcShape(dip: 11.5))
             if let state = entry.state {
-                CoverArcProgressShape(dip: 11.5)
-                    .stroke(fg.opacity(0.30),
-                            style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
+                if let range = state.progressRange {
+                    // fix201：弧形进度改系统驱动——自定义
+                    // ProgressViewStyle 接收 timerInterval 的
+                    // fractionCompleted 逐秒更新，不靠逐秒
+                    // entry 重渲染（与进度条/时间文本同源，
+                    // 三者同拍）。
+                    ProgressView(timerInterval: range, countsDown: false) {
+                        EmptyView()
+                    } currentValueLabel: {
+                        EmptyView()
+                    }
+                    .progressViewStyle(ArcProgressStyle(dip: 11.5, tint: fg))
                     .frame(width: width, height: height)
-                CoverArcProgressShape(dip: 11.5)
-                    .trim(from: 0, to: state.fraction(at: entry.date))
-                    .stroke(fg,
-                            style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
-                    .frame(width: width, height: height)
+                } else {
+                    CoverArcProgressShape(dip: 11.5)
+                        .stroke(fg.opacity(0.30),
+                                style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
+                        .frame(width: width, height: height)
+                    CoverArcProgressShape(dip: 11.5)
+                        .trim(from: 0, to: state.fraction(at: entry.date))
+                        .stroke(fg,
+                                style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
+                        .frame(width: width, height: height)
+                }
             }
         }
         .frame(width: width, height: height)
@@ -866,5 +872,26 @@ struct CoverArcProgressShape: Shape {
         path.addQuadCurve(to: CGPoint(x: rect.maxX - inset, y: rect.maxY - dip),
                           control: CGPoint(x: rect.midX, y: rect.maxY + dip))
         return path
+    }
+}
+
+/// 弧形进度样式（fix201）：播放中由 ProgressView 的
+/// timerInterval 逐秒驱动 fractionCompleted，弧线与
+/// 进度条/时间文本同源同拍，不再靠逐秒 timeline entry
+/// 整视图重渲染。底轨与前景描边与暂停态静态形态一致。
+struct ArcProgressStyle: ProgressViewStyle {
+    var dip: CGFloat
+    var tint: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        ZStack {
+            CoverArcProgressShape(dip: dip)
+                .stroke(tint.opacity(0.30),
+                        style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
+            CoverArcProgressShape(dip: dip)
+                .trim(from: 0, to: configuration.fractionCompleted ?? 0)
+                .stroke(tint,
+                        style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
+        }
     }
 }
