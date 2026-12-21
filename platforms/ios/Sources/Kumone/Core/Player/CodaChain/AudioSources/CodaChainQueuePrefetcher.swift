@@ -196,6 +196,16 @@ final class CodaChainQueuePrefetcher {
             lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
     }
 
+    /// fix227 item 1: the metered-network gate's single
+    /// source — expensive (cellular/hotspot) or
+    /// constrained (Low Data Mode) path. The first
+    /// ask starts the path monitor so callers that
+    /// never drove `update` still get a live answer.
+    var isMeteredNow: Bool {
+        startPathMonitorIfNeeded()
+        return pathExpensive || pathConstrained
+    }
+
     private func startPathMonitorIfNeeded() {
         guard !pathMonitorStarted else { return }
         pathMonitorStarted = true
