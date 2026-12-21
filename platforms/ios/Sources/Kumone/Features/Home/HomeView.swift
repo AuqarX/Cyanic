@@ -4737,13 +4737,16 @@ struct HeroPlayCard: View {
                 // 新；底部渐隐保证深浅两模式封面上可
                 // 读，更新直接替换不淡化（#123 同口径）。
                 VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                    Text(verbatim: captionTitle)
-                        .font(AppFont.font(size: 12, weight: .semibold))
+                    // 字体定版（fix217）：左下歌名/歌手走
+                    // ModeCardFont 分段——中文 MiSans
+                    // Medium 500、拉丁 Poppins ExtraBold
+                    // （包内静态字实际 800 档）、数字
+                    // Poppins Bold 700，与左上两行同体系。
+                    Text(ModeCardFont.attributed(captionTitle, size: 12))
                         .foregroundStyle(.white)
                         .lineLimit(1)
                     if let captionSubtitle, !captionSubtitle.isEmpty {
-                        Text(verbatim: captionSubtitle)
-                            .font(AppFont.font(size: 10.5))
+                        Text(ModeCardFont.attributed(captionSubtitle, size: 10.5))
                             .foregroundStyle(.white.opacity(0.8))
                             .lineLimit(1)
                     }
