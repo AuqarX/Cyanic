@@ -442,7 +442,9 @@ struct NowPlayingWidgetView: View {
     }
 
     /// 进度时间行（fix196 单一时间源）：已播左、-剩余右，
-    /// 分列进度条下方。播放中走系统 timerInterval 文本
+    /// 分列进度条下方，两端与进度条两端同宽贴齐
+    /// （fix198 右端段落右对齐，见 remainingText）。
+    /// 播放中走系统 timerInterval 文本
     /// 自走（不靠逐秒 entry 重渲染、无双写闪烁），暂停
     /// 或时长未知时静态文本；等宽数字 + 定宽框防跳动。
     private func timeLabels(state: NowPlayingWidgetState) -> some View {
@@ -467,16 +469,22 @@ struct NowPlayingWidgetView: View {
         }
     }
 
+    /// 剩余时间（fix198）：单段拼接文本 + 段落右对齐。
+    /// timerInterval 文本视图会被撑到框宽、字形在框内
+    /// 靠左，frame 的 trailing 对齐贴不到字形右缘
+    /// （真机量测右缘比进度条右端内收约 25pt）；拼接成
+    /// 一段后段落右对齐使字形右缘贴框右缘，负号与
+    /// 数字同段不脱节。
     @ViewBuilder
     private func remainingText(state: NowPlayingWidgetState) -> some View {
         if let range = state.progressRange {
-            HStack(spacing: 0) {
-                Text(verbatim: "-")
-                Text(timerInterval: range, countsDown: true, showsHours: false)
-            }
+            (Text(verbatim: "-")
+                + Text(timerInterval: range, countsDown: true, showsHours: false))
+                .multilineTextAlignment(.trailing)
         } else {
             Text(verbatim: "-" + Self.timeText(
                 max(state.duration - state.elapsedSeconds(at: entry.date), 0)))
+                .multilineTextAlignment(.trailing)
         }
     }
 
