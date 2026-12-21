@@ -200,8 +200,12 @@ final class HomeWidgetStatePublisher {
         WidgetCenter.shared.reloadTimelines(ofKind: Self.widgetKind)
     }
 
-    /// 状态冗余写入全部候选：defaults（set + synchronize 跨进程
-    /// 立即可见）与容器文件双写，任一成功即计一个目标。
+    /// 状态冗余写入全部候选：defaults 与容器文件双写，
+    /// 任一成功即计一个目标。fix201：去掉 synchronize()
+    /// 阻塞刷盘（每候选一次、最多 5 次，是星星翻面延迟
+    /// 的一环）——defaults 经 cfprefsd 跨进程传播、容器
+    /// 文件原子写立即可见，扩展 loadState 双通道按
+    /// updatedEpoch 取最新，去掉不影响可见性。
     private func writeStateToCandidates(_ data: Data) -> Int {
         var written = 0
         for id in Self.candidateGroupIDs {
@@ -210,7 +214,6 @@ final class HomeWidgetStatePublisher {
             var targetWritten = false
             if let defaults = UserDefaults(suiteName: id) {
                 defaults.set(data, forKey: Self.defaultsKey)
-                _ = defaults.synchronize()
                 targetWritten = true
             }
             let url = container.appendingPathComponent(Self.stateRelativePath)
@@ -599,13 +602,22 @@ extension PlayerService {
 
     /// 小组件星星（fix192）：切换当前曲目收藏（本地优先 +
     /// 异步官方同步，复用 TrackFavoriteAction），随后重发
-    /// 状态使星星即时翻面。冷启动先等队列恢复落定再取曲目。
+    /// 状态使星星即时翻面。fix201：收藏只需当前曲目、
+    /// 不等完整队列恢复落定（冷启动恢复解码可达数秒，
+    /// 是星星不灵敏主因）；currentTrack 未就绪时只等
+    /// 它出现（≤1.2s），就绪即翻。重发由
+    /// TrackFavoriteAction.setLiked 内部完成（record 后
+    /// republish），此处不重复调用。
     func widgetToggleFavorite() async {
         activateRuntimeIfNeeded()
-        await waitForLaunchRestoreSettled()
+        if currentTrack == nil {
+            let deadline = Date().addingTimeInterval(1.2)
+            while currentTrack == nil, Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
         guard let track = currentTrack else { return }
         TrackFavoriteAction.toggle(track)
-        republishWidgetState()
     }
 
     func openNowPlayingFromWidget() async {
