@@ -293,19 +293,66 @@ struct SynchronizedLyricText: View {
     /// 逐字同步精度不变（同一时刻、同一公式）；
     /// 非逐字行时间线恒暂停、只渲染一次，视图
     /// 结构恒定不随逐字开关切换身份。
+    /// 静止段唤醒时刻（fix225）：静止帧跳过开、
+    /// 播放中、逐字呈现且本行处于已落定的字间
+    /// 静止段时，返回下一视觉事件对应的墙钟时
+    /// 刻，时间线改走显式事件调度（静止段内不
+    /// 再逐帧重算文本渲染器）；其余情况返回 nil
+    /// 走连续动画时间线。唤醒时刻按播放速率换
+    /// 算，事件帧由显式条目在事件时刻直接呈现，
+    /// 随后的短突发条目覆盖父视图切回连续时间
+    /// 线前的数百毫秒，逐字推进零延迟。
+    private var staticWakeDate: Date? {
+        guard settings.lyricsStaticFrameSkipEnabled,
+              presentsTimedLyrics,
+              player.isPlaying,
+              isAnimationActive,
+              scenePhase == .active else { return nil }
+        let now = Date()
+        let advance = settings.wordByWordLyricsAdvanceTime
+            + (motionProfile?.animationHeadstart ?? 0)
+        let lyricTime = player.estimatedProgress(at: now) + advance
+        guard let until = LyricsStaticFrameGate.staticUntil(
+            line: line,
+            time: lyricTime
+        ) else { return nil }
+        let rate = max(player.playbackRate, 0.1)
+        let delay = max((until - lyricTime) / rate, 0.05)
+        return now.addingTimeInterval(delay)
+    }
+
     private var primaryContent: some View {
-        TimelineView(
-            .animation(
-                minimumInterval: effectiveLyricsRefreshRate.timelineMinimumInterval,
-                paused: !presentsTimedLyrics
-                    || !player.isPlaying || !isAnimationActive
-                    || scenePhase != .active
-            )
-        ) { timeline in
-            let playbackTime = player.estimatedProgress(at: timeline.date)
-                + settings.wordByWordLyricsAdvanceTime
-                + (motionProfile?.animationHeadstart ?? 0)
-            supplementalContent(playbackTime: playbackTime)
+        Group {
+            if let wakeDate = staticWakeDate {
+                TimelineView(
+                    .explicit(
+                        (0..<20).map {
+                            wakeDate.addingTimeInterval(
+                                Double($0) / 30.0
+                            )
+                        }
+                    )
+                ) { timeline in
+                    let playbackTime = player.estimatedProgress(at: timeline.date)
+                        + settings.wordByWordLyricsAdvanceTime
+                        + (motionProfile?.animationHeadstart ?? 0)
+                    supplementalContent(playbackTime: playbackTime)
+                }
+            } else {
+                TimelineView(
+                    .animation(
+                        minimumInterval: effectiveLyricsRefreshRate.timelineMinimumInterval,
+                        paused: !presentsTimedLyrics
+                            || !player.isPlaying || !isAnimationActive
+                            || scenePhase != .active
+                    )
+                ) { timeline in
+                    let playbackTime = player.estimatedProgress(at: timeline.date)
+                        + settings.wordByWordLyricsAdvanceTime
+                        + (motionProfile?.animationHeadstart ?? 0)
+                    supplementalContent(playbackTime: playbackTime)
+                }
+            }
         }
     }
 

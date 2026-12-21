@@ -235,6 +235,8 @@ final class AppSettings {
         static let lyricsLRCLIBSourceEnabled = "lyricsLRCLIBSourceEnabled"
         static let lyricsQQMusicSourceEnabled = "lyricsQQMusicSourceEnabled"
         static let lyricsRefreshRate = "lyricsRefreshRate"
+        static let lyricsStaticFrameSkipEnabled =
+            "lyricsStaticFrameSkipEnabled"
         static let lyricsRomanizationDisplayMode =
             "lyricsRomanizationDisplayMode"
         static let lyricsRomanizationEnabled = "lyricsRomanizationEnabled"
@@ -989,6 +991,19 @@ final class AppSettings {
         didSet { defaults.set(lyricsRefreshRate.rawValue, forKey: Key.lyricsRefreshRate) }
     }
 
+    /// 静止帧跳过（fix225）：逐字歌词字间静止段
+    /// 把渲染降到事件驱动，事件时刻恢复连续帧。
+    /// 默认开；关时恢复 fix223 的连续帧率行为
+    /// （默认 60fps / Melisma fpsCap 60、间奏 15）。
+    var lyricsStaticFrameSkipEnabled: Bool {
+        didSet {
+            defaults.set(
+                lyricsStaticFrameSkipEnabled,
+                forKey: Key.lyricsStaticFrameSkipEnabled
+            )
+        }
+    }
+
     var playerScreenAwakeMode: PlayerScreenAwakeMode {
         didSet {
             defaults.set(
@@ -1521,6 +1536,10 @@ final class AppSettings {
         lyricsRefreshRate = LyricsRefreshRate(
             rawValue: defaults.object(forKey: Key.lyricsRefreshRate) as? Int ?? 0
         ) ?? .defaultValue
+        lyricsStaticFrameSkipEnabled =
+            defaults.object(
+                forKey: Key.lyricsStaticFrameSkipEnabled
+            ) as? Bool ?? true
         if let storedScreenAwakeMode = defaults.string(
             forKey: Key.playerScreenAwakeMode
         ), let screenAwakeMode = PlayerScreenAwakeMode(
@@ -1712,6 +1731,7 @@ final class AppSettings {
         lyricsAdvanceTime = 0.2
         lyricsAdvanceTimeAppliesToWordByWord = false
         lyricsRefreshRate = .defaultValue
+        lyricsStaticFrameSkipEnabled = true
         floatingLyrics.reset()
         lyricsNotifications.reset()
         playerScreenAwakeMode = .lyrics

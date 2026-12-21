@@ -67,6 +67,14 @@ struct MelismaLyricsSurface {
         /// value almost immediately.
         var restoreBlurUntil: Date?
         var lastScenePhase: ScenePhase = .active
+        /// 静止帧跳过（fix225）：静止段内停显示
+        /// 链路（automaticDisplayUpdates=false），
+        /// 唤醒任务在下一歌词事件时刻恢复；update()
+        /// 每次重估，状态变化（滚动/暂停/切歌/门
+        /// 控）即取消唤醒并恢复显示链路。
+        var staticHoldWakeTask: Task<Void, Never>?
+        var staticHoldUntil: TimeInterval?
+        var staticHoldRate: Double = 1
         // onLineTap 闭包在双端引用这两项（macOS 恒为默认 false/nil），
         // 故不放进 iOS 条件编译块。
         var isInterfaceHidden = false
@@ -282,13 +290,13 @@ struct MelismaSurfaceUpdater {
     /// 行间间奏须空白 >3s、且距下一行开始 >1s
     /// （下一行弹簧启动前恢复全帧）、距上一行
     /// 唱完 >0.6s（弹簧落定后才降）；背景和声
-    /// 唱段计入唱完时刻。MelismaKit 1.1.1 无
-    /// 「静止帧跳过」宿主开关（Performance 仅
-    /// fpsCap/cacheBudget/overscan/renderScale，
-    /// 包内仅在暂停且落定时停显示链路），播放中
-    /// 的逐字间隙帧跳过依赖包能力、宿主无开关
-    /// 可开（见 fix223 NOTES 缺口明示）；间奏降
-    /// 帧走 fpsCap 是宿主可达的最细粒度。
+    /// 唱段计入唱完时刻。MelismaKit 1.1.1 包内
+    /// 无「静止帧跳过」开关（Performance 仅
+    /// fpsCap/cacheBudget/overscan/renderScale）；
+    /// fix225 起宿主层以 LyricsStaticFrameGate
+    /// 判定字间静止段并停启显示链路（见下方静
+    /// 止停启段），长间奏仍走本判定降 15fps 保
+    /// 间奏点呼吸动画。
     private static func isInLongInterlude(
         lines: [LyricLine],
         time: TimeInterval
@@ -617,6 +625,66 @@ struct MelismaSurfaceUpdater {
         }
         state.wasGated = gated
         if view.configuration != config { view.configuration = config }
+        // 静止帧跳过（fix225）：字间已落定的静止段
+        // 停显示链路，下一歌词事件时刻由唤醒任务
+        // 恢复，事件帧零延迟呈现（渲染器按时钟样
+        // 本插值，恢复首帧即事件时刻画面）。长间
+        // 奏不进静止停启——间奏点呼吸动画走
+        // fix223 的 15fps；手动浏览、转场门控、暂
+        // 停与非逐字歌词不进。开关关时恒不进，
+        // 行为与 fix223 一致。update() 随进度发布
+        // 节拍重估：静止解除（滚动/暂停/切歌/门
+        // 控/开关关）即取消唤醒并恢复显示链路。
+        let lyricTimeNow = max(0, player.estimatedProgress() + state.advance)
+        let staticUntil: TimeInterval? = {
+            guard settings.lyricsStaticFrameSkipEnabled,
+                  displayActive,
+                  !gated,
+                  player.isPlaying,
+                  view.isFollowing,
+                  state.hasWordTiming,
+                  !Self.isInLongInterlude(
+                    lines: lines,
+                    time: lyricTimeNow
+                  ) else { return nil }
+            return LyricsStaticFrameGate.staticUntil(
+                lines: lines,
+                time: lyricTimeNow
+            )
+        }()
+        if let staticUntil {
+            if view.automaticDisplayUpdates {
+                view.automaticDisplayUpdates = false
+            }
+            let rate = max(player.playbackRate, 0.1)
+            if state.staticHoldUntil != staticUntil
+                || state.staticHoldRate != rate {
+                state.staticHoldUntil = staticUntil
+                state.staticHoldRate = rate
+                state.staticHoldWakeTask?.cancel()
+                let delay = max((staticUntil - lyricTimeNow) / rate, 0.01)
+                state.staticHoldWakeTask = Task { @MainActor [weak state, weak view] in
+                    try? await Task.sleep(
+                        for: .seconds(delay)
+                    )
+                    guard !Task.isCancelled,
+                          let state, let view else { return }
+                    state.staticHoldUntil = nil
+                    state.staticHoldWakeTask = nil
+                    if state.previousActive == true,
+                       state.lastScenePhase == .active {
+                        view.automaticDisplayUpdates = true
+                    }
+                }
+            }
+        } else if state.staticHoldUntil != nil {
+            state.staticHoldUntil = nil
+            state.staticHoldWakeTask?.cancel()
+            state.staticHoldWakeTask = nil
+            if view.automaticDisplayUpdates != displayActive {
+                view.automaticDisplayUpdates = displayActive
+            }
+        }
         // The renderer interpolates between the player's published clock samples.
         _ = player.progress
         let changed = linesChanged
@@ -757,6 +825,7 @@ extension MelismaLyricsSurface: UIViewRepresentable {
     func updateUIView(_ view: LyricsView, context: Context) { update(view, state: context.coordinator) }
     static func dismantleUIView(_ view: LyricsView, coordinator: Coordinator) {
         coordinator.gateTask?.cancel()
+        coordinator.staticHoldWakeTask?.cancel()
         #if os(iOS)
         MainActor.assumeIsolated { coordinator.updateFrameProbe(active: false) }
         #endif
@@ -926,6 +995,7 @@ extension MelismaStageSurface: UIViewRepresentable {
         coordinator: MelismaLyricsSurface.Coordinator
     ) {
         coordinator.gateTask?.cancel()
+        coordinator.staticHoldWakeTask?.cancel()
         #if os(iOS)
         MainActor.assumeIsolated { coordinator.updateFrameProbe(active: false) }
         #endif
@@ -938,6 +1008,7 @@ extension MelismaLyricsSurface: NSViewRepresentable {
     func updateNSView(_ view: LyricsView, context: Context) { update(view, state: context.coordinator) }
     static func dismantleNSView(_ view: LyricsView, coordinator: Coordinator) {
         coordinator.gateTask?.cancel()
+        coordinator.staticHoldWakeTask?.cancel()
         view.releaseRenderingResources()
     }
 }

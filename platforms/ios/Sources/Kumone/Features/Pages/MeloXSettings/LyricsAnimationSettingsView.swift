@@ -37,6 +37,15 @@ struct LyricsAnimationSettingsView: View {
                 .settingFeedback(of: settings.lyricsRefreshRate) { refreshRate in
                     "\(L10n.string("ui.settings.lyrics.animation.refresh_rate"))：\(refreshRate.title)"
                 }
+
+                Toggle(
+                    "静止帧跳过",
+                    isOn: $settings.lyricsStaticFrameSkipEnabled
+                )
+                .settingFeedback(
+                    of: settings.lyricsStaticFrameSkipEnabled,
+                    name: "静止帧跳过"
+                )
             }
 
             if settings.lyricsStyle == .appleMusic,
