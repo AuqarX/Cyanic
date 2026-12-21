@@ -5965,7 +5965,7 @@ final class PlayerService {
         guard powerStateObservers.isEmpty else { return }
         let center = NotificationCenter.default
         for name in [
-            NSProcessInfoPowerStateDidChange,
+            ProcessInfo.powerStateDidChangeNotification,
             ProcessInfo.thermalStateDidChangeNotification,
         ] {
             powerStateObservers.append(center.addObserver(

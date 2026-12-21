@@ -520,8 +520,8 @@ actor ImageCache {
                 byteLedger.touch(memoryKey: larger.memoryKey)
                 return larger.image
             }
-            let downsampleTask = Task.detached(priority: .userInitiated) { () -> (image: PlatformImage?, fetchedLongEdge: Int?, storedLongEdge: Int) in
-                (Self.downsampled(larger.image, maxPixelSize: bucket), nil, larger.longEdge)
+            let downsampleTask = Task.detached(priority: .userInitiated) { () -> (image: PlatformImage?, fetchedLongEdge: Int?, storedLongEdge: Int, networkFailed: Bool) in
+                (Self.downsampled(larger.image, maxPixelSize: bucket), nil, larger.longEdge, false)
             }
             inflight[inflightKey] = downsampleTask
             let downsampled = await downsampleTask.value
