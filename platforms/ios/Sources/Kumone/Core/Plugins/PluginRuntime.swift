@@ -154,6 +154,16 @@ final class PluginRuntime: @unchecked Sendable {
     private var files: [String: URL] = [:]
     private var pages: [String: any PluginPage] = [:]
     private var isClosed = false
+    /// Native timers currently scheduled (fix203 runaway
+    /// brake, mirrors LXScriptRuntime). Queue-confined:
+    /// `handleSync` and the timer fire closure both run
+    /// on `queue`.
+    private var pendingTimerCount = 0
+    private var timerBrakeLogged = false
+    /// Pending-timer brake threshold: past it, new timers
+    /// are floored to 1 s instead of dropped, so a runaway
+    /// plugin slows down without hanging its promises.
+    private static let pendingTimerBrakeThreshold = 256
 
     /// `protocolClasses` replaces the network in tests (recorded responses).
     init(manifest: PluginManifest, directory: URL, dataDirectory: URL, legacyKeys: Set<String>,
@@ -173,6 +183,12 @@ final class PluginRuntime: @unchecked Sendable {
         configuration.timeoutIntervalForResource = Self.uploadTimeout
         if let protocolClasses { configuration.protocolClasses = protocolClasses }
         session = URLSession(configuration: configuration)
+        #if os(iOS)
+        // Register the JS timer throttle's lifecycle
+        // observers at host setup (foreground), so the
+        // first background timer sees the right flag.
+        _ = JSAppActivityMonitor.shared
+        #endif
     }
 
     deinit { session.invalidateAndCancel() }
@@ -430,9 +446,35 @@ final class PluginRuntime: @unchecked Sendable {
             return JSValue(undefinedIn: context)
         case "timer":
             let id = Int(arg(0)?.toInt32() ?? 0)
-            let delay = max(0, min(arg(1)?.toDouble() ?? 0, 24 * 3600 * 1000))
+            let requestedDelay = max(0, min(arg(1)?.toDouble() ?? 0, 24 * 3600 * 1000))
+            // fix203: background timers (interval re-arms
+            // included — the preload re-schedules through
+            // this same sync call) get a 1 s effective
+            // floor; foreground scheduling is unchanged.
+            // The floor lifts while a host call is in
+            // flight (the audit's non-resolve-period
+            // qualifier), so a timer-paced resolve keeps
+            // its native latency. The 24 h cap and the
+            // JSTimerFire counter stay.
+            #if os(iOS)
+            var delay = calls.isEmpty
+                ? JSAppActivityMonitor.shared.throttledDelayMilliseconds(requestedDelay)
+                : requestedDelay
+            #else
+            var delay = requestedDelay
+            #endif
+            if pendingTimerCount >= Self.pendingTimerBrakeThreshold {
+                delay = max(delay, 1000)
+                if !timerBrakeLogged {
+                    timerBrakeLogged = true
+                    Self.log.warning("plugin=\(self.manifest.id, privacy: .public) pending JS timers over brake threshold \(Self.pendingTimerBrakeThreshold); new timers floored to 1s")
+                }
+            }
+            pendingTimerCount += 1
             queue.asyncAfter(deadline: .now() + .milliseconds(Int(delay))) { [weak self] in
-                guard let self, let context = self.context, !self.isClosed else { return }
+                guard let self else { return }
+                self.pendingTimerCount -= 1
+                guard let context = self.context, !self.isClosed else { return }
                 EnergyDiagnostics.shared.noteJSTimerFire()
                 context.objectForKeyedSubscript("__coda_timer__")?.call(withArguments: [id])
             }

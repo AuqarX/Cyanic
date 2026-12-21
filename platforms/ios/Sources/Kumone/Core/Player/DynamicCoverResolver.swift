@@ -58,16 +58,20 @@ enum DynamicCoverResolver {
     /// 《天外来物》 QQ-priority miss). 60 s still prevents a
     /// burst of duplicate exports inside one resolve.
     private static let materializeTransientTTL: TimeInterval = 60
-    /// Cooldown for inconclusive QQ lookups (catalogue search
-    /// failure, song-detail failure with the album level still
-    /// unchecked). These guard one-request endpoints against
-    /// duplicate fires inside a single resolve burst, so 15 s
-    /// is enough — and it expires before the bounded upgrade's
-    /// first attempt (~25 s), which is what lands the QQ shape
-    /// on the lock screen. The old 10-minute value defeated both
-    /// same-play retries (F3 at 5 s, upgrade at 25 s) after a
-    /// single transient failure.
-    private static let qqLookupRetryCooldown: TimeInterval = 15
+    /// Daily budget for inconclusive QQ lookups (fix203):
+    /// catalogue search failure, candidates all missing
+    /// songmid, or a VID lookup that could not check both
+    /// levels. The old 15 s cooldown expired before every
+    /// F1 retry round (25/70/150 s) and before the next
+    /// play, so one track whose QQ leg stayed inconclusive
+    /// re-ran the whole lookup on every play all day
+    /// (2026-12-21 power audit: cover wall-clock 21.5 % of
+    /// background playback). Three attempts per recording
+    /// per local day keep same-play recovery (first resolve
+    /// plus two F1 rounds) while later plays skip the QQ
+    /// leg until tomorrow. Definitive verdicts keep their
+    /// own 24 h / 7 d negatives and never consume budget.
+    private static let qqInconclusiveDailyLimit = 3
     /// How long a resolved real-cover source descriptor (QQ
     /// VIDs, NetEase path hash) is trusted for the
     /// zero-network cache fast path. Matches the
@@ -693,14 +697,76 @@ enum DynamicCoverResolver {
         isTimestampCached(qqMatchNegativeKey(for: track), ttl: qqMatchNegativeTTL)
     }
 
-    /// A failed QQ search cools down briefly
-    /// (`qqLookupRetryCooldown`): without it, one play could
-    /// fire the search three times — first resolve, F3 retry,
-    /// background upgrade — into a failing endpoint (P2-4).
-    /// The cooldown stays shorter than the upgrade's first
-    /// attempt so the same play still recovers.
-    private static func qqMatchFailKey(for track: Track) -> String {
-        "dynamicCover.qqmatch.fail.v1.\(qqMatchCacheKey(for: track))"
+    /// One inconclusive QQ attempt is one ordinal timestamp
+    /// entry under today's recording key
+    /// (`qqInconclusiveDailyLimit` entries at most), stored
+    /// in the bounded timestamp store so the count survives
+    /// relaunches and resets with the local calendar day.
+    /// The recording key is `qqMatchCacheKey`, shared by the
+    /// catalogue-match leg and the VID leg: one budget per
+    /// recording, whichever entrance spends it. Ordinal
+    /// entries keep the store's value a real timestamp, so
+    /// the 7-day prune and the 500-entry cap treat them
+    /// like every other entry; yesterday's entries simply
+    /// stop matching today's key.
+    private static func qqInconclusiveDayKey(for track: Track) -> String {
+        let parts = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+        let month = parts.month ?? 0
+        let dayOfMonth = parts.day ?? 0
+        let day = "\(parts.year ?? 0)-\(month < 10 ? "0" : "")\(month)-\(dayOfMonth < 10 ? "0" : "")\(dayOfMonth)"
+        return "dynamicCover.inconclusive.day.v1.\(day).\(qqMatchCacheKey(for: track))"
+    }
+
+    /// Inconclusive QQ attempts already spent on this
+    /// recording today (0...`qqInconclusiveDailyLimit`).
+    private static func qqInconclusiveAttemptsToday(for track: Track) -> Int {
+        let base = qqInconclusiveDayKey(for: track)
+        var count = 0
+        for ordinal in 1...qqInconclusiveDailyLimit
+        where timestampValue("\(base).\(ordinal)") != nil {
+            count += 1
+        }
+        return count
+    }
+
+    /// Records one inconclusive QQ attempt and returns
+    /// today's count after recording. The read-modify-write
+    /// runs under `storeLock` so parallel legs cannot
+    /// overspend the budget; a query already in flight when
+    /// the last slot is taken still completes and its
+    /// result is used once.
+    @discardableResult
+    private static func recordQQInconclusiveAttempt(for track: Track) -> Int {
+        ensureStoresLoaded()
+        let base = qqInconclusiveDayKey(for: track)
+        storeLock.lock()
+        var count = 0
+        var firstFree: Int?
+        for ordinal in 1...qqInconclusiveDailyLimit {
+            if timestampMemory["\(base).\(ordinal)"] != nil {
+                count += 1
+            } else if firstFree == nil {
+                firstFree = ordinal
+            }
+        }
+        if let slot = firstFree {
+            let key = "\(base).\(slot)"
+            timestampMemory[key] = Date().timeIntervalSince1970
+            timestampTombstones.remove(key)
+            pruneTimestampStore(&timestampMemory)
+            legacyKeysToDelete.insert(key)
+            schedulePersistLocked()
+            count += 1
+        }
+        storeLock.unlock()
+        return count
+    }
+
+    /// Shared budget-exhausted journal line for both QQ
+    /// entrances, so the daily negative-cache hits are
+    /// countable in one template.
+    private static func logQQInconclusiveBudgetHit(for track: Track, attempts: Int, entrance: String) {
+        logDiag("QQ 真动态未确证负缓存命中", detail: "歌曲：\(track.name)\n今日未确证尝试已达 \(attempts)/\(qqInconclusiveDailyLimit) 次（\(entrance)入口拦截，跨播保留、次日重置），今日不再查询 QQ，锁屏走回退链路")
     }
 
     /// Whether the track carries enough information to search
@@ -715,8 +781,9 @@ enum DynamicCoverResolver {
     /// first, then one anonymous QQ catalogue search scored
     /// under the strict rules. A completed search with no
     /// confident candidate records the 24-hour negative
-    /// verdict; a failed search records nothing and retries
-    /// on the next play.
+    /// verdict; a failed or shape-broken search spends one
+    /// inconclusive-budget attempt (`qqInconclusiveDailyLimit`
+    /// per recording per day, fix203).
     private static func resolveQQTextMatch(for track: Track) async -> QQTextMatch? {
         if let cached = cachedQQTextMatch(for: track) { return cached }
         guard qqTextMatchPossible(for: track) else { return nil }
@@ -724,8 +791,10 @@ enum DynamicCoverResolver {
             logger.info("QQ text match negative-cached track=\(track.name, privacy: .public)")
             return nil
         }
-        if isTimestampCached(qqMatchFailKey(for: track), ttl: qqLookupRetryCooldown) {
-            logger.info("QQ text match search cooled down track=\(track.name, privacy: .public)")
+        let attemptsToday = qqInconclusiveAttemptsToday(for: track)
+        if attemptsToday >= qqInconclusiveDailyLimit {
+            logger.info("QQ text match inconclusive budget spent track=\(track.name, privacy: .public)")
+            logQQInconclusiveBudgetHit(for: track, attempts: attemptsToday, entrance: "目录匹配")
             return nil
         }
         let keyword = "\(searchTitle(for: track.name)) \(track.artists.first?.name ?? "")"
@@ -736,8 +805,8 @@ enum DynamicCoverResolver {
         } catch is CancellationError {
             return nil
         } catch {
-            setTimestampCache(qqMatchFailKey(for: track))
-            logDiag("QQ 跨平台匹配查询失败", detail: "歌曲：\(track.name)\nQQ 目录搜索失败：\(error.localizedDescription)\n已记 15 秒失败冷却，本次播放的补跑重试会重新搜索，锁屏暂走回退链路", warning: true)
+            let used = recordQQInconclusiveAttempt(for: track)
+            logDiag("QQ 跨平台匹配查询失败", detail: "歌曲：\(track.name)\nQQ 目录搜索失败：\(error.localizedDescription)\n已记今日未确证尝试 \(used)/\(qqInconclusiveDailyLimit)，达上限后今日不再查询，锁屏暂走回退链路", warning: true)
             return nil
         }
         guard !Task.isCancelled else { return nil }
@@ -762,12 +831,12 @@ enum DynamicCoverResolver {
             // but no candidate carried the key a match could
             // attach to. A 24-hour negative would hide a match
             // the next healthy response would find, so this
-            // takes the short fail cooldown instead.
+            // spends one inconclusive-budget attempt instead.
             if !candidates.isEmpty,
                rejectionCounts.count == 1,
                rejectionCounts[qqMissingSongMidReason] != nil {
-                setTimestampCache(qqMatchFailKey(for: track))
-                logDiag("QQ 跨平台匹配未确证", detail: "歌曲：\(track.name)\nQQ 候选 \(candidates.count) 首全部缺 songmid（\(tally)），无法判定同一录音\n只记 15 秒失败冷却、不写 24 小时负缓存，本次播放补跑时重试", warning: true)
+                let used = recordQQInconclusiveAttempt(for: track)
+                logDiag("QQ 跨平台匹配未确证", detail: "歌曲：\(track.name)\nQQ 候选 \(candidates.count) 首全部缺 songmid（\(tally)），无法判定同一录音\n只记今日未确证尝试 \(used)/\(qqInconclusiveDailyLimit)、不写 24 小时负缓存，预算内补跑时重试", warning: true)
                 return nil
             }
             setTimestampCache(qqMatchNegativeKey(for: track))
@@ -810,7 +879,10 @@ enum DynamicCoverResolver {
         if let songID = match.songID { fields["songID"] = songID }
         storeSourceDescriptor(qqMatchDescriptorKey(for: track), fields: fields)
         clearNegativeCache(qqMatchNegativeKey(for: track))
-        clearNegativeCache(qqMatchFailKey(for: track))
+        // Today's inconclusive attempts stay spent: the
+        // cached match above short-circuits later searches,
+        // and the VID leg keeps its share of the same
+        // recording budget.
         logDiag("QQ 跨平台匹配已定位", detail: "歌曲：\(track.name)\n命中 QQ songmid：\(songMid)（\(best.candidate.name) / \(best.candidate.artistNames)）\n匹配依据：\(best.basis)\nQQ 候选 \(candidates.count) 首，通过严格匹配 \(passing.count) 首")
         return match
     }
@@ -1952,13 +2024,15 @@ enum DynamicCoverResolver {
             logDiag("QQ 真动态封面负缓存命中", detail: "歌曲：\(track.name)\n此前 vs 非空但 25/10 槽位为空（24 小时内不重复查询，F6），锁屏用合成动态封面")
             return []
         }
-        // An earlier lookup that could not check the album level
-        // (its negative cache skipped the request) cools down
-        // briefly instead of negative-caching: the album may still
-        // carry the cover.
-        let inconclusiveKey = "dynamicCover.inconclusive.qq.song.\(songMid)"
-        if isTimestampCached(inconclusiveKey, ttl: qqLookupRetryCooldown) {
-            logDiag("QQ 真动态封面暂缓查询", detail: "歌曲：\(track.name)\n此前查询未能核对专辑级封面，15 秒冷却中，锁屏暂用回退封面，本次播放补跑时重试")
+        // Earlier lookups that could not check both levels
+        // spend the recording's daily inconclusive budget
+        // (fix203) instead of negative-caching: the album
+        // may still carry the cover, but a leg that stays
+        // inconclusive stops re-querying after
+        // `qqInconclusiveDailyLimit` attempts today.
+        let attemptsToday = qqInconclusiveAttemptsToday(for: track)
+        if attemptsToday >= qqInconclusiveDailyLimit {
+            logQQInconclusiveBudgetHit(for: track, attempts: attemptsToday, entrance: "VID 查询")
             return []
         }
         // The album negative cache only skips the album request; a song
@@ -1983,9 +2057,15 @@ enum DynamicCoverResolver {
                 songMid: songMid, songID: songIDOverride ?? track.id,
                 albumMid: knownAlbumMid,
                 includeAlbum: includeAlbum)
+        } catch is CancellationError {
+            // A cancelled resolve (track skipped, upgrade
+            // superseded) is not evidence about the cover:
+            // no budget spent, no journal line.
+            return []
         } catch {
             logger.info("QQ dynamic cover lookup failed song=\(songMid, privacy: .public) error=\(String(describing: error), privacy: .public)")
-            logDiag("真动态封面查询失败（QQ）", detail: "歌曲：\(track.name)\n\(error.localizedDescription)\n未记负缓存，下次播放重试", warning: true)
+            let used = recordQQInconclusiveAttempt(for: track)
+            logDiag("真动态封面查询失败（QQ）", detail: "歌曲：\(track.name)\n\(error.localizedDescription)\n已记今日未确证尝试 \(used)/\(qqInconclusiveDailyLimit)，预算内下次播放重试", warning: true)
             return []
         }
 
@@ -1998,8 +2078,8 @@ enum DynamicCoverResolver {
         guard portraitVID != nil || squareVID != nil else {
             // Only a lookup that actually checked the album level
             // may record the 7-day verdict. An album-skipped lookup
-            // proves nothing about album-level covers, so it takes
-            // the short inconclusive cooldown and — critically —
+            // proves nothing about album-level covers, so it spends
+            // one inconclusive-budget attempt and — critically —
             // does not refresh the album entry that caused the skip.
             if vids.albumChecked && vids.songChecked {
                 // vs carries VIDs but neither cover slot (25/10)
@@ -2026,8 +2106,8 @@ enum DynamicCoverResolver {
                 clearSourceDescriptor("dynamicCover.source.qq.v1.\(songMid)")
                 logDiag("QQ 无真动态封面", detail: "歌曲：\(track.name)\n歌曲级 vs 共 \(vids.songVSCount) 条（非空下标 \(vids.vsNonEmptyIndices)），专辑级已查（专辑定位：\(vids.albumMidSource)），均无动态封面视频\n已记 \(slotMiss ? "24 小时负缓存（vs 非空但 25/10 槽位为空，F6）" : "7 天负缓存")，锁屏改用合成动态封面")
             } else {
-                setTimestampCache(inconclusiveKey)
-                logDiag("QQ 真动态封面未确证", detail: "歌曲：\(track.name)\n歌曲级 vs 共 \(vids.songVSCount) 条（非空下标 \(vids.vsNonEmptyIndices)），歌曲级\(vids.songChecked ? "已查" : "未查（详情失败，F4）")、专辑级\(vids.albumChecked ? "已查" : "未查")，不能确证无封面\n只记 15 秒冷却、不写负缓存，锁屏暂用回退封面，本次播放补跑时重试", warning: true)
+                let used = recordQQInconclusiveAttempt(for: track)
+                logDiag("QQ 真动态封面未确证", detail: "歌曲：\(track.name)\n歌曲级 vs 共 \(vids.songVSCount) 条（非空下标 \(vids.vsNonEmptyIndices)），歌曲级\(vids.songChecked ? "已查" : "未查（详情失败，F4）")、专辑级\(vids.albumChecked ? "已查" : "未查")，不能确证无封面\n只记今日未确证尝试 \(used)/\(qqInconclusiveDailyLimit)、不写负缓存，锁屏暂用回退封面，预算内补跑时重试", warning: true)
             }
             return []
         }

@@ -2611,7 +2611,13 @@ final class PlayerService {
         // 任何可见更新（此前 1 秒空转）。seek 复核检查点
         // 按播放时钟推进（F4-13），暂停期不消耗、恢复后由同步重启续查。
         guard isPlaying, !lyricsStore.lyrics.isEmpty else {
-            return verificationWake.map { min(5, $0) } ?? 5
+            if let verificationWake { return min(5, verificationWake) }
+            #if os(iOS)
+            // fix203: the paused backstop also rides the
+            // shared background beat grid.
+            if isInBackground { return WakeBeatGrid.ceilToBeat(5) }
+            #endif
+            return 5
         }
         var delay: TimeInterval = 1
         if let nextTransitionTime = position.nextTransitionTime {
@@ -2631,8 +2637,23 @@ final class PlayerService {
         }
         #endif
         if let verificationWake {
-            delay = min(delay, verificationWake)
+            // Post-seek drift checkpoints keep their exact
+            // timing; only steady-state wakes ride the grid.
+            return min(delay, verificationWake)
         }
+        #if os(iOS)
+        if isInBackground {
+            // fix203: steady-state lyric wakes (next line
+            // transition, Live Activity heartbeat) land on
+            // the shared 1 s beat grid in the background,
+            // so a lock-screen line change can land up to
+            // 1 s late while the three background loops
+            // wake together. The in-player synchronizer is
+            // unaffected, and seek holds above keep their
+            // 0.1 s polling.
+            return WakeBeatGrid.ceilToBeat(delay)
+        }
+        #endif
         return delay
     }
 
@@ -3040,6 +3061,7 @@ final class PlayerService {
                 // 的动态封面补生成。
                 AudioSpectrum.shared.setAppInForeground(true)
                 guard let self else { return }
+                self.autoMixEngine.setBackgroundBeatAligned(false)
                 self.startPositionTicker()
                 self.applyIOBufferDuration(background: false)
                 NowPlayingManager.shared.resumePendingDynamicArtwork()
@@ -3079,12 +3101,13 @@ final class PlayerService {
                     // 后台保留：音频渲染、曲末 30 秒预备窗口、
                     // 10 秒位置落盘、锁屏歌词行变化推送。
                     AudioSpectrum.shared.setAppInForeground(false)
+                    self.autoMixEngine.setBackgroundBeatAligned(true)
                     self.startPositionTicker()
                     self.applyIOBufferDuration(background: true)
                     DiagnosticLogStore.shared.append(
                         level: .info, category: "后台治理",
                         message: "进后台：已停非必要工作",
-                        detail: "频谱 FFT 停+引擎 tap 卸、位置观察 2s、IO buffer 0.15s、全状态周期落盘停、动态封面仅缓存、歌词视图同步停、跑马灯/封面轮换停；保留音频渲染/曲末预备/10 秒位置落盘/锁屏歌词推送", runCategory: .background)
+                        detail: "频谱 FFT 停+引擎 tap 卸、位置观察/AutoMix 时钟/歌词采样对齐 1s 网格（末 30 秒快速道 0.25s）、IO buffer 0.15s、全状态周期落盘停、动态封面仅缓存、歌词视图同步停、跑马灯/封面轮换停；保留音频渲染/曲末预备/10 秒位置落盘/锁屏歌词推送", runCategory: .background)
                     DiagnosticLogStore.shared.append(
                         level: .info, category: "能耗计数",
                         message: "前台区间能耗计数（进后台结算）",
@@ -3167,8 +3190,11 @@ final class PlayerService {
         // thumb, duration correction, fade self-healing, handoff
         // upkeep). Lyric time is fed by the transition-scheduled
         // sampling loop below; the ticker never rewrites a lyric
-        // sample. Cadence: 0.1 s in the foreground, 2 s in the
-        // background (0.25 s fast lane) — the background body
+        // sample. Cadence: 0.1 s in the foreground; in the
+        // background it rides the shared 1 s beat grid with the
+        // AutoMix clock and lyric sampling (fix203), with a
+        // 0.25 s fast lane for the last 30 s, seek holds and an
+        // armed single-deck fallback — the background body
         // needs nothing finer (handoff windows are tens of
         // seconds wide, the lock screen extrapolates from the
         // Now Playing anchor), and a 10 Hz main-runloop wakeup
@@ -3192,9 +3218,9 @@ final class PlayerService {
     }
 
     /// Starts (or restarts) the position ticker: the chain's
-    /// coarse clock. Cadence mirrors the old observer's —
-    /// 0.1 s foreground, 2 s background, 0.25 s in the
-    /// background fast lane (transition engaged, seek hold,
+    /// coarse clock. Cadence: 0.1 s foreground; background
+    /// on the shared 1 s beat grid (fix203), 0.25 s in the
+    /// fast lane (seek hold, armed single-deck fallback,
     /// or the last 30 s) so handoff windows and the end
     /// watchdog stay timely without a 10 Hz wakeup all night.
     private func startPositionTicker() {
@@ -3216,12 +3242,26 @@ final class PlayerService {
         guard UIApplication.shared.applicationState == .background else {
             return 0.1
         }
-        let fastLane = autoMixCoordinator.isEngaged
-            || pendingSingleDeckFallback != nil
+        // fix203: the background steady state rides the
+        // shared 1 s beat grid (`WakeBeatGrid`) so this
+        // ticker, the AutoMix hand-over clock and lyric
+        // sampling wake together once per second instead
+        // of at three unrelated phases. The fast lane
+        // stays for the last 30 s (handoff windows, end
+        // watchdog), seek holds and an armed single-deck
+        // fallback. AutoMix engagement alone no longer
+        // fast-lanes: away from the seam the per-tick
+        // drive self-throttles to 1 s
+        // (`driveAutoMixPreparation`), every pill-watchdog
+        // threshold is ≥ 1 s, and the seam itself lives
+        // inside the last-30 s lane — engagement used to
+        // hold the ticker at 4 Hz for most of every
+        // AutoMix track.
+        let fastLane = pendingSingleDeckFallback != nil
             || lyricSeekTarget != nil
             || isRestoringSeek
             || remainingSeconds <= 30
-        return fastLane ? 0.25 : 2.0
+        return fastLane ? 0.25 : WakeBeatGrid.delayToNextBeat()
 #else
         return 0.1
 #endif
@@ -3261,9 +3301,9 @@ final class PlayerService {
         // Listening time accumulates by wall-clock difference
         // (systemUptime anchor), so its cadence does not
         // affect the total; keep it on every tick. The tick
-        // itself runs at 0.1 s foreground / 2 s background
-        // (0.25 s in the last-30 s fast lane), so no further
-        // thinning happens here.
+        // itself runs at 0.1 s foreground / 1 s beat grid
+        // background (0.25 s in the last-30 s fast lane),
+        // so no further thinning happens here.
         updateListeningTime()
         if isScrubbing {
             // 拖动手势被打断时 onEnded 可能不来：预览停滞超过 5 秒
@@ -3370,7 +3410,7 @@ final class PlayerService {
         // After an engine-chain track end the queue-end path reset
         // progress to 0; do not bounce it back to the end position.
         let suppressEndedPublish = chainPlaybackEnded && !isPlaying
-        // 后台把进度发布门放宽到约 0.5 Hz（与 2 s tick 对齐）：
+        // 后台把进度发布门放宽到约 0.5 Hz（1.9 秒位置差门，1 s 网格 tick 下约每两拍发布一次）：
         // 锁屏进度由系统按锚点外推，不依赖发布频率；前台
         // 保持 0.45 的细腻度。tab 过渡期（fix176）同后台
         // 口径放宽：0.35s 动画内进度推进不足 1.9 不发布，

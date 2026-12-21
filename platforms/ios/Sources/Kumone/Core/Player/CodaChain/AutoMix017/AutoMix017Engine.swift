@@ -15,6 +15,33 @@
 @preconcurrency import AVFoundation
 import Foundation
 
+/// Shared 1-second wake grid (fix203): in the background
+/// the position ticker, the AutoMix hand-over clock and
+/// lyric sampling sleep to whole-second boundaries of the
+/// monotonic uptime clock, so their wakeups coalesce into
+/// one per second instead of three unrelated phases
+/// (~1.8 wakes/s combined before). Boundaries are
+/// absolute, so any phase slip self-corrects on the next
+/// sleep.
+enum WakeBeatGrid {
+    /// Seconds until the next whole-second uptime
+    /// boundary, in (0, 1].
+    static func delayToNextBeat() -> TimeInterval {
+        let now = ProcessInfo.processInfo.systemUptime
+        let fraction = now - now.rounded(.down)
+        return max(fraction == 0 ? 1 : 1 - fraction, 0.02)
+    }
+
+    /// `delay` rounded up so the wake lands on a beat
+    /// boundary: never earlier than requested, at most
+    /// one second later.
+    static func ceilToBeat(_ delay: TimeInterval) -> TimeInterval {
+        let now = ProcessInfo.processInfo.systemUptime
+        let boundary = (now + delay).rounded(.up)
+        return max(boundary - now, 0.05)
+    }
+}
+
 /// Two `CodaChainDeck`s behind an `AutoMixDeckTransitionController`.
 /// Everything the player does to "the deck" goes to whichever deck
 /// is active; AutoMix loads the other one and hands playback over
@@ -49,6 +76,16 @@ final class AutoMix017Engine {
     private var wantsPlayback = false
     private var clockTask: Task<Void, Never>?
     private var outputVolume: Float = 1
+    /// fix203: background beat-grid alignment for the
+    /// hand-over clock, driven by PlayerService's
+    /// lifecycle observers. Foreground timing is
+    /// unchanged; an in-flight sleep keeps its old
+    /// deadline (≤ 1 s stale) when the flag flips.
+    private var backgroundBeatAligned = false
+
+    func setBackgroundBeatAligned(_ aligned: Bool) {
+        backgroundBeatAligned = aligned
+    }
 
     private var decks: [CodaChainDeck] { controller.decks }
     private var activeDeck: CodaChainDeck { controller.activeDeck }
@@ -273,21 +310,40 @@ final class AutoMix017Engine {
     /// the tight 20 ms poll only covers the last
     /// fraction of a second before the seam, matching
     /// the old loop's start accuracy there.
+    ///
+    /// fix203 background grid: steady-state sleeps land
+    /// on the shared 1 s beat (`WakeBeatGrid`) so this
+    /// clock wakes together with the position ticker
+    /// and lyric sampling. The seam path is untouched:
+    /// a grid sleep never extends past (seam − 0.1 s),
+    /// so the 20 ms tight poll still owns the last
+    /// fraction and the transition starts on the same
+    /// tick as before — dual-deck seam timing error
+    /// stays at the old ≤ 20 ms, not the ≤ 1 s the
+    /// grid would otherwise allow. The loading recheck
+    /// also rides the grid: `load` cancels any prepared
+    /// transition and `prepareAutoMix` calls
+    /// `startIfNeeded` immediately, so noticing
+    /// `.playing` up to 1 s later cannot miss a seam
+    /// (a prepared start is position-based and cannot
+    /// pass while the deck is not playing).
     private func clockDelay() -> TimeInterval {
         guard activeDeck.state == .playing else {
             // Loading (or passing through a pre-play
             // state with autoplay intent): recheck
             // soon; nothing is due yet.
-            return 0.25
+            return backgroundBeatAligned ? WakeBeatGrid.delayToNextBeat() : 0.25
         }
         guard let until = controller.secondsUntilPreparedStart else {
-            return 1.0
+            return backgroundBeatAligned ? WakeBeatGrid.delayToNextBeat() : 1.0
         }
         if until <= 0 { return 0.02 }
         let rate = Double(activeDeck.rate)
         let wallUntil = rate > 0 ? until / rate : until
         if wallUntil <= 0.25 { return 0.02 }
-        return min(max(wallUntil - 0.1, 0.05), 1.0)
+        let seamSleep = min(max(wallUntil - 0.1, 0.05), 1.0)
+        guard backgroundBeatAligned else { return seamSleep }
+        return min(WakeBeatGrid.delayToNextBeat(), seamSleep)
     }
 
     private func isActive(_ deck: CodaChainDeck) -> Bool { deck === activeDeck }

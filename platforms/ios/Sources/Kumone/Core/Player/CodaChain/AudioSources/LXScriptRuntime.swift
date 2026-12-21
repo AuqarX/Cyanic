@@ -5,6 +5,7 @@ import Foundation
 import JavaScriptCore
 import os.log
 import Security
+import UIKit
 
 /// Ported from Coda 0.1.7 `LXScriptRuntime.swift` (host management:
 /// one resident JSContext per script, queue-confined evaluation,
@@ -21,6 +22,54 @@ import Security
 /// `url` passthrough). Scripts that declare no lyric action are
 /// never asked.
 ///
+// MARK: - JS timer background throttle (fix203)
+
+/// Cached foreground/background flag for JS timer throttling
+/// (fix203), shared by the LX and plugin runtimes. JS queues
+/// must not read `UIApplication` state directly, so lifecycle
+/// notifications maintain this flag and timer scheduling
+/// consults it: in the background idle JS timers
+/// (setTimeout and interval re-arms alike) get a 1 s
+/// effective floor — callers lift the floor while a host
+/// resolve call is in flight — while foreground
+/// scheduling is byte-for-byte unchanged.
+/// The flag flips on `didEnterBackground` /
+/// `willEnterForeground`, mirroring PlayerService's
+/// background definition (`applicationState == .background`);
+/// brief inactive states (Control Center, call banner) keep
+/// full-rate timers.
+final class JSAppActivityMonitor: @unchecked Sendable {
+    static let shared = JSAppActivityMonitor()
+
+    private let inBackground = OSAllocatedUnfairLock(initialState: false)
+
+    private init() {
+        if Thread.isMainThread {
+            inBackground.withLock { $0 = UIApplication.shared.applicationState == .background }
+        }
+        let flag = inBackground
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil
+        ) { _ in
+            flag.withLock { $0 = true }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil
+        ) { _ in
+            flag.withLock { $0 = false }
+        }
+    }
+
+    var isInBackground: Bool { inBackground.withLock { $0 } }
+
+    /// Effective timer delay in milliseconds after the
+    /// background floor. Callers apply their own delay caps
+    /// first; the floor never exceeds them.
+    func throttledDelayMilliseconds(_ delay: Double) -> Double {
+        isInBackground ? max(delay, 1000) : delay
+    }
+}
+
 /// Runs one imported LX Music custom-source script in its own JavaScript
 /// context. The script only sees `globalThis.lx` from `LXHostPreload`; network
 /// access goes through an ephemeral, cookie-free session owned here.
@@ -77,9 +126,26 @@ final class LXScriptRuntime: @unchecked Sendable {
     private var lyricPlatforms: Set<String> = []
     private var tasks: [String: URLSessionTask] = [:]
     private var isClosed = false
+    /// Native timers currently scheduled (fix203 runaway
+    /// brake). Queue-confined: the setTimeout host block
+    /// and its fire closure both run on `queue`.
+    private var pendingTimerCount = 0
+    private var timerBrakeLogged = false
+    /// Pending-timer brake threshold: far beyond any real
+    /// script's usage (the 2026-12-21 audit measured ~990
+    /// JS timer fires/hour across both runtimes). Past it,
+    /// new timers are floored to 1 s instead of dropped —
+    /// a dropped timer would hang the script's promise
+    /// until the host call timeout and fail resolution.
+    private static let pendingTimerBrakeThreshold = 256
 
     init(name: String) {
         self.name = name
+        // Register the lifecycle observers while the app is
+        // in the foreground (runtimes are created at host
+        // setup), so the first background timer already
+        // sees the right flag.
+        _ = JSAppActivityMonitor.shared
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
@@ -271,7 +337,34 @@ final class LXScriptRuntime: @unchecked Sendable {
         }
         let setTimeout: @convention(block) (String, Int, Double) -> Void = { [weak self] key, id, delay in
             guard let self, key == self.key else { return }
-            self.queue.asyncAfter(deadline: .now() + .milliseconds(Int(min(max(0, delay), 600_000)))) { [weak self] in
+            // fix203: background timers (interval re-arms
+            // included — the preload re-arms through this
+            // same host call) get a 1 s effective floor;
+            // foreground scheduling is unchanged. The
+            // floor lifts while a host call is in flight
+            // (resolve or lyric request, init included):
+            // the audit's recommendation was background
+            // throttling outside resolve periods, so a
+            // timer-paced resolve keeps its native latency
+            // and only idle timers slow down. The 600 s
+            // cap and the JSTimerFire counter stay.
+            let clamped = min(max(0, delay), 600_000)
+            let resolving = !self.calls.isEmpty
+                || !self.lyricCalls.isEmpty
+                || self.initContinuation != nil
+            var effective = resolving
+                ? clamped
+                : JSAppActivityMonitor.shared.throttledDelayMilliseconds(clamped)
+            if self.pendingTimerCount >= Self.pendingTimerBrakeThreshold {
+                effective = max(effective, 1000)
+                if !self.timerBrakeLogged {
+                    self.timerBrakeLogged = true
+                    Self.log.warning("script=\(self.name, privacy: .public) pending JS timers over brake threshold \(Self.pendingTimerBrakeThreshold); new timers floored to 1s")
+                }
+            }
+            self.pendingTimerCount += 1
+            self.queue.asyncAfter(deadline: .now() + .milliseconds(Int(effective))) { [weak self] in
+                self?.pendingTimerCount -= 1
                 EnergyDiagnostics.shared.noteJSTimerFire()
                 self?.callJS("timer", id)
             }
