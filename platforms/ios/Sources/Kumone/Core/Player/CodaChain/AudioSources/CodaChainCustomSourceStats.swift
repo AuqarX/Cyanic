@@ -20,6 +20,27 @@ final class CodaChainCustomSourceStats {
         var ok = 0
         var miss = 0
         var lastMiss: Date?
+        // fix227 item 4: misses inside the current
+        // 24 h window, so `neverServes` judges the
+        // day's record (3+ misses within 24 h), not a
+        // lifetime total with a recent last miss.
+        var windowMiss = 0
+        var windowStart: Date?
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            ok = try container.decodeIfPresent(Int.self, forKey: .ok) ?? 0
+            miss = try container.decodeIfPresent(Int.self, forKey: .miss) ?? 0
+            lastMiss = try container.decodeIfPresent(Date.self, forKey: .lastMiss)
+            windowMiss = try container.decodeIfPresent(Int.self, forKey: .windowMiss) ?? 0
+            windowStart = try container.decodeIfPresent(Date.self, forKey: .windowStart)
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case ok, miss, lastMiss, windowMiss, windowStart
+        }
     }
 
     struct PlatformStats: Codable, Equatable {
@@ -59,7 +80,15 @@ final class CodaChainCustomSourceStats {
         } else {
             stats.miss += 1
             tier.miss += 1
-            tier.lastMiss = Date()
+            let now = Date()
+            tier.lastMiss = now
+            if let start = tier.windowStart,
+               now.timeIntervalSince(start) < 24 * 3600 {
+                tier.windowMiss += 1
+            } else {
+                tier.windowStart = now
+                tier.windowMiss = 1
+            }
         }
         stats.tokens[token] = tier
         entries[id, default: Entry()].platforms[platform] = stats
@@ -75,11 +104,13 @@ final class CodaChainCustomSourceStats {
     }
 
     /// A tier the script declares but has never served here, missed three
-    /// times within a day: not asked for again until the day is over.
+    /// times within 24 hours: not asked for again until the window passes
+    /// (fix227 item 4: the window counts misses inside 24 h, and the
+    /// stop applies to every tier, the last one included).
     func neverServes(_ id: String, platform: String, token: String) -> Bool {
         guard let tier = entries[id]?.platforms[platform]?.tokens[token] else { return false }
-        guard tier.ok == 0, tier.miss >= 3, let last = tier.lastMiss else { return false }
-        return Date().timeIntervalSince(last) < 24 * 3600
+        guard tier.ok == 0, tier.windowMiss >= 3, let start = tier.windowStart else { return false }
+        return Date().timeIntervalSince(start) < 24 * 3600
     }
 
     // MARK: - Storage

@@ -30,6 +30,22 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
     }
 
     private let url: URL
+    /// fix227 item 2: the URL requests actually use.
+    /// Starts as `NeteaseCDNHost.preferred(for: url)`
+    /// and switches to the twin host when a request
+    /// fails before any response. Only NetEase
+    /// `mN`/`mNc` CDN URLs ever change — the
+    /// signature lives in the path, not the host, so
+    /// the twin serves the same signed file. Plugin
+    /// and LX stream URLs pass through this layer
+    /// unchanged except for that host swap; the
+    /// stored resolved URL is never rewritten.
+    private var activeURL: URL
+    /// Whether the current request has seen a
+    /// response; CDN failover only applies to
+    /// failures before one (after a response, a
+    /// timeout is the network, not the host).
+    private var hasReceivedResponse = false
     // Cyanic port: Coda's inline QMC/Qishui decryption is replaced by
     // the CodaChainDecryptorProviding injection point (see
     // CodaChainStreamDecryptor.swift). `decryptor` is set either at
@@ -155,7 +171,8 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
         streamOperationQueue.isSuspended = true
         streamOperationQueue.name = "remote.audio.source.data.stream.queue"
         retrierTimeout = retrier
-        mp4Restructure = CodaChainRemoteMp4Restructure(url: self.url, networking: networkingClient)
+        activeURL = NeteaseCDNHost.preferred(for: self.url)
+        mp4Restructure = CodaChainRemoteMp4Restructure(url: activeURL, networking: networkingClient)
         startNetworkService()
     }
     
@@ -343,7 +360,8 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
 
     private func doPerfomOpen(seek seekOffset: Int, generation: Int) {
         guard isCurrent(generation) else { return }
-        let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset)
+        hasReceivedResponse = false
+        let urlRequest = buildUrlRequest(with: activeURL, seekIfNeeded: seekOffset)
         streamRequest = networkingClient.stream(request: urlRequest)
             .responseStream { [weak self] event in
                 guard let self = self, self.isCurrent(generation) else { return }
@@ -355,7 +373,8 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
     }
 
     private func initialRequest(generation: Int, completion: @escaping () -> Void) {
-        let urlRequest = fetchUrlForPartialContent(with: url)
+        hasReceivedResponse = false
+        let urlRequest = fetchUrlForPartialContent(with: activeURL)
         let task: CodaChainNetworkDataStream = networkingClient.stream(request: urlRequest)
         // Owned like the main stream, so close() also stops a pending probe.
         streamRequest = task
@@ -363,6 +382,8 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
             guard let self, self.isCurrent(generation) else { return }
             switch event {
             case let .response(urlResponse):
+                self.hasReceivedResponse = true
+                NeteaseCDNHost.markReachable(self.activeURL)
                 if let task {
                     task.cancel()
                     self.networkingClient.remove(task: task)
@@ -412,6 +433,8 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
     private func handleResponse(event: CodaChainNetworkDataStream.ResponseEvent, generation: Int) {
         switch event {
         case let .response(urlResponse):
+            hasReceivedResponse = true
+            NeteaseCDNHost.markReachable(activeURL)
             parseResponseHeader(response: urlResponse)
             streamOperationQueue.isSuspended = false
         case let .stream(.success(response)):
@@ -420,7 +443,16 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
             handleFailedStreamEvent(error: error)
         case let .complete(event):
             if let error = event.error {
-                delegate?.errorOccurred(source: self, error: error)
+                // fix227 item 2: ended before any
+                // response is a dropped connection —
+                // the CDN failover in the failure path
+                // gets its chance before the stream
+                // gives up.
+                if hasReceivedResponse {
+                    delegate?.errorOccurred(source: self, error: error)
+                } else {
+                    handleFailedStreamEvent(error: error)
+                }
             } else {
                 addCompletionOperation { [weak self] in
                     guard let self = self, self.isCurrent(generation) else { return }
@@ -464,6 +496,23 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
             return
         }
         waitingForNetwork = false
+        // fix227 item 2: a connection-class failure
+        // before any response on a NetEase CDN pair
+        // host records the 10-minute breaker and the
+        // retry below goes to the twin. When the twin
+        // failed recently too, failover returns nil
+        // and the stream fails at once instead of
+        // spending another stall on a dead pair —
+        // the player moves to its next source.
+        if !hasReceivedResponse {
+            if let twin = NeteaseCDNHost.failover(from: activeURL, after: error) {
+                activeURL = twin
+            } else if NeteaseCDNHost.isHostUnreachable(error),
+                      NeteaseCDNHost.alternate(for: activeURL) != nil {
+                delegate?.errorOccurred(source: self, error: error)
+                return
+            }
+        }
         consecutiveFailures += 1
         let limit = position > 0 ? Self.maximumFailures : Self.maximumOpeningFailures
         guard consecutiveFailures < limit, !Self.isPermanent(error) else {
@@ -521,7 +570,7 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
     private func probeDecryptorTailIfNeeded(fileLength: Int) {
         guard let decryptor, fileLength > 1024, !tailProbed.value else { return }
         tailProbed.write { $0 = true }
-        let targetURL = url
+        let targetURL = activeURL
         let headers = additionalRequestHeaders
         let audioSize = decryptedAudioSize
         Task.detached(priority: .utility) {

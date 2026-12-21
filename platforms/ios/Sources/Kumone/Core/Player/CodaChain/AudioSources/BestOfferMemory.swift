@@ -24,6 +24,18 @@ actor BestOfferMemory {
         /// The LX token the winning stream served; nil when unknown.
         var best: String?
         var checkedAt: Date
+        // fix227 item 3: who served the best tier, so
+        // a fresh memory can lock the next pre-resolve
+        // straight to that source instead of running
+        // the ladder again. `sourceRaw` is the
+        // winner's `AudioSourceID`; the pin fields
+        // name the custom script/platform/token when
+        // the winner was a custom source.
+        var sourceRaw: String?
+        var pinSourceID: String?
+        var pinSourceName: String?
+        var pinPlatform: String?
+        var pinToken: String?
 
         var goal: QualityRace.Goal {
             QualityRace.Goal(
@@ -31,12 +43,47 @@ actor BestOfferMemory {
                 strict: strict, spatial: spatial)
         }
 
-        init(goal: QualityRace.Goal, best: String?, checkedAt: Date) {
+        /// The remembered custom pin, when the winner
+        /// was a custom source.
+        var pin: CustomSourcePin? {
+            guard let pinSourceID, let pinSourceName,
+                  let pinPlatform, let pinToken else { return nil }
+            return CustomSourcePin(
+                sourceID: pinSourceID, sourceName: pinSourceName,
+                platform: pinPlatform, token: pinToken)
+        }
+
+        init(goal: QualityRace.Goal, best: String?, checkedAt: Date,
+             sourceRaw: String? = nil, pin: CustomSourcePin? = nil) {
             wantedRaw = goal.wanted.rawValue
             strict = goal.strict
             spatial = goal.spatial
             self.best = best
             self.checkedAt = checkedAt
+            self.sourceRaw = sourceRaw
+            pinSourceID = pin?.sourceID
+            pinSourceName = pin?.sourceName
+            pinPlatform = pin?.platform
+            pinToken = pin?.token
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            wantedRaw = try container.decodeIfPresent(String.self, forKey: .wantedRaw) ?? AudioQuality.standard.rawValue
+            strict = try container.decodeIfPresent(Bool.self, forKey: .strict) ?? false
+            spatial = try container.decodeIfPresent(Bool.self, forKey: .spatial) ?? false
+            best = try container.decodeIfPresent(String.self, forKey: .best)
+            checkedAt = try container.decodeIfPresent(Date.self, forKey: .checkedAt) ?? .distantPast
+            sourceRaw = try container.decodeIfPresent(String.self, forKey: .sourceRaw)
+            pinSourceID = try container.decodeIfPresent(String.self, forKey: .pinSourceID)
+            pinSourceName = try container.decodeIfPresent(String.self, forKey: .pinSourceName)
+            pinPlatform = try container.decodeIfPresent(String.self, forKey: .pinPlatform)
+            pinToken = try container.decodeIfPresent(String.self, forKey: .pinToken)
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case wantedRaw, strict, spatial, best, checkedAt
+            case sourceRaw, pinSourceID, pinSourceName, pinPlatform, pinToken
         }
     }
 
@@ -76,8 +123,12 @@ actor BestOfferMemory {
     }
 
     /// A full resolution for `goal` chose a stream serving `best`.
-    func record(playbackKey: String, goal: QualityRace.Goal, best: String?, now: Date = Date()) {
-        offers[playbackKey] = Offer(goal: goal, best: best, checkedAt: now)
+    func record(playbackKey: String, goal: QualityRace.Goal, best: String?,
+                sourceRaw: String? = nil, pin: CustomSourcePin? = nil,
+                now: Date = Date()) {
+        offers[playbackKey] = Offer(
+            goal: goal, best: best, checkedAt: now,
+            sourceRaw: sourceRaw, pin: pin)
         if offers.count > Self.capacity {
             let oldest = offers.sorted { $0.value.checkedAt < $1.value.checkedAt }
                 .prefix(offers.count - Self.capacity)
@@ -106,6 +157,21 @@ actor BestOfferMemory {
             qualityToken: offer.best,
             checkedAt: offer.checkedAt,
             floorRank: AudioSourceTiers.rank(token: offer.best) ?? -1)
+    }
+
+    /// The remembered offer for a lock (fix227 item
+    /// 3): recent, covering `goal`, and naming who
+    /// served the best tier. A memory without a
+    /// source (recorded before fix227) cannot lock —
+    /// the caller runs the full ladder and the fresh
+    /// record replaces it.
+    func lockOffer(playbackKey: String, goal: QualityRace.Goal,
+                   now: Date = Date()) -> Offer? {
+        guard let offer = offers[playbackKey],
+              now.timeIntervalSince(offer.checkedAt) < Self.lifetime,
+              offer.goal.covers(goal),
+              offer.sourceRaw != nil else { return nil }
+        return offer
     }
 
     func removeAll() {

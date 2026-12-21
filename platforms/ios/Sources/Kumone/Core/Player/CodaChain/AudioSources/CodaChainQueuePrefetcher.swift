@@ -116,6 +116,10 @@ final class CodaChainQueuePrefetcher {
     /// already counted, so worker restarts against
     /// the same window do not inflate the count.
     private var powerDeferralRecordedKey: String?
+    /// fix227 item 1: the window key whose metered
+    /// stop was already counted, so one window stopped
+    /// by the gate counts once in the battery report.
+    private var meteredStopRecordedKey: String?
 
     private struct ResolutionKey: Hashable {
         let playbackKey: String
@@ -201,9 +205,18 @@ final class CodaChainQueuePrefetcher {
             let constrained = path.isConstrained
             Task { @MainActor in
                 guard let self else { return }
+                let wasMetered = self.pathExpensive || self.pathConstrained
                 self.pathConnected = connected
                 self.pathExpensive = expensive
                 self.pathConstrained = constrained
+                // fix227 item 1: leaving a metered path
+                // resumes a window the gate stopped, the
+                // same way power recovery does.
+                if wasMetered, !expensive, !constrained,
+                   let request = self.request, self.worker == nil,
+                   !self.windowStopped, !self.held {
+                    self.startWorker(request)
+                }
             }
         }
         pathMonitor.start(queue: DispatchQueue(label: "cyanic.codaChainPrefetch.path"))
@@ -283,6 +296,10 @@ final class CodaChainQueuePrefetcher {
     func prefetch(track: Track, quality: AudioQuality,
                   sourceScope: String = "") async {
         startPathMonitorIfNeeded()
+        if isMeteredNow {
+            BatteryUsageStore.shared.recordMeteredGateSkip(gate: "预取窗口")
+            return
+        }
         guard permitsNow, !isDownloaded(track) else { return }
         if !gateAllows(track) {
             // fix222 item 9: explicit single prefetches
@@ -327,11 +344,10 @@ final class CodaChainQueuePrefetcher {
         }
     }
 
-    /// 统一受限判定（fix227-B）：与 fix222 分析
-    /// 延迟、渲染面降档共用 `PowerConstraintPolicy`
-    /// 单一来源（含应用内省电开关）。
     private var powerConstrained: Bool {
-        PowerConstraintPolicy.isConstrainedNow
+        ProcessInfo.processInfo.isLowPowerModeEnabled
+            || ProcessInfo.processInfo.thermalState.rawValue
+            >= ProcessInfo.ThermalState.serious.rawValue
     }
 
     private func isCurrent(_ ticket: Int) -> Bool {
@@ -512,6 +528,25 @@ final class CodaChainQueuePrefetcher {
             // this track unvisited; settling restarts
             // the worker against the settled order.
             guard gateAllows(track) else { return }
+            // fix227 item 1: the metered gate is
+            // rechecked per track — a window started on
+            // Wi-Fi stops when the path turns expensive
+            // or constrained instead of filling the
+            // cache over cellular. The track stays
+            // unvisited; leaving the metered path (or
+            // the next window update) resumes the
+            // worker. Playback itself is never gated.
+            if isMeteredNow {
+                let windowKey = request.currentKey + "|"
+                    + request.upcoming.map(\.playbackKey)
+                        .joined(separator: ",")
+                if meteredStopRecordedKey != windowKey {
+                    meteredStopRecordedKey = windowKey
+                    BatteryUsageStore.shared.recordMeteredGateSkip(
+                        gate: "预取窗口")
+                }
+                return
+            }
             // fix222 power deferral: under low-power /
             // serious thermal state only the next
             // track's bytes are essential; beyond-next

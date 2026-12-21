@@ -185,8 +185,8 @@ enum PlaybackSourceResolver {
 
     /// A fresh full resolution records the best offer, so a
     /// local copy that good need not race next time. Only an
-    /// unexcluded, full-length playback resolution counts.
-    /// Applied per caller so a playback caller joining a
+    /// unexcluded, full-length resolution counts. Applied
+    /// per caller so a playback caller joining a
     /// prefetch-started race still records it.
     private static func recordBestOfferIfNeeded(
         track: Track, purpose: CodaChainResolvePurpose,
@@ -194,13 +194,101 @@ enum PlaybackSourceResolver {
         resolution: Resolution) async {
         // Only a race winner counts: a local copy that answered
         // first says nothing about what the sources had (Coda
-        // records in its race-opening path only).
-        guard purpose == .playback, excluded.isEmpty,
+        // records in its race-opening path only). fix227 item
+        // 3: a prefetch race is a full resolution too, so it
+        // records as well — that is what lets the next
+        // pre-resolve lock instead of laddering. An official
+        // fallback winner in third-party mode does not
+        // record: it says the custom sources had nothing,
+        // not that the official tier is the best offer.
+        guard purpose == .playback || purpose == .prefetch,
+              excluded.isEmpty,
               let source = resolution.source, !source.isTrial,
+              !source.officialFallback,
               source.sourceID != .local, source.sourceID != .cache else { return }
         await BestOfferMemory.shared.record(
             playbackKey: track.playbackKey, goal: wanted,
-            best: source.qualityToken ?? source.quality?.lxType)
+            best: source.qualityToken ?? source.quality?.lxType,
+            sourceRaw: source.sourceID.rawValue, pin: source.pin)
+    }
+
+    /// Best-offer lock (fix227 item 3): resolves at
+    /// the remembered tier from the remembered
+    /// source. Returns nil — and the caller runs the
+    /// full ladder, whose result re-records the
+    /// memory — when the memory is absent, expired,
+    /// mode-incompatible, or the direct resolve fails
+    /// or serves below the remembered rank. The lock
+    /// therefore never lands below what the last full
+    /// resolution found; the automatic-highest-tier
+    /// behaviour is preserved by the fallback, not
+    /// by re-racing every time.
+    private static func bestOfferLock(
+        track: Track, quality: AudioQuality, goal: QualityRace.Goal,
+        mode: PlaybackSourceMode, query: AudioSourceQuery
+    ) async -> ResolvedSource? {
+        guard let offer = await BestOfferMemory.shared.lockOffer(
+            playbackKey: track.playbackKey, goal: goal),
+              let sourceRaw = offer.sourceRaw else { return nil }
+        let sourceID = AudioSourceID(rawValue: sourceRaw)
+        // A custom winner cannot lock an official-mode
+        // resolve; an official winner cannot lock
+        // third-party mode, where custom sources go
+        // first and the official answer is only the
+        // fallback.
+        if mode == .official, offer.pin != nil { return nil }
+        if mode == .thirdParty, offer.pin == nil { return nil }
+        let resolved: ResolvedAudioSource
+        do {
+            if let pin = offer.pin {
+                let stream = try await LXHostCoordinator.shared.resolvePin(
+                    query: query, pin: pin)
+                resolved = try await ResolvedAudioSource(
+                    id: .custom, stream: stream).playable()
+            } else {
+                let tierQuality = offer.best.flatMap { AudioQuality(lxType: $0) } ?? quality
+                let single = await AudioSourceResolver.resolve(
+                    track, source: sourceID, quality: tierQuality)
+                guard let winner = single.source else {
+                    logBestOfferFallback(
+                        track: track, offer: offer, reason: "记忆源无结果")
+                    return nil
+                }
+                resolved = try await winner.playable()
+            }
+        } catch {
+            logBestOfferFallback(
+                track: track, offer: offer,
+                reason: PlaybackFailure.describe(error))
+            return nil
+        }
+        let servedRank = AudioSourceTiers.rank(
+            token: resolved.qualityToken ?? resolved.quality?.lxType)
+        let rememberedRank = AudioSourceTiers.rank(token: offer.best)
+        guard resolved.quality != nil, !resolved.isTrial,
+              let servedRank, let rememberedRank,
+              servedRank >= rememberedRank else {
+            logBestOfferFallback(
+                track: track, offer: offer, reason: "实供档低于记忆档")
+            return nil
+        }
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "音源解析",
+            message: "最优档记忆命中",
+            detail: "《\(track.name)》\(resolved.displayName) \(offer.best ?? "?")，跳过阶梯预解析",
+            runCategory: .source)
+        return await CodaChainCacheBridge.shared.resolvedSource(
+            from: resolved, track: track, requestedQuality: quality)
+    }
+
+    private static func logBestOfferFallback(
+        track: Track, offer: BestOfferMemory.Offer, reason: String
+    ) {
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "音源解析",
+            message: "最优档记忆失效回落",
+            detail: "《\(track.name)》记忆档 \(offer.best ?? "?")：\(reason)，回全量阶梯",
+            runCategory: .source)
     }
 
     private static func resolveUnmerged(
@@ -248,6 +336,26 @@ enum PlaybackSourceResolver {
             resolution.source = local.source
             resolution.attemptedSources = [local.source.sourceID]
             logEnd(track: track, chosen: "\(local.source.sourceID.rawValue) local",
+                   start: start, resolution: resolution)
+            return resolution
+        }
+
+        // 1.5) Best-offer lock (fix227 item 3): a
+        // fresh memory of the last full resolution
+        // resolves straight at the remembered tier
+        // and source, skipping the ladder. Prefetch
+        // purpose only — a playback resolve keeps the
+        // full race, so the automatic-highest-tier
+        // bottom line at playback start is unchanged;
+        // the locked answer reaches playback through
+        // the shared prefetch cache.
+        if purpose == .prefetch, excluded.isEmpty,
+           let locked = await bestOfferLock(
+            track: track, quality: quality, goal: wanted,
+            mode: mode, query: query) {
+            resolution.source = locked
+            resolution.attemptedSources = [locked.sourceID]
+            logEnd(track: track, chosen: "\(locked.sourceID.rawValue) best-offer",
                    start: start, resolution: resolution)
             return resolution
         }

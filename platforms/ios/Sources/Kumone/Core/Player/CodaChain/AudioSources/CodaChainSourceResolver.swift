@@ -300,6 +300,25 @@ final class CodaChainSourceResolver {
 
     private var sharedAnswers: [SharedAnswerKey: SharedAnswer] = [:]
     private var sharedAnswerOrder: [SharedAnswerKey] = []
+    // fix227 item 4: graded negative answers beside
+    // the positive ones, so a track every source
+    // refused is not re-raced by each of the four
+    // paths in turn. Lifetimes follow Coda's
+    // `AudioSourceFailureMemory`: noMatch 10 minutes
+    // (the recording is not there), noStream and
+    // noPermission 60 seconds (account state can
+    // change). Playback-purpose resolves bypass this
+    // cache entirely, so a user tap is never refused
+    // by a remembered miss.
+    private struct SharedFailure {
+        let error: CodaChainResolveError
+        let deadline: Date
+    }
+
+    private var sharedFailures: [SharedAnswerKey: SharedFailure] = [:]
+    private var sharedFailureOrder: [SharedAnswerKey] = []
+
+    private static let maximumSharedFailures = 64
     private var sharedInFlight: [SharedAnswerKey: Task<ResolvedSource, Error>] = [:]
 
     /// Retained shared answers cap; the window only
@@ -362,10 +381,29 @@ final class CodaChainSourceResolver {
                 path: path, hit: true, join: false)
             return answer.source
         }
+        if let failure = sharedFailures[key] {
+            if Date() < failure.deadline {
+                BatteryUsageStore.shared.recordResolveShared(
+                    path: path, hit: false, join: false, negative: true)
+                throw failure.error
+            }
+            sharedFailures[key] = nil
+            sharedFailureOrder.removeAll { $0 == key }
+        }
         if let running = sharedInFlight[key] {
             BatteryUsageStore.shared.recordResolveShared(
                 path: path, hit: false, join: true)
             return try await running.value
+        }
+        // fix227 item 1: on a metered path no new
+        // prefetch race starts. Cached answers above
+        // cost no network and still serve; playback
+        // resolves never reach this cache. The four
+        // paths share this one gate.
+        if prefetcher.isMeteredNow {
+            BatteryUsageStore.shared.recordMeteredGateSkip(gate: "共查")
+            throw CodaChainResolveError.networkFailure(
+                reason: "计量网络门控：预取暂停")
         }
         BatteryUsageStore.shared.recordResolveShared(
             path: path, hit: false, join: false)
@@ -378,9 +416,54 @@ final class CodaChainSourceResolver {
         }
         sharedInFlight[key] = task
         defer { sharedInFlight[key] = nil }
-        let source = try await task.value
-        storeSharedAnswer(source, for: key)
-        return source
+        do {
+            let source = try await task.value
+            storeSharedAnswer(source, for: key)
+            return source
+        } catch {
+            storeSharedFailure(error, for: key)
+            throw error
+        }
+    }
+
+    /// Remembers a race failure at its graded
+    /// lifetime (fix227 item 4); transient failures
+    /// (network, timeout, signature, decrypt,
+    /// cancellation) are not remembered — the next
+    /// ask may well succeed.
+    private func storeSharedFailure(_ error: Error, for key: SharedAnswerKey) {
+        guard let resolveError = error as? CodaChainResolveError,
+              let lifetime = Self.negativeLifetime(of: resolveError) else { return }
+        sharedFailures[key] = SharedFailure(
+            error: resolveError,
+            deadline: Date().addingTimeInterval(lifetime))
+        sharedFailureOrder.removeAll { $0 == key }
+        sharedFailureOrder.append(key)
+        while sharedFailureOrder.count > Self.maximumSharedFailures {
+            let evicted = sharedFailureOrder.removeFirst()
+            sharedFailures[evicted] = nil
+        }
+    }
+
+    private static func negativeLifetime(of error: CodaChainResolveError) -> TimeInterval? {
+        switch error {
+        case .noMatch:
+            return 10 * 60
+        case .noStream, .noPermission:
+            return 60
+        case .allSourcesFailed(let failures):
+            let kinds = Set(failures.map(\.kind))
+            if kinds == [.noMatch] { return 10 * 60 }
+            if kinds.isSubset(of: [.noMatch, .noStream, .noPermission]),
+               !kinds.isEmpty {
+                return 60
+            }
+            return nil
+        case .signatureExpired, .networkFailure, .timeout,
+             .decryptFailed, .noSourceAvailable,
+             .noCustomSourceEnabled, .cancelled:
+            return nil
+        }
     }
 
     private func storeSharedAnswer(_ source: ResolvedSource, for key: SharedAnswerKey) {
@@ -406,6 +489,8 @@ final class CodaChainSourceResolver {
         let key = sharedKey(track: track, quality: quality)
         sharedAnswers[key] = nil
         sharedAnswerOrder.removeAll { $0 == key }
+        sharedFailures[key] = nil
+        sharedFailureOrder.removeAll { $0 == key }
     }
 
     /// Resolves one track to a playable source.
@@ -508,6 +593,12 @@ final class CodaChainSourceResolver {
     /// `QueuePrefetcher.permits`): the playback layer cancels
     /// the window when this turns false.
     var prefetchPermitted: Bool { prefetcher.permitsNow }
+
+    /// Whether the current path is metered (fix227
+    /// item 1): the LX pre-resolve and the AutoMix
+    /// analysis download consult this before starting
+    /// network work that playback does not need.
+    var meteredNow: Bool { prefetcher.isMeteredNow }
 
     /// The own platform's official tiers for the picker.
     func officialQualities(track: Track) async -> PlaybackSourceResolver.SectionResult {

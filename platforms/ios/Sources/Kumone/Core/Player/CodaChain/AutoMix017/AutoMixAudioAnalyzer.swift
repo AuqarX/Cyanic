@@ -1179,12 +1179,27 @@ actor AutoMix017AudioAnalyzer {
             return cachedURL
         }
 
+        // fix227 item 1: the analysis staging download
+        // is prefetch-class work — on a metered path
+        // it does not start, and the request itself
+        // refuses expensive and constrained access as
+        // the second lock. The transition falls back
+        // to the plain fade; playback is not gated.
+        if await CodaChainSourceResolver.shared.meteredNow {
+            BatteryUsageStore.shared.recordMeteredGateSkip(
+                gate: "分析下载")
+            throw URLError(.dataNotAllowed)
+        }
+        var downloadRequest = URLRequest(url: request.source.url)
+        downloadRequest.allowsExpensiveNetworkAccess = false
+        downloadRequest.allowsConstrainedNetworkAccess = false
+
         let temporaryURL: URL
         let response: URLResponse
         do {
             (temporaryURL, response) =
                 try await URLSession.shared.download(
-                    from: request.source.url
+                    for: downloadRequest
                 )
         } catch let error as URLError
             where error.code == .cancelled {

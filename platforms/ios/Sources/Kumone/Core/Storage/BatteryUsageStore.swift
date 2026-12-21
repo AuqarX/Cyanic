@@ -78,6 +78,10 @@ struct BatteryDailySnapshot: Codable, Sendable {
     // resolve paths consult one answer cache instead of
     // racing the same track independently.
     var resolveSharedByPath: [String: ResolveSharedStats] = [:]
+    // fix227 item 1: prefetch work stopped by the
+    // metered-network gate, per gate face （预解析 /
+    // 共查 / 预取下载 / 分析下载 / 预取窗口）.
+    var meteredGateSkips: [String: Int] = [:]
     var lyricCacheHits = 0
     var lyricCacheMisses = 0
     var memoryPeakContextText = ""
@@ -184,6 +188,7 @@ extension BatteryDailySnapshot {
         bgTaskMaintenanceSeconds = try container.decodeIfPresent(Double.self, forKey: .bgTaskMaintenanceSeconds) ?? 0
         networkBuckets = try container.decodeIfPresent([String: NetworkBucketStats].self, forKey: .networkBuckets) ?? [:]
         resolveSharedByPath = try container.decodeIfPresent([String: ResolveSharedStats].self, forKey: .resolveSharedByPath) ?? [:]
+        meteredGateSkips = try container.decodeIfPresent([String: Int].self, forKey: .meteredGateSkips) ?? [:]
         lyricCacheHits = try container.decodeIfPresent(Int.self, forKey: .lyricCacheHits) ?? 0
         lyricCacheMisses = try container.decodeIfPresent(Int.self, forKey: .lyricCacheMisses) ?? 0
         memoryPeakContextText = try container.decodeIfPresent(String.self, forKey: .memoryPeakContextText) ?? ""
@@ -350,6 +355,24 @@ struct ResolveSharedStats: Codable, Sendable {
     var requests = 0
     var cacheHits = 0
     var joins = 0
+    // fix227 item 4: asks answered by the shared
+    // negative cache (noMatch 10 min / noStream 60 s)
+    // instead of a fresh race.
+    var negativeHits = 0
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        requests = try container.decodeIfPresent(Int.self, forKey: .requests) ?? 0
+        cacheHits = try container.decodeIfPresent(Int.self, forKey: .cacheHits) ?? 0
+        joins = try container.decodeIfPresent(Int.self, forKey: .joins) ?? 0
+        negativeHits = try container.decodeIfPresent(Int.self, forKey: .negativeHits) ?? 0
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case requests, cacheHits, joins, negativeHits
+    }
 }
 
 /// The four prefetch-purpose resolve paths that share
@@ -913,7 +936,8 @@ final class BatteryUsageStore: @unchecked Sendable {
     /// hit = 缓存直接答复；join = 等待另一路径在途
     /// 的同曲竞速；两者皆否 = 本路径发起新竞速。
     /// 同曲重复竞速消除后，命中+并入应占请求大头。
-    func recordResolveShared(path: ResolveSharedPath, hit: Bool, join: Bool) {
+    func recordResolveShared(path: ResolveSharedPath, hit: Bool, join: Bool,
+                             negative: Bool = false) {
         lock.lock()
         noteCallCount += 1
         withTodayLocked {
@@ -921,7 +945,21 @@ final class BatteryUsageStore: @unchecked Sendable {
             stats.requests += 1
             if hit { stats.cacheHits += 1 }
             if join { stats.joins += 1 }
+            if negative { stats.negativeHits += 1 }
             $0.resolveSharedByPath[path.rawValue] = stats
+        }
+        lock.unlock()
+    }
+
+    /// 计量门控停预取计数（fix227 item 1）：预取/预解析/
+    /// 分析下载因蜂窝计量或低数据模式被停时调用，
+    /// gate 为停下的面（预解析/共查/预取下载/分析
+    /// 下载/预取窗口）。当前播放不受门控、不计数。
+    func recordMeteredGateSkip(gate: String) {
+        lock.lock()
+        noteCallCount += 1
+        withTodayLocked {
+            $0.meteredGateSkips[gate, default: 0] += 1
         }
         lock.unlock()
     }
@@ -1265,7 +1303,15 @@ final class BatteryUsageStore: @unchecked Sendable {
             let parts = ResolveSharedPath.allCases.compactMap { path -> String? in
                 guard let stats = today.resolveSharedByPath[path.rawValue],
                       stats.requests > 0 else { return nil }
-                return "\(path.label) \(stats.requests) 问·命中 \(stats.cacheHits)·并入 \(stats.joins)"
+                let negative = stats.negativeHits > 0 ? "·负缓存 \(stats.negativeHits)" : ""
+                return "\(path.label) \(stats.requests) 问·命中 \(stats.cacheHits)·并入 \(stats.joins)\(negative)"
+            }
+            return parts.isEmpty ? "—" : parts.joined(separator: " / ")
+        }()
+        let meteredGateText: String = {
+            let parts = today.meteredGateSkips.keys.sorted().compactMap { gate -> String? in
+                guard let count = today.meteredGateSkips[gate], count > 0 else { return nil }
+                return "\(gate) \(count) 次"
             }
             return parts.isEmpty ? "—" : parts.joined(separator: " / ")
         }()
@@ -1323,6 +1369,10 @@ final class BatteryUsageStore: @unchecked Sendable {
             row("resolveShared", .playback, "同曲解析共查",
                 resolveSharedText,
                 Double(today.resolveSharedByPath.values.reduce(0) { $0 + $1.requests }) / 200,
+                nil, .normal, nil),
+            row("meteredGate", .playback, "计量门控停预取",
+                meteredGateText,
+                Double(today.meteredGateSkips.values.reduce(0, +)) / 20,
                 nil, .normal, nil),
             row("resolutionRetries", .playback, "解析失败重试",
                 "\(today.resolutionRetries) 次",

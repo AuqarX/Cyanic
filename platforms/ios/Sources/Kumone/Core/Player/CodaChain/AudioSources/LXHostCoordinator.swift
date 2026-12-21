@@ -35,6 +35,11 @@ final class LXHostCoordinator {
     /// 服务下一首交接，保留最近 4 个键（跳歌/换档
     /// 产生的旧键及时淘汰），不再无上限累积。
     private var preResolvedOrder: [String] = []
+    /// fix227 item 1: pre-resolve keys whose metered
+    /// stop was already counted, so the gate ticking
+    /// every clock beat counts once per track. A key
+    /// leaves the set when its pre-resolve lands.
+    private var meteredCountedKeys: Set<String> = []
 
     private init() {}
 
@@ -718,7 +723,7 @@ final class LXHostCoordinator {
             stream.pin = CustomSourcePin(sourceID: script.id, sourceName: script.name, platform: platform, token: token)
             return .found(stream, stream.quality)
         }
-        for (index, token) in state.tokens.enumerated() where Self.round(of: token) == round {
+        for token in state.tokens where Self.round(of: token) == round {
             guard !Task.isCancelled, !state.done else { break }
             let pin = CustomSourcePin(sourceID: script.id, sourceName: script.name, platform: platform, token: token)
             let (known, failedPlaying, neverServes) = await MainActor.run {
@@ -744,8 +749,14 @@ final class LXHostCoordinator {
             case nil:
                 break
             }
-            // Not the last tier: one the script never serves is not asked for.
-            if neverServes, index < state.tokens.count - 1 {
+            // fix227 item 4: a tier the script never
+            // serves (0 successes, 3+ misses inside
+            // 24 h) is not asked again today — the
+            // last tier included; asking it anyway
+            // only spends a request the day's record
+            // already answered.
+            if neverServes {
+                state.noteError(AudioSourceMiss.noStream("该音质从未供档，当日停问"))
                 continue
             }
             do {
@@ -1286,6 +1297,19 @@ final class LXHostCoordinator {
         guard remaining <= lead else { return }
         let key = preResolveKey(track: next, quality: quality)
         guard preResolveTasks[key] == nil, preResolved[key] == nil else { return }
+        // fix227 item 1: on a metered path the ladder
+        // pre-resolve does not start — the handoff
+        // falls back to the fade and the next track
+        // resolves at playback purpose when it starts.
+        // Current playback is never gated.
+        if CodaChainSourceResolver.shared.meteredNow {
+            if !meteredCountedKeys.contains(key) {
+                meteredCountedKeys.insert(key)
+                BatteryUsageStore.shared.recordMeteredGateSkip(gate: "预解析")
+            }
+            return
+        }
+        meteredCountedKeys.remove(key)
         TaskLifecycleLedger.shared.begin("lxPreResolve")
         preResolveTasks[key] = Task { @MainActor [weak self] in
             defer { TaskLifecycleLedger.shared.end("lxPreResolve") }
@@ -1322,6 +1346,7 @@ final class LXHostCoordinator {
         if let resolved = preResolved[key] {
             preResolved[key] = nil
             preResolvedOrder.removeAll { $0 == key }
+            meteredCountedKeys.remove(key)
             return .ready(resolved)
         }
         schedulePreResolve(next: track, quality: quality,

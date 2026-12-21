@@ -577,11 +577,16 @@ actor MusicCacheManager {
         if ProcessInfo.processInfo.isLowPowerModeEnabled {
             return nil
         }
+        // fix227 item 1: a prefetch fill never runs
+        // on a metered path, foreground included —
+        // the request below already refuses expensive
+        // and constrained access, so starting here
+        // would only spend a doomed attempt. Explicit
+        // downloads use another path and are not
+        // gated; current playback is never gated.
         if pathIsExpensive || pathIsConstrained {
-            let inBackground = await MainActor.run {
-                UIApplication.shared.applicationState == .background
-            }
-            if inBackground { return nil }
+            BatteryUsageStore.shared.recordMeteredGateSkip(gate: "预取下载")
+            return nil
         }
         inFlight.insert(id)
         defer { inFlight.remove(id) }
