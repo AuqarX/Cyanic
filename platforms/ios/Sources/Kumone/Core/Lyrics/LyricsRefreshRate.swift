@@ -48,24 +48,24 @@ enum LyricsRefreshRate: Int, CaseIterable, Identifiable {
     }
 
     /// The rate lyric timelines actually run at: the user's
-    /// setting is the ceiling, Low Power Mode and a critical
-    /// thermal state pull it to 30 FPS, a serious thermal
-    /// state caps it at 60. Injected as
+    /// setting is the ceiling, and the unified power
+    /// constraint (fix227-B: system Low Power Mode, a
+    /// serious-or-worse thermal state, or the in-app
+    /// power-saving switch — `PowerConstraintPolicy`)
+    /// caps it at 30 FPS. Injected as
     /// `effectiveLyricsRefreshRate` by MeloXLyricsHost;
     /// without that injection every SwiftUI lyric timeline
     /// silently runs at the 60 FPS environment default.
+    /// The Melisma surface derives its fpsCap from this
+    /// same effective rate, so both lyric surfaces degrade
+    /// together; the fix225 static-frame skip overlays on
+    /// top (static spans stop the display link, active
+    /// spans run at this rate).
     static func effective(
         user: LyricsRefreshRate,
-        lowPower: Bool,
-        thermalState: ProcessInfo.ThermalState
+        constrained: Bool
     ) -> LyricsRefreshRate {
-        if lowPower || thermalState == .critical {
-            return lowPowerValue
-        }
-        if thermalState == .serious {
-            return user.capped(at: .fps60)
-        }
-        return user
+        constrained ? user.capped(at: lowPowerValue) : user
     }
 }
 

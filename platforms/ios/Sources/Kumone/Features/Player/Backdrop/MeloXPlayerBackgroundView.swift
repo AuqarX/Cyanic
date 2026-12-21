@@ -28,6 +28,15 @@ struct MeloXPlayerBackgroundView: View, Equatable {
     /// 与 Apple Music 背景同口径引用计数启停。
     @State private var isObservingAudioSpectrum = false
 
+    /// 受限降档的电源/热状态（fix227-B）：与两
+    /// SwiftUI 背景同口径自观察，状态变化即重算
+    /// 流体配置（== 不含 @State，内部变化照常
+    /// 失效 body）。
+    @State private var isLowPowerModeEnabled =
+        ProcessInfo.processInfo.isLowPowerModeEnabled
+    @State private var thermalState =
+        ProcessInfo.processInfo.thermalState
+
     let artworkImage: PlatformImage?
     let artworkKey: String?
     let isBehindLyrics: Bool
@@ -139,6 +148,21 @@ struct MeloXPlayerBackgroundView: View, Equatable {
         }
         .onDisappear {
             updateAudioSpectrumObservation(false)
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: Notification.Name.NSProcessInfoPowerStateDidChange
+            )
+        ) { _ in
+            isLowPowerModeEnabled =
+                ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: ProcessInfo.thermalStateDidChangeNotification
+            )
+        ) { _ in
+            thermalState = ProcessInfo.processInfo.thermalState
         }
     }
 
@@ -285,6 +309,22 @@ struct MeloXPlayerBackgroundView: View, Equatable {
             configuration.preferredFramesPerSecond = 120
         case .low:
             configuration.preferredFramesPerSecond = 30
+        }
+        // 受限降档（fix227-B ⑤）：流体洗此前不读
+        // 电源/热状态，受限时统一封顶 12fps（与
+        // 两 SwiftUI 背景受限档同值）；包持有
+        // drawable、无空间分辨率旋钮，像素预算以
+        // 帧率吞吐落地（像素/秒随帧率同比例降）。
+        // 读设置开关登记依赖、切换即时生效。
+        if PowerConstraintPolicy.isConstrained(
+            lowPower: isLowPowerModeEnabled,
+            thermalState: thermalState,
+            appPowerSaving: settings.powerSavingRenderEnabled
+        ) {
+            configuration.preferredFramesPerSecond = min(
+                configuration.preferredFramesPerSecond,
+                Int(RenderPowerPolicy.constrainedBackgroundFPS)
+            )
         }
         return configuration
     }

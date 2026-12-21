@@ -263,6 +263,8 @@ final class AppSettings {
             "cyanic.playerBackgroundMotionIntensity"
         static let playerBackgroundRenderQuality =
             "cyanic.playerBackgroundRenderQuality"
+        static let powerSavingRenderEnabled =
+            "cyanic.powerSavingRenderEnabled"
         static let playerBackgroundSaturation =
             "cyanic.playerBackgroundSaturation"
         static let playerBackgroundStyle = "cyanic.playerBackgroundStyle"
@@ -1031,6 +1033,22 @@ final class AppSettings {
         }
     }
 
+    /// 应用内省电开关（fix227-B）：开时与系统低
+    /// 电量、热状态 serious 同列受限判定
+    /// （`PowerConstraintPolicy` 单一来源）——渲
+    /// 染面降档（背景 12fps、歌词 30fps、像素
+    /// 预算封顶）且非必要分析/预取延迟。默认关，
+    /// 正常态渲染与改前一致。存储键与策略直读
+    /// 的 UserDefaults 键同名（didSet 落盘）。
+    var powerSavingRenderEnabled: Bool {
+        didSet {
+            defaults.set(
+                powerSavingRenderEnabled,
+                forKey: Key.powerSavingRenderEnabled
+            )
+        }
+    }
+
     var playerBackgroundMotionIntensity: Double {
         didSet {
             defaults.set(
@@ -1564,6 +1582,9 @@ final class AppSettings {
                 forKey: Key.playerBackgroundRenderQuality
             ) ?? ""
         ) ?? Self.defaultPlayerBackgroundRenderQuality
+        powerSavingRenderEnabled = defaults.object(
+            forKey: Key.powerSavingRenderEnabled
+        ) as? Bool ?? false
         let storedPlayerBackgroundMotionIntensity = defaults.object(
             forKey: Key.playerBackgroundMotionIntensity
         ) as? Double ?? Self.defaultPlayerBackgroundMotionIntensity
@@ -1739,6 +1760,7 @@ final class AppSettings {
             Self.defaultPlayerBackgroundStyle
         playerBackgroundRenderQuality =
             Self.defaultPlayerBackgroundRenderQuality
+        powerSavingRenderEnabled = false
         playerBackgroundMotionIntensity =
             Self.defaultPlayerBackgroundMotionIntensity
         playerBackgroundBeatEffectsEnabled =

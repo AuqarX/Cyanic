@@ -776,6 +776,12 @@ struct SettingsView: View {
                 }
             )
         }
+        Toggle("省电渲染", isOn: $appSettings.powerSavingRenderEnabled)
+            .settingFeedback(of: appSettings.powerSavingRenderEnabled, name: "省电渲染")
+        Text("开启后与系统低电量、设备发热同列受限状态：背景降至 12fps、歌词 30fps、背景像素封顶，非必要分析与预取延迟。关闭时不影响现行画质。")
+            .font(AppFont.font(.caption))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
         Toggle("暂停时缩小封面", isOn: $appSettings.shrinksPausedArtwork)
             .settingFeedback(of: appSettings.shrinksPausedArtwork, name: "暂停时缩小封面")
         Text(playerBackgroundFooter)

@@ -1185,6 +1185,10 @@ final class PlayerService {
     /// catches the analyses up).
     @ObservationIgnored private var pickDeferredByPower = false
     @ObservationIgnored private var powerStateObservers: [NSObjectProtocol] = []
+    /// 应用内省电开关上次已知值（fix227-B）：开
+    /// 关翻转检测用，无关 defaults 写入不触发
+    /// 恢复路径。
+    @ObservationIgnored private var lastKnownAppPowerSaving = false
     /// Cache limit last folded into the engine settings.
     @ObservationIgnored private var chainSettingsCacheLimit: Int64 = -1
     /// Last chain-settings refresh (heat fix H34: the
@@ -5947,25 +5951,27 @@ final class PlayerService {
         return orderGateAllows(next.normalizedForLXPlayback())
     }
 
-    /// Low-power / thermal deferral state (fix222):
-    /// non-essential analysis and beyond-next prefetch
-    /// wait while the device is in low-power mode or
-    /// thermally serious/critical. Cached analyses and
-    /// the imminent seam's head/tail analysis are
-    /// never deferred, and the settle deadline still
-    /// bounds every deferral, so playback is never
-    /// affected.
+    /// Power-constraint deferral state (fix222,
+    /// unified source fix227-B): non-essential
+    /// analysis and beyond-next prefetch wait while
+    /// the unified constraint holds — Low Power Mode,
+    /// a serious-or-worse thermal state, or the
+    /// in-app power-saving switch
+    /// (`PowerConstraintPolicy`, shared with the
+    /// render-surface degradation table). Cached
+    /// analyses and the imminent seam's head/tail
+    /// analysis are never deferred, and the settle
+    /// deadline still bounds every deferral, so
+    /// playback is never affected.
     private var powerConstrained: Bool {
-        ProcessInfo.processInfo.isLowPowerModeEnabled
-            || ProcessInfo.processInfo.thermalState.rawValue
-            >= ProcessInfo.ThermalState.serious.rawValue
+        PowerConstraintPolicy.isConstrainedNow
     }
 
     private func registerPowerStateObservers() {
         guard powerStateObservers.isEmpty else { return }
         let center = NotificationCenter.default
         for name in [
-            Notification.Name.NSProcessInfoPowerStateDidChange,
+            ProcessInfo.powerStateDidChangeNotification,
             ProcessInfo.thermalStateDidChangeNotification,
         ] {
             powerStateObservers.append(center.addObserver(
@@ -5976,6 +5982,28 @@ final class PlayerService {
                 }
             })
         }
+        // 应用内省电开关翻转同样走恢复路径：开关
+        // 落盘触发 UserDefaults 变更通知，只在开
+        // 关值真翻转时处理（无关 defaults 写入不
+        // 惊动补跑）；关→开时 handlePowerStateChange
+        // 的受限守卫直接返回，延迟在下一次门控读
+        // 实时状态时自然生效。
+        lastKnownAppPowerSaving =
+            PowerConstraintPolicy.appPowerSavingEnabled
+        powerStateObservers.append(center.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let current =
+                    PowerConstraintPolicy.appPowerSavingEnabled
+                guard current != self.lastKnownAppPowerSaving
+                else { return }
+                self.lastKnownAppPowerSaving = current
+                self.handlePowerStateChange()
+            }
+        })
     }
 
     /// Power state recovered: re-run a deferred pick

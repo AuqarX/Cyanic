@@ -270,8 +270,11 @@ struct MelismaSurfaceUpdater {
     /// Melisma frame cap from the effective lyric rate
     /// (0 = native ProMotion at 120), with a critical
     /// thermal state pulling the Metal surface to 15 FPS.
-    /// Low Power and serious-thermal caps already ride in
-    /// through `effectiveRate`. The default lyric rate
+    /// The unified power constraint (fix227-B) already
+    /// rides in through `effectiveRate` (30 FPS cap), so
+    /// the fpsCap degrades in sync with the SwiftUI
+    /// timelines; the fix225 static-frame hold overlays
+    /// on top of this cap. The default lyric rate
     /// is 60 (fix223 F3), so the surface defaults to a
     /// 60 FPS cap; only an explicit user 120 setting
     /// reaches the native-rate 0.
@@ -956,23 +959,46 @@ struct MelismaStageSurface {
         }
         // Heat fix H18: the stage backdrop joins the
         // thermal/low-power caps (it previously read
-        // neither). With stride 3 (fix223 F6) the
-        // effective rates land at critical 10, serious
-        // 20, Low Power 20. The backdrop view's
-        // thermal/low-power state drives the SwiftUI
-        // update that recomputes this configuration.
+        // neither). fix227-B unifies the constraint
+        // (Low Power, serious-or-worse thermal, or the
+        // in-app power-saving switch) and lands the
+        // pixel budget as throughput: the stage drawable
+        // is package-owned with no host spatial knob, so
+        // the constrained budget caps the effective
+        // backdrop rate at 12 FPS (critical 10, as
+        // before) and the stride is derived from it.
+        // Normal state keeps stride 3 and the quality
+        // rates untouched. The backdrop view's
+        // thermal/low-power state (and the settings
+        // switch read above) drives the SwiftUI update
+        // that recomputes this configuration.
         let processInfo = ProcessInfo.processInfo
-        if processInfo.thermalState == .critical {
-            backdrop.preferredFramesPerSecond =
-                min(backdrop.preferredFramesPerSecond, 30)
-        } else if processInfo.thermalState == .serious
-            || processInfo.isLowPowerModeEnabled {
-            backdrop.preferredFramesPerSecond =
-                min(backdrop.preferredFramesPerSecond, 60)
+        var backdropFrameStride = 3
+        if let budget = RenderPowerPolicy.stageBackdropBudget(
+            constrained: PowerConstraintPolicy.isConstrained(
+                lowPower: processInfo.isLowPowerModeEnabled,
+                thermalState: processInfo.thermalState,
+                appPowerSaving: settings.powerSavingRenderEnabled
+            ),
+            critical: processInfo.thermalState == .critical
+        ) {
+            backdrop.preferredFramesPerSecond = min(
+                backdrop.preferredFramesPerSecond,
+                budget.preferredCap
+            )
+            backdropFrameStride = max(
+                3,
+                Int(
+                    (
+                        Double(backdrop.preferredFramesPerSecond)
+                            / Double(budget.effectiveFPSCap)
+                    ).rounded(.up)
+                )
+            )
         }
         return MelismaStageConfiguration(
             backdrop: backdrop,
-            backdropFrameStride: 3,
+            backdropFrameStride: backdropFrameStride,
             isPlaying: isPlaying,
             lyricsFrame: lyricsFrame == .zero ? nil : lyricsFrame
         )

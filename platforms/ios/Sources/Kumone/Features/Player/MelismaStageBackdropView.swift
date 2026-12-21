@@ -29,8 +29,11 @@ struct MelismaStageBackdropView: View {
     private var effectiveRefreshRate: LyricsRefreshRate {
         LyricsRefreshRate.effective(
             user: settings.lyricsRefreshRate,
-            lowPower: isLowPowerModeEnabled,
-            thermalState: thermalState
+            constrained: PowerConstraintPolicy.isConstrained(
+                lowPower: isLowPowerModeEnabled,
+                thermalState: thermalState,
+                appPowerSaving: settings.powerSavingRenderEnabled
+            )
         )
     }
 

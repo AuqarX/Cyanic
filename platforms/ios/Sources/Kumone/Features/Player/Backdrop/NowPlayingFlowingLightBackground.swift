@@ -4,10 +4,10 @@ import SwiftUI
 
 struct NowPlayingFlowingLightBackground: View {
     private static let standardRenderDimension: CGFloat = 420
-    private static let seriousRenderDimension: CGFloat = 336
     private static let lowPowerRenderDimension: CGFloat = 280
 
     @Environment(PlayerStore.self) private var player
+    @Environment(AppSettings.self) private var settings
     @Environment(\.accessibilityDimFlashingLights)
     private var accessibilityDimFlashingLights
     @Environment(\.accessibilityReduceMotion)
@@ -136,11 +136,30 @@ struct NowPlayingFlowingLightBackground: View {
             && scenePhase == .active
     }
 
+    /// 统一受限判定（fix227-B）：系统低电量、热
+    /// 状态 serious/critical、应用内省电开关任一
+    /// 成立。读设置开关登记 @Observable 依赖，
+    /// 开关切换即时重算本视图。
+    private var isPowerConstrained: Bool {
+        PowerConstraintPolicy.isConstrained(
+            lowPower: isLowPowerModeEnabled,
+            thermalState: thermalState,
+            appPowerSaving: settings.powerSavingRenderEnabled
+        )
+    }
+
     private var frameInterval: TimeInterval {
-        if thermalState == .critical {
-            return 0.85 / 12.0
+        // 受限降档表（fix227-B ⑤）：受限时封顶
+        // 12fps（现行 critical 同值，低电量/
+        // serious 由 15 降至 12）；非受限走现行
+        // 阶梯、正常态不变。
+        if let constrainedInterval =
+            RenderPowerPolicy.backgroundFrameInterval(
+                constrained: isPowerConstrained
+            ) {
+            return constrainedInterval
         }
-        if isLowPowerModeEnabled || renderQuality == .low || thermalState == .serious {
+        if renderQuality == .low {
             return 0.85 / 15.0
         }
         // 歌词沉浸态降至 12fps（#139 路径 4）。
@@ -153,48 +172,52 @@ struct NowPlayingFlowingLightBackground: View {
         return 0.85 / 15.0
     }
 
-    private var resolvedRenderPixelLimit: CGFloat? {
+    /// 像素预算（fix227-B ⑥）：正常预算取现行长
+    /// 边上限的等价像素量（高画质档为全幅），
+    /// 反推尺寸与现行封顶逐像素一致；受限态按
+    /// 设备类×温控封顶（降一档、critical 再降
+    /// 一档）。
+    private func pixelBudget(for size: CGSize) -> Double {
+        let normalBudget: Double
         switch renderQuality {
-        case .automatic:
-            if isLowPowerModeEnabled || thermalState == .critical {
-                return Self.lowPowerRenderDimension
-            }
-            if thermalState == .serious {
-                return Self.seriousRenderDimension
-            }
-            return Self.standardRenderDimension
         case .high:
-            if isLowPowerModeEnabled || thermalState == .critical
-                || thermalState == .serious {
-                return Self.standardRenderDimension
-            }
-            return nil
-        case .standard:
-            if isLowPowerModeEnabled || thermalState == .critical {
-                return Self.lowPowerRenderDimension
-            }
-            return Self.standardRenderDimension
+            normalBudget = RenderPowerPolicy.fullPixelArea(
+                size: size,
+                displayScale: displayScale
+            )
         case .low:
-            return Self.lowPowerRenderDimension
+            normalBudget = RenderPowerPolicy.budget(
+                forLongEdgeCap: Self.lowPowerRenderDimension,
+                size: size,
+                displayScale: displayScale
+            )
+        case .automatic, .standard:
+            normalBudget = RenderPowerPolicy.budget(
+                forLongEdgeCap: Self.standardRenderDimension,
+                size: size,
+                displayScale: displayScale
+            )
         }
+        guard isPowerConstrained else { return normalBudget }
+        return RenderPowerPolicy.constrainedBudget(
+            normalBudget: normalBudget,
+            deviceClass: RenderPowerPolicy.deviceClass(
+                screenPixelArea: RenderPowerPolicy.fullPixelArea(
+                    size: size,
+                    displayScale: displayScale
+                ),
+                physicalMemory:
+                    ProcessInfo.processInfo.physicalMemory
+            ),
+            critical: thermalState == .critical
+        )
     }
 
     private func renderPointSize(for size: CGSize) -> CGSize {
-        guard size.width > 0, size.height > 0 else {
-            return CGSize(width: 1, height: 1)
-        }
-        guard let pixelLimit = resolvedRenderPixelLimit else {
-            return size
-        }
-        let scale = max(displayScale, 1)
-        let longestPixelEdge = max(size.width * scale, size.height * scale)
-        guard longestPixelEdge > pixelLimit else {
-            return size
-        }
-        let downscale = pixelLimit / longestPixelEdge
-        return CGSize(
-            width: max((size.width * downscale).rounded(.up), 1),
-            height: max((size.height * downscale).rounded(.up), 1)
+        RenderPowerPolicy.renderPointSize(
+            for: size,
+            displayScale: displayScale,
+            budget: pixelBudget(for: size)
         )
     }
 

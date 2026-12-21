@@ -46,15 +46,23 @@ struct MeloXLyricsHost: View, Equatable {
     @State private var thermalState =
         ProcessInfo.processInfo.thermalState
 
-    /// User refresh-rate setting capped by power/thermal
-    /// state. This injection is what makes the setting (and
-    /// Low Power Mode) reach the SwiftUI lyric timelines at
+    /// User refresh-rate setting capped by the unified
+    /// power constraint (fix227-B: Low Power Mode, a
+    /// serious-or-worse thermal state, or the in-app
+    /// power-saving switch). This injection is what makes
+    /// the setting reach the SwiftUI lyric timelines at
     /// all; without it they ran at the 120 FPS default.
+    /// Reading the switch here registers the settings
+    /// dependency, so toggling it re-injects immediately.
     private var effectiveRefreshRate: LyricsRefreshRate {
         LyricsRefreshRate.effective(
             user: AppSettings.shared.lyricsRefreshRate,
-            lowPower: isLowPowerModeEnabled,
-            thermalState: thermalState
+            constrained: PowerConstraintPolicy.isConstrained(
+                lowPower: isLowPowerModeEnabled,
+                thermalState: thermalState,
+                appPowerSaving: AppSettings.shared
+                    .powerSavingRenderEnabled
+            )
         )
     }
 

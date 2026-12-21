@@ -5,11 +5,11 @@ import SwiftUI
 
 struct NowPlayingAppleMusicBackground: View {
     private static let standardRenderDimension: CGFloat = 480
-    private static let seriousRenderDimension: CGFloat = 384
     private static let lowPowerRenderDimension: CGFloat = 320
     private static let pinchTransitionDuration: TimeInterval = 0.4
 
     @Environment(PlayerStore.self) private var player
+    @Environment(AppSettings.self) private var settings
     @Environment(\.accessibilityDimFlashingLights)
     private var accessibilityDimFlashingLights
     @Environment(\.accessibilityReduceMotion)
@@ -164,10 +164,21 @@ struct NowPlayingAppleMusicBackground: View {
         return pausesAnimation
     }
 
+    /// 统一受限判定（fix227-B）：系统低电量、热
+    /// 状态 serious/critical、应用内省电开关任一
+    /// 成立。读设置开关登记 @Observable 依赖，
+    /// 开关切换即时重算本视图。
+    private var isPowerConstrained: Bool {
+        PowerConstraintPolicy.isConstrained(
+            lowPower: isLowPowerModeEnabled,
+            thermalState: thermalState,
+            appPowerSaving: settings.powerSavingRenderEnabled
+        )
+    }
+
     private var usesLowPowerArtwork: Bool {
-        isLowPowerModeEnabled
+        isPowerConstrained
             || renderQuality == .low
-            || thermalState == .critical
     }
 
     private var bakedBlurRadius: Double {
@@ -186,27 +197,32 @@ struct NowPlayingAppleMusicBackground: View {
     }
 
     private var frameInterval: TimeInterval {
+        // 受限降档表（fix227-B ⑤）：受限时背景封
+        // 顶 12fps（标准档 20→12、高帧档 60→12、
+        // critical 15→12），捏合转场保 30fps。
+        // 非受限走下方现行阶梯、正常态不变。
         if pinchStartedAt != nil {
-            return 0.85 / 60.0
+            return RenderPowerPolicy.backgroundFrameInterval(
+                constrained: isPowerConstrained,
+                isTransition: true
+            ) ?? 0.85 / 60.0
         }
-        if thermalState == .critical {
-            return 0.85 / 15.0
+        if let constrainedInterval =
+            RenderPowerPolicy.backgroundFrameInterval(
+                constrained: isPowerConstrained
+            ) {
+            return constrainedInterval
         }
         // 低动态档（fix223 F2）：最低运动强度且无
         // 音频响应时降至 15fps，不全停、保微动；
-        // 捏合转场与 critical 热档在上优先。
+        // 捏合转场与受限档在上优先。
         if usesLowMotionRate {
             return 0.85 / 15.0
         }
-        if isLowPowerModeEnabled || renderQuality == .low {
+        if renderQuality == .low {
             return 0.85 / 20.0
         }
         let wantsHighRate = needsAudioSpectrum || renderQuality == .high
-        if thermalState == .serious {
-            // serious 热档只封顶高帧档（60→24），
-            // 标准档保持 20、不被热档反升（fix223）。
-            return wantsHighRate ? 0.85 / 24.0 : 0.85 / 20.0
-        }
         // 歌词沉浸态（#139 路径 4 + fix223 F1）：
         // 背景被歌词层遮罩大面积覆盖，高帧档封顶
         // 24fps 让帧预算给歌词管线；标准档已是
@@ -223,54 +239,53 @@ struct NowPlayingAppleMusicBackground: View {
         return 0.85 / 20.0
     }
 
-    private var resolvedRenderPixelLimit: CGFloat? {
-        // Pixel ceilings under power/thermal pressure: the
-        // high tier previously rendered full-screen pixels
-        // even in Low Power Mode, and automatic/serious only
-        // lowered the frame rate.
+    /// 像素预算（fix227-B ⑥）：正常预算取现行长
+    /// 边上限的等价像素量（高画质档为全幅），
+    /// `sqrt(budget/area)` 反推的渲染尺寸与现行
+    /// 长边封顶逐像素一致、正常态观感不变；受
+    /// 限态按设备类×温控封顶（降一档、critical
+    /// 再降一档），总像素量与屏幕宽高比无关。
+    private func pixelBudget(for size: CGSize) -> Double {
+        let normalBudget: Double
         switch renderQuality {
-        case .automatic:
-            if isLowPowerModeEnabled || thermalState == .critical {
-                return Self.lowPowerRenderDimension
-            }
-            if thermalState == .serious {
-                return Self.seriousRenderDimension
-            }
-            return Self.standardRenderDimension
         case .high:
-            if isLowPowerModeEnabled || thermalState == .critical
-                || thermalState == .serious {
-                return Self.standardRenderDimension
-            }
-            return nil
-        case .standard:
-            if isLowPowerModeEnabled || thermalState == .critical {
-                return Self.lowPowerRenderDimension
-            }
-            return Self.standardRenderDimension
+            normalBudget = RenderPowerPolicy.fullPixelArea(
+                size: size,
+                displayScale: displayScale
+            )
         case .low:
-            return Self.lowPowerRenderDimension
+            normalBudget = RenderPowerPolicy.budget(
+                forLongEdgeCap: Self.lowPowerRenderDimension,
+                size: size,
+                displayScale: displayScale
+            )
+        case .automatic, .standard:
+            normalBudget = RenderPowerPolicy.budget(
+                forLongEdgeCap: Self.standardRenderDimension,
+                size: size,
+                displayScale: displayScale
+            )
         }
+        guard isPowerConstrained else { return normalBudget }
+        return RenderPowerPolicy.constrainedBudget(
+            normalBudget: normalBudget,
+            deviceClass: RenderPowerPolicy.deviceClass(
+                screenPixelArea: RenderPowerPolicy.fullPixelArea(
+                    size: size,
+                    displayScale: displayScale
+                ),
+                physicalMemory:
+                    ProcessInfo.processInfo.physicalMemory
+            ),
+            critical: thermalState == .critical
+        )
     }
 
     private func renderPointSize(for size: CGSize) -> CGSize {
-        guard size.width > 0, size.height > 0 else {
-            return CGSize(width: 1, height: 1)
-        }
-        guard let pixelLimit = resolvedRenderPixelLimit else {
-            return size
-        }
-        let scale = max(displayScale, 1)
-        let pixelWidth = size.width * scale
-        let pixelHeight = size.height * scale
-        let longestPixelEdge = max(pixelWidth, pixelHeight)
-        guard longestPixelEdge > pixelLimit else {
-            return size
-        }
-        let downscale = pixelLimit / longestPixelEdge
-        return CGSize(
-            width: max((size.width * downscale).rounded(.up), 1),
-            height: max((size.height * downscale).rounded(.up), 1)
+        RenderPowerPolicy.renderPointSize(
+            for: size,
+            displayScale: displayScale,
+            budget: pixelBudget(for: size)
         )
     }
 
