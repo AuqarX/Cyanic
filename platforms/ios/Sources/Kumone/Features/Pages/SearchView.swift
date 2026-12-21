@@ -2927,11 +2927,22 @@ struct SearchView: View {
     // MARK: - Submit
 
     private func suppressInitialSearchFocus() {
-        suppressSearchAutoFocusUntil = Date().addingTimeInterval(0.35)
+        // fix216: 350ms missed the system search
+        // activation, which lands after the tab
+        // transition (build-192 log: search ran with
+        // no suppression line). One second covers the
+        // transition; a manual tap inside the window
+        // is swallowed once and works on the next tap.
+        suppressSearchAutoFocusUntil = Date().addingTimeInterval(1.0)
         if searchFieldFocused { searchFieldFocused = false }
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "搜索",
+            message: "搜索页自动获焦抑制窗开启",
+            detail: "窗口 1 秒，窗内自动获焦将被解除",
+            runCategory: .interface)
         searchAutoFocusSuppressionTask?.cancel()
         searchAutoFocusSuppressionTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(350))
+            try? await Task.sleep(for: .milliseconds(1_000))
             guard !Task.isCancelled else { return }
             suppressSearchAutoFocusUntil = nil
         }

@@ -2780,23 +2780,19 @@ extension QQDurationReporter {
             anySuccess = true
             token = Self.stringValue(weekBar["token"]) ?? ""
             availableDates = Self.availableDateTexts(in: weekBar)
-            bundle.weekBars = Self.officialBars(in: weekBar, kind: .week)
+            bundle.weekBars = Self.fillQQWeekBars(
+                Self.officialBars(in: weekBar, kind: .week))
+            let barsSum = bundle.weekBars.compactMap(\.seconds).reduce(0, +)
             bundle.weekTotalSeconds = Self.barListenSeconds(in: weekBar)
-                ?? (bundle.weekBars.isEmpty ? nil : bundle.weekBars.compactMap(\.seconds).reduce(0, +))
+                ?? (bundle.weekBars.isEmpty ? nil : barsSum)
             logRead("官方报告 GetBar周 字段命中",
-                    "bars=\(bundle.weekBars.count) totalSeconds=\(bundle.weekTotalSeconds.map(String.init) ?? "无") 键=\(Self.keyNames(weekBar)) availableDates=\(availableDates.prefix(6).joined(separator: ",")) token=\(token.isEmpty ? "无" : "有")")
+                    "bars=\(bundle.weekBars.count) barsSum=\(barsSum) totalSeconds=\(bundle.weekTotalSeconds.map(String.init) ?? "无") \(Self.barShapeSummary(weekBar)) availableDates=\(availableDates.prefix(6).joined(separator: ",")) token=\(token.isEmpty ? "无" : "有")")
         }
 
-        let weekAnchor = bundle.weekBars.first?.date ?? Date()
-        if let previous = await officialBar(
-            type: 2, date: weekAnchor.addingTimeInterval(-7 * 24 * 3_600),
-            token: token, availableDates: availableDates, cred: cred,
-            label: "GetBar上周") {
-            anySuccess = true
-            bundle.previousWeekTotalSeconds = Self.barListenSeconds(in: previous)
-                ?? Self.officialBars(in: previous, kind: .week).compactMap(\.seconds).reduce(0, +)
-        }
-
+        // Month first (fix216): its daily bars are the
+        // fallback source for the previous-week total
+        // and the 30-day average when the week-flip
+        // leg answers with the current week again.
         let month = await officialMonthData(
             token: token, availableDates: availableDates, cred: cred)
         if let month {
@@ -2804,9 +2800,50 @@ extension QQDurationReporter {
             bundle.monthPoints = month.points
             bundle.thirtyDayAverageSeconds = month.thirtyDayAverage
         }
+
+        let weekAnchor = bundle.weekBars.first?.date ?? Date()
+        if let previous = await officialBar(
+            type: 2, date: weekAnchor.addingTimeInterval(-7 * 24 * 3_600),
+            token: token, availableDates: availableDates, cred: cred,
+            label: "GetBar上周") {
+            let previousBars = Self.officialBars(in: previous, kind: .week)
+            let currentDays = Set(bundle.weekBars.compactMap { point in
+                point.date.map { Calendar.current.startOfDay(for: $0) }
+            })
+            let previousDays = Set(previousBars.compactMap { point in
+                point.date.map { Calendar.current.startOfDay(for: $0) }
+            })
+            if !previousDays.isEmpty, previousDays == currentDays {
+                // The date parameter did not move the
+                // period (build-192 prevWeek == week):
+                // derive last week from official daily
+                // bars instead of publishing a fake
+                // equal total.
+                logRead("官方报告 GetBar上周同载荷",
+                        "上周柱日期与本周相同，日期参数未生效，改用官方每日柱汇总")
+                bundle.previousWeekTotalSeconds = month?.dailyBars
+                    .filter { point in
+                        guard let date = point.date else { return false }
+                        let day = Calendar.current.startOfDay(for: date)
+                        return day >= weekAnchor.addingTimeInterval(-7 * 24 * 3_600)
+                            && day < weekAnchor
+                    }
+                    .compactMap(\.seconds).reduce(0, +)
+                if bundle.previousWeekTotalSeconds == 0 {
+                    bundle.previousWeekTotalSeconds = nil
+                }
+            } else {
+                anySuccess = true
+                bundle.previousWeekTotalSeconds = Self.barListenSeconds(in: previous)
+                    ?? (previousBars.isEmpty ? nil : previousBars.compactMap(\.seconds).reduce(0, +))
+            }
+        }
         if bundle.thirtyDayAverageSeconds == nil {
             var sum = 0
             var weeks = 0
+            var seenWeekDays = Set(bundle.weekBars.compactMap { point in
+                point.date.map { Calendar.current.startOfDay(for: $0) }
+            })
             for offset in 1...4 {
                 if Task.isCancelled { break }
                 let date = weekAnchor.addingTimeInterval(TimeInterval(-offset * 7 * 24 * 3_600))
@@ -2814,6 +2851,16 @@ extension QQDurationReporter {
                     type: 2, date: date, token: token,
                     availableDates: availableDates, cred: cred,
                     label: "GetBar翻周\(offset)") else { continue }
+                // Skip payloads whose bar dates repeat
+                // a week already counted (fix216: the
+                // date parameter may not move).
+                let flipDays = Set(Self.officialBars(in: bar, kind: .week).compactMap { point in
+                    point.date.map { Calendar.current.startOfDay(for: $0) }
+                })
+                if !flipDays.isEmpty, !flipDays.isDisjoint(with: seenWeekDays) {
+                    continue
+                }
+                seenWeekDays.formUnion(flipDays)
                 if let seconds = Self.barListenSeconds(in: bar) {
                     sum += min(max(seconds, 0), 366 * 24 * 3_600)
                     weeks += 1
@@ -2896,7 +2943,7 @@ extension QQDurationReporter {
                 module: "music.individuation.ListenReportSvr",
                 method: "GetBar", param: param, cred: cred) {
                 logRead("官方报告 \(label) 形状命中",
-                        "形状=\(shape.name) 键=\(Self.keyNames(bar))")
+                        "形状=\(shape.name) \(Self.barShapeSummary(bar))")
                 return bar
             }
         }
@@ -2907,7 +2954,7 @@ extension QQDurationReporter {
 
     private func officialMonthData(
         token: String, availableDates: [String], cred: QQCredentials
-    ) async -> (points: [OfficialBarPoint], thirtyDayAverage: Double?)? {
+    ) async -> (points: [OfficialBarPoint], thirtyDayAverage: Double?, dailyBars: [OfficialBarPoint])? {
         let now = Date()
         guard let current = await officialBar(
             type: 3, date: now, token: token,
@@ -2922,8 +2969,8 @@ extension QQDurationReporter {
         if monthly.count >= 3 {
             let points = Array(monthly.suffix(6))
             logRead("官方报告 GetBar月 字段命中",
-                    "形态=逐月 points=\(points.count) 键=\(Self.keyNames(current))")
-            return (points, nil)
+                    "形态=逐月 points=\(points.map { "\($0.label)=\($0.seconds.map(String.init) ?? "无")s/\($0.count.map(String.init) ?? "无")首" }.joined(separator: ",")) \(Self.barShapeSummary(current))")
+            return (points, nil, currentBars)
         }
         var points: [OfficialBarPoint] = []
         let cal = Calendar.current
@@ -2949,9 +2996,15 @@ extension QQDurationReporter {
             }
             guard let payload else { continue }
             let bars = Self.officialBars(in: payload, kind: .month)
-            let count = Self.intValue((payload["listenTime"] as? [String: Any])?["listenCnt"])
+            // fix216: listenTime.listenCnt answered 0
+            // while seconds were real (build-192), so
+            // the daily-bar count sum wins when it is
+            // positive; a zero listenCnt only counts
+            // when no bar count exists.
+            let barCountSum = bars.compactMap(\.count).reduce(0, +)
+            let headerCount = Self.intValue((payload["listenTime"] as? [String: Any])?["listenCnt"])
                 ?? Self.findCount(in: payload, keys: ["listenCnt"])
-                ?? (bars.isEmpty ? nil : bars.compactMap(\.count).reduce(0, +))
+            let count = barCountSum > 0 ? barCountSum : headerCount
             let seconds = Self.barListenSeconds(in: payload)
                 ?? (bars.isEmpty ? nil : bars.compactMap(\.seconds).reduce(0, +))
             points.append(OfficialBarPoint(
@@ -2961,8 +3014,8 @@ extension QQDurationReporter {
                 isCurrent: offset == 0))
         }
         logRead("官方报告 GetBar月 字段命中",
-                "形态=翻月 points=\(points.count) 键=\(Self.keyNames(current))")
-        return points.isEmpty ? nil : (points, thirtyDayAverage)
+                "形态=翻月 points=\(points.map { "\($0.label)=\($0.seconds.map(String.init) ?? "无")s/\($0.count.map(String.init) ?? "无")首" }.joined(separator: ",")) \(Self.barShapeSummary(current))")
+        return points.isEmpty ? nil : (points, thirtyDayAverage, currentBars)
     }
 
     private func officialYears(
@@ -2975,10 +3028,23 @@ extension QQDurationReporter {
             availableDates: availableDates, cred: cred, label: "GetBar年") else {
             return ([], [])
         }
+        // fix216: the type-4 payload's own bar array
+        // may already carry one point per year; read
+        // those before per-year requests, and always
+        // include the current year (build-192 listed
+        // 2021–2025 only).
+        var barYearPoints: [Int: OfficialBarPoint] = [:]
+        for point in Self.officialBars(in: first, kind: .year) {
+            guard let date = point.date else { continue }
+            let year = cal.component(.year, from: date)
+            if year >= 2000 { barYearPoints[year] = point }
+        }
         var years = Self.reportYears(in: first).compactMap(Int.init)
         if years.isEmpty {
             years = Self.reportYears(fromTexts: availableDates).compactMap(Int.init)
         }
+        years.append(contentsOf: barYearPoints.keys)
+        if !years.contains(currentYear) { years.append(currentYear) }
         if years.isEmpty {
             years = Array((currentYear - 5)...currentYear)
         }
@@ -3002,9 +3068,11 @@ extension QQDurationReporter {
                 if !points.isEmpty, emptyStreak >= 3 { break }
                 continue
             }
-            let seconds = Self.barListenSeconds(in: payload)
-            let count = Self.intValue((payload["listenTime"] as? [String: Any])?["listenCnt"])
+            let barPoint = barYearPoints[year]
+            let seconds = Self.barListenSeconds(in: payload) ?? barPoint?.seconds
+            let headerCount = Self.intValue((payload["listenTime"] as? [String: Any])?["listenCnt"])
                 ?? Self.findCount(in: payload, keys: ["listenCnt"])
+            let count = (barPoint?.count ?? 0) > 0 ? barPoint?.count : headerCount
             points.append(OfficialBarPoint(
                 id: "qq-year-\(year)", label: "\(year)", date: yearDate,
                 seconds: seconds, count: count, isCurrent: year == currentYear))
@@ -3050,17 +3118,92 @@ extension QQDurationReporter {
         return parsed.artists.isEmpty && parsed.titles.isEmpty ? nil : parsed
     }
 
+    /// Fill a Sunday–Saturday week grid (fix216):
+    /// sparse official bars still render seven
+    /// columns; the grid anchors on the bars' own
+    /// dates when present, else on today.
+    private static func fillQQWeekBars(_ bars: [OfficialBarPoint]) -> [OfficialBarPoint] {
+        guard !bars.isEmpty else { return bars }
+        let cal = Calendar.current
+        let dated = bars.compactMap(\.date)
+        let anchor = dated.max() ?? Date()
+        let anchorDay = cal.startOfDay(for: anchor)
+        let weekday = cal.component(.weekday, from: anchorDay)
+        guard let sunday = cal.date(byAdding: .day, value: -(weekday - 1), to: anchorDay) else {
+            return bars
+        }
+        var byDay: [Date: OfficialBarPoint] = [:]
+        for bar in bars {
+            if let date = bar.date { byDay[cal.startOfDay(for: date)] = bar }
+        }
+        let today = cal.startOfDay(for: Date())
+        var filled: [OfficialBarPoint] = []
+        for index in 0..<7 {
+            guard let day = cal.date(byAdding: .day, value: index, to: sunday) else { continue }
+            if let existing = byDay[day] {
+                var point = existing
+                point.isCurrent = day == today
+                filled.append(point)
+            } else {
+                filled.append(OfficialBarPoint(
+                    id: "qq-week-fill-\(index)",
+                    label: OfficialReportFormat.weekdayShort(day),
+                    date: day, seconds: 0, count: nil,
+                    isCurrent: day == today))
+            }
+        }
+        return filled.isEmpty ? bars : filled
+    }
+
+    /// Wire-shape summary for GetBar diagnostics
+    /// (fix216): bar count, first bar entry keys,
+    /// and the listenTime/week/today sub-objects.
+    private static func barShapeSummary(_ payload: [String: Any]) -> String {
+        var parts = ["键=\(keyNames(payload))"]
+        if let bar = payload["bar"] as? [Any] {
+            parts.append("bar=\(bar.count)条")
+            if let first = bar.first as? [String: Any] {
+                parts.append("bar首条键=\(keyNames(first))")
+            }
+        } else {
+            parts.append("bar=缺失")
+        }
+        if let listenTime = payload["listenTime"] as? [String: Any] {
+            parts.append("listenTime键=\(keyNames(listenTime))")
+        }
+        if let week = payload["week"] as? [String: Any] {
+            parts.append("week键=\(keyNames(week))")
+        }
+        if let today = payload["today"] as? [String: Any] {
+            parts.append("today键=\(keyNames(today))")
+        }
+        return parts.joined(separator: " ")
+    }
+
     private static func officialBars(
         in payload: [String: Any], kind: QQOfficialBarKind
     ) -> [OfficialBarPoint] {
+        // fix216: the payload's own `bar` array is the
+        // period series; a best-of-all-arrays pick can
+        // land on friendRank or another side array
+        // (build-192 weekBars=3). Parse `bar` first
+        // and only fall back to the generic scan when
+        // it yields nothing.
+        var arrays: [[[String: Any]]] = []
+        if let bar = payload["bar"] as? [Any] {
+            let dicts = bar.compactMap { $0 as? [String: Any] }
+            if !dicts.isEmpty { arrays.append(dicts) }
+        }
+        arrays.append(contentsOf: OfficialJSON.dictArrays(in: payload))
         var best: [OfficialBarPoint] = []
-        for array in OfficialJSON.dictArrays(in: payload) {
+        for (arrayIndex, array) in arrays.enumerated() {
             var points: [OfficialBarPoint] = []
             for (index, entry) in array.enumerated() {
                 let seconds = intValue(entry["listenTimeSec"])
                     ?? OfficialJSON.findDurationSeconds(
                         in: entry,
-                        keys: ["listenTimeSec", "listenTime", "duration", "seconds"])
+                        keys: ["listenTimeSec", "listenTime", "duration", "seconds",
+                               "value", "playTime", "listenDuration"])
                 let count = intValue(entry["listenCnt"])
                     ?? OfficialJSON.findInt(
                         in: entry, keys: ["listenCnt", "songCount", "count", "playCount"])
@@ -3083,6 +3226,9 @@ extension QQDurationReporter {
                     count: count, isCurrent: false))
             }
             if points.count > best.count { best = points }
+            // The payload `bar` array wins outright
+            // when it parsed (fix216).
+            if arrayIndex == 0, payload["bar"] != nil, !best.isEmpty { break }
         }
         if best.count > 1, best.allSatisfy({ $0.date != nil }) {
             best.sort { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) }

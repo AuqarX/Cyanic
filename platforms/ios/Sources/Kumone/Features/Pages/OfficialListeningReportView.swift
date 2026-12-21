@@ -20,6 +20,8 @@ struct OfficialListeningReportView: View {
     @State private var pendingQQReload = false
     @State private var netEaseFailed = false
     @State private var qqFailed = false
+    @State private var netEaseGeneration = 0
+    @State private var qqGeneration = 0
     @State private var internalRetry = 0
     @State private var weekOffset = 0
     @State private var monthOffset = 0
@@ -101,8 +103,12 @@ struct OfficialListeningReportView: View {
     // MARK: - Loading
 
     private func loadBoth() async {
-        await loadNetEase()
-        await loadQQ()
+        // Parallel legs (fix216): the QQ bundle takes
+        // ~10s of serial calls and must not queue
+        // behind NetEase, nor vice versa.
+        async let netEase: Void = loadNetEase()
+        async let qq: Void = loadQQ()
+        _ = await (netEase, qq)
     }
 
     private func loadPlatformIfNeeded() async {
@@ -126,12 +132,31 @@ struct OfficialListeningReportView: View {
         }
         loadingNetEase = true
         netEaseFailed = false
-        let bundle = await OfficialListeningReportService.loadNetEase(
-            weekOffset: weekOffset, monthOffset: monthOffset)
+        netEaseGeneration += 1
+        let generation = netEaseGeneration
+        let targetWeekOffset = weekOffset
+        let targetMonthOffset = monthOffset
+        // Unstructured task (fix216): switching
+        // platform/period cancels the SwiftUI task,
+        // which used to kill every in-flight leg
+        // ("网络请求失败：已取消") and discard data
+        // already fetched. The load now runs to
+        // completion; only a newer generation
+        // supersedes its result.
+        let bundle = await Task {
+            await OfficialListeningReportService.loadNetEase(
+                weekOffset: targetWeekOffset, monthOffset: targetMonthOffset)
+        }.value
+        guard generation == netEaseGeneration else { return }
         loadingNetEase = false
-        guard !Task.isCancelled else { return }
-        netEaseBundle = bundle
-        netEaseFailed = bundle == nil
+        if let bundle {
+            netEaseBundle = bundle
+            netEaseFailed = false
+        } else {
+            // Keep the last good bundle on a transient
+            // failure instead of blanking the page.
+            netEaseFailed = netEaseBundle == nil
+        }
         if let bundle {
             selectedWeekBarID = bundle.week.bars.first(where: { $0.isCurrent })?.id
                 ?? bundle.week.bars.last?.id
@@ -155,11 +180,21 @@ struct OfficialListeningReportView: View {
         }
         loadingQQ = true
         qqFailed = false
-        let bundle = await OfficialListeningReportService.loadQQ()
+        qqGeneration += 1
+        let generation = qqGeneration
+        // Unstructured task + generation guard, same
+        // cancellation shield as NetEase (fix216).
+        let bundle = await Task {
+            await OfficialListeningReportService.loadQQ()
+        }.value
+        guard generation == qqGeneration else { return }
         loadingQQ = false
-        guard !Task.isCancelled else { return }
-        qqBundle = bundle
-        qqFailed = bundle == nil
+        if let bundle {
+            qqBundle = bundle
+            qqFailed = false
+        } else {
+            qqFailed = qqBundle == nil
+        }
         if let bundle {
             selectedQQMonthID = bundle.monthPoints.last?.id
             selectedQQYear = bundle.years.last(where: { $0.isCurrent })?.date.map {

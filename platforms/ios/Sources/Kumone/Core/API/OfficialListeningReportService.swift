@@ -359,6 +359,89 @@ enum OfficialJSON {
         return result
     }
 
+    /// Numeric arrays with their parent key (fix216):
+    /// some report payloads carry daily values as bare
+    /// number lists, which dictArrays cannot see.
+    static func numericArrays(
+        in value: Any, parentKey: String = "", depth: Int = 0
+    ) -> [(key: String, values: [Int])] {
+        guard depth <= 5 else { return [] }
+        var result: [(key: String, values: [Int])] = []
+        if let dict = value as? [String: Any] {
+            for (key, child) in dict {
+                result.append(contentsOf: numericArrays(
+                    in: child, parentKey: normalizedKey(key), depth: depth + 1))
+            }
+        } else if let array = value as? [Any] {
+            let numbers = array.compactMap { intValue($0) }
+            if numbers.count == array.count, !numbers.isEmpty {
+                result.append((parentKey, numbers))
+            }
+            for child in array {
+                result.append(contentsOf: numericArrays(
+                    in: child, parentKey: parentKey, depth: depth + 1))
+            }
+        }
+        return result
+    }
+
+    /// Date-keyed numeric maps (fix216):
+    /// {"20261215": 1234, ...} day tables.
+    static func dateKeyedPoints(in value: Any, depth: Int = 0) -> [OfficialBarPoint] {
+        guard depth <= 5 else { return [] }
+        var best: [OfficialBarPoint] = []
+        if let dict = value as? [String: Any] {
+            var points: [OfficialBarPoint] = []
+            for (key, child) in dict {
+                guard let date = OfficialReportDates.parse(key),
+                      let raw = intValue(child) else { continue }
+                let seconds = raw > 86_400 ? raw / 1_000 : raw
+                points.append(OfficialBarPoint(
+                    id: "ne-map-\(key)",
+                    label: OfficialReportFormat.weekdayShort(date),
+                    date: date, seconds: min(max(seconds, 0), 86_400),
+                    count: nil, isCurrent: false))
+            }
+            if points.count >= 2 { best = points }
+            for child in dict.values {
+                let nested = dateKeyedPoints(in: child, depth: depth + 1)
+                if nested.count > best.count { best = nested }
+            }
+        } else if let array = value as? [Any] {
+            for child in array {
+                let nested = dateKeyedPoints(in: child, depth: depth + 1)
+                if nested.count > best.count { best = nested }
+            }
+        }
+        return best.sorted { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) }
+    }
+
+    /// One-line wire-shape summary for diagnostics
+    /// (fix216): top keys, data keys, and the first
+    /// dict/numeric array shapes, so a device log
+    /// names the exact fields the server sent.
+    static func shapeSummary(_ payload: [String: Any]) -> String {
+        var parts = ["顶键=\(keyNames(payload))"]
+        if let data = payload["data"] as? [String: Any] {
+            parts.append("data键=\(keyNames(data))")
+        } else if let data = payload["data"] as? [Any] {
+            parts.append("data=数组\(data.count)")
+        } else if payload["data"] == nil {
+            parts.append("data=缺失")
+        } else {
+            parts.append("data=标量")
+        }
+        let dicts = dictArrays(in: payload)
+        if let first = dicts.first, let entry = first.first {
+            parts.append("字典数组=\(dicts.count)组 首组\(first.count)条 首条键=\(keyNames(entry))")
+        }
+        let numerics = numericArrays(in: payload)
+        if let first = numerics.first {
+            parts.append("数值数组=\(numerics.count)组 首组键=\(first.key) 长\(first.values.count)")
+        }
+        return parts.joined(separator: " ")
+    }
+
     static func keyNames(_ dict: [String: Any]) -> String {
         dict.keys.sorted().prefix(24).joined(separator: ",")
     }
@@ -391,16 +474,42 @@ enum OfficialListeningReportService {
                        "totalTime", "duration", "playTime", "total"])
             OfficialJSON.log(
                 "网易云总时长字段命中",
-                "totalSeconds=\(bundle.totalSeconds.map(String.init) ?? "无") 键=\(OfficialJSON.keyNames(total))")
+                "totalSeconds=\(bundle.totalSeconds.map(String.init) ?? "无") \(OfficialJSON.shapeSummary(total))")
         }
 
-        let weekEnd = Date().addingTimeInterval(TimeInterval(weekOffset * 7 * 24 * 3_600))
-        if let week = await netEaseCall(
-            uri: "/api/content/activity/listen/data/report",
-            data: ["type": "week", "endTime": Int(weekEnd.timeIntervalSince1970 * 1_000)],
-            operation: "云村足迹周报告") {
+        // fix216: report endTime anchors are period
+        // boundaries (week = Saturday 00:00, month =
+        // last day 00:00, Asia/Shanghai); an arbitrary
+        // "now" timestamp answers code 200 with empty
+        // data. The current period omits endTime and
+        // prefers the realtime leg, which carries the
+        // in-progress week/month the official page
+        // shows before Sunday settlement.
+        if weekOffset == 0 {
+            if let realtime = await netEaseCall(
+                uri: "/api/content/activity/listen/data/realtime/report",
+                data: ["type": "week"], operation: "云村足迹周实时") {
+                let parsed = parseNetEaseWeek(realtime, weekOffset: 0)
+                if parsed.totalSeconds != nil || !parsed.bars.isEmpty {
+                    anySuccess = true
+                    bundle.week = parsed
+                }
+            }
+            if bundle.week.totalSeconds == nil, bundle.week.bars.isEmpty,
+               let week = await netEaseCall(
+                uri: "/api/content/activity/listen/data/report",
+                data: ["type": "week"], operation: "云村足迹周报告") {
+                anySuccess = true
+                bundle.week = parseNetEaseWeek(week, weekOffset: 0)
+            }
+        } else if let anchor = Self.weekSaturdayAnchor(weekOffset: weekOffset),
+                  let week = await netEaseCall(
+                    uri: "/api/content/activity/listen/data/report",
+                    data: ["type": "week",
+                           "endTime": Int(anchor.timeIntervalSince1970 * 1_000)],
+                    operation: "云村足迹周报告") {
             anySuccess = true
-            bundle.week = parseNetEaseWeek(week)
+            bundle.week = parseNetEaseWeek(week, weekOffset: weekOffset)
         }
 
         if weekOffset == 0,
@@ -416,27 +525,50 @@ enum OfficialListeningReportService {
             }
         }
 
-        let cal = Calendar.current
+        let cal = Self.shanghaiCalendar
         let monthBase = cal.date(byAdding: .month, value: monthOffset, to: Date()) ?? Date()
         let monthStart = cal.date(from: cal.dateComponents([.year, .month], from: monthBase)) ?? monthBase
-        let monthEnd = cal.date(byAdding: .month, value: 1, to: monthStart) ?? monthStart
-        let monthEndTime = monthEnd.addingTimeInterval(-1)
-        if let month = await netEaseCall(
-            uri: "/api/content/activity/listen/data/report",
-            data: ["type": "month", "endTime": Int(monthEndTime.timeIntervalSince1970 * 1_000)],
-            operation: "云村足迹月报告") {
+        if monthOffset == 0 {
+            if let realtime = await netEaseCall(
+                uri: "/api/content/activity/listen/data/realtime/report",
+                data: ["type": "month"], operation: "云村足迹月实时") {
+                let parsed = parseNetEaseMonth(realtime, monthDate: monthStart)
+                if parsed.totalSeconds != nil || !parsed.dayBars.isEmpty {
+                    anySuccess = true
+                    bundle.month = parsed
+                }
+            }
+            if bundle.month.totalSeconds == nil, bundle.month.dayBars.isEmpty,
+               let month = await netEaseCall(
+                uri: "/api/content/activity/listen/data/report",
+                data: ["type": "month"], operation: "云村足迹月报告") {
+                anySuccess = true
+                bundle.month = parseNetEaseMonth(month, monthDate: monthStart)
+            }
+        } else if let anchor = Self.monthLastDayAnchor(monthStart: monthStart),
+                  let month = await netEaseCall(
+                    uri: "/api/content/activity/listen/data/report",
+                    data: ["type": "month",
+                           "endTime": Int(anchor.timeIntervalSince1970 * 1_000)],
+                    operation: "云村足迹月报告") {
             anySuccess = true
             bundle.month = parseNetEaseMonth(month, monthDate: monthStart)
         }
-        let previousEnd = monthStart.addingTimeInterval(-1)
-        if let previous = await netEaseCall(
+        if let previousStart = cal.date(byAdding: .month, value: -1, to: monthStart),
+           let previousAnchor = Self.monthLastDayAnchor(monthStart: previousStart),
+           let previous = await netEaseCall(
             uri: "/api/content/activity/listen/data/report",
-            data: ["type": "month", "endTime": Int(previousEnd.timeIntervalSince1970 * 1_000)],
+            data: ["type": "month",
+                   "endTime": Int(previousAnchor.timeIntervalSince1970 * 1_000)],
             operation: "云村足迹上月报告") {
             bundle.month.previousTotalSeconds = OfficialJSON.findDurationSeconds(
                 in: previous,
                 keys: ["totalDuration", "totalListenTime", "listenTime",
                        "duration", "totalTime", "playTime"])
+                ?? Self.barsSecondsSum(previous)
+            OfficialJSON.log(
+                "网易云上月报告字段命中",
+                "previousTotalSeconds=\(bundle.month.previousTotalSeconds.map(String.init) ?? "无") \(OfficialJSON.shapeSummary(previous))")
         }
 
         if let year = await netEaseCall(
@@ -445,16 +577,64 @@ enum OfficialListeningReportService {
             anySuccess = true
             bundle.years = parseNetEaseYears(year)
         }
-        if bundle.years.isEmpty,
-           let yearReport = await netEaseCall(
-            uri: "/api/content/activity/listen/data/report",
-            data: ["type": "year", "endTime": Int(Date().timeIntervalSince1970 * 1_000)],
-            operation: "云村足迹年报告") {
-            anySuccess = true
-            bundle.years = parseNetEaseYears(yearReport)
+        if bundle.years.isEmpty || bundle.years.allSatisfy({ $0.seconds == nil && $0.count == nil }) {
+            // The in-progress year has no settled year
+            // report; anchor on Dec 31 00:00 of the
+            // last completed year (fix216).
+            let currentYear = Self.shanghaiCalendar.component(.year, from: Date())
+            if let anchor = OfficialReportDates.make(year: currentYear - 1, month: 12, day: 31),
+               let yearReport = await netEaseCall(
+                uri: "/api/content/activity/listen/data/report",
+                data: ["type": "year",
+                       "endTime": Int(anchor.timeIntervalSince1970 * 1_000)],
+                operation: "云村足迹年报告") {
+                let parsed = parseNetEaseYears(yearReport)
+                if !parsed.isEmpty {
+                    anySuccess = true
+                    bundle.years = parsed
+                }
+            }
         }
 
         return anySuccess ? bundle : nil
+    }
+
+    // MARK: - Period anchors (fix216)
+
+    /// NetEase footprint weeks run Sunday–Saturday in
+    /// Asia/Shanghai; report endTime anchors are the
+    /// Saturday 00:00 (week), last-day 00:00 (month)
+    /// and Dec 31 00:00 (year) of the target period.
+    static var shanghaiCalendar: Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        cal.firstWeekday = 1
+        return cal
+    }
+
+    private static func weekSaturdayAnchor(weekOffset: Int) -> Date? {
+        let cal = shanghaiCalendar
+        let today = cal.startOfDay(for: Date())
+        let weekday = cal.component(.weekday, from: today)
+        guard let sunday = cal.date(byAdding: .day, value: -(weekday - 1), to: today),
+              let targetSunday = cal.date(byAdding: .day, value: weekOffset * 7, to: sunday) else {
+            return nil
+        }
+        return cal.date(byAdding: .day, value: 6, to: targetSunday)
+    }
+
+    private static func monthLastDayAnchor(monthStart: Date) -> Date? {
+        let cal = shanghaiCalendar
+        guard let days = cal.range(of: .day, in: .month, for: monthStart)?.count else {
+            return nil
+        }
+        return cal.date(byAdding: .day, value: days - 1, to: monthStart)
+    }
+
+    private static func barsSecondsSum(_ payload: [String: Any]) -> Int? {
+        let bars = parseNetEaseBars(payload)
+        let sum = bars.compactMap(\.seconds).reduce(0, +)
+        return bars.isEmpty ? nil : sum
     }
 
     static func loadQQ() async -> QQOfficialBundle? {
@@ -471,7 +651,7 @@ enum OfficialListeningReportService {
             let code = OfficialJSON.findInt(in: payload, keys: ["code"])
             OfficialJSON.log(
                 "\(operation) 响应",
-                "code=\(code.map(String.init) ?? "无") 键=\(OfficialJSON.keyNames(payload))")
+                "code=\(code.map(String.init) ?? "无") \(OfficialJSON.shapeSummary(payload))")
             return payload
         } catch {
             OfficialJSON.log(
@@ -480,13 +660,15 @@ enum OfficialListeningReportService {
         }
     }
 
-    private static func parseNetEaseWeek(_ payload: [String: Any]) -> NetEaseOfficialWeek {
+    private static func parseNetEaseWeek(
+        _ payload: [String: Any], weekOffset: Int
+    ) -> NetEaseOfficialWeek {
         var week = NetEaseOfficialWeek()
         week.totalSeconds = OfficialJSON.findDurationSeconds(
             in: payload,
             keys: ["totalDuration", "totalListenTime", "weekDuration",
                    "listenTime", "duration", "totalTime", "playTime"])
-        week.bars = parseNetEaseBars(payload)
+        week.bars = fillWeekBars(parseNetEaseBars(payload), weekOffset: weekOffset)
         if week.totalSeconds == nil {
             let sum = week.bars.compactMap(\.seconds).reduce(0, +)
             week.totalSeconds = week.bars.isEmpty ? nil : sum
@@ -503,8 +685,55 @@ enum OfficialListeningReportService {
         }
         OfficialJSON.log(
             "网易云周报告字段命中",
-            "totalSeconds=\(week.totalSeconds.map(String.init) ?? "无") bars=\(week.bars.count) listenedDays=\(week.listenedDays.map(String.init) ?? "无") 键=\(OfficialJSON.keyNames(payload))")
+            "totalSeconds=\(week.totalSeconds.map(String.init) ?? "无") bars=\(week.bars.count) listenedDays=\(week.listenedDays.map(String.init) ?? "无") \(OfficialJSON.shapeSummary(payload))")
         return week
+    }
+
+    /// Fill a Sunday–Saturday seven-day grid (fix216):
+    /// sparse official bars (only listened days) must
+    /// still render seven columns with zero days, and
+    /// undated numeric bars map onto the week in
+    /// order.
+    private static func fillWeekBars(
+        _ bars: [OfficialBarPoint], weekOffset: Int
+    ) -> [OfficialBarPoint] {
+        guard !bars.isEmpty else { return bars }
+        let cal = shanghaiCalendar
+        let today = cal.startOfDay(for: Date())
+        let weekday = cal.component(.weekday, from: today)
+        guard let sunday = cal.date(byAdding: .day, value: -(weekday - 1), to: today),
+              let targetSunday = cal.date(byAdding: .day, value: weekOffset * 7, to: sunday) else {
+            return bars
+        }
+        var byDay: [Date: OfficialBarPoint] = [:]
+        for bar in bars {
+            if let date = bar.date {
+                byDay[cal.startOfDay(for: date)] = bar
+            }
+        }
+        let undated = bars.filter { $0.date == nil }
+        var filled: [OfficialBarPoint] = []
+        for index in 0..<7 {
+            guard let day = cal.date(byAdding: .day, value: index, to: targetSunday) else { continue }
+            if let existing = byDay[day] {
+                var point = existing
+                point.isCurrent = day == today
+                filled.append(point)
+            } else if byDay.isEmpty, undated.indices.contains(index) {
+                var point = undated[index]
+                point.date = day
+                point.label = OfficialReportFormat.weekdayShort(day)
+                point.isCurrent = day == today
+                filled.append(point)
+            } else {
+                filled.append(OfficialBarPoint(
+                    id: "ne-week-fill-\(index)",
+                    label: OfficialReportFormat.weekdayShort(day),
+                    date: day, seconds: 0, count: nil,
+                    isCurrent: day == today))
+            }
+        }
+        return filled.isEmpty ? bars : filled
     }
 
     private static func parseNetEaseMonth(
@@ -530,18 +759,22 @@ enum OfficialListeningReportService {
         month.percent = OfficialJSON.findDouble(
             in: payload,
             keys: ["exceedPercent", "surpassPercent", "beatPercent", "rankPercent",
-                   "percent", "percentage", "proportion", "exceed", "surpass"])
+                   "percent", "percentage", "proportion", "exceed", "surpass",
+                   "exceedRate", "beatRate", "rankRate", "overPercent",
+                   "defeatPercent", "winPercent", "percentile"])
         month.latestText = parseLatestText(payload)
         OfficialJSON.log(
             "网易云月报告字段命中",
-            "totalSeconds=\(month.totalSeconds.map(String.init) ?? "无") bars=\(month.dayBars.count) percent=\(month.percent.map { String($0) } ?? "无") latest=\(month.latestText ?? "无") 键=\(OfficialJSON.keyNames(payload))")
+            "totalSeconds=\(month.totalSeconds.map(String.init) ?? "无") bars=\(month.dayBars.count) percent=\(month.percent.map { String($0) } ?? "无") latest=\(month.latestText ?? "无") \(OfficialJSON.shapeSummary(payload))")
         return month
     }
 
     private static func parseLatestText(_ payload: [String: Any]) -> String? {
         if let text = OfficialJSON.findString(
             in: payload,
-            keys: ["latestTime", "lastListenTime", "latestListenTime", "nightTime", "latest"]) {
+            keys: ["latestTime", "lastListenTime", "latestListenTime", "nightTime", "latest",
+                   "latestPlayTime", "lastPlayTime", "nightPlayTime", "latestListen",
+                   "lastestTime", "maxListenTime"]) {
             let trimmed = text.trimmingCharacters(in: .whitespaces)
             if trimmed.count >= 4, trimmed.contains(":") {
                 return String(trimmed.prefix(5))
@@ -575,9 +808,12 @@ enum OfficialListeningReportService {
                 let seconds = OfficialJSON.findDurationSeconds(
                     in: entry,
                     keys: ["listenTime", "duration", "playTime", "listenDuration",
-                           "totalDuration", "seconds"])
+                           "totalDuration", "seconds", "value", "minutes",
+                           "playDuration", "listenMinutes", "totalPlayTime",
+                           "playDurationSec", "durationSec", "listenSeconds"])
                 let count = OfficialJSON.findInt(
-                    in: entry, keys: ["songCount", "playCount", "count", "listenCnt"])
+                    in: entry, keys: ["songCount", "playCount", "count", "listenCnt",
+                                      "songNum", "playSongCount"])
                 let dateText = OfficialJSON.findString(
                     in: entry, keys: ["date", "day", "dateStr", "time", "name", "label"])
                 let date = OfficialReportDates.parse(dateText)
@@ -588,6 +824,25 @@ enum OfficialListeningReportService {
                     date: date, seconds: seconds, count: count, isCurrent: false))
             }
             if points.count > best.count { best = points }
+        }
+        // fix216: bare numeric day lists and date-keyed
+        // maps are invisible to dictArrays.
+        if best.isEmpty {
+            for numeric in OfficialJSON.numericArrays(in: payload)
+            where numeric.values.count >= 2 {
+                let isMinutes = numeric.key.contains("minute")
+                let points = numeric.values.enumerated().map { index, raw in
+                    OfficialBarPoint(
+                        id: "ne-num-\(index)", label: "\(index + 1)",
+                        date: nil,
+                        seconds: min(max(isMinutes ? raw * 60 : raw, 0), 86_400),
+                        count: nil, isCurrent: false)
+                }
+                if points.count > best.count { best = points }
+            }
+        }
+        if best.isEmpty {
+            best = OfficialJSON.dateKeyedPoints(in: payload)
         }
         let dated = best.filter { $0.date != nil }
         if dated.count == best.count, best.count > 1 {
@@ -626,7 +881,7 @@ enum OfficialListeningReportService {
             in: payload, keys: ["todayDuration", "totalDuration", "listenTime", "duration"])
         OfficialJSON.log(
             "网易云今日收听字段命中",
-            "tracks=\(tracks.count) count=\(count.map(String.init) ?? "无") seconds=\(seconds.map(String.init) ?? "无") 键=\(OfficialJSON.keyNames(payload))")
+            "tracks=\(tracks.count) count=\(count.map(String.init) ?? "无") seconds=\(seconds.map(String.init) ?? "无") \(OfficialJSON.shapeSummary(payload))")
         return (tracks, count, seconds)
     }
 
@@ -669,9 +924,11 @@ enum OfficialListeningReportService {
                 guard let year, year >= 2000 else { continue }
                 let seconds = OfficialJSON.findDurationSeconds(
                     in: entry,
-                    keys: ["totalDuration", "listenTime", "duration", "totalTime", "playTime"])
+                    keys: ["totalDuration", "listenTime", "duration", "totalTime", "playTime",
+                           "yearDuration", "durationMinutes", "listenMinutes", "totalPlayTime"])
                 let count = OfficialJSON.findInt(
-                    in: entry, keys: ["songCount", "listenCnt", "count", "totalCount", "playCount"])
+                    in: entry, keys: ["songCount", "listenCnt", "count", "totalCount", "playCount",
+                                      "songNum", "totalSongCount", "listenSongCount", "playSongCount"])
                 entries.append(NetEaseOfficialYearEntry(year: year, seconds: seconds, count: count))
             }
             if !entries.isEmpty { break }
@@ -692,7 +949,7 @@ enum OfficialListeningReportService {
         let sorted = byYear.values.sorted { $0.year < $1.year }
         OfficialJSON.log(
             "网易云年度报告字段命中",
-            "years=\(sorted.map { String($0.year) }.joined(separator: ",")) 键=\(OfficialJSON.keyNames(payload))")
+            "years=\(sorted.map { "\($0.year)=\($0.seconds.map(String.init) ?? "无")s/\($0.count.map(String.init) ?? "无")首" }.joined(separator: ",")) \(OfficialJSON.shapeSummary(payload))")
         return sorted
     }
 }
