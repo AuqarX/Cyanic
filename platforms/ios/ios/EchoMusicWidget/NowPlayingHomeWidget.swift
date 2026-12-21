@@ -7,7 +7,8 @@ import WidgetKit
 /// 大尺寸图2/3/4（上封面、带时间进度、星星真按钮、
 /// 底部输出胶囊）；三尺寸背景封面渐隐色、平台来源图标；
 /// 锁屏矩形/圆形维持 fix187。点本体深链直达播放页，
-/// 按钮走 AppIntent 只控制不打开 App。
+/// 按钮走 AppIntent 只控制不打开 App。fix197：前景色按
+/// 封面背景亮度自适应（亮底深字、暗底浅字，四尺寸统一）。
 struct NowPlayingHomeWidget: Widget {
     /// iOS 27 起 iPhone 亦有 extra-large portrait 家族
     /// （部署目标 26.0，符号须可用性门控）。fix196：
@@ -47,11 +48,15 @@ struct NowPlayingEntry: TimelineEntry {
     let date: Date
     let state: NowPlayingWidgetState?
     let artworkData: Data?
+    /// 前景取深色（fix197）：封面背景偏亮时为 true，
+    /// 视图据此在深/浅前景间切换（见 provider 判定）。
+    let prefersDarkForeground: Bool
 }
 
 struct NowPlayingProvider: TimelineProvider {
     func placeholder(in context: Context) -> NowPlayingEntry {
-        NowPlayingEntry(date: Date(), state: nil, artworkData: nil)
+        NowPlayingEntry(date: Date(), state: nil, artworkData: nil,
+                        prefersDarkForeground: false)
     }
 
     func getSnapshot(in context: Context,
@@ -74,14 +79,18 @@ struct NowPlayingProvider: TimelineProvider {
                 var entries: [NowPlayingEntry] = []
                 var cursor = now
                 while cursor < end {
-                    entries.append(NowPlayingEntry(date: cursor,
-                                                   state: state,
-                                                   artworkData: entry.artworkData))
+                    entries.append(NowPlayingEntry(
+                        date: cursor,
+                        state: state,
+                        artworkData: entry.artworkData,
+                        prefersDarkForeground: entry.prefersDarkForeground))
                     cursor = cursor.addingTimeInterval(step)
                 }
-                entries.append(NowPlayingEntry(date: end,
-                                               state: state,
-                                               artworkData: entry.artworkData))
+                entries.append(NowPlayingEntry(
+                    date: end,
+                    state: state,
+                    artworkData: entry.artworkData,
+                    prefersDarkForeground: entry.prefersDarkForeground))
                 completion(Timeline(entries: entries, policy: .atEnd))
                 return
             }
@@ -95,9 +104,70 @@ struct NowPlayingProvider: TimelineProvider {
         NowPlayingWidgetStore.writeProbe(
             state: state,
             families: NowPlayingHomeWidget.familiesProbeText)
-        return NowPlayingEntry(date: Date(),
-                               state: state,
-                               artworkData: NowPlayingWidgetStore.loadArtworkData())
+        let artworkData = NowPlayingWidgetStore.loadArtworkData()
+        return NowPlayingEntry(
+            date: Date(),
+            state: state,
+            artworkData: artworkData,
+            prefersDarkForeground: Self.resolvePrefersDarkForeground(
+                state: state, artworkData: artworkData))
+    }
+
+    /// 前景配色迟滞存储键（fix197）：按封面指纹记住上次
+    /// 决策，亮度落在阈值迟滞带内时沿用，避免封面字节
+    /// 微变时前景黑白翻转。
+    private static let foregroundSchemeKey = "widget.foregroundScheme.v1"
+
+    /// 按封面平均亮度决定前景取深色还是浅色（fix197）：
+    /// 背景为封面模糊 + 渐变罩，文字区罩层约 0.45，
+    /// 有效亮度 = 平均亮度 × 0.55；> 0.45 判亮底走深色
+    /// 前景 + 浅色罩，否则浅色前景 + 深色罩。阈值 ±0.06
+    /// 为迟滞带：同指纹已有决策时沿用。无封面走浅色
+    /// 前景（默认深色渐变底）。
+    private static func resolvePrefersDarkForeground(
+        state: NowPlayingWidgetState?, artworkData: Data?) -> Bool {
+        guard let luminance = averageLuminance(of: artworkData) else {
+            return false
+        }
+        let effective = luminance * 0.55
+        let threshold = 0.45
+        let fingerprint = state?.artworkFingerprint ?? ""
+        let defaults = NowPlayingWidgetStore.sharedDefaults
+        if !fingerprint.isEmpty, abs(effective - threshold) <= 0.06,
+           let stored = defaults?.string(forKey: foregroundSchemeKey) {
+            let parts = stored.split(separator: "|", maxSplits: 1)
+            if parts.count == 2, String(parts[0]) == fingerprint {
+                return String(parts[1]) == "darkText"
+            }
+        }
+        let dark = effective > threshold
+        if !fingerprint.isEmpty {
+            defaults?.set(fingerprint + "|" + (dark ? "darkText" : "lightText"),
+                          forKey: foregroundSchemeKey)
+        }
+        return dark
+    }
+
+    /// 封面平均感知亮度（0...1，gamma 空间加权）：
+    /// 1×1 缩放取均值，扩展进程内开销可忽略。
+    private static func averageLuminance(of data: Data?) -> Double? {
+        guard let data, let image = UIImage(data: data),
+              let cgImage = image.cgImage else {
+            return nil
+        }
+        var pixel: [UInt8] = [0, 0, 0, 0]
+        guard let context = CGContext(
+            data: &pixel, width: 1, height: 1, bitsPerComponent: 8,
+            bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return nil
+        }
+        context.interpolationQuality = .medium
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let red = Double(pixel[0]) / 255
+        let green = Double(pixel[1]) / 255
+        let blue = Double(pixel[2]) / 255
+        return 0.2126 * red + 0.7152 * green + 0.0722 * blue
     }
 }
 
@@ -107,6 +177,14 @@ struct NowPlayingWidgetView: View {
 
     private var artwork: UIImage? {
         entry.artworkData.flatMap(UIImage.init(data:))
+    }
+
+    /// 前景主色（fix197）：按封面背景亮度自适应——亮底
+    /// 深色字、暗底浅色字；次级元素同色系降透明度，
+    /// 四尺寸统一取此色，不再写死白色（超大歌名曾漏设
+    /// 前景落系统 .primary 黑字压深色底不可读）。
+    private var fg: Color {
+        entry.prefersDarkForeground ? .black : .white
     }
 
     /// iOS 27 extra-large portrait（部署目标 26.0，
@@ -164,14 +242,14 @@ struct NowPlayingWidgetView: View {
                             Text(verbatim: state.title)
                                 .font(.system(size: 13, weight: .semibold))
                                 .lineLimit(1)
-                                .foregroundStyle(.white)
+                                .foregroundStyle(fg)
                                 .frame(height: 20)
                                 .frame(maxWidth: .infinity)
                                 .padding(.horizontal, 30)
                             Text(verbatim: state.artist)
                                 .font(.system(size: 11))
                                 .lineLimit(1)
-                                .foregroundStyle(.white.opacity(0.75))
+                                .foregroundStyle(fg.opacity(0.75))
                                 .frame(height: 14)
                                 .padding(.horizontal, 10)
                             Spacer(minLength: 0)
@@ -207,12 +285,12 @@ struct NowPlayingWidgetView: View {
                 .clipShape(CoverArcShape(dip: 11.5))
             if let state = entry.state {
                 CoverArcProgressShape(dip: 11.5)
-                    .stroke(Color.white.opacity(0.30),
+                    .stroke(fg.opacity(0.30),
                             style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
                     .frame(width: width, height: height)
                 CoverArcProgressShape(dip: 11.5)
                     .trim(from: 0, to: state.fraction(at: entry.date))
-                    .stroke(Color.white,
+                    .stroke(fg,
                             style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
                     .frame(width: width, height: height)
             }
@@ -249,7 +327,7 @@ struct NowPlayingWidgetView: View {
                         Text(verbatim: state.artist)
                             .font(.system(size: 13))
                             .lineLimit(1)
-                            .foregroundStyle(.white.opacity(0.75))
+                            .foregroundStyle(fg.opacity(0.75))
                             .frame(height: 18)
                         Spacer(minLength: 0)
                         controlsRow(playSize: 26, skipSize: 19,
@@ -305,6 +383,7 @@ struct NowPlayingWidgetView: View {
                     Text(verbatim: state.title)
                         .font(.system(size: 21, weight: .semibold))
                         .lineLimit(1)
+                        .foregroundStyle(fg)
                         .frame(height: 30)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 18)
@@ -313,12 +392,12 @@ struct NowPlayingWidgetView: View {
                         Text(verbatim: state.artist)
                             .font(.system(size: 15))
                             .lineLimit(1)
-                            .foregroundStyle(.white.opacity(0.85))
+                            .foregroundStyle(fg.opacity(0.85))
                         if !state.album.isEmpty {
                             Text(verbatim: state.album)
                                 .font(.system(size: 15))
                                 .lineLimit(1)
-                                .foregroundStyle(.white.opacity(0.55))
+                                .foregroundStyle(fg.opacity(0.55))
                         }
                         Spacer(minLength: 0)
                         if let platform = state.platform {
@@ -375,7 +454,7 @@ struct NowPlayingWidgetView: View {
                 .frame(width: 58, alignment: .trailing)
         }
         .font(.system(size: 12).monospacedDigit())
-        .foregroundStyle(.white.opacity(0.75))
+        .foregroundStyle(fg.opacity(0.75))
         .frame(height: 15)
     }
 
@@ -408,18 +487,18 @@ struct NowPlayingWidgetView: View {
         HStack(spacing: 10) {
             Image(systemName: "speaker.fill")
                 .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(0.8))
+                .foregroundStyle(fg.opacity(0.8))
             GeometryReader { bar in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.30))
-                    Capsule().fill(Color.white)
+                    Capsule().fill(fg.opacity(0.30))
+                    Capsule().fill(fg)
                         .frame(width: bar.size.width * CGFloat(min(max(state.volume, 0), 1)))
                 }
             }
             .frame(height: 5)
             Image(systemName: "speaker.wave.3.fill")
                 .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(0.8))
+                .foregroundStyle(fg.opacity(0.8))
         }
         .frame(height: 20)
     }
@@ -450,7 +529,7 @@ struct NowPlayingWidgetView: View {
                         Text(verbatim: subtitleLine(state: state))
                             .font(.system(size: 13))
                             .lineLimit(1)
-                            .foregroundStyle(.white.opacity(0.75))
+                            .foregroundStyle(fg.opacity(0.75))
                             .frame(height: 15)
                     }
                     .padding(.horizontal, 18)
@@ -503,10 +582,10 @@ struct NowPlayingWidgetView: View {
                 .font(.system(size: 12, weight: .medium))
                 .lineLimit(1)
         }
-        .foregroundStyle(.white.opacity(0.9))
+        .foregroundStyle(fg.opacity(0.9))
         .padding(.horizontal, 12)
         .frame(height: 25)
-        .background(Capsule().fill(Color.white.opacity(0.16)))
+        .background(Capsule().fill(fg.opacity(0.16)))
     }
 
     private func routeSymbol(_ kind: String) -> String {
@@ -529,7 +608,7 @@ struct NowPlayingWidgetView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .foregroundStyle(.white)
+        .foregroundStyle(fg)
     }
 
     // MARK: - 锁屏（维持 fix187）
@@ -580,12 +659,14 @@ struct NowPlayingWidgetView: View {
                                startPoint: .topLeading, endPoint: .bottomTrailing)
                 Image(systemName: "music.note")
                     .font(.system(size: 22, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(fg.opacity(0.85))
             }
         }
     }
 
-    /// 背景取封面渐隐色：封面重模糊铺底 + 下压暗渐变。
+    /// 背景取封面渐隐色：封面重模糊铺底 + 渐变罩
+    /// （fix197 罩色随前景方案：浅色前景压暗罩、深色
+    /// 前景提亮罩，保证文字对比度）。
     private var coverWashBackground: some View {
         ZStack {
             if let artwork {
@@ -599,8 +680,11 @@ struct NowPlayingWidgetView: View {
                                         Color(red: 0.24, green: 0.16, blue: 0.30)],
                                startPoint: .top, endPoint: .bottom)
             }
-            LinearGradient(colors: [.black.opacity(0.18), .black.opacity(0.52)],
-                           startPoint: .top, endPoint: .bottom)
+            LinearGradient(
+                colors: entry.prefersDarkForeground
+                    ? [.white.opacity(0.18), .white.opacity(0.52)]
+                    : [.black.opacity(0.18), .black.opacity(0.52)],
+                startPoint: .top, endPoint: .bottom)
         }
     }
 
@@ -608,10 +692,10 @@ struct NowPlayingWidgetView: View {
         VStack(spacing: 3) {
             Text(verbatim: "Cyanic")
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(fg)
             Text(verbatim: "暂无播放")
                 .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.7))
+                .foregroundStyle(fg.opacity(0.7))
             // fix191：共享组终局诊断小字——容器不可用时空态
             // 自带处置提示，用户截图即可回传证据；真空态
             // （共享链通、无播放）不显示。
@@ -620,7 +704,7 @@ struct NowPlayingWidgetView: View {
                     .font(.system(size: 9))
                     .lineLimit(3)
                     .multilineTextAlignment(.center)
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(fg.opacity(0.55))
             }
         }
     }
@@ -634,7 +718,7 @@ struct NowPlayingWidgetView: View {
             Text(verbatim: state.title)
                 .font(.system(size: titleSize, weight: .semibold))
                 .lineLimit(1)
-                .foregroundStyle(.white)
+                .foregroundStyle(fg)
             Spacer(minLength: 0)
             if let platform = state.platform {
                 platformIcon(platform, size: iconSize)
@@ -697,10 +781,10 @@ struct NowPlayingWidgetView: View {
             } currentValueLabel: {
                 EmptyView()
             }
-            .tint(.white)
+            .tint(fg)
         } else {
             ProgressView(value: state.progressFraction)
-                .tint(.white)
+                .tint(fg)
         }
     }
 
@@ -721,7 +805,7 @@ struct NowPlayingWidgetView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(.white)
+            .foregroundStyle(fg)
             playPauseButton(size: playSize)
             Button(intent: NextTrackWidgetIntent()) {
                 Image(systemName: "forward.fill")
@@ -730,7 +814,7 @@ struct NowPlayingWidgetView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(.white)
+            .foregroundStyle(fg)
         }
     }
 
@@ -742,7 +826,7 @@ struct NowPlayingWidgetView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .foregroundStyle(.white)
+        .foregroundStyle(fg)
     }
 }
 
