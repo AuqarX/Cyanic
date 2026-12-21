@@ -85,6 +85,7 @@ struct ListeningReportPage: View {
         }
         .task(id: rebuildKey) { rebuild() }
         .task(id: distRebuildKey) { rebuildDistribution() }
+        .task(id: backfillKey) { await backfillMissingDayCovers() }
         .onChange(of: kind) { _, newKind in
             if newKind == .year {
                 distKind = .year
@@ -104,11 +105,17 @@ struct ListeningReportPage: View {
     }
 
     private var rebuildKey: String {
-        "\(kind.rawValue)-\(offset)-\(stats.events.count)-\(Int(stats.totalSeconds))"
+        "\(kind.rawValue)-\(offset)-\(stats.events.count)-\(Int(stats.totalSeconds))-\(stats.backfilledDayCovers.count)"
     }
 
     private var distRebuildKey: String {
-        "\(distKind.rawValue)-\(distOffset)-\(stats.events.count)-\(Int(stats.totalSeconds))"
+        "\(distKind.rawValue)-\(distOffset)-\(stats.events.count)-\(Int(stats.totalSeconds))-\(stats.backfilledDayCovers.count)"
+    }
+
+    /// 封面补图任务键（fix209）：分布周期或补图天数
+    /// 变化时重跑；补图无新增时键不变、不重复拉取。
+    private var backfillKey: String {
+        "\(distKind.rawValue)-\(distOffset)-\(stats.backfilledDayCovers.count)"
     }
 
     /// 分布卡独立快照首帧兜底（与 effectiveSnapshot 同口径）。
@@ -142,6 +149,72 @@ struct ListeningReportPage: View {
         withAnimation(Theme.Animation.gated(Theme.Animation.emphasis, reduceMotion: reduceMotion)) {
             barsShown = true
         }
+    }
+
+    /// 月历封面补图（fix209）：逐曲事件日志 2026-12-19
+    /// 才引入，此前天数只有 daily 秒数、无事件，月历
+    /// 格取不到封面。补图只针对当前分布周期内「有
+    /// 时长、无事件封面、无补图」的天数：从已登录
+    /// 平台插件的最近播放（带 playedAt）按天回填
+    /// 当天播得最多的歌的封面并落盘，下次进页直接
+    /// 读补图表。插件 playedAt 缺失时宿主以当前时刻
+    /// 倒序合成（只落今天），不会编造历史天封面。
+    private func backfillMissingDayCovers() async {
+        let cal = Calendar.current
+        let now = Date()
+        let bounds = distKind.bounds(offset: distOffset, now: now)
+        let tomorrow = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: now)) ?? now
+        let limit = min(bounds.end, tomorrow)
+        var missing: [Date] = []
+        var day = cal.startOfDay(for: bounds.start)
+        while day < limit {
+            let next = cal.date(byAdding: .day, value: 1, to: day) ?? day
+            if stats.minutes(on: day) > 0, stats.backfilledCover(on: day) == nil {
+                let hasEventCover = stats.events(from: day, to: next).contains {
+                    !($0.track.album.picUrl ?? "").isEmpty
+                }
+                if !hasEventCover { missing.append(day) }
+            }
+            day = next
+        }
+        guard !missing.isEmpty else { return }
+
+        var plays: [PluginRecentPlay] = []
+        for provider in [MusicProvider.netease, MusicProvider.qq] {
+            guard let plugin = PluginManager.shared.platform(for: provider),
+                  plugin.hasSession else { continue }
+            if let fetched = try? await plugin.recentSongs(limit: 300) {
+                plays.append(contentsOf: fetched)
+            }
+        }
+        guard !plays.isEmpty else { return }
+
+        var entries: [(day: Date, picUrl: String)] = []
+        for missingDay in missing {
+            let next = cal.date(byAdding: .day, value: 1, to: missingDay) ?? missingDay
+            let dayPlays = plays.filter {
+                $0.playedAt >= missingDay && $0.playedAt < next
+                    && !($0.track.album.picUrl ?? "").isEmpty
+            }
+            guard !dayPlays.isEmpty else { continue }
+            var counts: [String: Int] = [:]
+            for play in dayPlays { counts[play.track.playbackKey, default: 0] += 1 }
+            let best = dayPlays.max { lhs, rhs in
+                let lc = counts[lhs.track.playbackKey] ?? 0
+                let rc = counts[rhs.track.playbackKey] ?? 0
+                if lc != rc { return lc < rc }
+                return lhs.playedAt < rhs.playedAt
+            }
+            if let picUrl = best?.track.album.picUrl, !picUrl.isEmpty {
+                entries.append((day: missingDay, picUrl: picUrl))
+            }
+        }
+        let added = stats.mergeBackfilledDayCovers(entries)
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "听歌报告",
+            message: "月历封面补图",
+            detail: "缺失 \(missing.count) 天，补上 \(added) 天",
+            runCategory: .playback)
     }
 
     private func refresh() {
@@ -1441,8 +1514,16 @@ private struct ReportPeriodSnapshot {
             topArtists: Array(topArtists.prefix(5)),
             platformShares: platformShares,
             persona: persona,
-            coverURL: topTracks.first?.track.album.picUrl.flatMap { URL(string: $0) }
+            coverURL: topTracks.first { Self.nonEmptyPicUrl($0.track) != nil }
+                .flatMap { Self.nonEmptyPicUrl($0.track) }
+                .flatMap { URL(string: $0) }
         )
+    }
+
+    /// 非空封面 URL 串（fix209）：空串与 nil 同等
+    /// 视为无封面，走回退链。
+    private static func nonEmptyPicUrl(_ track: Track) -> String? {
+        track.album.picUrl.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     @MainActor
@@ -1476,12 +1557,21 @@ private struct ReportPeriodSnapshot {
                 }
             }
             let top = groups.values.max { ($0.count, $0.seconds) < ($1.count, $1.seconds) }
+            // 封面回退链（fix209）：当天最常听 → 当天
+            // 有封面的最常听 → 按天补图表（事件日志
+            // 引入前的天数靠补图，见 backfillMissingDayCovers）。
+            let eventCover = top.flatMap { Self.nonEmptyPicUrl($0.track) }
+                ?? groups.values
+                    .filter { Self.nonEmptyPicUrl($0.track) != nil }
+                    .max { ($0.count, $0.seconds) < ($1.count, $1.seconds) }
+                    .flatMap { Self.nonEmptyPicUrl($0.track) }
             cells.append(ReportMonthCell(
                 id: leadingBlanks + day,
                 date: date,
                 day: day,
                 minutes: stats.minutes(on: date),
-                coverURL: top?.track.album.picUrl.flatMap { URL(string: $0) },
+                coverURL: eventCover.flatMap { URL(string: $0) }
+                    ?? stats.backfilledCover(on: date),
                 isFuture: date > today,
                 isToday: cal.isDateInToday(date)
             ))

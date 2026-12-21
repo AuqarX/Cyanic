@@ -29,6 +29,15 @@ final class ListeningStatsStore {
     /// 不计、重复 key 不重计），秒数随段结算累加到
     /// 当前事件。保留最近 400 天且至多 4000 条。
     private(set) var events: [ListeningEvent] = []
+
+    @ObservationIgnored private let dayCoversKey = "moumusic.listening.dayCovers.v1"
+    /// 按天补齐的代表封面（yyyyMMdd → picUrl，fix209）：
+    /// 逐曲事件日志 2026-12-19 才引入，此前天数只有
+    /// daily 秒数、无事件，月历格无封面可取；补图从
+    /// 平台最近播放（带 playedAt）按天回填并落盘，
+    /// 事件被 4000 条上限淘汰的旧天同样靠它兜底。
+    private(set) var backfilledDayCovers: [String: String] = [:]
+
     /// 当前播放事件的 id（flush 时把结算秒数归到它）。
     @ObservationIgnored private var currentEventID: UUID?
 
@@ -61,6 +70,10 @@ final class ListeningStatsStore {
         if let data = UserDefaults.standard.data(forKey: "moumusic.listening.events.v1"),
            let decoded = try? JSONDecoder().decode([ListeningEvent].self, from: data) {
             events = decoded
+        }
+        if let data = UserDefaults.standard.data(forKey: "moumusic.listening.dayCovers.v1"),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            backfilledDayCovers = decoded
         }
     }
 
@@ -102,6 +115,30 @@ final class ListeningStatsStore {
     /// 区间内播放事件（按 startedAt 落入 [start, end)）。
     func events(from start: Date, to end: Date) -> [ListeningEvent] {
         events.filter { $0.startedAt >= start && $0.startedAt < end }
+    }
+
+    /// 某天补齐的代表封面（无补图返回 nil）。
+    func backfilledCover(on date: Date) -> URL? {
+        backfilledDayCovers[Self.dayKey(date)].flatMap { URL(string: $0) }
+    }
+
+    /// 合并按天补图（fix209）：同日先到先得、不覆盖
+    /// 已有补图（代表封面保持稳定），有新增才落盘。
+    /// 返回实际新增天数。
+    @discardableResult
+    func mergeBackfilledDayCovers(_ entries: [(day: Date, picUrl: String)]) -> Int {
+        var added = 0
+        for entry in entries where !entry.picUrl.isEmpty {
+            let key = Self.dayKey(entry.day)
+            guard backfilledDayCovers[key] == nil else { continue }
+            backfilledDayCovers[key] = entry.picUrl
+            added += 1
+        }
+        guard added > 0 else { return 0 }
+        if let data = try? JSONEncoder().encode(backfilledDayCovers) {
+            defaults.set(data, forKey: dayCoversKey)
+        }
+        return added
     }
 
     /// 最近 7 天（含今天）的听歌分钟数与星期标签，旧 → 新。
@@ -248,6 +285,18 @@ final class ListeningStatsStore {
         currentEventID = event.id
         pruneEvents()
         persistEvents()
+        // 当日代表封面种子（fix209）：本曲封面 URL 落
+        // 补图表（先到先得），事件日后被淘汰时月历
+        // 仍有封面；本曲无封面 URL 时从同曲历史事件
+        // 继承，避免无图曲目把当天封面带空。
+        let ownPic = track.album.picUrl.flatMap { $0.isEmpty ? nil : $0 }
+        let inheritedPic = ownPic ?? events.last {
+            $0.track.playbackKey == track.playbackKey
+                && !($0.track.album.picUrl ?? "").isEmpty
+        }?.track.album.picUrl
+        if let inheritedPic {
+            mergeBackfilledDayCovers([(day: Date(), picUrl: inheritedPic)])
+        }
         // 落账诊断（fix170）：平台归属键随事件一起
         // 记录，报告平台分布缺某平台时可从日志直接
         // 核对事件是否落账、归属是否正确。
