@@ -829,7 +829,7 @@ struct MyProfileView: View {
                     Text("听歌报告")
                         .font(AppFont.font(size: 16, weight: .bold))
                         .foregroundStyle(.primary)
-                    Text("本机+官方")
+                    Text("本周")
                         .font(AppFont.font(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
                     Spacer(minLength: Theme.Spacing.md)
@@ -849,7 +849,7 @@ struct MyProfileView: View {
         }
         .buttonStyle(.plain)
         .padding(.horizontal, Theme.Spacing.page)
-        .accessibilityLabel("听歌报告，本机+官方")
+        .accessibilityLabel("听歌报告，本周")
     }
 
     @ViewBuilder

@@ -47,9 +47,6 @@ struct ListeningReportPage: View {
     @State private var showEarphonePicker = false
     @State private var earphoneItem: PhotosPickerItem?
     @State private var segmentDrag: CGFloat = 0
-    @AppStorage("officialReport.mode") private var reportModeRaw = OfficialReportMode.local.rawValue
-    @State private var reportModeDrag: CGFloat = 0
-    @State private var officialRefreshTick = 0
     @State private var topMode: ReportTopMode = .songs
     @State private var topModeDrag: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -58,29 +55,21 @@ struct ListeningReportPage: View {
     /// 时封面渐变背板反向抵消保持静止。
     @Environment(\.tabBackdropCounterOffsetX) private var backdropCounterOffsetX
 
-    private var reportMode: OfficialReportMode {
-        OfficialReportMode(rawValue: reportModeRaw) ?? .local
-    }
-
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
-                if reportMode == .local {
-                    header
-                    ringSection
-                    periodSwitcher
-                    periodBar
-                    periodCard
-                    topSongsSection
-                    distributionSection
-                    platformSection
-                } else {
-                    OfficialListeningReportView(refreshTick: officialRefreshTick)
-                }
+                header
+                ringSection
+                periodSwitcher
+                periodBar
+                periodCard
+                topSongsSection
+                distributionSection
+                platformSection
                 PlayerClearanceSpacer()
             }
             .padding(.horizontal, Theme.Spacing.page)
-            .padding(.top, reportMode == .official ? Theme.Spacing.page : Theme.Spacing.xl)
+            .padding(.top, Theme.Spacing.xl)
         }
         .detailSoftTopScrollEdge()
         .background { pageBackground }
@@ -89,31 +78,20 @@ struct ListeningReportPage: View {
         .navigationBarTitleDisplayMode(.inline)
         .compatHiddenToolbarBackground()
         .toolbar {
-            ToolbarItem(placement: .principal) {
-                reportModeCapsule
-            }
-            if reportMode == .official {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        officialRefreshTick += 1
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 15, weight: .semibold))
-                            .frame(width: 36, height: 36)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("刷新官方听歌报告")
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    refresh()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(width: 36, height: 36)
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("刷新听歌报告")
             }
         }
-        .refreshable {
-            if reportMode == .official {
-                officialRefreshTick += 1
-            } else {
-                refresh()
-            }
-        }
+        .refreshable { refresh() }
         .onAppear {
             // 内存采样（内存优化 A 组）：进听歌报告页
             // 记一行，同场景 180 秒内合并计数。
@@ -310,70 +288,6 @@ struct ListeningReportPage: View {
         let hour = cal.component(.hour, from: updatedAt)
         let minute = cal.component(.minute, from: updatedAt)
         return "\(month)月\(day)日 \(weekday) · 更新于 \(String(format: "%02d:%02d", hour, minute))"
-    }
-
-    // MARK: - 本机 / 官方切换（fix214）
-
-    private var reportModeCapsule: some View {
-        GeometryReader { geo in
-            let segmentWidth = geo.size.width / 2
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(switcherThumbColor)
-                    .frame(width: segmentWidth - 8, height: 30)
-                    .offset(x: reportModeThumbX(segmentWidth: segmentWidth, totalWidth: geo.size.width))
-                HStack(spacing: 0) {
-                    ForEach(OfficialReportMode.allCases) { item in
-                        Button {
-                            selectReportMode(item)
-                        } label: {
-                            Text(item.title)
-                                .font(AppFont.font(size: 13, weight: reportMode == item ? .semibold : .medium))
-                                .foregroundStyle(reportModeTextColor(item))
-                                .frame(width: segmentWidth, height: 36)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("\(item.title)听歌报告")
-                    }
-                }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 8)
-                    .onChanged { value in
-                        reportModeDrag = value.translation.width
-                    }
-                    .onEnded { value in
-                        if value.translation.width > 24 {
-                            selectReportMode(.official)
-                        } else if value.translation.width < -24 {
-                            selectReportMode(.local)
-                        }
-                        withAnimation(Theme.Animation.gated(Theme.Animation.springSnappy, reduceMotion: reduceMotion)) {
-                            reportModeDrag = 0
-                        }
-                    }
-            )
-        }
-        .frame(width: 176, height: 36)
-        .compatGlass(in: Capsule())
-    }
-
-    private func reportModeThumbX(segmentWidth: CGFloat, totalWidth: CGFloat) -> CGFloat {
-        let base = segmentWidth * CGFloat(reportMode.index) + 4
-        return min(max(base + reportModeDrag, 4), totalWidth - segmentWidth + 4)
-    }
-
-    private func reportModeTextColor(_ item: OfficialReportMode) -> Color {
-        guard reportMode == item else { return switcherUnselectedTextColor }
-        return colorScheme == .dark ? .black : .white
-    }
-
-    private func selectReportMode(_ item: OfficialReportMode) {
-        guard item != reportMode else { return }
-        withAnimation(Theme.Animation.gated(Theme.Animation.springSnappy, reduceMotion: reduceMotion)) {
-            reportModeRaw = item.rawValue
-        }
     }
 
     // MARK: - 今日圆环
@@ -583,7 +497,7 @@ struct ListeningReportPage: View {
     private var pageBackground: some View {
         ZStack {
             Color(.systemBackground)
-            if reportMode == .local, pageTintActive {
+            if pageTintActive {
                 LinearGradient(
                     stops: Self.pageTintStops.map {
                         .init(color: weekTint.opacity($0.opacity),
@@ -628,8 +542,7 @@ struct ListeningReportPage: View {
     /// 取色落地前后判定一致，进页首帧即正确墨色、不闪
     /// 错色；停靠点日后调整时判定随同一份停靠点跟随。
     private var reportBackdropIsLight: Bool {
-        if reportMode == .official { return colorScheme == .light }
-        return reportBackdropBottomLuminance > 0.55
+        reportBackdropBottomLuminance > 0.55
     }
 
     private var reportBackdropBottomLuminance: Double {
