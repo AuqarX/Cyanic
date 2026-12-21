@@ -366,6 +366,39 @@ enum NowPlayingWidgetStore {
         UserDefaults(suiteName: groupID)
     }
 
+    // MARK: - 电池用量计数（fix204）
+
+    /// 扩展侧只增的刷新/解码计数，写全部候选组；主 App
+    /// 读最大值增量入账（BatteryUsageStore）。只记数。
+    static let batteryRefreshKey = "battery.widgetRefreshCount.v1"
+    static let batteryDecodeKey = "battery.widgetDecodeCount.v1"
+
+    static func noteBatteryWidgetRefresh() {
+        bumpBatteryCounter(batteryRefreshKey)
+    }
+
+    static func noteBatteryWidgetDecode() {
+        bumpBatteryCounter(batteryDecodeKey)
+    }
+
+    private static func bumpBatteryCounter(_ key: String) {
+        for id in candidateGroupIDs {
+            guard let defaults = UserDefaults(suiteName: id) else { continue }
+            defaults.set(defaults.integer(forKey: key) + 1, forKey: key)
+        }
+    }
+
+    static func batteryWidgetCounters() -> (refresh: Int, decode: Int) {
+        var refresh = 0
+        var decode = 0
+        for id in candidateGroupIDs {
+            guard let defaults = UserDefaults(suiteName: id) else { continue }
+            refresh = max(refresh, defaults.integer(forKey: batteryRefreshKey))
+            decode = max(decode, defaults.integer(forKey: batteryDecodeKey))
+        }
+        return (refresh, decode)
+    }
+
     /// ALTAppGroups 容错解析：数组、字符串、异构数组三形态都收。
     private static func altAppGroups(in info: [String: Any]?) -> [String] {
         guard let raw = info?["ALTAppGroups"] else { return [] }

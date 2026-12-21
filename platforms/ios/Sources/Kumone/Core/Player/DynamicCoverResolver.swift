@@ -326,6 +326,11 @@ enum DynamicCoverResolver {
             !realNames.contains($0.name)
                 && (merged[$0.infoKey] != nil || deliveredCoveredNames.contains($0.name))
         }.map(\.name)
+        BatteryUsageStore.shared.noteCoverDelivery(
+            realHit: !realNames.isEmpty,
+            syntheticHit: !syntheticNames.isEmpty,
+            wallMs: totalMs,
+            background: cacheOnly)
         logDiag("动态封面裁决", detail: "歌曲：\(track.name)\n真动态封面变体：\(realNames.isEmpty ? "无" : realNames.sorted().joined(separator: "、"))\n其中 QQ 真动态封面变体：\(qqRealNames.isEmpty ? "无" : qqRealNames.sorted().joined(separator: "、"))\n合成动态封面变体：\(syntheticNames.isEmpty ? "无" : syntheticNames.joined(separator: "、"))\n\(timingText)")
         // 分阶段内存采样（fix170）：与切歌采样对照，
         // 归因封面解析/导出对切歌峰值的贡献。
@@ -742,6 +747,7 @@ enum DynamicCoverResolver {
         storeLock.lock()
         var count = 0
         var firstFree: Int?
+        var recordedAttempt = false
         for ordinal in 1...qqInconclusiveDailyLimit {
             if timestampMemory["\(base).\(ordinal)"] != nil {
                 count += 1
@@ -757,8 +763,13 @@ enum DynamicCoverResolver {
             legacyKeysToDelete.insert(key)
             schedulePersistLocked()
             count += 1
+            recordedAttempt = true
         }
         storeLock.unlock()
+        if recordedAttempt {
+            BatteryUsageStore.shared.noteCoverInconclusiveAttempt(
+                used: count, limit: qqInconclusiveDailyLimit)
+        }
         return count
     }
 
@@ -2449,6 +2460,7 @@ enum DynamicCoverResolver {
                 case .fused:
                     // Our own budget fuse, not a source or export
                     // defect: no cooldown, next play retries.
+                    BatteryUsageStore.shared.noteCoverCircuitBreak()
                     works[index].lastFailure = "封面处理超时熔断，下次播放重试"
                 case .cancelled:
                     works[index].lastFailure = "处理被切歌取消"
@@ -2542,6 +2554,7 @@ enum DynamicCoverResolver {
             timingText += "，源文件复用 \(stashHits)（跳过下载）"
         }
         if deadlineTripped {
+            BatteryUsageStore.shared.noteCoverCircuitBreak()
             timingText += "，解析超时熔断（已交付部分结果）"
         }
         return (results, timingText)
@@ -3968,6 +3981,7 @@ enum DynamicCoverResolver {
             case .cancelled:
                 break
             case .fused where Date() >= deadline:
+                BatteryUsageStore.shared.noteCoverCircuitBreak()
                 logDiag("合成动态封面超时熔断", detail: "变体 \(spec.name) 超出墙钟预算，落静态封面", warning: true)
                 continue
             default:
@@ -3978,6 +3992,7 @@ enum DynamicCoverResolver {
             // delivery still has budget: one retry on this
             // call's deadline.
             guard Date() < deadline else {
+                BatteryUsageStore.shared.noteCoverCircuitBreak()
                 logDiag("合成动态封面超时熔断", detail: "变体 \(spec.name) 重试前预算已耗尽，落静态封面", warning: true)
                 continue
             }
@@ -3987,6 +4002,7 @@ enum DynamicCoverResolver {
             } else if case .validationRejected(let reason) = outcome {
                 logDiag("合成动态封面校验拒绝", detail: "变体 \(spec.name)：\(reason)，确定性失败不重试，锁屏该变体落静态封面", warning: true)
             } else if case .fused = outcome {
+                BatteryUsageStore.shared.noteCoverCircuitBreak()
                 logDiag("合成动态封面超时熔断", detail: "变体 \(spec.name) 超出墙钟预算，落静态封面", warning: true)
             } else {
                 logDiag("合成动态封面变体未生成", detail: "变体 \(spec.name) 渲染重试后仍失败，锁屏该变体无动态呈现", warning: true)

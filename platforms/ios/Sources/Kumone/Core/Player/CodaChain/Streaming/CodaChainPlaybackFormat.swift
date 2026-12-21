@@ -160,6 +160,7 @@ enum CodaChainPlaybackFormat {
             }
             guard let loaded else {
                 if attempt == 0, attempts == 2 {
+                    BatteryUsageStore.shared.noteNetworkRetry()
                     CodaChainLog.warning(
                         category: CodaChainLog.networkCategory,
                         message: "格式探测失败，新建连接重试一次",

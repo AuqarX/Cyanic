@@ -24,7 +24,12 @@ final class EnergyDiagnostics: @unchecked Sendable {
     private var redundantDeckPlays = 0
     private var dynamicCoverResolutions = 0
     private var syntheticRenders = 0
-    private var jsTimerFires = 0
+    private var jsTimerFiresLX = 0
+    private var jsTimerFiresPlugin = 0
+    // fix204 电池用量：三环其余两环（AutoMix 时钟、歌词
+    // 采样）与电池页同源双记，诊断行一并带出。
+    private var autoMixClockTicks = 0
+    private var lyricSampleTicks = 0
 
     private init() {}
 
@@ -32,6 +37,7 @@ final class EnergyDiagnostics: @unchecked Sendable {
         lock.lock()
         positionTicks += 1
         lock.unlock()
+        BatteryUsageStore.shared.noteTick(.position)
     }
 
     func noteLyricPublish() {
@@ -44,12 +50,14 @@ final class EnergyDiagnostics: @unchecked Sendable {
         lock.lock()
         liveActivityPushes += 1
         lock.unlock()
+        BatteryUsageStore.shared.noteLiveActivityPush()
     }
 
     func noteCacheDownloadStarted() {
         lock.lock()
         cacheDownloadsStarted += 1
         lock.unlock()
+        BatteryUsageStore.shared.noteDownloadStarted()
     }
 
     func noteCacheDownloadSkipped() {
@@ -94,10 +102,28 @@ final class EnergyDiagnostics: @unchecked Sendable {
         lock.unlock()
     }
 
-    func noteJSTimerFire() {
+    func noteJSTimerFire(_ runtime: BatteryJSRuntime) {
         lock.lock()
-        jsTimerFires += 1
+        switch runtime {
+        case .lx: jsTimerFiresLX += 1
+        case .plugin: jsTimerFiresPlugin += 1
+        }
         lock.unlock()
+        BatteryUsageStore.shared.noteJSTimerFire(runtime)
+    }
+
+    func noteAutoMixClockTick() {
+        lock.lock()
+        autoMixClockTicks += 1
+        lock.unlock()
+        BatteryUsageStore.shared.noteTick(.autoMixClock)
+    }
+
+    func noteLyricSampleTick() {
+        lock.lock()
+        lyricSampleTicks += 1
+        lock.unlock()
+        BatteryUsageStore.shared.noteTick(.lyricSample)
     }
 
     /// One-line counter summary for the diagnostic log. Resets
@@ -112,7 +138,8 @@ final class EnergyDiagnostics: @unchecked Sendable {
             + "LX 预解析 \(preResolvesStarted)，"
             + "冗余 deck.play 抑制 \(redundantDeckPlays)，"
             + "动态封面解析 \(dynamicCoverResolutions)/合成渲染 \(syntheticRenders)，"
-            + "JS 定时器 \(jsTimerFires)"
+            + "JS 定时器 \(jsTimerFiresLX + jsTimerFiresPlugin)（LX \(jsTimerFiresLX)/插件 \(jsTimerFiresPlugin)），"
+            + "AutoMix 时钟 \(autoMixClockTicks)，歌词采样 \(lyricSampleTicks)"
         positionTicks = 0
         lyricPublishes = 0
         liveActivityPushes = 0
@@ -124,7 +151,10 @@ final class EnergyDiagnostics: @unchecked Sendable {
         redundantDeckPlays = 0
         dynamicCoverResolutions = 0
         syntheticRenders = 0
-        jsTimerFires = 0
+        jsTimerFiresLX = 0
+        jsTimerFiresPlugin = 0
+        autoMixClockTicks = 0
+        lyricSampleTicks = 0
         lock.unlock()
         return line
     }

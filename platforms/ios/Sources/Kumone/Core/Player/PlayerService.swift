@@ -229,6 +229,8 @@ final class PlayerService {
             // clock 判显隐，不订阅本服务的高频发布）。
             clock.setPlaying(isPlaying)
             updateListeningTime()
+            BatteryUsageStore.shared.notePlayback(
+                playing: isPlaying, rendering: backendIsRenderingAudio)
             if isPlaying, backendHasItem, let track = currentTrack {
                 beginListeningStart(track: track)
             }
@@ -247,7 +249,11 @@ final class PlayerService {
         }
     }
     private(set) var isBuffering = false {
-        didSet { updateSystemLyric() }
+        didSet {
+            updateSystemLyric()
+            BatteryUsageStore.shared.notePlayback(
+                playing: isPlaying, rendering: backendIsRenderingAudio)
+        }
     }
     private(set) var duration: TimeInterval = 0
     /// True when the shown tier was checked against the audio file itself (not just the source's label).
@@ -1711,6 +1717,9 @@ final class PlayerService {
     }
 
     private func dropPreparedNextResolved() {
+        if preparedNextResolved != nil {
+            BatteryUsageStore.shared.notePrefetchDiscarded()
+        }
         if let lease = preparedNextResolved?.resolved.cacheLease {
             Task { await lease.release() }
         }
@@ -2571,6 +2580,7 @@ final class PlayerService {
     /// lyric load) refresh the surfaces synchronously and restart the
     /// sampler, so the long sleeps never delay a visible update.
     private func sampleLyricClock() -> TimeInterval {
+        EnergyDiagnostics.shared.noteLyricSampleTick()
         guard !isScrubbing else { return 0.25 }
         let seconds = backendPosition
         guard seconds.isFinite else { return 1 }
@@ -2871,6 +2881,7 @@ final class PlayerService {
     @ObservationIgnored private var handoffAwaitingFirstAudio = false
 #if os(iOS)
     @ObservationIgnored private var handoffBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var handoffBatteryToken: Int?
 #endif
     @ObservationIgnored private var scrobbled = false
     @ObservationIgnored private var startScrobbled = false
@@ -3305,6 +3316,8 @@ final class PlayerService {
         // background (0.25 s in the last-30 s fast lane),
         // so no further thinning happens here.
         updateListeningTime()
+        BatteryUsageStore.shared.notePlayback(
+            playing: isPlaying, rendering: backendIsRenderingAudio)
         if isScrubbing {
             // 拖动手势被打断时 onEnded 可能不来：预览停滞超过 5 秒
             // 视为拖动已结束，交还引擎，避免歌词时钟冻结在拖动位置。
@@ -5651,6 +5664,7 @@ final class PlayerService {
         let winnerIndex = effectiveOrder.remove(at: winnerPosition)
         effectiveOrder.insert(winnerIndex, at: target)
         pendingCycleOrder = nil
+        BatteryUsageStore.shared.noteOrderPick()
         persistState()
         DiagnosticLogStore.shared.append(
             level: .info, category: "自动过渡",
@@ -6252,6 +6266,7 @@ final class PlayerService {
     private func beginHandoffBackgroundTask(reason: String) {
 #if os(iOS)
         guard handoffBackgroundTask == .invalid else { return }
+        handoffBatteryToken = BatteryUsageStore.shared.noteBackgroundTaskBegan()
         handoffBackgroundTask = UIApplication.shared.beginBackgroundTask(
             withName: "TrackHandoff"
         ) { [weak self] in
@@ -6271,6 +6286,10 @@ final class PlayerService {
         guard handoffBackgroundTask != .invalid else { return }
         UIApplication.shared.endBackgroundTask(handoffBackgroundTask)
         handoffBackgroundTask = .invalid
+        if let token = handoffBatteryToken {
+            BatteryUsageStore.shared.noteBackgroundTaskEnded(token: token)
+            handoffBatteryToken = nil
+        }
         DiagnosticLogStore.shared.append(
             level: .info, category: "后台衔接",
             message: "已释放后台延长期",
@@ -6346,6 +6365,9 @@ final class PlayerService {
         if currentTrack?.playbackKey != track.playbackKey || !indexUnchanged {
             stallRecoveryRounds = 0
             stallHealthyAdvance = 0
+        }
+        if currentTrack?.playbackKey != track.playbackKey {
+            BatteryUsageStore.shared.noteTrackChange()
         }
 #if os(iOS)
         // A new song starts with every source available.
@@ -6956,6 +6978,7 @@ final class PlayerService {
         guard startScrobbled, let startTask = listeningStartTask else { return }
 #if os(iOS)
         let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "ListeningFinish", expirationHandler: nil)
+        let batteryToken = BatteryUsageStore.shared.noteBackgroundTaskBegan()
 #endif
         listeningFinishTask = Task { [weak self] in
 #if os(iOS)
@@ -6963,6 +6986,7 @@ final class PlayerService {
                 if backgroundTask != .invalid {
                     UIApplication.shared.endBackgroundTask(backgroundTask)
                 }
+                BatteryUsageStore.shared.noteBackgroundTaskEnded(token: batteryToken)
             }
 #endif
             guard let context = await startTask.value else {

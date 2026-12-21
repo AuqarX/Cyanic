@@ -320,6 +320,7 @@ enum PlaybackSourceResolver {
                 excluding: raceExcluded, resolution: &resolution)
         } else if let failedSource = raced.decryptRetrySource,
                   failedSource == query.origin, !Task.isCancelled {
+            BatteryUsageStore.shared.noteResolutionRetry()
             var nextExcluded = raceExcluded
             nextExcluded.insert(failedSource)
             let retry = await resolveRace(
@@ -421,6 +422,7 @@ enum PlaybackSourceResolver {
         pin: CustomSourcePin, track: Track, quality: AudioQuality,
         query: AudioSourceQuery, excluding excluded: Set<AudioSourceID>,
         resolution: inout Resolution) async {
+        BatteryUsageStore.shared.noteResolutionRetry()
         await CodaChainCustomSourceResults.shared.markUnplayable(query, pin)
         let custom = await AudioSourceResolver.resolve(
             track, quality: quality, excluding: excluded)

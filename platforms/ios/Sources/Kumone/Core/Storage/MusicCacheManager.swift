@@ -647,6 +647,13 @@ actor MusicCacheManager {
             throw error
         }
         defer { try? fileManager.removeItem(at: temporary) }
+        BatteryUsageStore.shared.noteNetworkRequest()
+        BatteryUsageStore.shared.noteNetworkBytes(
+            up: 0, down: max(0, response.expectedContentLength))
+        let downloadedSize = (try? fileManager.attributesOfItem(atPath: temporary.path))?[.size] as? NSNumber
+        if let downloadedSize {
+            BatteryUsageStore.shared.noteDownloadCompleted(bytes: downloadedSize.int64Value)
+        }
         guard generation == startGeneration else {
             pendingDownloads[id] = nil
             savePending()
@@ -1034,6 +1041,8 @@ actor MusicCacheManager {
                 return $0.createdAt < $1.createdAt
             }
         var removed = false
+        var evictedFiles = 0
+        var evictedBytes: Int64 = 0
         for candidate in candidates {
             if total <= limit { break }
             try? fileManager.removeItem(
@@ -1042,8 +1051,13 @@ actor MusicCacheManager {
             indexRemove(candidate)
             total -= candidate.byteCount
             removed = true
+            evictedFiles += 1
+            evictedBytes += candidate.byteCount
         }
-        if removed { save() }
+        if removed {
+            BatteryUsageStore.shared.noteCacheEvict(files: evictedFiles, bytes: evictedBytes)
+            save()
+        }
     }
 
     /// Clears the cache except the currently playing track's

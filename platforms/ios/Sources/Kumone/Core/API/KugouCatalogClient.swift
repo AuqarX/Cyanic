@@ -1143,7 +1143,9 @@ enum KugouCatalogClient {
         headers.forEach { pair -> Void in
             request.setValue(pair.value, forHTTPHeaderField: pair.key)
         }
+        BatteryUsageStore.shared.noteNetworkRequest()
         let (data, response) = try await session.data(for: request)
+        BatteryUsageStore.shared.noteNetworkBytes(up: 0, down: Int64(data.count))
         guard let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode) else {
             throw LXCatalogError.invalidResponse

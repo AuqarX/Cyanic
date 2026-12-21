@@ -99,7 +99,43 @@ struct MelismaLyricsSurface {
 
         deinit {
             NotificationCenter.default.removeObserver(self)
+            #if os(iOS)
+            frameProbeLink?.invalidate()
+            #endif
         }
+
+        #if os(iOS)
+        /// fix204 电池用量逐字帧探针：表面可见、播放中且
+        /// 逐字歌词时挂 CADisplayLink 数帧间隔，>33ms
+        /// （或 >2.5 倍刷新间隔）记异常帧。只记数不记
+        /// 内容；表面不可见即停，不进后台路径。
+        private var frameProbeLink: CADisplayLink?
+        private var lastFrameTimestamp: CFTimeInterval = 0
+
+        @MainActor func updateFrameProbe(active: Bool) {
+            if active {
+                guard frameProbeLink == nil else { return }
+                let link = CADisplayLink(target: self, selector: #selector(frameProbeTick(_:)))
+                link.add(to: .main, forMode: .common)
+                frameProbeLink = link
+                lastFrameTimestamp = 0
+            } else {
+                frameProbeLink?.invalidate()
+                frameProbeLink = nil
+                lastFrameTimestamp = 0
+            }
+        }
+
+        @objc private func frameProbeTick(_ link: CADisplayLink) {
+            let timestamp = link.timestamp
+            if lastFrameTimestamp > 0 {
+                let interval = timestamp - lastFrameTimestamp
+                let threshold = max(0.033, link.duration * 2.5)
+                BatteryUsageStore.shared.noteLyricFrame(abnormal: interval > threshold)
+            }
+            lastFrameTimestamp = timestamp
+        }
+        #endif
 
         @objc private func handleDismissalSignal() {
             Task { @MainActor [weak self] in
@@ -518,6 +554,10 @@ struct MelismaSurfaceUpdater {
         state.reduceMotion = reduceMotion
         state.player = player
         #if os(iOS)
+        state.updateFrameProbe(
+            active: displayActive && player.isPlaying && state.hasWordTiming)
+        #endif
+        #if os(iOS)
         state.hideThreshold = CGFloat(settings.appleMusicLyricsScrollHideThreshold)
         state.isInterfaceHidden = isInterfaceHidden
         state.onInterfaceInteraction = onInterfaceInteraction
@@ -645,6 +685,9 @@ extension MelismaLyricsSurface: UIViewRepresentable {
     func updateUIView(_ view: LyricsView, context: Context) { update(view, state: context.coordinator) }
     static func dismantleUIView(_ view: LyricsView, coordinator: Coordinator) {
         coordinator.gateTask?.cancel()
+        #if os(iOS)
+        MainActor.assumeIsolated { coordinator.updateFrameProbe(active: false) }
+        #endif
         view.releaseRenderingResources()
     }
 }
@@ -808,6 +851,9 @@ extension MelismaStageSurface: UIViewRepresentable {
         coordinator: MelismaLyricsSurface.Coordinator
     ) {
         coordinator.gateTask?.cancel()
+        #if os(iOS)
+        MainActor.assumeIsolated { coordinator.updateFrameProbe(active: false) }
+        #endif
         view.releaseRenderingResources()
     }
 }

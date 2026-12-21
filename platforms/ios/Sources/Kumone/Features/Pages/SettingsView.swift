@@ -365,6 +365,11 @@ struct SettingsView: View {
                         .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                 }
+                if page == .batteryUsage {
+                    Text(BatteryUsageStore.shared.settingsBriefText())
+                        .font(AppFont.font(.subheadline))
+                        .foregroundStyle(.secondary)
+                }
                 if page == .pluginManager {
                     if !pluginManager.plugins.isEmpty {
                         Text("\(pluginManager.plugins.count)")
@@ -447,6 +452,10 @@ struct SettingsView: View {
                 // 插件 A 方案阶段2：Coda 插件宿主的管理界面
                 // （源/安装/三态/日志/卸载），平台职责阶段3 接管。
                 PluginManagerView()
+            case .batteryUsage:
+                // fix204：电池用量详情页（入口行在设置列表，
+                // 分析内容点进二级页才展开）。
+                BatteryUsageView()
             default:
                 ScrollView {
                     VStack(alignment: .leading, spacing: Theme.Spacing.huge) {
@@ -564,6 +573,14 @@ struct SettingsView: View {
             wallpaperGroup
         case .about:
             aboutGroup
+        case .batteryUsage:
+            // iOS 上由 settingsDetailPage 直接呈现
+            // BatteryUsageView；此处仅 macOS 内联占位。
+            settingsGroupCard("电池用量") {
+                Text("电池用量在 iOS 上提供。")
+                    .font(AppFont.font(.caption))
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -1456,7 +1473,8 @@ struct SettingsView: View {
         "数据备份与恢复": "备份 导入 导出 恢复 icloud",
         "页面与标签栏": "底栏 液态 玻璃 漂浮 特效 触摸 震动 120hz 刷新率 帧率 性能 我的页 沉浸 背景 封面",
         "通用": "主题 深色 浅色 外观 强调色 颜色 语言 字体 性能 发热 耗电 电池 壁纸",
-        "关于 Cyanic": "Cyanic Echo Music 版本 崩溃 卡死 免责声明 运行环境 诊断 日志"
+        "关于 Cyanic": "Cyanic Echo Music 版本 崩溃 卡死 免责声明 运行环境 诊断 日志",
+        "电池用量": "耗电 电池 能耗 归因 用量 后台 封面 js 网络 内存 报告"
     ]
 
     // MARK: - 分区与页面模型
@@ -1472,7 +1490,7 @@ struct SettingsView: View {
         SettingsSection(title: "系统与扩展歌词", pages: [.systemLyrics, .floatingLyrics]),
         SettingsSection(title: "内容与存储", pages: [.plugins, .pluginManager, .storage]),
         SettingsSection(title: "界面与应用", pages: [.pageAndTabBar, .general]),
-        SettingsSection(title: "关于与开发", pages: [.about])
+        SettingsSection(title: "关于与开发", pages: [.about, .batteryUsage])
     ]
 
     enum SettingsPage: String, CaseIterable, Identifiable, Hashable {
@@ -1488,6 +1506,7 @@ struct SettingsView: View {
         case pageAndTabBar
         case general
         case about
+        case batteryUsage
 
         var id: String { rawValue }
 
@@ -1505,6 +1524,7 @@ struct SettingsView: View {
             case .pageAndTabBar: return "页面与标签栏"
             case .general: return "通用"
             case .about: return "关于 Cyanic"
+            case .batteryUsage: return "电池用量"
             }
         }
 
@@ -1522,6 +1542,7 @@ struct SettingsView: View {
             case .pageAndTabBar: return "rectangle.bottomthird.inset.filled"
             case .general: return "paintpalette.fill"
             case .about: return "info.circle.fill"
+            case .batteryUsage: return "bolt.fill"
             }
         }
 
@@ -1539,6 +1560,7 @@ struct SettingsView: View {
             case .pageAndTabBar: return "底栏、液态模式与刷新率"
             case .general: return "主题、强调色、语言、字体与壁纸"
             case .about: return "版本与诊断日志"
+            case .batteryUsage: return "播放、封面、JS 与网络的能耗归因"
             }
         }
 
@@ -1556,6 +1578,7 @@ struct SettingsView: View {
             case .pageAndTabBar: return ["页面与标签栏"]
             case .general: return ["通用", "壁纸"]
             case .about: return ["关于 Cyanic"]
+            case .batteryUsage: return ["电池用量"]
             }
         }
     }

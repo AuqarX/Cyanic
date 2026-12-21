@@ -618,6 +618,7 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
     }
 
     private func retryOnError() {
+        BatteryUsageStore.shared.noteNetworkRetry()
         retrierTimeout.retry { [weak self] in
             guard let self = self else { return }
             // Cyanic port: a dropped connection is retried on a fresh

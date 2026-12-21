@@ -373,6 +373,7 @@ final class AutoMix017PlaybackCoordinator {
         deckPreparationTask?.cancel()
         deckPreparationTask = nil
         if let context = preparedContext ?? plannedTransition?.context, !hasHandedOff {
+            BatteryUsageStore.shared.notePrefetchDiscarded()
             discard(context.source)
         }
         attempt = nil

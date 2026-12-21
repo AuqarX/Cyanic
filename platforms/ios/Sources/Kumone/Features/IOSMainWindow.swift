@@ -414,6 +414,13 @@ public struct IOSMainWindow: View {
             try? await Task.sleep(for: .milliseconds(2500))
             await CacheMaintenance.runLaunchSweep()
         }
+
+        // 电池用量归因（fix204）：与缓存维护同档启动，
+        // 计数器只记数不记内容，启动不与首帧抢资源。
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(2500))
+            BatteryUsageStore.shared.start()
+        }
     }
 
     @ViewBuilder

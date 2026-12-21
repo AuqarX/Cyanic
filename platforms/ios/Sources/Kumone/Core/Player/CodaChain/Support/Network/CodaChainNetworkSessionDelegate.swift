@@ -26,6 +26,7 @@ final class CodaChainNetworkSessionDelegate: NSObject, URLSessionDataDelegate {
                     dataTask: URLSessionDataTask,
                     didReceive data: Data)
     {
+        BatteryUsageStore.shared.noteNetworkBytes(up: 0, down: Int64(data.count))
         if var range = cacheRanges[dataTask.taskIdentifier] {
             if let chunk = range.consume(data) { httpDataSink?(chunk) }
             cacheRanges[dataTask.taskIdentifier] = range
@@ -39,6 +40,9 @@ final class CodaChainNetworkSessionDelegate: NSObject, URLSessionDataDelegate {
                     task: URLSessionTask,
                     didCompleteWithError error: Error?)
     {
+        if error != nil {
+            BatteryUsageStore.shared.noteNetworkFailure()
+        }
         cacheRanges[task.taskIdentifier] = nil
         guard let stream = stream(for: task) else {
             return
@@ -51,6 +55,7 @@ final class CodaChainNetworkSessionDelegate: NSObject, URLSessionDataDelegate {
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void)
     {
+        BatteryUsageStore.shared.noteNetworkRequest()
         if httpDataSink != nil, let http = response as? HTTPURLResponse {
             cacheRanges[dataTask.taskIdentifier] = CodaChainHTTPAudioDataRange(response: http)
         }

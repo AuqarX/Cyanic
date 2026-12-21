@@ -198,6 +198,9 @@ enum CacheMaintenance {
             }
         }
         await StorageSpaceManager.shared.invalidate()
+        if files > 0 || freed > 0 {
+            BatteryUsageStore.shared.noteCacheEvict(files: files, bytes: freed)
+        }
         let detail = "占用 \(StorageSpaceManager.formatBytes(total))→\(StorageSpaceManager.formatBytes(max(0, projected))) / 上限 \(StorageSpaceManager.formatBytes(limit)) · 类别 \(categories.count) 类"
         if freed > 0 {
             DiagnosticLogStore.shared.append(
@@ -224,6 +227,9 @@ enum CacheMaintenance {
         await AutoMix017AnalysisDiskStore.shared.trimToBudget()
         let totalFiles = report.values.reduce(0) { $0 + $1.files }
         let totalBytes = report.values.reduce(Int64(0)) { $0 + $1.bytes }
+        if totalFiles > 0 {
+            BatteryUsageStore.shared.noteCacheSweep(files: totalFiles)
+        }
         let detail = report
             .sorted { $0.key < $1.key }
             .map { "\($0.key) \($0.value.files) 个/\(megabytes($0.value.bytes))MB" }

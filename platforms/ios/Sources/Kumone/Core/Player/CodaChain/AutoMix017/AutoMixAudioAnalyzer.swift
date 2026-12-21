@@ -344,6 +344,9 @@ actor AutoMix017AudioAnalyzer {
         // as in Coda. The former H21 gate silently routed
         // uncached tracks to the fixed-crossfade fallback.
 
+        // fix204 电池用量：只计磁盘未命中的真分析（解码 +
+        // BeatNet），缓存命中不耗 CPU 不计。
+        let analysisStartedAt = Date()
         if !request.source.url.isFileURL {
             _ = try await stagedSourceURL(
                 for: request
@@ -396,6 +399,8 @@ actor AutoMix017AudioAnalyzer {
         cachedFullTrackOrder.append(request.trackKey)
         await AutoMix017AnalysisDiskStore.shared.storeAnalysis(
             analysis, forTrackKey: request.trackKey, level: request.level)
+        BatteryUsageStore.shared.noteAutoMixAnalysis(
+            milliseconds: Int(Date().timeIntervalSince(analysisStartedAt) * 1000))
         while cachedFullTrackOrder.count > Self.maximumCachedFullTracks {
             let evicted = cachedFullTrackOrder.removeFirst()
             cachedFullTrackAnalyses.removeValue(forKey: evicted)

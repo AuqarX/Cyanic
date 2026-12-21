@@ -274,6 +274,7 @@ final class AutoMix017Engine {
         clockTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
+                EnergyDiagnostics.shared.noteAutoMixClockTick()
                 switch self.activeDeck.state {
                 case .playing:
                     self.controller.startIfNeeded(

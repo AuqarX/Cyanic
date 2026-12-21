@@ -66,6 +66,7 @@ struct NowPlayingProvider: TimelineProvider {
 
     func getTimeline(in context: Context,
                      completion: @escaping (Timeline<NowPlayingEntry>) -> Void) {
+        NowPlayingWidgetStore.noteBatteryWidgetRefresh()
         let entry = loadEntry()
         // fix201：单 entry 自走——进度条/时间文本/弧形进度
         // 全部由 timerInterval 系统驱动（见 progressBar 与
@@ -146,6 +147,7 @@ struct NowPlayingProvider: TimelineProvider {
               let cgImage = image.cgImage else {
             return nil
         }
+        NowPlayingWidgetStore.noteBatteryWidgetDecode()
         var pixel: [UInt8] = [0, 0, 0, 0]
         guard let context = CGContext(
             data: &pixel, width: 1, height: 1, bitsPerComponent: 8,

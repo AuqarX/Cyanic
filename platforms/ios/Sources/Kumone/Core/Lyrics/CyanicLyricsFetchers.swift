@@ -59,6 +59,7 @@ nonisolated enum CyanicLyricsFetchers {
         guard song.id > 0 else {
             return NeteaseFetchResult(candidate: nil, payload: nil, outcome: .skipped)
         }
+        BatteryUsageStore.shared.noteLyricFetch()
         let payload: NeteaseLyricPayload
         do {
             payload = try await seam(song.id)
@@ -103,6 +104,7 @@ nonisolated enum CyanicLyricsFetchers {
     // MARK: - QQ (plugin)
 
     static func qq(song: LyricsSongMetadata) async -> CyanicFetchResult {
+        BatteryUsageStore.shared.noteLyricFetch()
         let manager = await MainActor.run { PluginManager.shared }
         let canFetch = await MainActor.run {
             PluginManager.shared.canFetchLyrics(provider: .qq)
@@ -230,6 +232,7 @@ nonisolated enum CyanicLyricsFetchers {
     // MARK: - Kugou (KRC)
 
     static func kugou(song: LyricsSongMetadata) async -> CyanicFetchResult {
+        BatteryUsageStore.shared.noteLyricFetch()
         do {
             let hash: String
             let matchScore: Double
@@ -312,6 +315,7 @@ nonisolated enum CyanicLyricsFetchers {
         guard song.id > 0 || mid != nil else {
             return CyanicFetchResult(candidate: nil, outcome: .skipped)
         }
+        BatteryUsageStore.shared.noteLyricFetch()
         var sawHardFailure = false
 
         // Route 1+2: TTML from the mirror, NetEase index first.
@@ -399,8 +403,10 @@ nonisolated enum CyanicLyricsFetchers {
             "application/ttml+xml, application/xml;q=0.9, text/xml;q=0.8",
             forHTTPHeaderField: "Accept"
         )
+        BatteryUsageStore.shared.noteNetworkRequest()
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
+            BatteryUsageStore.shared.noteNetworkBytes(up: 0, down: Int64(data.count))
             try Task.checkCancellation()
             guard let http = response as? HTTPURLResponse else { return .hardFailure }
             if http.statusCode == 404 { return .noEntry }
@@ -424,8 +430,10 @@ nonisolated enum CyanicLyricsFetchers {
         }
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.setValue("text/plain", forHTTPHeaderField: "Accept")
+        BatteryUsageStore.shared.noteNetworkRequest()
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
+            BatteryUsageStore.shared.noteNetworkBytes(up: 0, down: Int64(data.count))
             try Task.checkCancellation()
             guard let http = response as? HTTPURLResponse else { return .hardFailure }
             if http.statusCode == 404 { return .noEntry }
@@ -487,6 +495,7 @@ nonisolated enum CyanicLyricsFetchers {
     // MARK: - LRCLIB
 
     static func lrclib(song: LyricsSongMetadata) async -> CyanicFetchResult {
+        BatteryUsageStore.shared.noteLyricFetch()
         do {
             if let hit = try await lrclibGet(song: song) {
                 return hit
@@ -595,7 +604,9 @@ nonisolated enum CyanicLyricsFetchers {
     private static func lrclibData(_ url: URL) async throws -> Data? {
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.setValue("Cyanic (iOS music player)", forHTTPHeaderField: "User-Agent")
+        BatteryUsageStore.shared.noteNetworkRequest()
         let (data, response) = try await URLSession.shared.data(for: request)
+        BatteryUsageStore.shared.noteNetworkBytes(up: 0, down: Int64(data.count))
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else {
             throw LyricSourceError.invalidResponse

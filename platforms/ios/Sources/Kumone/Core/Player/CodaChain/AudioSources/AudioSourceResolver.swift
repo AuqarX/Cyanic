@@ -162,7 +162,10 @@ enum AudioSourceResolver {
         }
         let query = AudioSourceQuery(track: track)
         var failures: [Failure] = []
-        for _ in 0...decryptRetryLimit {
+        for iteration in 0...decryptRetryLimit {
+            if iteration > 0 {
+                BatteryUsageStore.shared.noteResolutionRetry()
+            }
             let stream: AudioSourceStream
             switch await attempt(source, query: query, quality: quality, timeout: importedTimeout) {
             case .found(let found): stream = found
@@ -265,13 +268,31 @@ enum AudioSourceResolver {
         if remembers, let failure = await AudioSourceFailureMemory.shared.failure(source.id, query) {
             return .failed(failure)
         }
+        // fix204 电池用量：真实解析才计时计次（失败记忆
+        // 短路不耗功不计）；本地/缓存源读盘不计。插件桶
+        // 含宿主平台源（酷狗/酷我），页面口径已明示。
+        let batteryBucket: BatteryResolutionBucket? = source.id.isLocal ? nil
+            : (source.id.isImported ? .lx : .plugin)
+        let batteryStartedAt = Date()
         do {
             let stream = try await withTimeout(timeout) {
                 try await source.resolve(query, quality: quality)
             }
             guard let stream else { throw AudioSourceMiss.noMatch }
+            if let batteryBucket {
+                BatteryUsageStore.shared.noteResolution(
+                    bucket: batteryBucket,
+                    milliseconds: Int(Date().timeIntervalSince(batteryStartedAt) * 1000),
+                    failed: false)
+            }
             return .found(stream)
         } catch {
+            if let batteryBucket {
+                BatteryUsageStore.shared.noteResolution(
+                    bucket: batteryBucket,
+                    milliseconds: Int(Date().timeIntervalSince(batteryStartedAt) * 1000),
+                    failed: true)
+            }
             let classified = CodaChainResolveError.classify(error, source: source.id)
             let failure = Failure(source: source.id, kind: classified.kind,
                                   reason: classified.errorDescription ?? PlaybackFailure.describe(error))

@@ -466,6 +466,7 @@ enum KuwoCatalogClient {
         var headRequest = URLRequest(url: url)
         headRequest.httpMethod = "HEAD"
         headRequest.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+        BatteryUsageStore.shared.noteNetworkRequest()
         if let (_, response) = try? await session.data(for: headRequest),
            let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
             if http.expectedContentLength > 0 { return http.expectedContentLength }
@@ -477,6 +478,7 @@ enum KuwoCatalogClient {
         var rangeRequest = URLRequest(url: url)
         rangeRequest.setValue("bytes=0-0", forHTTPHeaderField: "Range")
         rangeRequest.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+        BatteryUsageStore.shared.noteNetworkRequest()
         guard let (_, response) = try? await session.data(for: rangeRequest),
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             return nil
@@ -726,8 +728,10 @@ enum KuwoCatalogClient {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+        BatteryUsageStore.shared.noteNetworkRequest()
         do {
             let (data, response) = try await session.data(for: request)
+            BatteryUsageStore.shared.noteNetworkBytes(up: 0, down: Int64(data.count))
             guard let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode) else {
                 throw LXCatalogError.invalidResponse

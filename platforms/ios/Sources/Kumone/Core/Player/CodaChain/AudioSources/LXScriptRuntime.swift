@@ -365,7 +365,7 @@ final class LXScriptRuntime: @unchecked Sendable {
             self.pendingTimerCount += 1
             self.queue.asyncAfter(deadline: .now() + .milliseconds(Int(effective))) { [weak self] in
                 self?.pendingTimerCount -= 1
-                EnergyDiagnostics.shared.noteJSTimerFire()
+                EnergyDiagnostics.shared.noteJSTimerFire(.lx)
                 self?.callJS("timer", id)
             }
         }
@@ -470,7 +470,14 @@ final class LXScriptRuntime: @unchecked Sendable {
             }
         }
         let binary = data["binary"] as? Bool == true
+        BatteryUsageStore.shared.noteNetworkRequest()
+        let requestBodyBytes = Int64(request.httpBody?.count ?? 0)
         let task = session.dataTask(with: request) { [weak self] body, response, error in
+            BatteryUsageStore.shared.noteNetworkBytes(
+                up: requestBodyBytes, down: Int64(body?.count ?? 0))
+            if error != nil {
+                BatteryUsageStore.shared.noteNetworkFailure()
+            }
             self?.queue.async { [weak self] in
                 guard let self, self.tasks.removeValue(forKey: id) != nil else { return }
                 if let error {

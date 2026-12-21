@@ -237,6 +237,11 @@ final class BackgroundDownloadService: NSObject, URLSessionDownloadDelegate, @un
             if let data = try? JSONEncoder().encode(sidecar) {
                 try? data.write(to: Self.stagingSidecarURL(entryID: entryID), options: .atomic)
             }
+            BatteryUsageStore.shared.noteNetworkRequest()
+            BatteryUsageStore.shared.noteNetworkBytes(
+                up: 0, down: downloadTask.countOfBytesReceived)
+            BatteryUsageStore.shared.noteDownloadCompleted(
+                bytes: downloadTask.countOfBytesReceived)
             Task {
                 await MusicCacheManager.shared.finalizeBackgroundDownload(entryID: entryID)
             }
@@ -249,6 +254,9 @@ final class BackgroundDownloadService: NSObject, URLSessionDownloadDelegate, @un
             if ok {
                 try? FileManager.default.moveItem(at: location, to: resultURL)
             }
+            BatteryUsageStore.shared.noteNetworkRequest()
+            BatteryUsageStore.shared.noteNetworkBytes(
+                up: 0, down: downloadTask.countOfBytesReceived)
             lock.lock()
             let continuations = fetchContinuations.removeValue(forKey: key) ?? []
             lock.unlock()

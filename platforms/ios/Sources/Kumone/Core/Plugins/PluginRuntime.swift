@@ -475,7 +475,7 @@ final class PluginRuntime: @unchecked Sendable {
                 guard let self else { return }
                 self.pendingTimerCount -= 1
                 guard let context = self.context, !self.isClosed else { return }
-                EnergyDiagnostics.shared.noteJSTimerFire()
+                EnergyDiagnostics.shared.noteJSTimerFire(.plugin)
                 context.objectForKeyedSubscript("__coda_timer__")?.call(withArguments: [id])
             }
             return JSValue(undefinedIn: context)
@@ -918,11 +918,15 @@ final class PluginRuntime: @unchecked Sendable {
         }
         let manifest = manifest
         let control = RedirectControl(mode: redirect) { url in url.host.map(manifest.allows(host:)) ?? false }
+        BatteryUsageStore.shared.noteNetworkRequest()
         do {
             let (data, received) = try await session.data(for: request, delegate: control)
+            BatteryUsageStore.shared.noteNetworkBytes(
+                up: Int64(body?.count ?? 0), down: Int64(data.count))
             if control.refused { return .failure(.host("network", "Unexpected redirect")) }
             return .success(response(from: received, data: data, request: request, useCookies: useCookies, redirected: control.redirected))
         } catch {
+            BatteryUsageStore.shared.noteNetworkFailure()
             return .failure(.host("network", error.localizedDescription))
         }
     }
@@ -933,6 +937,7 @@ final class PluginRuntime: @unchecked Sendable {
         if useCookies, let url = request.url, request.value(forHTTPHeaderField: "Cookie") == nil, let header = cookies.header(for: url) {
             request.setValue(header, forHTTPHeaderField: "Cookie")
         }
+        BatteryUsageStore.shared.noteNetworkRequest()
         do {
             let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
             let manifest = manifest
@@ -952,8 +957,11 @@ final class PluginRuntime: @unchecked Sendable {
                 let chunk = try handle.read(upToCount: max(0, count)) ?? Data()
                 (data, response) = try await session.upload(for: request, from: chunk, delegate: progress)
             }
+            BatteryUsageStore.shared.noteNetworkBytes(
+                up: Int64(size), down: Int64(data.count))
             return .success(self.response(from: response, data: data, request: request, useCookies: useCookies, redirected: progress.redirected))
         } catch {
+            BatteryUsageStore.shared.noteNetworkFailure()
             return .failure(.host("network", error.localizedDescription))
         }
     }
