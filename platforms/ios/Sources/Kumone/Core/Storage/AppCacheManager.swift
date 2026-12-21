@@ -27,6 +27,10 @@ actor AppCacheManager {
     func clearAll(progress: @escaping ProgressHandler) async -> ClearResult {
         // NSCache keeps images alive even after their disk files are gone.
         await ImageCache.shared.removeAll()
+        // The shared URL cache keeps its own database under
+        // Caches; clearing through the API keeps it consistent
+        // instead of deleting files under a live cache.
+        URLCache.shared.removeAllCachedResponses()
 
         await MainActor.run {
             HomeRecommendationCache.shared.clear()
@@ -86,6 +90,13 @@ actor AppCacheManager {
                     return name.contains("cache") || name.contains("temp") || name == "tmp"
                 })
             }
+            // The background fetch result area is cache-class
+            // data whose name matches none of the patterns
+            // above; name it explicitly so a data-cache clear
+            // reaches it (fix199). The music-cache pipeline
+            // directories (bg-staging, music-mirror) stay out:
+            // they belong to the music cache.
+            roots.append(support.appendingPathComponent("bg-fetch", isDirectory: true))
         }
         return roots
     }

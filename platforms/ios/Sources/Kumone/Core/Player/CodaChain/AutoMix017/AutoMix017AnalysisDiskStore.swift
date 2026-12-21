@@ -104,6 +104,42 @@ actor AutoMix017AnalysisDiskStore {
                             analysis: analysis, level: level)
         guard let data = try? encoder.encode(record) else { return }
         try? data.write(to: fileURL(forTrackKey: key), options: [.atomic])
+        storesSinceTrim += 1
+        if storesSinceTrim >= 50 {
+            storesSinceTrim = 0
+            trimToBudget()
+        }
+    }
+
+    /// 磁盘容量上限（fix199）：分析按首保存约 17KB，
+    /// 此前无上限、只增不减。200MB 约容一万首，
+    /// 超限按修改时间淘汰最旧（被淘汰的歌下次播放
+    /// 重新分析，分析缓存与歌曲文件解耦）。
+    private static let diskBudgetBytes: Int64 = 200 * 1024 * 1024
+    private var storesSinceTrim = 0
+
+    func trimToBudget() {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]) else { return }
+        var entries: [(url: URL, modified: Date, size: Int64)] = []
+        var total: Int64 = 0
+        for url in urls where url.pathExtension.lowercased() == "json" {
+            let values = try? url.resourceValues(
+                forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let size = Int64(values?.fileSize ?? 0)
+            entries.append((url, values?.contentModificationDate ?? .distantPast, size))
+            total += size
+        }
+        guard total > Self.diskBudgetBytes else { return }
+        entries.sort { $0.modified < $1.modified }
+        for entry in entries {
+            if total <= Self.diskBudgetBytes { break }
+            try? fm.removeItem(at: entry.url)
+            total -= entry.size
+        }
     }
 
     // MARK: - Maintenance

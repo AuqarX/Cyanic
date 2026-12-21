@@ -125,15 +125,19 @@ actor MusicCacheManager {
     }
 
     /// Automatic cap: one tenth of the volume, never more than
-    /// half of the currently available space, capped at 30G and
+    /// half of the currently available space, capped at 12G and
     /// rounded down to a whole 100M. Returns 0 when the volume
     /// cannot be read, which pauses new writes instead of
-    /// guessing a cap.
+    /// guessing a cap. The ceiling was 30G until fix199: on a
+    /// 512G phone the automatic cache alone could hold most
+    /// of the app's 8GB footprint before the user ever picked
+    /// a limit, so the default now stays near the g10 tier
+    /// (explicit g20/g40 choices are unaffected).
     static func automaticLimitBytes(volumeTotal: Int64, volumeAvailable: Int64) -> Int64 {
         guard volumeTotal > 0, volumeAvailable > 0 else { return 0 }
         let byTotal = volumeTotal / 10
         let byAvailable = volumeAvailable / 2
-        let capped = min(30_000_000_000, min(byTotal, byAvailable))
+        let capped = min(12_000_000_000, min(byTotal, byAvailable))
         return (capped / 100_000_000) * 100_000_000
     }
 

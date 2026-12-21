@@ -208,6 +208,10 @@ enum CodaChainEncryptedAudio {
     }
 
     private static let kept = 3
+    /// 件数之外的字节上限（fix199）：母带级 FLAC 单首
+    /// 可达 200MB，只按件数保留时三首即可占 600MB；
+    /// 字节上限与件数上限同时生效，先到者为准。
+    private static let maxKeptBytes: Int64 = 300 * 1024 * 1024
 
     struct QishuiStreamContext: Sendable {
         let decryptor: CodaChainQishuiAudio.StreamDecryptor
@@ -361,6 +365,7 @@ enum CodaChainEncryptedAudio {
         if let existing = (try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil))?
             .first(where: { $0.deletingPathExtension().lastPathComponent == identity }) {
             try? manager.setAttributes([.modificationDate: Date()], ofItemAtPath: existing.path)
+            prune(keepCount: kept)
             return existing
         }
         CodaChainPlaybackDiagnostics.note("    decrypting .\(remote.pathExtension) from \(remote.host ?? "?")")
@@ -481,19 +486,49 @@ enum CodaChainEncryptedAudio {
         }
     }
 
-    private static func prune() {
+    /// 启动维护入口（CacheMaintenance 调用）。
+    static func pruneForMaintenance() { prune(keepCount: kept) }
+
+    /// Keeps the newest `keepCount` finished copies within
+    /// the byte budget. The miss path prunes to `kept - 1`
+    /// to leave room for the file about to land; hits and
+    /// maintenance keep the full `kept`.
+    private static func prune(keepCount: Int = kept - 1) {
         let manager = FileManager.default
         guard let files = try? manager.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: [.contentModificationDateKey])
+            at: directory, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])
         else { return }
-        let sorted = files.filter { !$0.pathExtension.isEmpty }.sorted {
-            let a = (try? $0.resourceValues(
-                forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            let b = (try? $1.resourceValues(
-                forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            return a > b
+        let now = Date()
+        var finished: [(url: URL, modified: Date, size: Int64)] = []
+        for file in files {
+            let values = try? file.resourceValues(
+                forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let modified = values?.contentModificationDate ?? .distantPast
+            if file.pathExtension.isEmpty {
+                // Decrypt staging (UUID names, no extension):
+                // owned by an in-flight decrypt for seconds.
+                // The old prune filtered these out entirely,
+                // so a killed process left full-size orphans
+                // behind forever; anything older than an hour
+                // is one of those orphans.
+                if modified < now.addingTimeInterval(-3600) {
+                    try? manager.removeItem(at: file)
+                }
+                continue
+            }
+            finished.append((file, modified, Int64(values?.fileSize ?? 0)))
         }
-        for file in sorted.dropFirst(kept - 1) { try? manager.removeItem(at: file) }
+        finished.sort { $0.modified > $1.modified }
+        var keptBytes: Int64 = 0
+        for (index, entry) in finished.enumerated() {
+            // The newest copy always survives: on the hit
+            // path it is the file about to be played.
+            if index == 0 || (index < keepCount && keptBytes + entry.size <= maxKeptBytes) {
+                keptBytes += entry.size
+            } else {
+                try? manager.removeItem(at: entry.url)
+            }
+        }
     }
 }
 #endif

@@ -405,6 +405,15 @@ public struct IOSMainWindow: View {
             try? await Task.sleep(for: .milliseconds(1800))
             MetricKitDiagnostics.shared.start()
         }
+
+        // 缓存维护档（fix199）：启动清扫回收死进程残留
+        // （tmp 暂存、封面渲染临时文件、解密暂存、过期
+        // 歌词/抓取结果）并复查音乐缓存上限；全程
+        // utility 分离任务，不与首帧及续播恢复抢资源。
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(2500))
+            await CacheMaintenance.runLaunchSweep()
+        }
     }
 
     @ViewBuilder

@@ -132,12 +132,35 @@ final class BackgroundDownloadService: NSObject, URLSessionDownloadDelegate, @un
         return dir
     }
 
+    /// 删除结果区内超过 1 小时 TTL 的 .bin（与命中
+    /// 判定同一口径）。在途任务的结果文件尚未落盘，
+    /// 不受影响。
+    private static func sweepExpiredFetchResults() {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: fetchDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]) else { return }
+        let cutoff = Date().addingTimeInterval(-3600)
+        for file in files where file.pathExtension == "bin" {
+            let modified = (try? file.resourceValues(
+                forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if modified < cutoff {
+                try? fm.removeItem(at: file)
+            }
+        }
+    }
+
     /// 后台会话抓取一个文件：结果区 1 小时内命中
     /// 直接返回（覆盖 App 被杀期间完成的抓取）；
     /// 否则入队后台下载并等待交付。超时由调用方
     /// 的通道预算控制（任务本身不设短超时，后台
     /// 续传语义优先）。
     func fetchFile(url: URL) async throws -> Data {
+        // 结果区过期清扫（fix199）：此前只在同 key 复取时
+        // 删过期文件，不同 URL 的结果 .bin 无界累积；
+        // 每次抓取顺手清掉全部过期结果（目录很小）。
+        Self.sweepExpiredFetchResults()
         let key = Self.fetchKey(for: url)
         let resultURL = Self.fetchDirectory.appendingPathComponent("\(key).bin")
         if let attrs = try? FileManager.default.attributesOfItem(atPath: resultURL.path),

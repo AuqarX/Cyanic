@@ -114,18 +114,25 @@ nonisolated final class CyanicLyricsCache: @unchecked Sendable {
     private var memory: [CyanicLyricsCacheKey: Entry] = [:]
     private var memoryOrder: [CyanicLyricsCacheKey] = []
     private let directory: URL
+    /// 落盘计数：每 100 次写入触发一轮磁盘清扫
+    /// （fix199，此前过期文件只在同键读取时删，
+    /// 不再被读的条目永久滞留且无容量上限）。
+    private var putsSinceSweep = 0
+
+    /// 磁盘层容量上限：逐字歌词 JSON 单首数 KB–数十
+    /// KB，50MB 约容数千首，超限按修改时间淘汰最旧。
+    private static let diskBudgetBytes: Int64 = 50 * 1024 * 1024
+
+    private static var defaultDirectory: URL {
+        FileManager.default.urls(
+            for: .cachesDirectory, in: .userDomainMask
+        )[0]
+        .appendingPathComponent("CyanicLyrics", isDirectory: true)
+        .appendingPathComponent("v1", isDirectory: true)
+    }
 
     init(directory: URL? = nil) {
-        if let directory {
-            self.directory = directory
-        } else {
-            let caches = FileManager.default.urls(
-                for: .cachesDirectory, in: .userDomainMask
-            )[0]
-            self.directory = caches
-                .appendingPathComponent("CyanicLyrics", isDirectory: true)
-                .appendingPathComponent("v1", isDirectory: true)
-        }
+        self.directory = directory ?? Self.defaultDirectory
     }
 
     // MARK: - Lookup
@@ -185,6 +192,7 @@ nonisolated final class CyanicLyricsCache: @unchecked Sendable {
         defer { lock.unlock() }
         insert(.resolved(resolved, storedAt: Date()), for: key)
         writeDTO(CacheDTO(resolved: resolved, canonical: key.canonicalDescription), for: key)
+        noteDiskWrite()
     }
 
     func putNegative(for key: CyanicLyricsCacheKey) {
@@ -196,6 +204,58 @@ nonisolated final class CyanicLyricsCache: @unchecked Sendable {
             CacheDTO(negativeExpiresAt: expiresAt, canonical: key.canonicalDescription),
             for: key
         )
+        noteDiskWrite()
+    }
+
+    /// 落盘计数触发清扫（调用时持锁）：每 100 次写入
+    /// 在后台跑一轮过期+容量清扫，写入路径零负担。
+    private func noteDiskWrite() {
+        putsSinceSweep += 1
+        guard putsSinceSweep >= 100 else { return }
+        putsSinceSweep = 0
+        let directory = self.directory
+        Task.detached(priority: .utility) {
+            Self.sweepDisk(directory: directory)
+        }
+    }
+
+    /// 启动维护入口（CacheMaintenance 调用）。
+    static func sweepDiskCache() {
+        sweepDisk(directory: defaultDirectory)
+    }
+
+    /// 磁盘清扫：先删超过最长 TTL（30 天）的条目，
+    /// 再按修改时间从旧到新淘汰到容量上限内。内存层
+    /// 命中的条目文件被删只多一次回源，不影响正确性。
+    private nonisolated static func sweepDisk(directory: URL) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]) else { return }
+        let cutoff = Date().addingTimeInterval(-resolvedTTL)
+        var entries: [(url: URL, modified: Date, size: Int64)] = []
+        var total: Int64 = 0
+        for file in files {
+            let values = try? file.resourceValues(
+                forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey])
+            guard values?.isRegularFile == true else { continue }
+            let modified = values?.contentModificationDate ?? .distantPast
+            let size = Int64(values?.fileSize ?? 0)
+            if modified < cutoff {
+                try? fm.removeItem(at: file)
+                continue
+            }
+            entries.append((file, modified, size))
+            total += size
+        }
+        guard total > diskBudgetBytes else { return }
+        entries.sort { $0.modified < $1.modified }
+        for entry in entries {
+            if total <= diskBudgetBytes { break }
+            try? fm.removeItem(at: entry.url)
+            total -= entry.size
+        }
     }
 
     // MARK: - Memory LRU (call with lock held)

@@ -11,6 +11,10 @@ import Foundation
 /// file. Only the few newest downloads are kept; the one playing is among them.
 enum CodaChainWholeFileDownload {
     private static let kept = 3
+    /// 件数之外的字节上限（fix199）：母带级 FLAC 单首
+    /// 可达 200MB，只按件数保留时三首即可占 600MB；
+    /// 字节上限与件数上限同时生效，先到者为准。
+    private static let maxKeptBytes: Int64 = 300 * 1024 * 1024
 
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -96,14 +100,29 @@ enum CodaChainWholeFileDownload {
         return ["mp3", "m4a", "mp4", "aac", "flac", "ogg", "wav"].contains(value) ? value : nil
     }
 
-    private static func prune() {
+    /// 启动维护入口（CacheMaintenance 调用）：按完整
+    /// 保留量修剪（fetch 路径修剪到 kept - 1 给新文件
+    /// 让位，维护时没有新文件入场）。
+    static func pruneForMaintenance() { prune(keepCount: kept) }
+
+    private static func prune(keepCount: Int = kept - 1) {
         let manager = FileManager.default
-        guard let files = try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+        guard let files = try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) else { return }
         let sorted = files.sorted {
             let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             return a > b
         }
-        for file in sorted.dropFirst(kept - 1) { try? manager.removeItem(at: file) }
+        var keptBytes: Int64 = 0
+        for (index, file) in sorted.enumerated() {
+            let size = Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            // The newest download always survives: it may be
+            // the file currently playing.
+            if index == 0 || (index < keepCount && keptBytes + size <= maxKeptBytes) {
+                keptBytes += size
+            } else {
+                try? manager.removeItem(at: file)
+            }
+        }
     }
 }

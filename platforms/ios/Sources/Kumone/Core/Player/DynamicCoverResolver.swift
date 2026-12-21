@@ -4251,6 +4251,24 @@ enum DynamicCoverResolver {
             guard let files = try? fm.contentsOfDirectory(at: cacheDirectory,
                                                           includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) else { return }
             // Temporary files belong to their renderer and are removed by its defer.
+            // A killed process never runs that defer, so orphaned
+            // temporaries used to accumulate forever (fix199):
+            // sweep any whose render is not in flight and that
+            // are older than an hour (renders finish in
+            // seconds); a full clear takes every non-in-flight
+            // temporary. Temporary names are
+            // "<identifier>-<UUID>.tmp.mp4".
+            let tmpCutoff = Date().addingTimeInterval(-3600)
+            for file in files where file.lastPathComponent.hasSuffix(".tmp.mp4") {
+                let stem = String(file.lastPathComponent.dropLast(".tmp.mp4".count))
+                let identifier = stem.count > 37 ? String(stem.dropLast(37)) : stem
+                guard flights[identifier] == nil else { continue }
+                let modified = (try? file.resourceValues(
+                    forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if keep == 0 || modified < tmpCutoff {
+                    try? fm.removeItem(at: file)
+                }
+            }
             let finished = files.filter {
                 $0.pathExtension == "mp4" && !$0.lastPathComponent.hasSuffix(".tmp.mp4")
             }

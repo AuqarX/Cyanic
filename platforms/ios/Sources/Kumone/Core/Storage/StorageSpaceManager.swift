@@ -6,10 +6,15 @@ import Foundation
 /// Every byte in the app container is classified exactly once:
 ///
 /// - 数据缓存：`Library/Caches`, `tmp`, cache-named support
-///   directories, the home snapshot cache, diagnostic logs, and
-///   the Live Activity artwork cache in the App Group container.
-/// - 音乐缓存：`MusicCacheManager` files (streamed audio kept
-///   for replay).
+///   directories, the home snapshot cache, diagnostic logs,
+///   the background fetch results, and the whole App Group
+///   container (widget state/artwork and the Live Activity
+///   artwork cache).
+/// - 音乐缓存：the `MusicCache` directory as it stands on
+///   disk, plus its in-flight pipeline (`music-mirror`
+///   byte mirrors and `bg-staging` downloads awaiting
+///   registration), so the row matches the bytes the
+///   pipeline actually holds instead of the manifest sum.
 /// - 下载的资源：the `Downloads` directory plus its manifest.
 /// - 自定义资源：user-imported visual resources — static
 ///   wallpapers, the profile card background, and the
@@ -123,6 +128,10 @@ actor StorageSpaceManager {
         dataCache += size(of: support.appendingPathComponent("CyanicHomeCache", isDirectory: true))
         dataCache += size(of: documents.appendingPathComponent("EchoLogs", isDirectory: true))
         dataCache += size(of: echoSupport.appendingPathComponent("diagnostic-logs.json"))
+        // Background fetch results (LX source imports): a
+        // TTL'd result area, counted here instead of falling
+        // into the necessary-files remainder (fix199).
+        dataCache += size(of: echoSupport.appendingPathComponent("bg-fetch", isDirectory: true))
         if let children = try? fm.contentsOfDirectory(
             at: echoSupport, includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]) {
@@ -140,15 +149,28 @@ actor StorageSpaceManager {
             }
         }
         if let group {
-            dataCache += size(of: group.appendingPathComponent(
-                "LyricsLiveActivityArtwork", isDirectory: true))
+            // The whole group container is cache-class data
+            // (widget state, widget artwork, Live Activity
+            // artwork); counting only the artwork subfolder
+            // left the rest in the necessary remainder.
+            dataCache += size(of: group)
         }
+
+        // 音乐缓存（磁盘实况）：已入册文件目录 + 在途
+        // 管线（字节镜像、待入册暂存）。此前只报清单
+        // 字节和，管线字节落进必要文件差额，行数与
+        // 实际占用对不上（fix199）。
+        let musicPipelineBytes = size(of: echoSupport.appendingPathComponent("MusicCache", isDirectory: true))
+            + size(of: echoSupport.appendingPathComponent("music-mirror", isDirectory: true))
+            + size(of: echoSupport.appendingPathComponent("bg-staging", isDirectory: true))
+        let musicRowBytes = max(musicBytes, musicPipelineBytes)
 
         // 分析缓存（与音频缓存解耦，独立目录）：
         // 017 分析目录与两个旧链目录（节拍分析、Coda
         // AutoMix）合并统计；旧目录只剩存量文件，清除时
         // 一并删掉。017 分析按首保存（约 17 KB/首），
-        // 不设容量上限。
+        // fix199 起 200MB 上限 LRU 淘汰（见
+        // AutoMix017AnalysisDiskStore.trimToBudget）。
         let analysisDir = echoSupport.appendingPathComponent(
             "analysis-cache", isDirectory: true)
         let codaAnalysisDir = echoSupport.appendingPathComponent(
@@ -175,7 +197,7 @@ actor StorageSpaceManager {
         // 总占用与必要文件（差额保证五类相加等于总数）
         var total = size(of: bundle) + size(of: documents) + size(of: library) + size(of: tmp)
         if let group { total += size(of: group) }
-        let accounted = dataCache + musicBytes + analysisBytes + downloads + customBytes
+        let accounted = dataCache + musicRowBytes + analysisBytes + downloads + customBytes
         let necessary = max(0, total - accounted)
         // Reconcile: if category paths ever overlap the container
         // walk, keep the headline equal to the row sum.
@@ -188,7 +210,7 @@ actor StorageSpaceManager {
         let snapshot = Snapshot(
             totalBytes: headline,
             dataCacheBytes: dataCache,
-            musicCacheBytes: musicBytes,
+            musicCacheBytes: musicRowBytes,
             musicSongCount: musicSongs,
             analysisCacheBytes: analysisBytes,
             analysisCount: analysisCount,
@@ -277,6 +299,11 @@ actor StorageSpaceManager {
             try? FileManager.default.removeItem(
                 at: group.appendingPathComponent(
                     "LyricsLiveActivityArtwork", isDirectory: true))
+            // Widget artwork regenerates on the next publish;
+            // the live state file stays so the widget does
+            // not blank out until the next track change.
+            try? FileManager.default.removeItem(
+                at: group.appendingPathComponent("NowPlayingWidget/artwork.jpg"))
         }
         invalidate()
     }

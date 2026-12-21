@@ -454,6 +454,19 @@ enum StaticImmersiveArtwork {
             let fm = FileManager.default
             guard let files = try? fm.contentsOfDirectory(
                 at: cacheDirectory, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+            // Orphaned render temporaries (fix199): a killed
+            // process never runs the renderer's defer, and
+            // the finished-file filter below skips .tmp.mp4
+            // forever. Renders finish in seconds, so anything
+            // older than an hour is a dead process's residue.
+            let tmpCutoff = Date().addingTimeInterval(-3600)
+            for file in files where file.lastPathComponent.hasSuffix(".tmp.mp4") {
+                let modified = (try? file.resourceValues(
+                    forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if modified < tmpCutoff {
+                    try? fm.removeItem(at: file)
+                }
+            }
             let finished = files.filter {
                 $0.pathExtension == "mp4" && !$0.lastPathComponent.hasSuffix(".tmp.mp4")
             }
