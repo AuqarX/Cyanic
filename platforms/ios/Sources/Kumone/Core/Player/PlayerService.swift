@@ -538,6 +538,11 @@ final class PlayerService {
     /// 官方沉浸刷歌流；网易云心动维持种子智能列表
     /// 重载口径。非心动队列为 nil。
     @ObservationIgnored private var heartbeatPlatform: LXCatalogPlatform?
+    /// QQ 心动模式是否生效中（fix217）：推荐页心动卡
+    /// 以此判定卡面跟随正在播曲目。归属本身不入观察
+    /// （与 starMixRadioID 同口径），卡面重算由
+    /// currentTrack 变化驱动、读时取现值。
+    var isQQHeartbeatActive: Bool { heartbeatPlatform == .tx }
     /// 网易云心动红心歌单 id（fix194）：队尾续播以
     /// 队尾曲为种子走 intelligence 列表再生（官方
     /// 心动滚动语义），不再只靠 simiSong 通用续播
@@ -4649,19 +4654,23 @@ final class PlayerService {
                             source: &fetchSource, window: &windowCount)
                     case .tx:
                         if heartbeat == .tx {
-                            // QQ 心动续拉（fix170）：下一批官方
-                            // 沉浸刷歌流原样续队，不按种子重排；
-                            // fix194：沉浸流去重后零新增时回
-                            // 退猜你喜欢流（同 Star Mix 99 口
-                            // 径按 songmid 去重）再判空。
-                            fetchSource = "沉浸流"
+                            // QQ 心动续拉（fix170，fix217 主路
+                            // 切换）：id=99 猜你喜欢流优先
+                            // （immersiveStreamTracks 主路），
+                            // 下一批原样续队、不按种子重排；
+                            // 本批去重零新增时先宿主直连
+                            // id=99 补批（firstplay=0，同
+                            // Star Mix 口径按 songmid 去
+                            // 重），两通道均无新货才回退官
+                            // 方雷达流。
+                            fetchSource = "猜你喜欢 id=99"
                             var stream = try await LXCatalogService.immersiveStreamTracks(platform: .tx)
                             windowCount = stream.count
                             let streamFresh = stream
                                 .map { $0.normalizedForLXPlayback() }
                                 .filter { !existing.contains($0.playbackKey) }
                             if streamFresh.isEmpty {
-                                fetchSource = "沉浸流+猜你喜欢"
+                                fetchSource = "猜你喜欢 id=99+宿主直连补批"
                                 let guess = try await LXCatalogService.qqGuessTracks(first: false)
                                 windowCount += guess.count
                                 let queueMids = Set(activeQueue.compactMap {
@@ -4673,6 +4682,15 @@ final class PlayerService {
                                           !mid.isEmpty else { return true }
                                     return !queueMids.contains(mid)
                                         && batchSeen.insert(mid).inserted
+                                }
+                                let guessFresh = stream
+                                    .map { $0.normalizedForLXPlayback() }
+                                    .filter { !existing.contains($0.playbackKey) }
+                                if guessFresh.isEmpty {
+                                    fetchSource = "猜你喜欢 id=99+雷达回退"
+                                    let radar = try await LXCatalogService.qqRadarStreamTracks()
+                                    windowCount += radar.count
+                                    stream = radar
                                 }
                             }
                             fetched = stream

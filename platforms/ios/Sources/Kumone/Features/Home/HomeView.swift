@@ -2833,6 +2833,11 @@ struct HomeView: View {
     private var notInterested = NotInterestedStore.shared
     @State private var roamCovers: [URL] = []
     @State private var heartbeatCovers: [URL] = []
+    /// QQ 心动卡预拉首曲（fix217）：心动流 id=99 主路
+    /// 首批第一首，卡面封面与左下歌名取它；心动播放
+    /// 中改跟正在播曲目（qqHeartbeatDisplayTrack）。
+    @State private var qqHeartbeatPreviewTrack: Track?
+    @State private var qqHeartbeatPreviewToken = UUID()
     @State private var coverToken = UUID()
     /// 上次功能卡封面加载的输入签名：切 tab 回来输入没变时
     /// 不再重复拉 FM/红心封面请求。
@@ -2969,16 +2974,44 @@ struct HomeView: View {
         // 不阻塞本轮加载完成。官方关注歌手由子视图在
         // 平台/加载状态变化时自拉（perf fix 2.14）。
         Task { await loadRotatingCovers() }
+        // QQ 心动卡首曲随每轮数据刷新同步更新（fix217）：
+        // 不走封面池签名门，刷新/切平台后卡面封面与
+        // 左下歌名换新首曲、不停留在旧曲。
+        Task { await loadQQHeartbeatPreview() }
         // 派生缓存首帧兜底：数据已在手时 onChange 不会再
         // 触发，加载完成后主动刷一次。
         refreshLXShelfPlaylists()
+    }
+
+    /// QQ 心动卡首曲预拉（fix217）：每轮首页数据刷新
+    /// 完成都重拉心动流首批（id=99 主路），卡面封面
+    /// 与左下歌名同源于 qqHeartbeatDisplayTrack、随
+    /// 刷新同帧换新首曲。成功以新首曲替换（空批落
+    /// 空回退封面池）；失败保留上一首不闪空。心动
+    /// 播放中卡面改跟正在播曲目，本预拉只供未播态。
+    private func loadQQHeartbeatPreview() async {
+        guard model.activePlatform == .tx,
+              QQMusicSessionStore.shared.isLoggedIn else { return }
+        let token = UUID()
+        qqHeartbeatPreviewToken = token
+        do {
+            let tracks = try await LXCatalogService.immersiveStreamTracks(platform: .tx)
+            guard qqHeartbeatPreviewToken == token else { return }
+            qqHeartbeatPreviewTrack = tracks.first
+        } catch is CancellationError {
+            return
+        } catch {
+            // 失败保留上一首：日志已由取数层打失败行，
+            // 卡面不闪空、不编数据。
+            return
+        }
     }
 
     /// Live song art for LX 漫游 and 心动模式. Does not start playback.
     private func loadRotatingCovers() async {
         // 输入没变且封面已在手时跳过：切 tab 回来不重复拉
         // FM/红心封面请求（封面本身走图片缓存、零网络）。
-        let signature = "\(settings.homeRecommendationMode.rawValue)-\(model.activePlatform.rawValue)-\(model.recommendTracks.first?.id ?? 0)-\(account.likedTrackIDs.count)-\(model.recommendPlaylists.first?.id ?? 0)"
+        let signature = "\(settings.homeRecommendationMode.rawValue)-\(model.activePlatform.rawValue)-\(model.recommendTracks.first?.id ?? 0)-\(account.likedTrackIDs.count)-\(model.recommendPlaylists.first?.id ?? 0)-\(QQMusicSessionStore.shared.isLoggedIn)"
         if signature == lastCoverSignature,
            !roamCovers.isEmpty || !heartbeatCovers.isEmpty {
             return
@@ -4000,6 +4033,17 @@ struct HomeView: View {
         return lxHeartbeatHasSeeds
     }
 
+    /// QQ 心动卡展示曲（fix217）：心动播放中跟随正在
+    /// 播曲目（切歌即更新），未播时用预拉的心动流
+    /// 首曲，与官方 For You 卡同口径（Star Mix 卡
+    /// starMixCurrentLine 同形态）。
+    private var qqHeartbeatDisplayTrack: Track? {
+        if player.isQQHeartbeatActive, let current = player.currentTrack {
+            return current
+        }
+        return qqHeartbeatPreviewTrack
+    }
+
     private func heartbeatHeroCard(height: CGFloat) -> some View {
         Button {
             // 心动播放中再点 = 换种子重播（start 内部每次
@@ -4010,23 +4054,48 @@ struct HomeView: View {
                 startLXHeartbeatMode()
             }
         } label: {
-            HeroPlayCard(
-                eyebrow: nil,
-                title: "心动模式",
-                subtitle: heartbeatSubtitle,
-                topLines: ["心动模式"],
-                // 冷启动首帧封面兜底（fix208）：轮换
-                // 封面池要等 loadRotatingCovers 网络补齐
-                // 才有值，快照喜爱曲目自带封面 URL，
-                // 首帧先用它出图、轮换池落地后替换。
-                coverURL: heartbeatCovers.first
-                    ?? likedSimilarDisplayTracks.first?.album.picUrl?.resizedImageURL(512),
-                fallbackGradient: [Color(red: 0.85, green: 0.19, blue: 0.41),
-                                   Color(red: 0.98, green: 0.42, blue: 0.34)],
-                platform: model.activePlatform,
-                height: height,
-                showsPlayGlyph: showsHeartbeatPlayGlyph
-            )
+            if model.activePlatform == .tx {
+                // QQ 心动卡改版（fix217）：照官方 For You
+                // 卡——左上「For You / 猜你喜欢-沉浸刷歌」
+                // 两行，封面作底图取展示曲封面，左下
+                // 歌名+歌手小字（封面与歌名同源于展示
+                // 曲，刷新/切歌同帧更新）；未登录左下
+                // 保留「登录后开启」。
+                HeroPlayCard(
+                    eyebrow: nil,
+                    title: "心动模式",
+                    subtitle: QQMusicSessionStore.shared.isLoggedIn ? "" : "登录后开启",
+                    topLines: ["For You", "猜你喜欢-沉浸刷歌"],
+                    coverURL: qqHeartbeatDisplayTrack?.album.picUrl?.resizedImageURL(1024)
+                        ?? heartbeatCovers.first
+                        ?? likedSimilarDisplayTracks.first?.album.picUrl?.resizedImageURL(512),
+                    fallbackGradient: [Color(red: 0.85, green: 0.19, blue: 0.41),
+                                       Color(red: 0.98, green: 0.42, blue: 0.34)],
+                    platform: model.activePlatform,
+                    height: height,
+                    showsPlayGlyph: showsHeartbeatPlayGlyph,
+                    captionTitle: qqHeartbeatDisplayTrack?.name,
+                    captionSubtitle: qqHeartbeatDisplayTrack?.artistNames
+                )
+            } else {
+                HeroPlayCard(
+                    eyebrow: nil,
+                    title: "心动模式",
+                    subtitle: heartbeatSubtitle,
+                    topLines: ["心动模式"],
+                    // 冷启动首帧封面兜底（fix208）：轮换
+                    // 封面池要等 loadRotatingCovers 网络补齐
+                    // 才有值，快照喜爱曲目自带封面 URL，
+                    // 首帧先用它出图、轮换池落地后替换。
+                    coverURL: heartbeatCovers.first
+                        ?? likedSimilarDisplayTracks.first?.album.picUrl?.resizedImageURL(512),
+                    fallbackGradient: [Color(red: 0.85, green: 0.19, blue: 0.41),
+                                       Color(red: 0.98, green: 0.42, blue: 0.34)],
+                    platform: model.activePlatform,
+                    height: height,
+                    showsPlayGlyph: showsHeartbeatPlayGlyph
+                )
+            }
         }
         .buttonStyle(.interactiveCard)
     }
@@ -4579,6 +4648,11 @@ struct HeroPlayCard: View {
     /// 等高、溢出卡片盖住页面大标题（#121 根因）。
     let height: CGFloat
     var showsPlayGlyph: Bool = true
+    /// 左下曲目题注（fix217 QQ 心动卡）：歌名+歌手
+    /// 小字，与封面同源于展示曲、随刷新/切歌同步
+    /// 更新；nil 不显示（其余卡面不变）。
+    var captionTitle: String? = nil
+    var captionSubtitle: String? = nil
 
     var body: some View {
         GeometryReader { geometry in
@@ -4631,7 +4705,7 @@ struct HeroPlayCard: View {
                         .font(AppFont.font(size: 11.5))
                         .foregroundStyle(.white.opacity(0.8))
                         .lineLimit(1)
-                } else {
+                } else if !subtitle.isEmpty {
                     Text(ModeCardFont.attributed(subtitle, size: 11.5))
                         .foregroundStyle(.white.opacity(0.8))
                         .lineLimit(1)
@@ -4656,6 +4730,29 @@ struct HeroPlayCard: View {
                     .padding(.trailing, Theme.Spacing.page)
                     .padding(.bottom, Theme.Spacing.xxl)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            }
+            if let captionTitle {
+                // 左下题注（fix217）：歌名+歌手左下小字，
+                // 与封面同源于展示曲、刷新/切歌同帧更
+                // 新；底部渐隐保证深浅两模式封面上可
+                // 读，更新直接替换不淡化（#123 同口径）。
+                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                    Text(verbatim: captionTitle)
+                        .font(AppFont.font(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if let captionSubtitle, !captionSubtitle.isEmpty {
+                        Text(verbatim: captionSubtitle)
+                            .font(AppFont.font(size: 10.5))
+                            .foregroundStyle(.white.opacity(0.8))
+                            .lineLimit(1)
+                    }
+                }
+                .transaction { $0.animation = nil }
+                .padding(.leading, Theme.Spacing.xxl)
+                .padding(.trailing, 58)
+                .padding(.bottom, Theme.Spacing.xl)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
             }
             }
             .frame(width: geometry.size.width, height: geometry.size.height)

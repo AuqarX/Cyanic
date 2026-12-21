@@ -4221,42 +4221,25 @@ extension LXCatalogService {
         }
     }
 
-    /// QQ 官方沉浸刷歌流（fix170 心动模式）：优先插件
-    /// 个性化电台流（getPersonalFm，官方雷达推荐流、
-    /// 插件内分页续拉），取不到时回退官方「猜你喜欢」
-    /// 电台（getRecommendedSongs，radio id=99）。两条
-    /// 都是官方个性化连续流；都无货时抛错，宿主不
-    /// 本地拼凑队列。
+    /// QQ 官方沉浸刷歌流（fix170 心动模式，fix217
+    /// 主路切换）：主路为官方「猜你喜欢-沉浸刷歌」
+    /// 电台（getRecommendedSongs，radio id=99，与
+    /// 官方 For You 卡同源）；id=99 无货（空/失败）
+    /// 时才回退官方雷达推荐流（qqRadarStreamTracks，
+    /// getPersonalFm 插件内分页续拉）。两条都是官方
+    /// 个性化连续流；都无货时抛错，宿主不本地拼凑
+    /// 队列。
     static func immersiveStreamTracks(platform: LXCatalogPlatform) async throws -> [Track] {
         guard platform == .tx else { throw LXCatalogError.platformUnavailable }
         guard let plugin = await pluginPlatform(for: .tx) else {
             throw LXCatalogError.platformUnavailable
         }
         var lastError: Error?
-        let canPersonalFM = await MainActor.run {
-            plugin.hasCapability("recommendations@1", "getPersonalFm")
-        }
-        if canPersonalFM {
-            do {
-                let tracks = pluginTracks(try await plugin.personalFM(), platform: .tx)
-                if !tracks.isEmpty {
-                    logSection(.tx, page: "心动模式", section: "沉浸刷歌",
-                               endpoint: "插件 recommendations@1/getPersonalFm",
-                               count: tracks.count)
-                    return tracks
-                }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                lastError = error
-                logPluginFailure(platform: .tx, surface: "personalFM", error: error)
-            }
-        }
         do {
             let tracks = pluginTracks(try await plugin.recommendedSongs(), platform: .tx)
             if !tracks.isEmpty {
                 logSection(.tx, page: "心动模式", section: "沉浸刷歌",
-                           endpoint: "插件 recommendations@1/getRecommendedSongs（猜你喜欢电台）",
+                           endpoint: "插件 recommendations@1/getRecommendedSongs（猜你喜欢-沉浸刷歌 id=99·主路）",
                            count: tracks.count)
                 return tracks
             }
@@ -4266,8 +4249,45 @@ extension LXCatalogService {
             lastError = error
             logPluginFailure(platform: .tx, surface: "recommendedSongs", error: error)
         }
+        do {
+            return try await qqRadarStreamTracks()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if lastError == nil { lastError = error }
+        }
         if let lastError { throw lastError }
         throw LXCatalogError.platformUnavailable
+    }
+
+    /// QQ 官方雷达推荐流（fix217 起为心动模式回退
+    /// 腿）：插件 getPersonalFm 直调官方
+    /// GetRadarSong 分页流。仅 id=99 无货时调用
+    /// （immersiveStreamTracks 回退与 PlayerService
+    /// 续拉零新增终局）；无能力/空批抛错由调用方
+    /// 落终局。
+    static func qqRadarStreamTracks() async throws -> [Track] {
+        guard let plugin = await pluginPlatform(for: .tx) else {
+            throw LXCatalogError.platformUnavailable
+        }
+        let canPersonalFM = await MainActor.run {
+            plugin.hasCapability("recommendations@1", "getPersonalFm")
+        }
+        guard canPersonalFM else { throw LXCatalogError.platformUnavailable }
+        let tracks: [Track]
+        do {
+            tracks = pluginTracks(try await plugin.personalFM(), platform: .tx)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            logPluginFailure(platform: .tx, surface: "personalFM", error: error)
+            throw error
+        }
+        guard !tracks.isEmpty else { throw LXCatalogError.platformUnavailable }
+        logSection(.tx, page: "心动模式", section: "沉浸刷歌",
+                   endpoint: "插件 recommendations@1/getPersonalFm（官方雷达流·回退）",
+                   count: tracks.count)
+        return tracks
     }
 
     // MARK: - 推荐页第二页模式卡（fix171）
