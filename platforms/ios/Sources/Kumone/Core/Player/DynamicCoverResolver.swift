@@ -184,23 +184,28 @@ enum DynamicCoverResolver {
     /// screen always receives both shapes — a missing 3x4 would
     /// keep it out of the immersive presentation entirely. Empty
     /// only when both paths fail or the work is cancelled.
-    /// - Parameter cacheOnly: background mode for the *real*
-    ///   cover path only: provider queries, downloads and video
-    ///   exports are deferred to the foreground, and real variants
-    ///   are delivered from cache files alone. The synthetic
-    ///   fallback is exempt — it is local work (lease a cached
-    ///   loop, or render one at utility priority from the cover
-    ///   image the caller already holds), and the lock screen is
-    ///   exactly where it is consumed. Deferring synthetic
-    ///   renders to the foreground left every background track
-    ///   change to a no-real-cover song without its breathing
-    ///   cover until the app was reopened.
+    /// - Parameter cacheOnly: background mode: provider queries,
+    ///   downloads and video exports are deferred to the
+    ///   foreground, real variants are delivered from cache files
+    ///   alone, and the synthetic fallback leases cached loops
+    ///   only — a background delivery never starts a render.
+    ///   fix193: the 178 device log showed background synthetic
+    ///   renders running 406–1001s until the system killed the
+    ///   process for CPU overuse; a cache miss now falls to the
+    ///   static cover and the foreground return re-delivers
+    ///   through the existing upgrade path.
     static func artworks(for track: Track, fallbackImage: UIImage,
                          lowResolution: Bool, cacheOnly: Bool = false,
                          deferSynthetic: Bool = false) async -> Resolution {
         ensureStoresLoaded()
         EnergyDiagnostics.shared.noteDynamicCoverResolution()
         let started = Date()
+        // fix193: one wall-clock budget per track covering both
+        // legs (real resolve/export and synthetic render). Past
+        // it, whatever floor/cached variants exist are delivered
+        // and the rest falls to the static cover — cover work
+        // must never again burn background CPU unbounded.
+        let coverDeadline = started.addingTimeInterval(cacheOnly ? 12 : 30)
         let box = PreviewBox(image: fallbackImage)
         let specs = variantSpecs(lowResolution: lowResolution)
         // fix170: the synthetic fill starts alongside the
@@ -226,13 +231,16 @@ enum DynamicCoverResolver {
                     let filled = await syntheticArtworks(
                         for: box.image, key: track.playbackKey,
                         specs: specs, lowResolution: lowResolution,
-                        serializeVariants: cacheOnly)
+                        serializeVariants: cacheOnly,
+                        background: cacheOnly, highPriority: true,
+                        deadline: min(coverDeadline, fillStart.addingTimeInterval(cacheOnly ? 10 : 25)))
                     return (artworks: filled, ms: Int(Date().timeIntervalSince(fillStart) * 1000))
                 }
             }
         let prepared = await runAtUtilityPriority {
             await prepare(for: track, fallbackPreview: box.image,
-                          lowResolution: lowResolution, cacheOnly: cacheOnly)
+                          lowResolution: lowResolution, cacheOnly: cacheOnly,
+                          deadline: coverDeadline, highPriority: !deferSynthetic)
         }
         var merged: [String: MPMediaItemAnimatedArtwork] = [:]
         var realNames: Set<String> = []
@@ -255,11 +263,9 @@ enum DynamicCoverResolver {
                               qqRealVariantNames: [],
                               timingText: prepared.timingText)
         }
-        // Synthetic fill runs in the background too (see the
-        // cacheOnly note above): a cached loop leases instantly,
-        // a miss renders locally at utility priority and is
-        // cancelled by the next track change. Only the real
-        // cover's network work stays foreground-only.
+        // Synthetic fill in the background leases cached loops
+        // only (see the cacheOnly note above, fix193): a miss
+        // falls to the static cover instead of rendering.
         let synthetic: (artworks: [String: MPMediaItemAnimatedArtwork], ms: Int)
         if let syntheticTask {
             synthetic = await withTaskCancellationHandler {
@@ -274,7 +280,9 @@ enum DynamicCoverResolver {
                 let filled = await syntheticArtworks(
                     for: box.image, key: track.playbackKey,
                     specs: missingSpecs, lowResolution: lowResolution,
-                    serializeVariants: true)
+                    serializeVariants: true,
+                    background: cacheOnly, highPriority: false,
+                    deadline: min(coverDeadline, fillStart.addingTimeInterval(cacheOnly ? 10 : 25)))
                 return (artworks: filled, ms: Int(Date().timeIntervalSince(fillStart) * 1000))
             }
         }
@@ -1105,7 +1113,8 @@ enum DynamicCoverResolver {
 
     private static func prepare(for track: Track, fallbackPreview: UIImage,
                                 lowResolution: Bool,
-                                cacheOnly: Bool = false) async -> (variants: [PreparedVariant], timingText: String) {
+                                cacheOnly: Bool = false,
+                                deadline: Date, highPriority: Bool) async -> (variants: [PreparedVariant], timingText: String) {
         let specs = variantSpecs(lowResolution: lowResolution)
         let started = Date()
         // fix191: bounded resolution. The 177 log showed a
@@ -1115,7 +1124,11 @@ enum DynamicCoverResolver {
         // past it, whatever floor/merged variants exist are
         // delivered and the timing text says 解析超时熔断 so
         // the device log proves the fuse fired.
-        let resolveDeadline = started.addingTimeInterval(20)
+        // fix193: the per-track cover budget caps it further
+        // in the background (12s), and the deadline now
+        // reaches inside the export pump instead of only
+        // being checked between rounds.
+        let resolveDeadline = min(started.addingTimeInterval(20), deadline)
         var identities = coverIdentities(for: track)
         // QQ cross-platform match: a track with no QQ identity
         // (NetEase/Kugou/Kuwo/local without an aggregate
@@ -1269,7 +1282,8 @@ enum DynamicCoverResolver {
                     let outcome = await prepareVariants(sources: sources, trackName: track.name,
                                                         fallbackPreview: fallbackPreview,
                                                         lowResolution: lowResolution,
-                                                        deadline: resolveDeadline)
+                                                        deadline: resolveDeadline,
+                                                        highPriority: highPriority)
                     return (index, outcome)
                 }
             }
@@ -1909,7 +1923,8 @@ enum DynamicCoverResolver {
                                         trackName: String,
                                         fallbackPreview: UIImage,
                                         lowResolution: Bool,
-                                        deadline: Date) async -> (variants: [PreparedVariant], timingText: String) {
+                                        deadline: Date,
+                                        highPriority: Bool) async -> (variants: [PreparedVariant], timingText: String) {
         let fm = FileManager.default
         let directory = cacheDirectory
         try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -2054,7 +2069,8 @@ enum DynamicCoverResolver {
                         jobIndices.append(index)
                     }
                     group.addTask {
-                        let grouped = await materializeGroup(localSource: local, jobs: jobs)
+                        let grouped = await materializeGroup(localSource: local, jobs: jobs,
+                                                             deadline: deadline, highPriority: highPriority)
                         return zip(jobIndices, jobs).map { index, job in
                             (index, grouped[job.spec.name] ?? MaterializeOutcome(report: nil, failure: .exportFailed))
                         }
@@ -2081,6 +2097,10 @@ enum DynamicCoverResolver {
                 // validation failures are transient and cool
                 // down only briefly (F6).
                 switch outcome.failure {
+                case .fused:
+                    // Our own budget fuse, not a source or export
+                    // defect: no cooldown, next play retries.
+                    works[index].lastFailure = "封面处理超时熔断，下次播放重试"
                 case .cancelled:
                     works[index].lastFailure = "处理被切歌取消"
                 case .sourceInvalid:
@@ -2145,7 +2165,7 @@ enum DynamicCoverResolver {
         for local in downloads.values { try? fm.removeItem(at: local) }
         var timingText = "下载 \(downloadMs)ms，导出 \(materializeMs)ms，缓存命中 \(cacheHits)/\(works.count)"
         if deadlineTripped {
-            timingText += "，解析超时熔断（20s 上限，已交付部分结果）"
+            timingText += "，解析超时熔断（已交付部分结果）"
         }
         return (results, timingText)
     }
@@ -2385,6 +2405,10 @@ enum DynamicCoverResolver {
     /// diagnostics can tell a deterministic bad source apart from
     /// a transient failure or a track-change cancellation.
     enum MaterializeFailure: Sendable {
+        /// The per-track cover budget fuse stopped the work:
+        /// neither a source defect nor an export defect, so
+        /// no failure cooldown is recorded (fix193).
+        case fused
         case cancelled
         case probeFailed
         case copyFailed
@@ -2417,10 +2441,17 @@ enum DynamicCoverResolver {
     /// now serialize through this gate — downloads stay
     /// concurrent, only the decode/export stage queues —
     /// so peak resident buffers are one pipeline's worth.
+    /// fix193: the gate now also serializes synthetic renders
+    /// (previously a separate flight system, so a render and
+    /// an export could stack their CPU peaks), and delivery
+    /// work queues ahead of prefetch work — a next-track
+    /// prefetch must yield the single cover pipeline to the
+    /// track actually playing. Held work is never preempted;
+    /// every holder is deadline-bounded.
     private actor CoverWorkGate {
         static let shared = CoverWorkGate()
         private var busy = false
-        private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+        private var waiters: [(id: UUID, highPriority: Bool, continuation: CheckedContinuation<Bool, Never>)] = []
         private var cancelledIDs: Set<UUID> = []
 
         /// Returns true when the gate is held; false when the
@@ -2428,7 +2459,7 @@ enum DynamicCoverResolver {
         /// skips the export instead of queueing forever —
         /// a plain continuation wait would hang the parent
         /// task group on cancellation).
-        func acquire() async -> Bool {
+        func acquire(highPriority: Bool = true) async -> Bool {
             if Task.isCancelled { return false }
             if !busy {
                 busy = true
@@ -2437,7 +2468,11 @@ enum DynamicCoverResolver {
             let id = UUID()
             return await withTaskCancellationHandler {
                 await withCheckedContinuation { continuation in
-                    waiters.append((id, continuation))
+                    if highPriority, let index = waiters.firstIndex(where: { !$0.highPriority }) {
+                        waiters.insert((id, highPriority, continuation), at: index)
+                    } else {
+                        waiters.append((id, highPriority, continuation))
+                    }
                 }
             } onCancel: {
                 Task { await self.cancelWaiter(id) }
@@ -2468,19 +2503,29 @@ enum DynamicCoverResolver {
     }
 
     private static func materializeGroup(localSource: URL,
-                                         jobs: [(spec: VariantSpec, destination: URL, lowResolution: Bool, extensionFillAllowed: Bool)]) async -> [String: MaterializeOutcome] {
-        guard await CoverWorkGate.shared.acquire() else {
+                                         jobs: [(spec: VariantSpec, destination: URL, lowResolution: Bool, extensionFillAllowed: Bool)],
+                                         deadline: Date, highPriority: Bool) async -> [String: MaterializeOutcome] {
+        guard await CoverWorkGate.shared.acquire(highPriority: highPriority) else {
             return Dictionary(uniqueKeysWithValues: jobs.map {
                 ($0.spec.name, MaterializeOutcome(report: nil, failure: .cancelled))
             })
         }
-        let outcomes = await materializeGroupLocked(localSource: localSource, jobs: jobs)
+        // Time spent queued behind another cover pipeline
+        // counts against this track's budget (fix193).
+        guard Date() < deadline else {
+            await CoverWorkGate.shared.release()
+            return Dictionary(uniqueKeysWithValues: jobs.map {
+                ($0.spec.name, MaterializeOutcome(report: nil, failure: .fused))
+            })
+        }
+        let outcomes = await materializeGroupLocked(localSource: localSource, jobs: jobs, deadline: deadline)
         await CoverWorkGate.shared.release()
         return outcomes
     }
 
     private static func materializeGroupLocked(localSource: URL,
-                                               jobs: [(spec: VariantSpec, destination: URL, lowResolution: Bool, extensionFillAllowed: Bool)]) async -> [String: MaterializeOutcome] {
+                                               jobs: [(spec: VariantSpec, destination: URL, lowResolution: Bool, extensionFillAllowed: Bool)],
+                                               deadline: Date) async -> [String: MaterializeOutcome] {
         guard let probe = await probe(localSource) else {
             let failure: MaterializeFailure = Task.isCancelled ? .cancelled : .probeFailed
             return Dictionary(uniqueKeysWithValues: jobs.map { ($0.spec.name, MaterializeOutcome(report: nil, failure: failure)) })
@@ -2534,14 +2579,24 @@ enum DynamicCoverResolver {
         }
 
         if !exportJobs.isEmpty {
-            let exported = await exportGroup(localSource: localSource, probe: probe,
-                                             jobs: exportJobs, contentRect: contentRect)
-            for job in exportJobs {
-                if let mode = exported[job.spec.name] {
-                    modes[job.spec.name] = mode
-                } else {
-                    outcomes[job.spec.name] = MaterializeOutcome(
-                        report: nil, failure: Task.isCancelled ? .cancelled : .exportFailed)
+            if Date() >= deadline {
+                // Probe/bar detection consumed the budget; the
+                // direct-reuse copies above already landed,
+                // exports fuse instead of starting (fix193).
+                for job in exportJobs {
+                    outcomes[job.spec.name] = MaterializeOutcome(report: nil, failure: .fused)
+                }
+            } else {
+                let exported = await exportGroup(localSource: localSource, probe: probe,
+                                                 jobs: exportJobs, contentRect: contentRect,
+                                                 deadline: deadline)
+                for job in exportJobs {
+                    if let mode = exported[job.spec.name] {
+                        modes[job.spec.name] = mode
+                    } else {
+                        outcomes[job.spec.name] = MaterializeOutcome(
+                            report: nil, failure: Task.isCancelled ? .cancelled : (Date() >= deadline ? .fused : .exportFailed))
+                    }
                 }
             }
         }
@@ -2743,12 +2798,13 @@ enum DynamicCoverResolver {
     /// used per spec name.
     private static func exportGroup(localSource: URL, probe: Probe,
                                     jobs: [(spec: VariantSpec, destination: URL, lowResolution: Bool, mode: FramingMode)],
-                                    contentRect: CGRect) async -> [String: FramingMode] {
+                                    contentRect: CGRect, deadline: Date) async -> [String: FramingMode] {
         var modes: [String: FramingMode] = [:]
         var remaining = jobs
         if probe.transform.isIdentity {
             let succeeded = await exportWithReaderWriter(localSource: localSource, probe: probe,
-                                                         outputs: jobs, contentRect: contentRect)
+                                                         outputs: jobs, contentRect: contentRect,
+                                                         deadline: deadline)
             remaining = []
             for job in jobs {
                 if succeeded.contains(job.spec.name) {
@@ -2759,10 +2815,12 @@ enum DynamicCoverResolver {
             }
         }
         for job in remaining {
-            guard !Task.isCancelled else { break }
+            // A fused reader export must not fall through into
+            // a fresh composition export past the budget.
+            guard !Task.isCancelled, Date() < deadline else { break }
             let composed = await exportWithComposition(localSource: localSource, probe: probe,
                                                        to: job.destination, spec: job.spec,
-                                                       contentRect: contentRect)
+                                                       contentRect: contentRect, deadline: deadline)
             if composed { modes[job.spec.name] = .cropFill }
         }
         return modes
@@ -2845,7 +2903,7 @@ enum DynamicCoverResolver {
     /// remaining variants keep exporting from the same decode.
     private static func exportWithReaderWriter(localSource: URL, probe: Probe,
                                                outputs: [(spec: VariantSpec, destination: URL, lowResolution: Bool, mode: FramingMode)],
-                                               contentRect: CGRect) async -> Set<String> {
+                                               contentRect: CGRect, deadline: Date) async -> Set<String> {
         let asset = AVURLAsset(url: localSource)
         guard let tracks = try? await asset.loadTracks(withMediaType: .video),
               let sourceTrack = tracks.first else {
@@ -2900,8 +2958,19 @@ enum DynamicCoverResolver {
         var started = false
         var firstPTS = CMTime.zero
         var lastKeptSeconds = -Double.greatestFiniteMagnitude
+        var pumpedFrames = 0
         while reader.status == .reading, writers.contains(where: { !$0.failed }) {
             guard !Task.isCancelled else {
+                reader.cancelReading()
+                for writer in writers { writer.fail() }
+                return []
+            }
+            // fix193: in-pump wall-clock fuse. The deadline used
+            // to be checked only between rounds, so one export
+            // could decode/encode far past the track budget.
+            pumpedFrames += 1
+            if pumpedFrames % 30 == 0, Date() >= deadline {
+                logger.info("Real cover export fused at frame \(pumpedFrames) (cover budget)")
                 reader.cancelReading()
                 for writer in writers { writer.fail() }
                 return []
@@ -2916,14 +2985,22 @@ enum DynamicCoverResolver {
             // session timeline anchors on the first frame that
             // converts for at least one writer, so a skipped first
             // frame cannot leave a gap at time zero.
-            var framed: [(FanOutWriter, CVPixelBuffer)] = []
-            for writer in writers where !writer.failed {
-                guard let pool = writer.adaptor.pixelBufferPool,
-                      let scaled = Self.framedFrame(from: imageBuffer, targetWidth: writer.width,
-                                                    targetHeight: writer.height, pool: pool,
-                                                    contentRect: contentRect,
-                                                    mode: writer.mode) else { continue }
-                framed.append((writer, scaled))
+            // fix193: per-frame autoreleasepool — the framing
+            // pass allocates CoreGraphics/vImage temporaries per
+            // writer per frame; without a pool inside this tight
+            // loop they accumulate to GB scale before the task's
+            // pool drains (the 1548.7MB delivery peak).
+            let framed: [(FanOutWriter, CVPixelBuffer)] = autoreleasepool {
+                var framed: [(FanOutWriter, CVPixelBuffer)] = []
+                for writer in writers where !writer.failed {
+                    guard let pool = writer.adaptor.pixelBufferPool,
+                          let scaled = Self.framedFrame(from: imageBuffer, targetWidth: writer.width,
+                                                        targetHeight: writer.height, pool: pool,
+                                                        contentRect: contentRect,
+                                                        mode: writer.mode) else { continue }
+                    framed.append((writer, scaled))
+                }
+                return framed
             }
             guard !framed.isEmpty else { continue }
             if !started {
@@ -3249,7 +3326,8 @@ enum DynamicCoverResolver {
     /// crop-fill is the right trade there.
     private static func exportWithComposition(localSource: URL, probe: Probe, to destination: URL,
                                               spec: VariantSpec,
-                                              contentRect: CGRect) async -> Bool {
+                                              contentRect: CGRect, deadline: Date) async -> Bool {
+        guard Date() < deadline else { return false }
         let asset = AVURLAsset(url: localSource)
         guard let tracks = try? await asset.loadTracks(withMediaType: .video),
               let sourceTrack = tracks.first else {
@@ -3298,6 +3376,16 @@ enum DynamicCoverResolver {
         session.shouldOptimizeForNetworkUse = true
 
         let box = ExportBox(session: session)
+        // fix193: wall-clock fuse for the composition export —
+        // AVAssetExportSession has no deadline of its own, so
+        // a sleeper cancels it when the track budget ends.
+        let fuse = Task {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+            }
+            if !Task.isCancelled { box.session.cancelExport() }
+        }
         let completed = await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 // Cancellation may land before the export starts:
@@ -3315,6 +3403,7 @@ enum DynamicCoverResolver {
         } onCancel: {
             box.session.cancelExport()
         }
+        fuse.cancel()
         let fm = FileManager.default
         guard completed, !Task.isCancelled else {
             try? fm.removeItem(at: temporary)
@@ -3403,6 +3492,21 @@ enum DynamicCoverResolver {
 
     // MARK: - Synthetic fallback
 
+    /// fix193: why a synthetic render ended. The retry policy
+    /// keys off this: a validation rejection is deterministic
+    /// (re-rendering the same frames rejects again — the 178
+    /// log burned 406–1001s doing exactly that), a fuse means
+    /// the budget is spent, and only a transient writer
+    /// failure earns one retry while budget remains.
+    private enum SyntheticRenderOutcome: Sendable {
+        case published(URL)
+        case validationRejected(String)
+        case fused
+        case cacheMiss
+        case cancelled
+        case transientFailure
+    }
+
     /// Renders the static cover into seamless zoom/drift loops, one
     /// per variant. The preview image renders frame 0's exact
     /// transform (zoom `firstFrameZoom`, drift 0) through the same
@@ -3411,7 +3515,9 @@ enum DynamicCoverResolver {
     private static func syntheticArtworks(for image: UIImage, key: String,
                                           specs: [VariantSpec],
                                           lowResolution: Bool,
-                                          serializeVariants: Bool = false) async -> [String: MPMediaItemAnimatedArtwork] {
+                                          serializeVariants: Bool = false,
+                                          background: Bool, highPriority: Bool,
+                                          deadline: Date) async -> [String: MPMediaItemAnimatedArtwork] {
         guard !specs.isEmpty, !Task.isCancelled, let cgImage = uprightCGImage(image) else { return [:] }
         // 内容指纹（fix173 能耗）：原实现每次调用对整张
         // 1500px 封面做 PNG 编码再哈希（数十 ms + 数 MB
@@ -3427,43 +3533,84 @@ enum DynamicCoverResolver {
         // of re-encoding 144 frames per track in the background.
         let resourceID = "\(syntheticRenderVersion)-\(contentID)-\(lowResolution ? "lo" : "hi")"
         guard !Task.isCancelled else { return [:] }
-        let source = RenderSource(image: cgImage)
+        // fix193: one pre-scaled bitmap per variant (see
+        // prescaleSource) feeds both the render and the
+        // first-frame preview, so their framing stays matched.
+        let renderSources: [String: RenderSource] = Dictionary(uniqueKeysWithValues: specs.map {
+            ($0.name, RenderSource(image: prescaleSource(cgImage, size: $0.size)))
+        })
         // Render the requested variants concurrently; a variant
-        // whose lease comes back nil gets one retry, because a
-        // missing shape (above all 3x4) keeps the lock screen out
-        // of the immersive presentation. In the background the
-        // two encodes run one at a time instead: same total
-        // energy, half the peak CPU/heat burst at track change.
+        // whose lease comes back nil gets one retry only for a
+        // transient failure with budget left, because a missing
+        // shape (above all 3x4) keeps the lock screen out of the
+        // immersive presentation — but a validation rejection
+        // or a spent budget must not re-render (fix193). In the
+        // background no render starts at all: cache hits only.
+        // Renders serialize through CoverWorkGate either way.
         var leases: [String: VideoLease] = [:]
+        var outcomes: [String: SyntheticRenderOutcome] = [:]
+        let attempt: @Sendable (VariantSpec) async -> (VideoLease?, SyntheticRenderOutcome) = { spec in
+            guard let source = renderSources[spec.name] else { return (nil, .transientFailure) }
+            let renderDeadline = min(deadline, Date().addingTimeInterval(background ? 8 : 20))
+            return await cache.syntheticVideo(
+                source: source,
+                size: spec.size, identifier: "\(resourceID)-\(spec.name)",
+                lowResolution: lowResolution, deadline: renderDeadline,
+                cacheOnly: background, highPriority: highPriority)
+        }
         if serializeVariants {
             for spec in specs {
-                guard !Task.isCancelled else { break }
-                if let lease = await cache.syntheticVideo(source: source, size: spec.size,
-                                                          identifier: "\(resourceID)-\(spec.name)",
-                                                          lowResolution: lowResolution) {
-                    leases[spec.name] = lease
-                }
+                guard !Task.isCancelled, Date() < deadline else { break }
+                let (lease, outcome) = await attempt(spec)
+                outcomes[spec.name] = outcome
+                if let lease { leases[spec.name] = lease }
             }
         } else {
-            await withTaskGroup(of: (String, VideoLease?).self) { group in
+            await withTaskGroup(of: (String, VideoLease?, SyntheticRenderOutcome).self) { group in
                 for spec in specs {
                     group.addTask {
-                        (spec.name, await cache.syntheticVideo(source: source, size: spec.size,
-                                                               identifier: "\(resourceID)-\(spec.name)",
-                                                               lowResolution: lowResolution))
+                        let (lease, outcome) = await attempt(spec)
+                        return (spec.name, lease, outcome)
                     }
                 }
-                for await (name, lease) in group {
+                for await (name, lease, outcome) in group {
+                    outcomes[name] = outcome
                     if let lease { leases[name] = lease }
                 }
             }
         }
         for spec in specs where leases[spec.name] == nil {
             guard !Task.isCancelled else { break }
-            if let lease = await cache.syntheticVideo(source: source, size: spec.size,
-                                                      identifier: "\(resourceID)-\(spec.name)",
-                                                      lowResolution: lowResolution) {
+            switch outcomes[spec.name] {
+            case .validationRejected(let reason):
+                logDiag("合成动态封面校验拒绝", detail: "变体 \(spec.name)：\(reason)，确定性失败不重试，锁屏该变体落静态封面", warning: true)
+                continue
+            case .cacheMiss:
+                logger.info("Synthetic background cache miss variant=\(spec.name, privacy: .public), static cover stands")
+                continue
+            case .cancelled:
+                break
+            case .fused where Date() >= deadline:
+                logDiag("合成动态封面超时熔断", detail: "变体 \(spec.name) 超出墙钟预算，落静态封面", warning: true)
+                continue
+            default:
+                break
+            }
+            // Transient failure, or a joined prefetch flight
+            // that fused on its own earlier deadline while this
+            // delivery still has budget: one retry on this
+            // call's deadline.
+            guard Date() < deadline else {
+                logDiag("合成动态封面超时熔断", detail: "变体 \(spec.name) 重试前预算已耗尽，落静态封面", warning: true)
+                continue
+            }
+            let (lease, outcome) = await attempt(spec)
+            if let lease {
                 leases[spec.name] = lease
+            } else if case .validationRejected(let reason) = outcome {
+                logDiag("合成动态封面校验拒绝", detail: "变体 \(spec.name)：\(reason)，确定性失败不重试，锁屏该变体落静态封面", warning: true)
+            } else if case .fused = outcome {
+                logDiag("合成动态封面超时熔断", detail: "变体 \(spec.name) 超出墙钟预算，落静态封面", warning: true)
             } else {
                 logDiag("合成动态封面变体未生成", detail: "变体 \(spec.name) 渲染重试后仍失败，锁屏该变体无动态呈现", warning: true)
             }
@@ -3475,7 +3622,7 @@ enum DynamicCoverResolver {
             let identifier = "\(resourceID)-\(spec.name)"
             // Box the preview: the handlers are @Sendable and
             // UIImage's Sendable conformance is SDK-dependent.
-            let preview = PreviewBox(image: firstFramePreview(cgImage, size: spec.size))
+            let preview = PreviewBox(image: firstFramePreview(renderSources[spec.name]?.image ?? cgImage, size: spec.size))
             result[spec.infoKey] = MPMediaItemAnimatedArtwork(
                 artworkID: identifier,
                 previewImageRequestHandler: { _ in
@@ -3495,6 +3642,31 @@ enum DynamicCoverResolver {
 
     private struct RenderSource: @unchecked Sendable {
         let image: CGImage
+    }
+
+    /// fix193: pre-scales the source once per variant to the
+    /// largest bitmap drawFrame will sample (aspect-fill at
+    /// max zoom), so 144 frames resample from a near-target
+    /// bitmap instead of the full-size cover. drawFrame
+    /// derives its fill factor from the image's own
+    /// dimensions, so a uniformly scaled source produces
+    /// identical geometry; a source already at or below the
+    /// needed size is returned untouched (never upscaled).
+    private static func prescaleSource(_ cgImage: CGImage, size: CGSize) -> CGImage {
+        let maxZoom = firstFrameZoom + 0.14
+        let fill = max(size.width / CGFloat(cgImage.width), size.height / CGFloat(cgImage.height))
+        let scale = fill * maxZoom
+        guard scale < 0.999 else { return cgImage }
+        let width = max(1, Int((CGFloat(cgImage.width) * scale).rounded()))
+        let height = max(1, Int((CGFloat(cgImage.height) * scale).rounded()))
+        guard let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else { return cgImage }
+        context.interpolationQuality = .high
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage() ?? cgImage
     }
 
     /// Draws one loop frame: aspect-fill scaled by `zoomFactor`,
@@ -3558,29 +3730,40 @@ enum DynamicCoverResolver {
     /// 新建 AVURLAsset 并加载 duration/tracks。按
     /// (路径, 文件大小, 修改时间) 备忘校验结果，文件
     /// 未变时直接返回；备忘上限 64 条，超限整表清空。
+    /// fix193: validation carries its rejection reason so a
+    /// deterministic rejection is logged with the measured
+    /// values instead of silently re-rendering. Duration
+    /// tolerance widened from ±0.1s to [5.5, 6.5]s: a writer
+    /// finishing at 5.9x s was rejected and the whole
+    /// 144-frame encode ran again for nothing.
+    private struct SyntheticValidation: Sendable {
+        let valid: Bool
+        let reason: String
+    }
+
     private final class SyntheticValidationMemo: @unchecked Sendable {
         private let lock = NSLock()
-        private var entries: [String: (size: Int64, modified: Date, valid: Bool)] = [:]
+        private var entries: [String: (size: Int64, modified: Date, valid: Bool, reason: String)] = [:]
 
-        func value(for path: String, size: Int64, modified: Date) -> Bool? {
+        func value(for path: String, size: Int64, modified: Date) -> SyntheticValidation? {
             lock.lock()
             defer { lock.unlock() }
             guard let entry = entries[path], entry.size == size,
                   entry.modified == modified else { return nil }
-            return entry.valid
+            return SyntheticValidation(valid: entry.valid, reason: entry.reason)
         }
 
-        func store(_ valid: Bool, for path: String, size: Int64, modified: Date) {
+        func store(_ validation: SyntheticValidation, for path: String, size: Int64, modified: Date) {
             lock.lock()
             defer { lock.unlock() }
             if entries.count > 64 { entries.removeAll() }
-            entries[path] = (size, modified, valid)
+            entries[path] = (size, modified, validation.valid, validation.reason)
         }
     }
 
     private static let syntheticValidationMemo = SyntheticValidationMemo()
 
-    private static func validSyntheticVideo(at url: URL, size: CGSize) async -> Bool {
+    private static func validSyntheticVideo(at url: URL, size: CGSize) async -> SyntheticValidation {
         let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         let fileSize = Int64(values?.fileSize ?? -1)
         let modified = values?.contentModificationDate ?? .distantPast
@@ -3588,7 +3771,7 @@ enum DynamicCoverResolver {
            let memoized = syntheticValidationMemo.value(for: url.path, size: fileSize, modified: modified) {
             return memoized
         }
-        let valid: Bool
+        let result: SyntheticValidation
         do {
             let asset = AVURLAsset(url: url)
             if try await asset.load(.isPlayable) {
@@ -3596,34 +3779,65 @@ enum DynamicCoverResolver {
                 let tracks = try await asset.loadTracks(withMediaType: .video)
                 if let track = tracks.first {
                     let naturalSize = try await track.load(.naturalSize)
-                    valid = duration.seconds.isFinite && abs(duration.seconds - 6) < 0.1 && naturalSize == size
+                    if !duration.seconds.isFinite || duration.seconds < 5.5 || duration.seconds > 6.5 {
+                        result = SyntheticValidation(valid: false,
+                            reason: "时长 \(String(format: "%.2f", duration.seconds))s 不在 [5.5, 6.5]s")
+                    } else if naturalSize != size {
+                        result = SyntheticValidation(valid: false,
+                            reason: "naturalSize \(Int(naturalSize.width))x\(Int(naturalSize.height)) ≠ 期望 \(Int(size.width))x\(Int(size.height))")
+                    } else {
+                        result = SyntheticValidation(valid: true, reason: "校验通过")
+                    }
                 } else {
-                    valid = false
+                    result = SyntheticValidation(valid: false, reason: "无视频轨")
                 }
             } else {
-                valid = false
+                result = SyntheticValidation(valid: false, reason: "isPlayable=false")
             }
         } catch {
-            valid = false
+            result = SyntheticValidation(valid: false, reason: "加载失败：\(error.localizedDescription)")
         }
         if fileSize >= 0 {
-            syntheticValidationMemo.store(valid, for: url.path, size: fileSize, modified: modified)
+            syntheticValidationMemo.store(result, for: url.path, size: fileSize, modified: modified)
         }
-        return valid
+        return result
     }
 
     /// Renders one 6 s / 24 fps loop. Only a completed, validated
     /// video is published (same-volume move), so a cancelled render
     /// never leaves a truncated file in the cache.
+    /// fix193: the encode runs inside CoverWorkGate (one cover
+    /// CPU pipeline at a time across exports and renders) and
+    /// against a wall-clock deadline checked every 8 frames;
+    /// time queued on the gate counts against the budget.
     private static func renderSyntheticVideo(source: RenderSource, size: CGSize, identifier: String,
-                                             lowResolution: Bool) async -> URL? {
+                                             lowResolution: Bool, deadline: Date,
+                                             highPriority: Bool) async -> SyntheticRenderOutcome {
         let fm = FileManager.default
         let url = cacheDirectory.appendingPathComponent("\(identifier).mp4")
-        if fm.fileExists(atPath: url.path), await validSyntheticVideo(at: url, size: size) {
-            logger.info("Synthetic cache hit id=\(identifier, privacy: .public)")
-            return Task.isCancelled ? nil : url
+        if fm.fileExists(atPath: url.path) {
+            let validation = await validSyntheticVideo(at: url, size: size)
+            if validation.valid {
+                logger.info("Synthetic cache hit id=\(identifier, privacy: .public)")
+                return Task.isCancelled ? .cancelled : .published(url)
+            }
+            // An invalid cached file falls through to a fresh
+            // render; publish replaces it atomically.
         }
-        guard !Task.isCancelled else { return nil }
+        guard !Task.isCancelled else { return .cancelled }
+        guard Date() < deadline else { return .fused }
+        guard await CoverWorkGate.shared.acquire(highPriority: highPriority) else { return .cancelled }
+        let outcome = await encodeSyntheticVideo(source: source, size: size, identifier: identifier,
+                                                 lowResolution: lowResolution, deadline: deadline,
+                                                 destination: url)
+        await CoverWorkGate.shared.release()
+        return outcome
+    }
+
+    private static func encodeSyntheticVideo(source: RenderSource, size: CGSize, identifier: String,
+                                             lowResolution: Bool, deadline: Date,
+                                             destination url: URL) async -> SyntheticRenderOutcome {
+        let fm = FileManager.default
         EnergyDiagnostics.shared.noteSyntheticRender()
         let temporaryURL = cacheDirectory.appendingPathComponent("\(identifier)-\(UUID().uuidString).tmp.mp4")
         var completed = false
@@ -3652,27 +3866,37 @@ enum DynamicCoverResolver {
                     kCVPixelBufferWidthKey as String: width,
                     kCVPixelBufferHeightKey as String: height
                 ])
-            guard writer.canAdd(input) else { return nil }
+            guard writer.canAdd(input) else { return .transientFailure }
             writer.add(input)
-            guard writer.startWriting() else { return nil }
+            guard writer.startWriting() else { return .transientFailure }
             writer.startSession(atSourceTime: .zero)
             let fps: Int32 = 24
             let frames = 144
             let cgImage = source.image
             var writtenFrames = 0
             for index in 0..<frames {
+                // fix193: wall-clock fuse every 8 frames — the
+                // 178 log's 1001s render had no fuse at all.
+                if index % 8 == 0, Date() >= deadline {
+                    logger.info("Synthetic render fused id=\(identifier, privacy: .public) frame=\(index)")
+                    return .fused
+                }
                 let waitingSince = ProcessInfo.processInfo.systemUptime
                 while !input.isReadyForMoreMediaData {
                     guard !Task.isCancelled, writer.status == .writing,
-                          ProcessInfo.processInfo.systemUptime - waitingSince < 2 else { return nil }
+                          ProcessInfo.processInfo.systemUptime - waitingSince < 2 else {
+                        return Task.isCancelled ? .cancelled : .transientFailure
+                    }
                     try await Task.sleep(nanoseconds: 4_000_000)
                 }
                 guard !Task.isCancelled, writer.status == .writing,
-                      let pool = adaptor.pixelBufferPool else { return nil }
+                      let pool = adaptor.pixelBufferPool else {
+                    return Task.isCancelled ? .cancelled : .transientFailure
+                }
                 var buffer: CVPixelBuffer?
                 guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess,
-                      let buffer else { return nil }
-                guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { return nil }
+                      let buffer else { return .transientFailure }
+                guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { return .transientFailure }
                 // Per-frame pool (fix170 memory): 144 frames of
                 // CG temporaries otherwise accumulate until the
                 // detached task's pool drains at render end.
@@ -3696,21 +3920,30 @@ enum DynamicCoverResolver {
                               zoomFactor: zoomFactor, drift: drift)
                     return true
                 }
-                guard drewFrame, adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(index), timescale: fps)) else { return nil }
+                guard drewFrame, adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(index), timescale: fps)) else { return .transientFailure }
                 writtenFrames += 1
             }
-            guard writtenFrames == frames, !Task.isCancelled else { return nil }
+            guard writtenFrames == frames, !Task.isCancelled else {
+                return Task.isCancelled ? .cancelled : .transientFailure
+            }
             input.markAsFinished()
             writer.endSession(atSourceTime: CMTime(value: CMTimeValue(frames), timescale: fps))
             await writer.finishWriting()
-            guard writer.status == .completed, !Task.isCancelled else { return nil }
-            guard await validSyntheticVideo(at: temporaryURL, size: size), !Task.isCancelled else { return nil }
+            guard writer.status == .completed, !Task.isCancelled else {
+                return Task.isCancelled ? .cancelled : .transientFailure
+            }
+            let validation = await validSyntheticVideo(at: temporaryURL, size: size)
+            guard !Task.isCancelled else { return .cancelled }
+            guard validation.valid else {
+                logger.error("Synthetic render rejected id=\(identifier, privacy: .public) reason=\(validation.reason, privacy: .public)")
+                return .validationRejected(validation.reason)
+            }
             try publish(temporary: temporaryURL, to: url)
             completed = true
-            return url
+            return .published(url)
         } catch {
             logger.error("Synthetic render failed id=\(identifier, privacy: .public) error=\(String(describing: error), privacy: .public)")
-            return nil
+            return .transientFailure
         }
     }
 
@@ -3901,22 +4134,42 @@ enum DynamicCoverResolver {
     private actor CoverFileCache {
         private struct Flight {
             let id: UUID
-            let task: Task<URL?, Never>
+            let task: Task<SyntheticRenderOutcome, Never>
             var waiters: Set<UUID>
         }
         private var flights: [String: Flight] = [:]
         private var retained: [URL: Int] = [:]
 
         func syntheticVideo(source: RenderSource, size: CGSize, identifier: String,
-                            lowResolution: Bool) async -> VideoLease? {
-            guard !Task.isCancelled else { return nil }
+                            lowResolution: Bool, deadline: Date,
+                            cacheOnly: Bool, highPriority: Bool) async -> (lease: VideoLease?, outcome: SyntheticRenderOutcome) {
+            guard !Task.isCancelled else { return (nil, .cancelled) }
+            // fix193: a background delivery never starts a
+            // render — it leases a validated cache file or
+            // misses. Joining a render already in flight is
+            // free and still allowed.
+            if cacheOnly, flights[identifier] == nil {
+                let url = cacheDirectory.appendingPathComponent("\(identifier).mp4")
+                if FileManager.default.fileExists(atPath: url.path) {
+                    let validation = await validSyntheticVideo(at: url, size: size)
+                    if validation.valid {
+                        retained[url, default: 0] += 1
+                        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+                        trim(keeping: 16, maxBytes: maxCacheBytes)
+                        return (VideoLease(url: url), .published(url))
+                    }
+                }
+                return (nil, .cacheMiss)
+            }
             let waiter = UUID()
             let flight: Flight
             if var existing = flights[identifier] {
                 if existing.task.isCancelled {
                     _ = await existing.task.value
                     if flights[identifier]?.id == existing.id { flights[identifier] = nil }
-                    return await syntheticVideo(source: source, size: size, identifier: identifier, lowResolution: lowResolution)
+                    return await syntheticVideo(source: source, size: size, identifier: identifier,
+                                                lowResolution: lowResolution, deadline: deadline,
+                                                cacheOnly: cacheOnly, highPriority: highPriority)
                 }
                 existing.waiters.insert(waiter)
                 flights[identifier] = existing
@@ -3925,25 +4178,27 @@ enum DynamicCoverResolver {
             } else {
                 let task = Task.detached(priority: .utility) {
                     await renderSyntheticVideo(source: source, size: size, identifier: identifier,
-                                               lowResolution: lowResolution)
+                                               lowResolution: lowResolution, deadline: deadline,
+                                               highPriority: highPriority)
                 }
                 flight = Flight(id: UUID(), task: task, waiters: [waiter])
                 flights[identifier] = flight
             }
-            let url = await withTaskCancellationHandler {
+            let outcome = await withTaskCancellationHandler {
                 await flight.task.value
             } onCancel: {
                 Task { await self.cancel(identifier: identifier, flightID: flight.id, waiter: waiter) }
             }
             guard var current = flights[identifier], current.id == flight.id,
-                  current.waiters.remove(waiter) != nil else { return nil }
+                  current.waiters.remove(waiter) != nil else { return (nil, .cancelled) }
             if current.waiters.isEmpty { flights[identifier] = nil }
             else { flights[identifier] = current }
-            guard !Task.isCancelled, let url else { return nil }
+            guard !Task.isCancelled else { return (nil, .cancelled) }
+            guard case .published(let url) = outcome else { return (nil, outcome) }
             retained[url, default: 0] += 1
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
             trim(keeping: 16, maxBytes: maxCacheBytes)
-            return VideoLease(url: url)
+            return (VideoLease(url: url), outcome)
         }
 
         private func cancel(identifier: String, flightID: UUID, waiter: UUID) async {
