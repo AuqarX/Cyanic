@@ -2719,6 +2719,17 @@ final class PlayerService {
 #endif
     }
 
+    /// 立即重发桌面小组件状态（fix192 收藏翻面用）：签名含
+    /// 收藏态，App 内或小组件星星切换后星星即时跟随。
+    func republishWidgetState() {
+#if os(iOS)
+        HomeWidgetStatePublisher.shared.publish(
+            track: currentTrack, isPlaying: isPlaying, duration: duration,
+            elapsed: livePlaybackTime, artworkData: lyricArtworkData,
+            next: naturalNextTrack, reanchor: true)
+#endif
+    }
+
     /// Forces a Live Activity / notification refresh (artwork arrived,
     /// settings flipped) without waiting for the next line change.
     func refreshSystemLyricSurfaces() {
@@ -2742,7 +2753,10 @@ final class PlayerService {
 #endif
 
         Task { [weak self] in
-            guard let url = track.album.picUrl?.resizedImageURL(256),
+            // fix192：1000 档供桌面小组件超大尺寸封面
+            // （约 310pt@3x≈930px；256 档发虚）；Live
+            // Activity 同吃一份，清晰度同步提升。
+            guard let url = track.album.picUrl?.resizedImageURL(1000),
                   let image = await ImageCache.shared.image(for: url),
                   let data = image.jpegData(compressionQuality: 0.8) else { return }
             await MainActor.run {

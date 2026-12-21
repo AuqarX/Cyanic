@@ -1,4 +1,5 @@
 #if os(iOS)
+import AVFoundation
 import Foundation
 import Security
 import WidgetKit
@@ -22,8 +23,88 @@ final class HomeWidgetStatePublisher {
     private var anchorDate = Date.distantPast
     private var didLogGroupResolution = false
     private var lastLoggedProbes: [String: String] = [:]
+    // fix192：路由变化时用最近一次发布参数重发（输出胶囊跟随
+    // 系统音频路由，不等下一次播放态发布）。
+    private var lastTrack: Track?
+    private var lastNext: Track?
+    private var lastArtworkData: Data?
+    private var lastDuration: TimeInterval = 0
+    private var routeObserver: NSObjectProtocol?
+    private var volumeObservation: NSKeyValueObservation?
 
-    private init() {}
+    private init() {
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil, queue: nil) { [weak self] _ in
+            Task { @MainActor in
+                self?.republishCached()
+            }
+        }
+        // fix192：系统音量变化（硬件键/控制中心）时重发，
+        // 超大尺寸显示型音量条跟随。KVO 在会话激活时回调。
+        volumeObservation = AVAudioSession.sharedInstance()
+            .observe(\.outputVolume, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor in
+                    self?.republishCached()
+                }
+            }
+    }
+
+    /// 当前音频输出路由（fix192 输出胶囊数据源）：AirPlay 显示
+    /// 「AirPlay」、蓝牙/有线耳机显示设备名、扬声器显示
+    /// 「iPhone」，其余输出显示端口名。
+    private static func currentRoute() -> (kind: String, name: String) {
+        guard let output = AVAudioSession.sharedInstance()
+            .currentRoute.outputs.first else {
+            return ("speaker", "iPhone")
+        }
+        switch output.portType {
+        case .airPlay:
+            return ("airplay", "AirPlay")
+        case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
+            return ("bluetooth", output.portName)
+        case .headphones:
+            return ("headphones", output.portName)
+        case .builtInSpeaker, .builtInReceiver:
+            return ("speaker", "iPhone")
+        default:
+            return ("other", output.portName)
+        }
+    }
+
+    /// 歌曲平台来源键（fix192 平台图标）：归一口径与
+    /// Track.normalizedForLXPlayback 一致；wy/tx/kg/kw 之外
+    /// （本地/LX 无归属、已删平台存量）返回 nil 不显示图标。
+    private static func platformKey(for track: Track) -> String? {
+        let metadataSource = track.sourceMetadata["source"]
+        let rawValue = track.source ?? metadataSource
+        let raw = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, !raw.isEmpty else { return nil }
+        switch raw.lowercased() {
+        case "163", "netease", "neteasecloudmusic", "netease-cloud-music",
+             "cloudmusic", "wy":
+            return "wy"
+        case "qq", "qqmusic", "qq-music", "tx":
+            return "tx"
+        case "kg", "kugou":
+            return "kg"
+        case "kw", "kuwo":
+            return "kw"
+        default:
+            return nil
+        }
+    }
+
+    private func republishCached() {
+        guard let track = lastTrack else { return }
+        let elapsed = lastIsPlaying
+            ? anchorElapsed + Date().timeIntervalSince(anchorDate)
+            : anchorElapsed
+        publish(track: track, isPlaying: lastIsPlaying,
+                duration: lastDuration, elapsed: elapsed,
+                artworkData: lastArtworkData, next: lastNext,
+                reanchor: true)
+    }
 
     /// 发布当前播放状态。`track` 为 nil 时保留上一份快照
     /// （小组件空态显示上次那首、点按续播）。
@@ -46,9 +127,17 @@ final class HomeWidgetStatePublisher {
         }
         lastTrackKey = track.playbackKey
         lastIsPlaying = isPlaying
+        lastTrack = track
+        lastNext = next
+        lastArtworkData = artworkData
+        lastDuration = effectiveDuration
 
         let fingerprint = Self.artworkFingerprint(trackKey: track.playbackKey,
                                                   data: artworkData)
+        let platform = Self.platformKey(for: track)
+        let isFavorite = TrackFavoriteAction.isLiked(track)
+        let route = Self.currentRoute()
+        let volume = Double(AVAudioSession.sharedInstance().outputVolume)
         let signature = [
             track.playbackKey,
             isPlaying ? "1" : "0",
@@ -56,7 +145,11 @@ final class HomeWidgetStatePublisher {
             next?.playbackKey ?? "",
             String(format: "%.1f", anchorElapsed),
             String(Int(anchorDate.timeIntervalSince1970)),
-            String(format: "%.1f", effectiveDuration)
+            String(format: "%.1f", effectiveDuration),
+            platform ?? "",
+            isFavorite ? "1" : "0",
+            route.kind + ":" + route.name,
+            String(format: "%.2f", volume)
         ].joined(separator: "|")
         // 探针回读在签名守卫之前：停播后最后一首的探针也能进日志。
         logExtensionProbeIfChanged()
@@ -72,8 +165,15 @@ final class HomeWidgetStatePublisher {
             "anchorElapsed": anchorElapsed,
             "anchorEpoch": anchorDate.timeIntervalSince1970,
             "artworkFingerprint": fingerprint,
-            "updatedEpoch": now.timeIntervalSince1970
+            "updatedEpoch": now.timeIntervalSince1970,
+            "isFavorite": isFavorite,
+            "routeKind": route.kind,
+            "routeName": route.name,
+            "volume": volume
         ]
+        if let platform {
+            payload["platform"] = platform
+        }
         if let next {
             payload["nextTitle"] = next.name
             payload["nextArtist"] = next.artistNames
@@ -460,6 +560,10 @@ public enum HomeWidgetPlaybackBridge {
         await PlayerService.shared.widgetPrevious()
     }
 
+    public static func toggleFavorite() async {
+        await PlayerService.shared.widgetToggleFavorite()
+    }
+
     /// 小组件本体点按深链：打开播放页；冷启动未加载的会话
     /// （上次那首、引擎无曲）顺带续播，暂停中的会话只开页不自动放。
     public static func openNowPlayingPage() {
@@ -491,6 +595,17 @@ extension PlayerService {
     func widgetPrevious() async {
         await waitForLaunchRestoreSettled()
         previous()
+    }
+
+    /// 小组件星星（fix192）：切换当前曲目收藏（本地优先 +
+    /// 异步官方同步，复用 TrackFavoriteAction），随后重发
+    /// 状态使星星即时翻面。冷启动先等队列恢复落定再取曲目。
+    func widgetToggleFavorite() async {
+        activateRuntimeIfNeeded()
+        await waitForLaunchRestoreSettled()
+        guard let track = currentTrack else { return }
+        TrackFavoriteAction.toggle(track)
+        republishWidgetState()
     }
 
     func openNowPlayingFromWidget() async {

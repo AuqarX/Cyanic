@@ -28,6 +28,18 @@ struct NowPlayingWidgetState: Codable, Sendable {
     var nextTitle: String?
     var nextArtist: String?
     var updatedEpoch: Double
+    /// 歌曲平台来源键（wy/tx/kg/kw，fix192）；本地/LX 无平台
+    /// 归属时为 nil，小组件不显示平台图标。
+    var platform: String?
+    /// 当前曲目收藏态（fix192，大尺寸星星真按钮显示）。
+    var isFavorite: Bool
+    /// 当前音频输出路由（fix192，大尺寸输出胶囊）：
+    /// airplay/bluetooth/headphones/speaker/other + 显示名。
+    var routeKind: String
+    var routeName: String
+    /// 系统输出音量 0...1（fix192 超大尺寸显示型音量条；
+    /// 主屏小组件无可拖滑杆，见报告能力缺口）。
+    var volume: Double
 
     var anchorDate: Date { Date(timeIntervalSince1970: anchorEpoch) }
 
@@ -46,6 +58,76 @@ struct NowPlayingWidgetState: Codable, Sendable {
         let end = start.addingTimeInterval(duration)
         guard end > start else { return nil }
         return start...end
+    }
+
+    /// 某时刻的进度分数（fix192 弧形进度按 timeline entry
+    /// 日期取数）：播放中按虚拟起播时刻外推，暂停取锚点。
+    func fraction(at date: Date) -> Double {
+        guard duration > 0 else { return 0 }
+        let elapsed = isPlaying
+            ? date.timeIntervalSince(virtualStartDate)
+            : anchorElapsed
+        return min(max(elapsed / duration, 0), 1)
+    }
+
+    /// 某时刻的已播秒数（fix192 大尺寸时间标签按 entry 日期）。
+    func elapsedSeconds(at date: Date) -> Double {
+        guard duration > 0 else { return anchorElapsed }
+        let value = isPlaying
+            ? date.timeIntervalSince(virtualStartDate)
+            : anchorElapsed
+        return min(max(value, 0), duration)
+    }
+
+    /// 容错解码：fix192 新增字段在旧版状态 JSON 里不存在，
+    /// 缺键取默认值，避免升级后首帧整包解码失败落空态。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        trackKey = try container.decode(String.self, forKey: .trackKey)
+        title = try container.decode(String.self, forKey: .title)
+        artist = try container.decode(String.self, forKey: .artist)
+        album = try container.decode(String.self, forKey: .album)
+        isPlaying = try container.decode(Bool.self, forKey: .isPlaying)
+        duration = try container.decode(Double.self, forKey: .duration)
+        anchorElapsed = try container.decode(Double.self, forKey: .anchorElapsed)
+        anchorEpoch = try container.decode(Double.self, forKey: .anchorEpoch)
+        artworkFingerprint = try container.decode(String.self, forKey: .artworkFingerprint)
+        nextTitle = try container.decodeIfPresent(String.self, forKey: .nextTitle)
+        nextArtist = try container.decodeIfPresent(String.self, forKey: .nextArtist)
+        updatedEpoch = try container.decode(Double.self, forKey: .updatedEpoch)
+        platform = try container.decodeIfPresent(String.self, forKey: .platform)
+        isFavorite = try container.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
+        routeKind = try container.decodeIfPresent(String.self, forKey: .routeKind) ?? "speaker"
+        routeName = try container.decodeIfPresent(String.self, forKey: .routeName) ?? "iPhone"
+        volume = try container.decodeIfPresent(Double.self, forKey: .volume) ?? 0
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(trackKey, forKey: .trackKey)
+        try container.encode(title, forKey: .title)
+        try container.encode(artist, forKey: .artist)
+        try container.encode(album, forKey: .album)
+        try container.encode(isPlaying, forKey: .isPlaying)
+        try container.encode(duration, forKey: .duration)
+        try container.encode(anchorElapsed, forKey: .anchorElapsed)
+        try container.encode(anchorEpoch, forKey: .anchorEpoch)
+        try container.encode(artworkFingerprint, forKey: .artworkFingerprint)
+        try container.encodeIfPresent(nextTitle, forKey: .nextTitle)
+        try container.encodeIfPresent(nextArtist, forKey: .nextArtist)
+        try container.encode(updatedEpoch, forKey: .updatedEpoch)
+        try container.encodeIfPresent(platform, forKey: .platform)
+        try container.encode(isFavorite, forKey: .isFavorite)
+        try container.encode(routeKind, forKey: .routeKind)
+        try container.encode(routeName, forKey: .routeName)
+        try container.encode(volume, forKey: .volume)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case trackKey, title, artist, album, isPlaying, duration
+        case anchorElapsed, anchorEpoch, artworkFingerprint
+        case nextTitle, nextArtist, updatedEpoch
+        case platform, isFavorite, routeKind, routeName, volume
     }
 }
 
@@ -423,6 +505,22 @@ struct PreviousTrackWidgetIntent: AudioPlaybackIntent {
     func perform() async throws -> some IntentResult {
         #if !WIDGET_EXTENSION
         await HomeWidgetPlaybackBridge.previous()
+        #endif
+        return .result()
+    }
+}
+
+/// 大尺寸星星收藏（fix192）：与三键同走 AudioPlaybackIntent
+/// 通道（系统在 App 进程执行 perform；普通 AppIntent 在
+/// 扩展进程执行、桥调用会被 WIDGET_EXTENSION 剔除成空转）。
+/// 本地优先落盘 + 异步官方同步复用 TrackFavoriteAction。
+struct ToggleFavoriteWidgetIntent: AudioPlaybackIntent {
+    static let title: LocalizedStringResource = "收藏/取消收藏"
+    static let isDiscoverable: Bool = false
+
+    func perform() async throws -> some IntentResult {
+        #if !WIDGET_EXTENSION
+        await HomeWidgetPlaybackBridge.toggleFavorite()
         #endif
         return .result()
     }

@@ -429,10 +429,19 @@ enum TrackFavoriteAction {
         // 本地意图立即落盘，星星/红心立刻跟随，不等官方。
         FavoritesStore.shared.setTrack(track, liked: target)
         guard let platform = OfficialCollectionsService.trackPlatform(track) else {
+            #if os(iOS)
+            // fix192：桌面小组件星星与 App 内收藏同步翻面。
+            PlayerService.shared.republishWidgetState()
+            #endif
             FeedbackCenter.shared.show(target ? "已收藏" : "已取消收藏", kind: .success)
             return
         }
         PendingFavoriteSyncStore.shared.record(track, liked: target, platform: platform)
+        #if os(iOS)
+        // fix192：record 之后再重发——isLiked 先读待同步意图，
+        // 取消收藏时官方镜像为 true 也能正确翻面。
+        PlayerService.shared.republishWidgetState()
+        #endif
         guard OfficialCollectionsService.isLoggedIn(platform) else {
             FeedbackCenter.shared.show(target ? "已收藏" : "已取消收藏", kind: .success)
             return

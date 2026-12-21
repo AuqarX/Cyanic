@@ -43,6 +43,15 @@ decode "PlatformGlyphTx" "$ASSETS/PlatformGlyphTx.imageset/PlatformGlyphTx.png" 
 decode "PlatformGlyphKg" "$ASSETS/PlatformGlyphKg.imageset/PlatformGlyphKg.png" "86a23fa752178920280675d20d7f01fbdf3d317095a1b12389611508686f6940"
 decode "PlatformGlyphKw" "$ASSETS/PlatformGlyphKw.imageset/PlatformGlyphKw.png" "45fa523acecce443c5aa9116ae4a00e2f3c7cd0dc5874849cb0e21bef75e38db"
 
+# fix192: the home-screen widget extension carries its own copy of
+# the platform glyphs (extension bundles cannot read the app asset
+# catalog); same b64 sources, same checksums.
+WIDGET_ASSETS="$IOS_ROOT/ios/EchoMusicWidget/Assets.xcassets"
+decode "PlatformGlyphWy" "$WIDGET_ASSETS/PlatformGlyphWy.imageset/PlatformGlyphWy.png" "c0f8b934e413a5f03e46a833813754de8e20b37672cff2a68b045e6efd0c09d3"
+decode "PlatformGlyphTx" "$WIDGET_ASSETS/PlatformGlyphTx.imageset/PlatformGlyphTx.png" "96ddf654ea0b7b1bbe27b6b970d750afde4e2b39c90d31e5e513d9b47528deb6"
+decode "PlatformGlyphKg" "$WIDGET_ASSETS/PlatformGlyphKg.imageset/PlatformGlyphKg.png" "86a23fa752178920280675d20d7f01fbdf3d317095a1b12389611508686f6940"
+decode "PlatformGlyphKw" "$WIDGET_ASSETS/PlatformGlyphKw.imageset/PlatformGlyphKw.png" "45fa523acecce443c5aa9116ae4a00e2f3c7cd0dc5874849cb0e21bef75e38db"
+
 # Lyrics translation toggle glyphs (512 white-on-transparent template
 # images extracted from the user's reference screenshot; filled =
 # translation on, outline = off).

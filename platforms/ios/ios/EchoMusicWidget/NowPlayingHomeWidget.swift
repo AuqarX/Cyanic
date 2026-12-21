@@ -1,12 +1,25 @@
 import SwiftUI
 import WidgetKit
 
-/// 桌面播放器小组件（fix187 D 混合版，fix188 小尺寸只改封面）：
-/// 小尺寸上半真封面整块铺满、底部下凹弧形收边，歌名/歌手居中、
-/// 细进度条自走、底部三键；中尺寸全幅真封面沉浸 + 自走进度；
-/// 大尺寸沉浸区 + 信息区 + 「下一首」一行；锁屏矩形/圆形。
-/// 点本体深链直达播放页，按钮走 AudioPlaybackIntent 只控制不打开 App。
+/// 桌面播放器小组件（fix192 v5 改版，用户 2026-12-21 定版）：
+/// 小尺寸封面下移 + 进度沿下凹弧描边自走 + 三键定高；
+/// 中尺寸图1 横排（左封面右信息、进度无时间）；
+/// 大尺寸图2/3/4（上封面、带时间进度、星星真按钮、
+/// 底部输出胶囊）；三尺寸背景封面渐隐色、平台来源图标；
+/// 锁屏矩形/圆形维持 fix187。点本体深链直达播放页，
+/// 按钮走 AppIntent 只控制不打开 App。
 struct NowPlayingHomeWidget: Widget {
+    /// iOS 27 起 iPhone 亦有 extra-large portrait 家族
+    /// （部署目标 26.0，符号须可用性门控）。
+    private var families: [WidgetFamily] {
+        var result: [WidgetFamily] = [.systemSmall, .systemMedium, .systemLarge,
+                                      .accessoryRectangular, .accessoryCircular]
+        if #available(iOS 27, *) {
+            result.append(.systemExtraLargePortrait)
+        }
+        return result
+    }
+
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: NowPlayingWidgetStore.kind,
                             provider: NowPlayingProvider()) { entry in
@@ -14,8 +27,7 @@ struct NowPlayingHomeWidget: Widget {
         }
         .configurationDisplayName("正在播放")
         .description("封面、歌名与播放控制")
-        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge,
-                            .accessoryRectangular, .accessoryCircular])
+        .supportedFamilies(families)
         .contentMarginsDisabled()
     }
 }
@@ -39,18 +51,32 @@ struct NowPlayingProvider: TimelineProvider {
     func getTimeline(in context: Context,
                      completion: @escaping (Timeline<NowPlayingEntry>) -> Void) {
         let entry = loadEntry()
-        var entries = [entry]
-        // 非播放态 15 分钟兜底重读：App 侧 reload 万一丢失，
-        // 小组件不至于永久停在空态。播放中在预计曲末排一个
-        // entry 兜底刷新；进度靠 timerInterval 自外推。
-        var policy: TimelineReloadPolicy = .after(Date().addingTimeInterval(900))
-        if let state = entry.state, let range = state.progressRange,
-           range.upperBound > Date() {
-            entries.append(NowPlayingEntry(date: range.upperBound,
-                                           state: state, artworkData: entry.artworkData))
-            policy = .atEnd
+        // fix192：播放中按秒排 entry 驱动弧形进度与大尺寸
+        // 时间标签（单条 timeline 内 entry 不吃刷新预算，
+        // 与 CodaTweak 转动唱片同招）；长曲步长放大封顶
+        // 约 600 条。非播放态维持 15 分钟兜底重读。
+        if let state = entry.state, state.isPlaying, state.duration > 0 {
+            let now = Date()
+            let end = state.virtualStartDate.addingTimeInterval(state.duration)
+            if end > now {
+                let step = max(1.0, state.duration / 600)
+                var entries: [NowPlayingEntry] = []
+                var cursor = now
+                while cursor < end {
+                    entries.append(NowPlayingEntry(date: cursor,
+                                                   state: state,
+                                                   artworkData: entry.artworkData))
+                    cursor = cursor.addingTimeInterval(step)
+                }
+                entries.append(NowPlayingEntry(date: end,
+                                               state: state,
+                                               artworkData: entry.artworkData))
+                completion(Timeline(entries: entries, policy: .atEnd))
+                return
+            }
         }
-        completion(Timeline(entries: entries, policy: policy))
+        let policy: TimelineReloadPolicy = .after(Date().addingTimeInterval(900))
+        completion(Timeline(entries: [entry], policy: policy))
     }
 
     private func loadEntry() -> NowPlayingEntry {
@@ -70,154 +96,384 @@ struct NowPlayingWidgetView: View {
         entry.artworkData.flatMap(UIImage.init(data:))
     }
 
+    /// iOS 27 extra-large portrait（部署目标 26.0，
+    /// 符号引用须可用性门控）。
+    private var isExtraLargePortrait: Bool {
+        if #available(iOS 27, *) {
+            return family == .systemExtraLargePortrait
+        }
+        return false
+    }
+
     var body: some View {
         Group {
-            switch family {
-            case .systemSmall:
-                smallView
-            case .systemMedium:
-                mediumView
-            case .systemLarge:
-                largeView
-            case .accessoryRectangular:
-                accessoryRectangularView
-            case .accessoryCircular:
-                accessoryCircularView
-            default:
-                smallView
+            if isExtraLargePortrait {
+                extraLargeView
+            } else {
+                switch family {
+                case .systemSmall:
+                    smallView
+                case .systemMedium:
+                    mediumView
+                case .systemLarge:
+                    largeView
+                case .accessoryRectangular:
+                    accessoryRectangularView
+                case .accessoryCircular:
+                    accessoryCircularView
+                default:
+                    smallView
+                }
             }
         }
         .widgetURL(URL(string: "cyanic://nowplaying"))
     }
 
-    // MARK: - 小尺寸（fix188 只改封面：上半整块真封面 + 下凹弧形收边，
-    // 歌名/歌手居中、细进度条自走、底部三键维持 fix187）
+    // MARK: - 小尺寸（v5：封面下移露渐隐色带、进度沿下凹弧
+    // 描边、三键定高 y 恒定、歌名右上平台图标）
 
     private var smallView: some View {
         GeometryReader { geo in
             VStack(spacing: 0) {
-                arcCover(height: geo.size.height * 0.44)
-                VStack(spacing: 3) {
+                Color.clear.frame(height: 8)
+                // 定高行合计 90pt（8+20+14+44+4），封面吃
+                // 剩余高度，三键锚底 y 恒定不随状态跳。
+                arcCover(height: max(geo.size.height - 90, 40))
+                if let state = entry.state {
+                    titleRow(state: state, titleSize: 13, iconSize: 13,
+                             centered: true)
+                        .frame(height: 20)
+                        .padding(.horizontal, 10)
+                    Text(verbatim: state.artist)
+                        .font(.system(size: 11))
+                        .lineLimit(1)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .frame(height: 14)
+                    Spacer(minLength: 0)
+                    controlsRow(playSize: 21, skipSize: 15, spacing: -7)
+                        .frame(height: 44)
+                    Color.clear.frame(height: 4)
+                } else {
+                    Spacer(minLength: 0)
+                    emptyText
+                    Spacer(minLength: 0)
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .containerBackground(for: .widget) { coverWashBackground }
+    }
+
+    /// 上半整块真封面：铺满宽度，底部下凹弧形收边；
+    /// 进度沿同一弧线描边（fix192 删独立进度条）。
+    private func arcCover(height: CGFloat) -> some View {
+        ZStack {
+            artworkImage
+                .frame(maxWidth: .infinity)
+                .frame(height: height)
+                .clipShape(CoverArcShape(dip: 11.5))
+            if let state = entry.state {
+                CoverArcProgressShape(dip: 11.5)
+                    .stroke(Color.white.opacity(0.30),
+                            style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: height)
+                CoverArcProgressShape(dip: 11.5)
+                    .trim(from: 0, to: state.fraction(at: entry.date))
+                    .stroke(Color.white,
+                            style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: height)
+            }
+        }
+    }
+
+    // MARK: - 中尺寸（v5 图1 横排：左方形封面、右歌名歌手、
+    // 右上平台图标、三键居中、底部进度无时间）
+
+    /// 中尺寸封面边长：126pt 上限，小屏（高 148）按
+    /// 高度收缩不裁切。
+    private func mediumCoverSide(height: CGFloat) -> CGFloat {
+        min(126, max(height - 28, 80))
+    }
+
+    /// 中尺寸三键间距：右区宽内 44×3 命中区不溢出。
+    private func mediumKeySpacing(width: CGFloat, height: CGFloat) -> CGFloat {
+        let column = width - 28 - 14 - mediumCoverSide(height: height)
+        return min(12, max(2, (column - 132) / 2))
+    }
+
+    private var mediumView: some View {
+        GeometryReader { geo in
+            HStack(spacing: 14) {
+                artworkImage
+                    .frame(width: mediumCoverSide(height: geo.size.height),
+                           height: mediumCoverSide(height: geo.size.height))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                VStack(alignment: .leading, spacing: 0) {
                     if let state = entry.state {
-                        Text(verbatim: state.title)
-                            .font(.system(size: 13, weight: .semibold))
-                            .lineLimit(1)
-                            .foregroundStyle(.white)
+                        titleRow(state: state, titleSize: 17, iconSize: 25,
+                                 centered: false)
+                            .frame(height: 24)
                         Text(verbatim: state.artist)
-                            .font(.system(size: 11))
+                            .font(.system(size: 13))
                             .lineLimit(1)
                             .foregroundStyle(.white.opacity(0.75))
+                            .frame(height: 18)
+                        Spacer(minLength: 0)
+                        controlsRow(playSize: 26, skipSize: 19,
+                                    spacing: mediumKeySpacing(width: geo.size.width,
+                                                              height: geo.size.height))
+                            .frame(height: 44)
+                            .frame(maxWidth: .infinity)
                         progressBar(state: state)
-                            .padding(.horizontal, 14)
-                            .padding(.top, 2)
-                        controlsRow(playSize: 21, skipSize: 15, spacing: 17)
-                            .padding(.top, 1)
+                            .frame(height: 5)
+                            .padding(.top, 4)
                     } else {
                         emptyText
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.horizontal, 10)
-                .padding(.top, 5)
-                .padding(.bottom, 6)
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: .leading)
             }
+            .padding(14)
+            .frame(width: geo.size.width, height: geo.size.height)
         }
         .containerBackground(for: .widget) { coverWashBackground }
     }
 
-    /// 上半整块真封面：铺满宽度，底部下凹弧形收边（参考图形态）。
-    private func arcCover(height: CGFloat) -> some View {
-        artworkImage
-            .frame(maxWidth: .infinity)
-            .frame(height: height)
-            .clipShape(CoverArcShape(dip: 13))
-    }
-
-    // MARK: - 中尺寸（全幅真封面沉浸 + 底部压暗 + 自走进度 + 三键）
-
-    private var mediumView: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Spacer()
-            if let state = entry.state {
-                Text(verbatim: state.title)
-                    .font(.system(size: 16, weight: .semibold))
-                    .lineLimit(1)
-                    .foregroundStyle(.white)
-                Text(verbatim: state.artist)
-                    .font(.system(size: 12))
-                    .lineLimit(1)
-                    .foregroundStyle(.white.opacity(0.8))
-                progressBar(state: state)
-                HStack {
-                    timeLabels(state: state)
-                    Spacer()
-                    controlsRow(playSize: 24, skipSize: 17, spacing: 20)
-                }
-            } else {
-                emptyText
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .padding(14)
-        .containerBackground(for: .widget) { immersiveBackground }
-    }
-
-    // MARK: - 大尺寸（沉浸区 + 信息区 + 下一首一行）
+    // MARK: - 大尺寸（v5 图2/3/4：上封面、歌名行右端平台
+    // 图标、带时间进度、星星真按钮+三键、底部输出胶囊）
 
     private var largeView: some View {
-        VStack(spacing: 0) {
-            artworkImage
-                .frame(maxWidth: .infinity)
-                .frame(height: 178)
-                .clipped()
-            VStack(alignment: .leading, spacing: 6) {
+        largeLayout(coverCap: 195)
+    }
+
+    // MARK: - 超大尺寸（iOS 27 extra-large portrait，按
+    // 2026-12-21 新参考图：大封面、歌名、歌手+专辑副行、
+    // 音浪位换平台图标、进度带时间、星星+三键、音量条、
+    // 底部输出胶囊；背景封面渐隐色与三尺寸统一）
+
+    /// 超大封面边长：宽定高，定高行合计约 264pt 时
+    /// 封面吃剩余高度（画布约 338×700 时 ≈310pt）。
+    private func extraLargeCoverSide(width: CGFloat, height: CGFloat) -> CGFloat {
+        min(width - 36, max(height - 264, 160))
+    }
+
+    private var extraLargeView: some View {
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                Color.clear.frame(height: 18)
+                artworkImage
+                    .frame(width: extraLargeCoverSide(width: geo.size.width,
+                                                      height: geo.size.height),
+                           height: extraLargeCoverSide(width: geo.size.width,
+                                                       height: geo.size.height))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
                 if let state = entry.state {
                     Text(verbatim: state.title)
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 21, weight: .semibold))
                         .lineLimit(1)
-                        .foregroundStyle(.white)
-                    Text(verbatim: state.artist)
-                        .font(.system(size: 13))
-                        .lineLimit(1)
-                        .foregroundStyle(.white.opacity(0.8))
-                    if !state.album.isEmpty {
-                        Text(verbatim: state.album)
-                            .font(.system(size: 12))
+                        .frame(height: 30)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 12)
+                    HStack(spacing: 8) {
+                        Text(verbatim: state.artist)
+                            .font(.system(size: 15))
                             .lineLimit(1)
-                            .foregroundStyle(.white.opacity(0.6))
+                            .foregroundStyle(.white.opacity(0.85))
+                        if !state.album.isEmpty {
+                            Text(verbatim: state.album)
+                                .font(.system(size: 15))
+                                .lineLimit(1)
+                                .foregroundStyle(.white.opacity(0.55))
+                        }
+                        Spacer(minLength: 0)
+                        if let platform = state.platform {
+                            platformIcon(platform, size: 22)
+                        }
                     }
+                    .frame(height: 22)
+                    .padding(.horizontal, 18)
                     progressBar(state: state)
-                    HStack {
-                        timeLabels(state: state)
-                        Spacer()
-                        controlsRow(playSize: 27, skipSize: 19, spacing: 24)
+                        .frame(height: 5)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 10)
+                    timeLabels(state: state)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 4)
+                    HStack(spacing: 0) {
+                        favoriteButton(state: state)
+                        Spacer(minLength: 0)
+                        controlsRow(playSize: 34, skipSize: 24, spacing: 30)
+                        Spacer(minLength: 0)
+                        Color.clear.frame(width: 44, height: 44)
                     }
-                    if let nextTitle = state.nextTitle {
-                        Text(verbatim: nextLine(title: nextTitle,
-                                                artist: state.nextArtist))
-                            .font(.system(size: 12))
-                            .lineLimit(1)
-                            .foregroundStyle(.white.opacity(0.65))
-                    }
+                    .frame(height: 52)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 6)
+                    volumeBar(state: state)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 8)
+                    Spacer(minLength: 0)
+                    routePill(state: state)
+                        .frame(maxWidth: .infinity)
+                        .padding(.bottom, 14)
                 } else {
+                    Spacer(minLength: 0)
                     emptyText
+                    Spacer(minLength: 0)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            Spacer(minLength: 0)
+            .frame(width: geo.size.width, height: geo.size.height)
         }
         .containerBackground(for: .widget) { coverWashBackground }
     }
 
-    private func nextLine(title: String, artist: String?) -> String {
-        if let artist, !artist.isEmpty {
-            return "下一首：\(title) — \(artist)"
+    /// 超大进度时间行：已播左、-剩余右（照参考图分列
+    /// 进度条下方）。
+    private func timeLabels(state: NowPlayingWidgetState) -> some View {
+        HStack {
+            Text(verbatim: Self.timeText(state.elapsedSeconds(at: entry.date)))
+            Spacer(minLength: 0)
+            Text(verbatim: "-" + Self.timeText(
+                max(state.duration - state.elapsedSeconds(at: entry.date), 0)))
         }
-        return "下一首：\(title)"
+        .font(.system(size: 12).monospacedDigit())
+        .foregroundStyle(.white.opacity(0.75))
+        .frame(height: 16)
     }
 
-    // MARK: - 锁屏
+    /// 显示型音量条（fix192 能力缺口：主屏小组件可交互
+    /// 控件只有 Button/Toggle，滑杆只在控制中心控件；
+    /// 此处只显示系统音量，不可拖。两案见报告。）
+    private func volumeBar(state: NowPlayingWidgetState) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "speaker.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(.white.opacity(0.8))
+            GeometryReader { bar in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.30))
+                    Capsule().fill(Color.white)
+                        .frame(width: bar.size.width * CGFloat(min(max(state.volume, 0), 1)))
+                }
+            }
+            .frame(height: 5)
+            Image(systemName: "speaker.wave.3.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(.white.opacity(0.8))
+        }
+        .frame(height: 20)
+    }
+
+    /// 定高行合计 153pt，封面吃剩余高度（338 高时 ≈185pt），
+    /// 各行 y 恒定。
+    private func largeCoverSide(height: CGFloat, cap: CGFloat) -> CGFloat {
+        min(max(height - 153, 120), cap)
+    }
+
+    private func largeLayout(coverCap: CGFloat) -> some View {
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                artworkImage
+                    .frame(width: largeCoverSide(height: geo.size.height, cap: coverCap),
+                           height: largeCoverSide(height: geo.size.height, cap: coverCap))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .padding(.top, 12)
+                if let state = entry.state {
+                    VStack(alignment: .leading, spacing: 0) {
+                        titleRow(state: state, titleSize: 19, iconSize: 22,
+                                 centered: false)
+                            .frame(height: 24)
+                        Text(verbatim: subtitleLine(state: state))
+                            .font(.system(size: 13))
+                            .lineLimit(1)
+                            .foregroundStyle(.white.opacity(0.75))
+                            .frame(height: 16)
+                        HStack(spacing: 8) {
+                            Text(verbatim: Self.timeText(state.elapsedSeconds(at: entry.date)))
+                            progressBar(state: state)
+                            Text(verbatim: "-" + Self.timeText(
+                                max(state.duration - state.elapsedSeconds(at: entry.date), 0)))
+                        }
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.75))
+                        .frame(height: 18)
+                        HStack(spacing: 0) {
+                            favoriteButton(state: state)
+                            Spacer()
+                            controlsRow(playSize: 30, skipSize: 21, spacing: 30)
+                            Spacer()
+                            Color.clear.frame(width: 44, height: 44)
+                        }
+                        .frame(height: 44)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 8)
+                    Spacer(minLength: 0)
+                    routePill(state: state)
+                        .frame(maxWidth: .infinity)
+                        .padding(.bottom, 12)
+                } else {
+                    Spacer(minLength: 0)
+                    emptyText
+                    Spacer(minLength: 0)
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .containerBackground(for: .widget) { coverWashBackground }
+    }
+
+    private func subtitleLine(state: NowPlayingWidgetState) -> String {
+        if state.album.isEmpty {
+            return state.artist
+        }
+        return "\(state.artist) — \(state.album)"
+    }
+
+    /// 输出胶囊（fix192）：随系统音频路由变，点按走
+    /// widgetURL 进 App（系统不允许小组件弹输出选择器）。
+    private func routePill(state: NowPlayingWidgetState) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: routeSymbol(state.routeKind))
+                .font(.system(size: 11, weight: .medium))
+            Text(verbatim: state.routeName)
+                .font(.system(size: 12, weight: .medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(.white.opacity(0.9))
+        .padding(.horizontal, 12)
+        .frame(height: 25)
+        .background(Capsule().fill(Color.white.opacity(0.16)))
+    }
+
+    private func routeSymbol(_ kind: String) -> String {
+        switch kind {
+        case "airplay": return "airplayaudio"
+        case "bluetooth": return "wave.3.right.circle"
+        case "headphones": return "headphones"
+        case "speaker": return "iphone"
+        default: return "speaker.wave.2.fill"
+        }
+    }
+
+    /// 星星收藏真按钮（fix192）：点按切换收藏，
+    /// 实心=已收藏、空心=未收藏。
+    private func favoriteButton(state: NowPlayingWidgetState) -> some View {
+        Button(intent: ToggleFavoriteWidgetIntent()) {
+            Image(systemName: state.isFavorite ? "star.fill" : "star")
+                .font(.system(size: 19, weight: .medium))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.white)
+    }
+
+    // MARK: - 锁屏（维持 fix187）
 
     private var accessoryRectangularView: some View {
         HStack(spacing: 8) {
@@ -270,7 +526,7 @@ struct NowPlayingWidgetView: View {
         }
     }
 
-    /// 下半背景取封面渐隐色：封面重模糊铺底 + 下压暗渐变。
+    /// 背景取封面渐隐色：封面重模糊铺底 + 下压暗渐变。
     private var coverWashBackground: some View {
         ZStack {
             if let artwork {
@@ -286,17 +542,6 @@ struct NowPlayingWidgetView: View {
             }
             LinearGradient(colors: [.black.opacity(0.18), .black.opacity(0.52)],
                            startPoint: .top, endPoint: .bottom)
-        }
-    }
-
-    /// 中尺寸全幅真封面 + 底部压暗（亮色封面字可读）。
-    private var immersiveBackground: some View {
-        ZStack {
-            artworkImage
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-            LinearGradient(colors: [.black.opacity(0.05), .black.opacity(0.62)],
-                           startPoint: .center, endPoint: .bottom)
         }
     }
 
@@ -321,6 +566,82 @@ struct NowPlayingWidgetView: View {
         }
     }
 
+    /// 歌名行 + 平台来源图标（fix192）：小尺寸居中、图标在
+    /// 歌名右上；中/大左对齐、图标在行右端。本地/LX 无
+    /// 平台归属时不显示图标。
+    @ViewBuilder
+    private func titleRow(state: NowPlayingWidgetState,
+                          titleSize: CGFloat, iconSize: CGFloat,
+                          centered: Bool) -> some View {
+        if centered {
+            HStack(spacing: 4) {
+                Text(verbatim: state.title)
+                    .font(.system(size: titleSize, weight: .semibold))
+                    .lineLimit(1)
+                    .foregroundStyle(.white)
+                if let platform = state.platform {
+                    platformIcon(platform, size: iconSize)
+                        .offset(y: -3)
+                }
+            }
+            .frame(maxWidth: .infinity)
+        } else {
+            HStack(spacing: 8) {
+                Text(verbatim: state.title)
+                    .font(.system(size: titleSize, weight: .semibold))
+                    .lineLimit(1)
+                    .foregroundStyle(.white)
+                Spacer(minLength: 0)
+                if let platform = state.platform {
+                    platformIcon(platform, size: iconSize)
+                }
+            }
+        }
+    }
+
+    /// 平台字形模板图（与 App 内 PlatformGlyph 同源 asset，
+    /// 扩展包内自带一份）：品牌色圆底 + 白字形，纯标识
+    /// 不占命中区。
+    private func platformIcon(_ platform: String, size: CGFloat) -> some View {
+        ZStack {
+            Circle().fill(platformDiscColor(platform))
+            if let assetName = platformAssetName(platform) {
+                Image(assetName)
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: size * 0.68, height: size * 0.68)
+                    .foregroundStyle(.white)
+            } else {
+                Image(systemName: "music.note")
+                    .font(.system(size: size * 0.5, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+
+    private func platformAssetName(_ platform: String) -> String? {
+        switch platform {
+        case "wy": return "PlatformGlyphWy"
+        case "tx": return "PlatformGlyphTx"
+        case "kg": return "PlatformGlyphKg"
+        case "kw": return "PlatformGlyphKw"
+        default: return nil
+        }
+    }
+
+    private func platformDiscColor(_ platform: String) -> Color {
+        switch platform {
+        case "wy": return Color(red: 0.90, green: 0.10, blue: 0.20)
+        case "tx": return Color(red: 0.19, green: 0.76, blue: 0.49)
+        case "kg": return Color(red: 0.20, green: 0.55, blue: 0.95)
+        case "kw": return Color(red: 0.98, green: 0.65, blue: 0.10)
+        default: return Color.white.opacity(0.25)
+        }
+    }
+
     @ViewBuilder
     private func progressBar(state: NowPlayingWidgetState) -> some View {
         if let range = state.progressRange {
@@ -332,34 +653,21 @@ struct NowPlayingWidgetView: View {
         }
     }
 
-    @ViewBuilder
-    private func timeLabels(state: NowPlayingWidgetState) -> some View {
-        if let range = state.progressRange {
-            HStack(spacing: 4) {
-                Text(timerInterval: range, countsDown: false)
-                Text(verbatim: "/")
-                Text(timerInterval: range, countsDown: true)
-            }
-            .font(.system(size: 11).monospacedDigit())
-            .foregroundStyle(.white.opacity(0.75))
-        } else if state.duration > 0 {
-            Text(verbatim: "\(Self.timeText(state.anchorElapsed)) / \(Self.timeText(state.duration))")
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.75))
-        }
-    }
-
     private static func timeText(_ seconds: TimeInterval) -> String {
         let total = Int(seconds.rounded())
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 
+    /// 三键（fix192）：每键 44×44 命中区定高，播放/暂停
+    /// 切换只换字形不重排，y 坐标恒定。
     private func controlsRow(playSize: CGFloat, skipSize: CGFloat,
                              spacing: CGFloat) -> some View {
         HStack(spacing: spacing) {
             Button(intent: PreviousTrackWidgetIntent()) {
                 Image(systemName: "backward.fill")
                     .font(.system(size: skipSize, weight: .semibold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .foregroundStyle(.white)
@@ -367,6 +675,8 @@ struct NowPlayingWidgetView: View {
             Button(intent: NextTrackWidgetIntent()) {
                 Image(systemName: "forward.fill")
                     .font(.system(size: skipSize, weight: .semibold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .foregroundStyle(.white)
@@ -377,6 +687,8 @@ struct NowPlayingWidgetView: View {
         Button(intent: TogglePlayPauseWidgetIntent()) {
             Image(systemName: entry.state?.isPlaying == true ? "pause.fill" : "play.fill")
                 .font(.system(size: size, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .foregroundStyle(.white)
@@ -395,6 +707,21 @@ struct CoverArcShape: Shape {
         path.addQuadCurve(to: CGPoint(x: rect.minX, y: rect.maxY - dip),
                           control: CGPoint(x: rect.midX, y: rect.maxY + dip))
         path.closeSubpath()
+        return path
+    }
+}
+
+/// 下凹弧进度线（fix192）：与 CoverArcShape 底边同一条
+/// 二次曲线，左→右描边，trim 按进度分数裁剪。
+struct CoverArcProgressShape: Shape {
+    var dip: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let inset: CGFloat = 1.2
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX + inset, y: rect.maxY - dip))
+        path.addQuadCurve(to: CGPoint(x: rect.maxX - inset, y: rect.maxY - dip),
+                          control: CGPoint(x: rect.midX, y: rect.maxY + dip))
         return path
     }
 }
