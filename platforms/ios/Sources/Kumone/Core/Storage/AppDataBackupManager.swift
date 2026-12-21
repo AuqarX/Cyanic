@@ -13,10 +13,18 @@ import UIKit
 private struct MoumusicBackupPayload: Codable {
     let schemaVersion: Int
     let exportedAt: Date
-    let settingsPlist: Data
-    let favoriteTracks: [Track]
-    let favoriteCollections: [FavoriteCollection]
-    let localPlaylists: [LocalPlaylist]
+    // 分区字段全部可选（fix210）：缺失分区导入时跳过
+    // 不替换，支持只带单个分区的救援文件（例如只补
+    // 月历封面）而不清空收藏/歌单/设置。旧备份各
+    // 分区齐全，行为不变；旧版本读新备份会忽略
+    // 未知字段 dayCovers。
+    let settingsPlist: Data?
+    let favoriteTracks: [Track]?
+    let favoriteCollections: [FavoriteCollection]?
+    let localPlaylists: [LocalPlaylist]?
+    /// 按天代表封面补图表（yyyyMMdd → picUrl，与
+    /// ListeningStatsStore 落盘同格式，fix210）。
+    let dayCovers: [String: String]?
 }
 
 /// JSON document used by the system Files importer/exporter.
@@ -173,12 +181,38 @@ final class AppDataBackupManager {
             throw BackupError.unsupportedVersion
         }
 
-        restoreSettings(from: payload.settingsPlist)
-        SettingsManager.shared.reloadFromDefaults()
-        FavoritesStore.shared.replaceTracks(payload.favoriteTracks)
-        FavoritesStore.shared.replaceCollections(payload.favoriteCollections)
-        LocalPlaylistStore.shared.replacePlaylists(payload.localPlaylists)
-        statusMessage = "已恢复收藏、歌单和应用设置"
+        // 分区缺失即跳过（fix210）：救援文件可只带
+        // dayCovers，导入不清空收藏/歌单/设置。
+        var restoredSections: [String] = []
+        if let settingsPlist = payload.settingsPlist {
+            restoreSettings(from: settingsPlist)
+            SettingsManager.shared.reloadFromDefaults()
+            restoredSections.append("应用设置")
+        }
+        if let favoriteTracks = payload.favoriteTracks {
+            FavoritesStore.shared.replaceTracks(favoriteTracks)
+            restoredSections.append("收藏歌曲")
+        }
+        if let favoriteCollections = payload.favoriteCollections {
+            FavoritesStore.shared.replaceCollections(favoriteCollections)
+            restoredSections.append("收藏合集")
+        }
+        if let localPlaylists = payload.localPlaylists {
+            LocalPlaylistStore.shared.replacePlaylists(localPlaylists)
+            restoredSections.append("本地歌单")
+        }
+        var addedDayCovers = 0
+        #if os(iOS)
+        if let dayCovers = payload.dayCovers {
+            addedDayCovers = ListeningStatsStore.shared.mergeImportedDayCovers(dayCovers)
+        }
+        #endif
+        if addedDayCovers > 0 {
+            restoredSections.append("月历封面 \(addedDayCovers) 天")
+        }
+        statusMessage = restoredSections.isEmpty
+            ? "备份文件没有可恢复的内容"
+            : "已恢复：\(restoredSections.joined(separator: "、"))"
         NotificationCenter.default.post(name: .moumusicBackupDidRestore, object: nil)
     }
 
@@ -249,10 +283,16 @@ final class AppDataBackupManager {
         let tracks = FavoritesStore.shared.tracks
         let items = FavoritesStore.shared.items
         let playlists = LocalPlaylistStore.shared.playlists
+        #if os(iOS)
+        let dayCovers: [String: String]? = ListeningStatsStore.shared.backfilledDayCovers
+        #else
+        let dayCovers: [String: String]? = nil
+        #endif
         let startedAt = Date()
         let encoded = await Task.detached(priority: .utility) {
             try? Self.encodeBackupData(
-                tracks: tracks, items: items, playlists: playlists, pretty: false)
+                tracks: tracks, items: items, playlists: playlists,
+                dayCovers: dayCovers, pretty: false)
         }.value
         let encodeMilliseconds = Int(Date().timeIntervalSince(startedAt) * 1000)
         if encodeMilliseconds >= 100 {
@@ -289,10 +329,16 @@ final class AppDataBackupManager {
         // the synchronous finish and pretty-printed JSON.
         FavoritesStore.shared.ensureLoaded()
         LocalPlaylistStore.shared.ensureLoaded()
+        #if os(iOS)
+        let dayCovers: [String: String]? = ListeningStatsStore.shared.backfilledDayCovers
+        #else
+        let dayCovers: [String: String]? = nil
+        #endif
         return try Self.encodeBackupData(
             tracks: FavoritesStore.shared.tracks,
             items: FavoritesStore.shared.items,
             playlists: LocalPlaylistStore.shared.playlists,
+            dayCovers: dayCovers,
             pretty: true)
     }
 
@@ -303,7 +349,8 @@ final class AppDataBackupManager {
     /// off the main thread as well.
     private nonisolated static func encodeBackupData(
         tracks: [Track], items: [FavoriteCollection],
-        playlists: [LocalPlaylist], pretty: Bool
+        playlists: [LocalPlaylist], dayCovers: [String: String]?,
+        pretty: Bool
     ) throws -> Data {
         let defaults = UserDefaults.standard.dictionaryRepresentation()
         let portableSettings = defaults.filter {
@@ -321,7 +368,8 @@ final class AppDataBackupManager {
             settingsPlist: plistData,
             favoriteTracks: tracks,
             favoriteCollections: items,
-            localPlaylists: playlists
+            localPlaylists: playlists,
+            dayCovers: dayCovers
         )
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -362,6 +410,10 @@ final class AppDataBackupManager {
              "moumusic.backup.automaticICloud",
              "moumusic.backup.lastICloudDate",
              "moumusic.backup.payload.v1",
+             // 按天封面补图表由 typed 字段 dayCovers 承载
+             // （fix210）：settingsPlist 不再带此键，避免
+             // 恢复设置整表覆盖后与内存合并互相踩。
+             "moumusic.listening.dayCovers.v1",
              "moumusic.background.data.v1",
              "moumusic.background.path.v1",
              // 自定义封面功能已删除（2026-12-17）：旧备份

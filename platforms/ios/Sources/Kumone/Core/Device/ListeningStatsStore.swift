@@ -141,6 +141,27 @@ final class ListeningStatsStore {
         return added
     }
 
+    /// 合并备份导入的按天补图（fix210）：键为 yyyyMMdd
+    /// 字符串，与落盘格式一致；同日已有补图不覆盖，
+    /// 键形不合法（非 8 位数字）或 URL 不可解析的条目
+    /// 跳过。有新增才落盘，返回实际新增天数。
+    @discardableResult
+    func mergeImportedDayCovers(_ entries: [String: String]) -> Int {
+        var added = 0
+        for (key, picUrl) in entries {
+            guard key.count == 8, key.allSatisfy({ $0.isNumber }),
+                  !picUrl.isEmpty, URL(string: picUrl) != nil,
+                  backfilledDayCovers[key] == nil else { continue }
+            backfilledDayCovers[key] = picUrl
+            added += 1
+        }
+        guard added > 0 else { return 0 }
+        if let data = try? JSONEncoder().encode(backfilledDayCovers) {
+            defaults.set(data, forKey: dayCoversKey)
+        }
+        return added
+    }
+
     /// 最近 7 天（含今天）的听歌分钟数与星期标签，旧 → 新。
     func lastSevenDays() -> [(label: String, minutes: Double)] {
         let cal = Calendar.current
