@@ -149,6 +149,9 @@ public struct IOSMainWindow: View {
     /// 由 NowPlayingMorphCard 的 animatableData 插值出
     /// 逐帧呈现值；拖动期直接写模型值跟手。
     @State private var nowPlayingProgress: CGFloat = 0
+    /// 展开/收起模型混合（1=展开时序、0=收起时
+    /// 序）：方向切换时短时过渡，反抓不跳变。
+    @State private var nowPlayingDirectionBlend: CGFloat = 1
     @State private var nowPlayingPhase: NowPlayingTransitionPhase = .idle
     /// accessory 与迷你封面的最新上报帧（全局坐标），
     /// 形变起手时快照为源帧。底栏常态/滚动收缩两态
@@ -745,7 +748,9 @@ public struct IOSMainWindow: View {
     private var nowPlayingStatusBarHidden: Bool {
         guard nowPlayingOverlayMounted else { return false }
         if nowPlayingPhase == .dragging {
-            return nowPlayingProgress > 0.5
+            // 卡片顶边离开状态栏区（p<0.92）即恢复
+            // 状态栏，与整页平移的顶边位置一致。
+            return nowPlayingProgress > 0.92
         }
         return nowPlayingStatusBarHiddenFlag
     }
@@ -768,6 +773,7 @@ public struct IOSMainWindow: View {
             )
             NowPlayingMorphCard(
                 progress: nowPlayingProgress,
+                directionBlend: nowPlayingDirectionBlend,
                 sourceCardFrame: nowPlayingSourceCardFrame.offsetBy(
                     dx: -origin.x,
                     dy: -origin.y
@@ -861,6 +867,7 @@ public struct IOSMainWindow: View {
         // 帧上报后再启动展开（超时兜底见下）。
         nowPlayingArtworkTarget = nil
         nowPlayingProgress = 0
+        nowPlayingDirectionBlend = 1
         nowPlayingPhase = .preparing
         nowPlayingOverlayMounted = true
         logWindowBarEvent(
@@ -883,13 +890,26 @@ public struct IOSMainWindow: View {
         nowPlayingExpandTask?.cancel()
         let from = fromCurrent ? currentNowPlayingVisualProgress() : 0
         nowPlayingPhase = .expanding
-        let duration = reduceMotion ? 0.2 : max(0.12, 0.35 * Double(1 - from))
+        if fromCurrent {
+            // 反抓展开：时序模型由收起过渡到展开，
+            // 与进度动画并行短时混合，不跳变。
+            withAnimation(.easeOut(duration: 0.18)) {
+                nowPlayingDirectionBlend = 1
+            }
+        } else {
+            nowPlayingDirectionBlend = 1
+        }
+        // fix207：曲线去前载——189 的 (0.16,1,0.3,1)
+        // 首帧即跳过半程（录屏展开仅 3–4 帧、首帧
+        // 卡片顶边跳 600px+），改缓起曲线并拉长至
+        // 0.42s，使卡片/封面轨迹逐帧连续。
+        let duration = reduceMotion ? 0.2 : max(0.15, 0.42 * Double(1 - from))
         nowPlayingAnimationStart = NowPlayingAnimationRecord(
             date: Date(),
             from: from,
             to: 1,
             duration: duration,
-            curve: (0.16, 1, 0.3, 1)
+            curve: (0.25, 0.85, 0.3, 1)
         )
         nowPlayingFrameProbe.start()
         if fromCurrent {
@@ -897,7 +917,7 @@ public struct IOSMainWindow: View {
         }
         nowPlayingStatusBarTask?.cancel()
         nowPlayingStatusBarTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(Int(duration * 500)))
+            try? await Task.sleep(for: .milliseconds(Int(duration * 850)))
             guard !Task.isCancelled,
                   nowPlayingPhase == .expanding || nowPlayingPhase == .expanded else {
                 return
@@ -905,7 +925,7 @@ public struct IOSMainWindow: View {
             nowPlayingStatusBarHiddenFlag = true
         }
         withAnimation(
-            .timingCurve(0.16, 1, 0.3, 1, duration: duration),
+            .timingCurve(0.25, 0.85, 0.3, 1, duration: duration),
             completionCriteria: .logicallyComplete
         ) {
             nowPlayingProgress = 1
@@ -938,18 +958,27 @@ public struct IOSMainWindow: View {
         nowPlayingStatusBarHiddenFlag = false
         let from = currentNowPlayingVisualProgress()
         nowPlayingPhase = .collapsing
-        let duration = reduceMotion ? 0.2 : max(0.1, 0.25 * Double(from))
+        if nowPlayingDirectionBlend != 0 {
+            withAnimation(.easeOut(duration: 0.18)) {
+                nowPlayingDirectionBlend = 0
+            }
+        }
+        // fix207：收起末段不得一帧跳完——189 在 p≈0.35
+        // 松手后一帧归零（0.1s 前载曲线）。时长下限
+        // 0.3s 使末段形变（p<0.18）有约 0.1s 以上
+        // 逐帧可见（慢放量测末段约占总时长两成）。
+        let duration = reduceMotion ? 0.2 : max(0.3, 0.45 * Double(from))
         nowPlayingAnimationStart = NowPlayingAnimationRecord(
             date: Date(),
             from: from,
             to: 0,
             duration: duration,
-            curve: (0.25, 0.9, 0.35, 1)
+            curve: (0.3, 0.85, 0.35, 1)
         )
         nowPlayingFrameProbe.start()
         setNowPlayingProgressWithoutAnimation(from)
         withAnimation(
-            .timingCurve(0.25, 0.9, 0.35, 1, duration: duration),
+            .timingCurve(0.3, 0.85, 0.35, 1, duration: duration),
             completionCriteria: .logicallyComplete
         ) {
             nowPlayingProgress = 0
@@ -1120,6 +1149,9 @@ public struct IOSMainWindow: View {
         if nowPlayingPhase != .dragging {
             guard nowPlayingDragGateAllows(value) else { return }
             nowPlayingPhase = .dragging
+            // 拖动按收起模型（刚性平移）；起手 p≈1
+            // 两模型重合，切换不跳变。
+            nowPlayingDirectionBlend = 0
             nowPlayingDragStartProgress = currentNowPlayingVisualProgress()
             nowPlayingDragSamples = [(value.time, value.translation.height)]
             nowPlayingFrameProbe.start()
@@ -2759,17 +2791,29 @@ private struct NowPlayingMorphPlayerLayer: View, Equatable {
     }
 }
 
-/// overlay 形变卡片（fix206）：progress 经
+/// overlay 形变卡片（fix206 建、fix207 按 Apple
+/// Music 慢放量测改两套时序）：progress 经
 /// animatableData 逐帧插值，body 只做 frame/offset/
 /// scale/opacity 几何计算，满足帧率约束——播放页
-/// 层固定屏幕尺寸只被 offset 与卡片 clip 影响（不
-/// 逐帧重排），封面为单元素固定尺寸图层只做
-/// scale+offset+圆角插值（已解码图层缩放，不重解
-/// 码），背景磨砂为静态材质层与播放页不透明背景
-/// 交叉淡化（不逐帧重算渐变采样），复刻迷你栏层
-/// 固定源尺寸只做透明度淡化。
+/// 层固定尺寸只 offset+clip（不逐帧重排），封面
+/// 为单元素固定尺寸图层只做 scale+offset+圆角插
+/// 值（已解码图层缩放，不重解码），背景磨砂为静
+/// 态材质层与播放页不透明背景交叉淡化（不逐帧重
+/// 算渐变采样），复刻迷你栏层固定源尺寸只做透明
+/// 度淡化。展开/收起不对称（用户 2026-12-21 慢
+/// 放录屏量测）：收起为整页刚性平移下滑（布局全
+/// 程不变形、控件随页从底部退出）+ 末段卡片收进
+/// accessory；展开为迷你栏卡片向上长高、封面放
+/// 大上行、背景早期交叉淡入、歌名随封面落位、控
+/// 件最后淡入。directionBlend（1=展开模型、
+/// 0=收起模型）在方向切换时短时过渡，两模型在
+/// p=0/1 两端重合，反抓不跳变。189 的屏幕钉住模
+/// 型（内容钉终局位置、封面中心线性插值、卡片
+/// frame 全程收缩）会使封面压歌名/控件且控件被
+/// 裁而非随页退出，已取代。
 private struct NowPlayingMorphCard<Content: View>: View, Animatable {
     var progress: CGFloat
+    var directionBlend: CGFloat
     let sourceCardFrame: CGRect
     let sourceArtworkFrame: CGRect
     let target: NowPlayingArtworkTargetGeometry?
@@ -2787,42 +2831,58 @@ private struct NowPlayingMorphCard<Content: View>: View, Animatable {
     let playerInteractive: Bool
     @ViewBuilder let content: () -> Content
 
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(progress, directionBlend) }
+        set {
+            progress = newValue.first
+            directionBlend = newValue.second
+        }
     }
 
     var body: some View {
         let p = min(max(progress, 0), 1)
-        let card = cardFrame(p)
-        let radius = sourceCardFrame.height / 2 * (1 - p)
-        let playerOpacity = smoothstep(0.15, 0.55, p)
-        let replicaOpacity = 1 - smoothstep(0.05, 0.3, p)
-        let baseOpacity = 1 - smoothstep(0.5, 0.65, p)
-        let art = artworkGeometry(p)
+        let blend = min(max(directionBlend, 0), 1)
+        let geo = morphGeometry(p, blend: blend)
+        let card = geo.card
+        let shape = UnevenRoundedRectangle(
+            cornerRadii: RectangleCornerRadii(
+                topLeading: geo.topRadius,
+                bottomLeading: geo.bottomRadius,
+                bottomTrailing: geo.bottomRadius,
+                topTrailing: geo.topRadius
+            ),
+            style: .continuous
+        )
 
         ZStack(alignment: .topLeading) {
-            // 磨砂承接层：静态材质，形变前段承接卡片
-            // 不透明度，播放页背景淡入后退出。
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
+            // 磨砂承接层：静态材质，与播放页背景交叉
+            // 淡化（展开早期淡入、收期末段淡回）。
+            shape
                 .fill(.ultraThinMaterial)
                 .frame(width: card.width, height: card.height)
-                .opacity(baseOpacity)
+                .opacity(geo.baseOpacity)
 
-            // 播放页层：固定安全区尺寸、屏幕坐标恒定，
-            // 只被卡片 clip 裁出与透明度淡化。
+            // 播放页层：固定安全区尺寸只 offset+clip。
+            // 收起时整页刚性平移（内容与卡片顶边同
+            // 速、控件随页从底部退出）；展开时页面随
+            // 卡片顶边上行，歌名/控件经环境 lift 跟
+            // 随封面底边（展开布局非刚性：歌名贴封面
+            // 下方、控件最后淡入）。
             content()
+                .environment(\.nowPlayingMorphControlsOpacity, geo.controlsOpacity)
+                .environment(\.nowPlayingMorphTitleOpacity, geo.titleOpacity)
+                .environment(\.nowPlayingMorphContentLift, geo.contentLift)
                 .frame(width: playerFrame.width, height: playerFrame.height)
                 .offset(
                     x: playerFrame.minX - card.minX,
-                    y: playerFrame.minY - card.minY
+                    y: playerFrame.minY + geo.shift - card.minY
                 )
-                .opacity(playerOpacity)
+                .opacity(geo.playerOpacity)
                 .allowsHitTesting(playerInteractive)
 
-            // 复刻迷你栏层：固定源尺寸贴在源位置，前
-            // 段淡出（起手与 accessory 像素级重合）。
-            if replicaOpacity > 0.001 {
+            // 复刻迷你栏层：固定源尺寸贴在源位置（起
+            // 手/落位与 accessory 像素级重合）。
+            if geo.replicaOpacity > 0.001 {
                 replicaLayer
                     .frame(
                         width: sourceCardFrame.width,
@@ -2832,16 +2892,16 @@ private struct NowPlayingMorphCard<Content: View>: View, Animatable {
                         x: sourceCardFrame.minX - card.minX,
                         y: sourceCardFrame.minY - card.minY
                     )
-                    .opacity(replicaOpacity)
+                    .opacity(geo.replicaOpacity)
                     .allowsHitTesting(false)
             }
 
             // 单元素封面：全程唯一可见封面。
-            artworkLayer(art, card: card)
+            artworkLayer(geo.art, card: card)
                 .allowsHitTesting(false)
         }
         .frame(width: card.width, height: card.height, alignment: .topLeading)
-        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .clipShape(shape)
         // 卡片阴影挂在 clip 之外（起手对齐 accessory
         // 玻璃阴影，落位全屏时归零）。
         .shadow(
@@ -2852,16 +2912,7 @@ private struct NowPlayingMorphCard<Content: View>: View, Animatable {
         .position(x: card.midX, y: card.midY)
     }
 
-    // MARK: 几何
-
-    private func cardFrame(_ p: CGFloat) -> CGRect {
-        CGRect(
-            x: lerp(sourceCardFrame.minX, fullFrame.minX, p),
-            y: lerp(sourceCardFrame.minY, fullFrame.minY, p),
-            width: lerp(sourceCardFrame.width, fullFrame.width, p),
-            height: lerp(sourceCardFrame.height, fullFrame.height, p)
-        )
-    }
+    // MARK: 几何（展开/收起两套时序，慢放量测）
 
     private struct ArtworkMorphGeometry {
         let layoutSide: CGFloat
@@ -2873,39 +2924,240 @@ private struct NowPlayingMorphCard<Content: View>: View, Animatable {
         let shadowY: CGFloat
     }
 
-    private func artworkGeometry(_ p: CGFloat) -> ArtworkMorphGeometry {
+    private struct MorphGeometry {
+        let card: CGRect
+        let topRadius: CGFloat
+        let bottomRadius: CGFloat
+        let shift: CGFloat
+        let playerOpacity: Double
+        let baseOpacity: Double
+        let replicaOpacity: Double
+        let controlsOpacity: Double
+        let titleOpacity: Double
+        let contentLift: CGFloat
+        let art: ArtworkMorphGeometry
+    }
+
+    /// 页顶圆角（收起下滑开始即出现并保持，展开时
+    /// 由迷你胶囊圆角过渡而来、落位归零）。
+    private var pageTopRadius: CGFloat { 24 }
+    /// 收起末段形变起始进度（量测：卡片宽度与封面
+    /// 边长在 p≈0.18 才开始收缩，此前刚性平移）。
+    private var morphStart: CGFloat { 0.18 }
+
+    private func morphGeometry(
+        _ p: CGFloat,
+        blend: CGFloat
+    ) -> MorphGeometry {
+        let expand = expandGeometry(p)
+        let collapse = collapseGeometry(p)
+        let b = blend
+        return MorphGeometry(
+            card: CGRect(
+                x: lerp(collapse.card.minX, expand.card.minX, b),
+                y: lerp(collapse.card.minY, expand.card.minY, b),
+                width: lerp(collapse.card.width, expand.card.width, b),
+                height: lerp(collapse.card.height, expand.card.height, b)
+            ),
+            topRadius: lerp(collapse.topRadius, expand.topRadius, b),
+            bottomRadius: lerp(collapse.bottomRadius, expand.bottomRadius, b),
+            shift: lerp(collapse.shift, expand.shift, b),
+            playerOpacity: lerp(collapse.playerOpacity, expand.playerOpacity, Double(b)),
+            baseOpacity: lerp(collapse.baseOpacity, expand.baseOpacity, Double(b)),
+            replicaOpacity: lerp(collapse.replicaOpacity, expand.replicaOpacity, Double(b)),
+            controlsOpacity: lerp(collapse.controlsOpacity, expand.controlsOpacity, Double(b)),
+            titleOpacity: lerp(collapse.titleOpacity, expand.titleOpacity, Double(b)),
+            contentLift: lerp(collapse.contentLift, expand.contentLift, b),
+            art: ArtworkMorphGeometry(
+                layoutSide: expand.art.layoutSide,
+                scale: lerp(collapse.art.scale, expand.art.scale, b),
+                center: CGPoint(
+                    x: lerp(collapse.art.center.x, expand.art.center.x, b),
+                    y: lerp(collapse.art.center.y, expand.art.center.y, b)
+                ),
+                clipRadius: lerp(collapse.art.clipRadius, expand.art.clipRadius, b),
+                shadowOpacity: lerp(collapse.art.shadowOpacity, expand.art.shadowOpacity, Double(b)),
+                shadowRadius: lerp(collapse.art.shadowRadius, expand.art.shadowRadius, b),
+                shadowY: lerp(collapse.art.shadowY, expand.art.shadowY, b)
+            )
+        )
+    }
+
+    /// 收起模型：整页刚性平移（p≥morphStart 卡片全
+    /// 宽贴底、顶边随 p 下行，封面全尺寸顶锚定、
+    /// 封面顶距恒定，歌名/控件随页从底部退出不淡
+    /// 出）+ 末段 frame 收进 accessory（宽度/底边/
+    /// 圆角形变，封面缩入缩略图，背景转磨砂，迷你
+    /// 内容交叉淡入）。
+    private func collapseGeometry(_ p: CGFloat) -> MorphGeometry {
+        let top = lerp(sourceCardFrame.minY, fullFrame.minY, p)
+        let sourceRadius = sourceCardFrame.height / 2
+        let card: CGRect
+        let topRadius: CGFloat
+        let bottomRadius: CGFloat
+        if p >= morphStart {
+            card = CGRect(
+                x: fullFrame.minX,
+                y: top,
+                width: fullFrame.width,
+                height: fullFrame.maxY - top
+            )
+            topRadius = pageTopRadius * CGFloat(1 - smoothstep(0.96, 1, p))
+            bottomRadius = 0
+        } else {
+            // 顶边对 p 线性（拖动 1:1 跟手在末段不
+            // 变速）；底边在末段后半才离开屏底收进
+            // accessory（量测：封面先在屏底附近缩
+            // 小、卡片底边最后才上收）。
+            let q = p / morphStart
+            let bottomAp = CGFloat(smoothstep(0, 0.4, q))
+            card = CGRect(
+                x: lerp(sourceCardFrame.minX, fullFrame.minX, q),
+                y: top,
+                width: lerp(sourceCardFrame.width, fullFrame.width, q),
+                height: lerp(sourceCardFrame.maxY, fullFrame.maxY, bottomAp) - top
+            )
+            topRadius = lerp(sourceRadius, pageTopRadius, q)
+            bottomRadius = lerp(sourceRadius, 0, bottomAp)
+        }
+        // 刚性平移：播放层位移与卡片顶边位移恒等，
+        // 封面顶距全程恒定（慢放量测：顶距
+        // 319–321px 不变、封面边长/横坐标恒定、歌
+        // 名与控件同速下行且不透明度不变）。
+        let shift = top - fullFrame.minY
+        let art = artworkGeometry(
+            sideAp: CGFloat(smoothstep(0.02, morphStart, p)),
+            // 中心横向随边长同步收向缩略图，纵向滞
+            // 后（封面先在屏底附近缩小、最后才上移
+            // 落位，量测中心纵坐标末段才离开屏底）。
+            centerBlendX: CGFloat(smoothstep(0.02, 0.16, p)),
+            centerBlendY: CGFloat(smoothstep(0, 0.08, p)),
+            anchoredTop: (target ?? fallbackTarget).visualFrame.minY + shift,
+            shadowAp: CGFloat(smoothstep(morphStart, 0.6, p))
+        )
+        return MorphGeometry(
+            card: card,
+            topRadius: topRadius,
+            bottomRadius: bottomRadius,
+            shift: shift,
+            // 背景全程不透明，末段（p<0.14）才转磨
+            // 砂（量测：背景饱和度在 p≈0.14 才开始
+            // 下降）。
+            playerOpacity: smoothstep(0.01, 0.14, p),
+            baseOpacity: 1 - smoothstep(0.01, 0.14, p),
+            replicaOpacity: 1 - smoothstep(0.02, 0.1, p),
+            controlsOpacity: 1,
+            titleOpacity: 1,
+            contentLift: 0,
+            art: art
+        )
+    }
+
+    /// 展开模型：迷你栏卡片向上长高（宽度/底边先
+    /// 达全屏、顶边持续上升），封面从缩略图放大上
+    /// 行（顶边贴卡片顶边、顶距后段才展开至落位
+    /// 值），背景早期交叉淡入，歌名贴封面底边跟
+    /// 随（contentLift）、控件最后淡入。
+    private func expandGeometry(_ p: CGFloat) -> MorphGeometry {
+        let top = lerp(sourceCardFrame.minY, fullFrame.minY, p)
+        let sourceRadius = sourceCardFrame.height / 2
+        let widthAp = CGFloat(smoothstep(0, 0.22, p))
+        let bottom = lerp(sourceCardFrame.maxY, fullFrame.maxY, widthAp)
+        let card = CGRect(
+            x: lerp(sourceCardFrame.minX, fullFrame.minX, widthAp),
+            y: top,
+            width: lerp(sourceCardFrame.width, fullFrame.width, widthAp),
+            height: bottom - top
+        )
+        let topRadius = lerp(
+            sourceRadius,
+            pageTopRadius,
+            CGFloat(smoothstep(0, 0.3, p))
+        ) * CGFloat(1 - smoothstep(0.92, 1, p))
+        let bottomRadius = sourceRadius * (1 - widthAp)
+        // 播放层随卡片顶边刚性上行；封面顶距单独
+        // 建模（前段贴卡片顶边约 8pt，后段展开至
+        // 落位槽位内距；增长速率低于顶边上升速率，
+        // 封面中心单调上行不下沉）。
+        let shift = top - fullFrame.minY
+        let resolvedTarget = target ?? fallbackTarget
+        let slotOffset = resolvedTarget.visualFrame.minY - fullFrame.minY
+        let gap = 8 + (slotOffset - 8) * CGFloat(smoothstep(0.5, 1, p))
+        let anchoredTop = top + gap
+        // 边长曲线：smoothstep 中段抬升（近似
+        // p^0.8，量测边长在 p≈0.5 已达全尺寸约
+        // 六成、p≈0.93 约九成）。
+        let sideBase = CGFloat(smoothstep(0.02, 0.92, p))
+        let sideCurve = sideBase + 0.25 * sideBase * (1 - sideBase)
+        let art = artworkGeometry(
+            sideAp: sideCurve,
+            centerBlendX: sideCurve,
+            centerBlendY: CGFloat(smoothstep(0, 0.18, p)),
+            anchoredTop: anchoredTop,
+            shadowAp: CGFloat(smoothstep(0.55, 0.95, p))
+        )
+        // 歌名/控件跟随封面底边：lift 使标题渲染位
+        // 置恒在封面底边下方固定间距（播放层布局中
+        // 标题锚在全尺寸封面底边，展开中封面未长满
+        // 时整体上移差值）。
+        let artworkBottom = anchoredTop + art.scale * art.layoutSide
+        let layoutArtworkBottom = resolvedTarget.visualFrame.minY + shift
+            + resolvedTarget.visualFrame.width
+        let lift = artworkBottom - layoutArtworkBottom
+        return MorphGeometry(
+            card: card,
+            topRadius: topRadius,
+            bottomRadius: bottomRadius,
+            shift: shift,
+            playerOpacity: smoothstep(0.04, 0.4, p),
+            baseOpacity: 1 - smoothstep(0.04, 0.4, p),
+            replicaOpacity: 1 - smoothstep(0, 0.08, p),
+            controlsOpacity: smoothstep(0.45, 0.9, p),
+            titleOpacity: smoothstep(0.25, 0.85, p),
+            contentLift: lift,
+            art: art
+        )
+    }
+
+    private func artworkGeometry(
+        sideAp: CGFloat,
+        centerBlendX: CGFloat,
+        centerBlendY: CGFloat,
+        anchoredTop: CGFloat,
+        shadowAp: CGFloat
+    ) -> ArtworkMorphGeometry {
         let resolvedTarget = target ?? fallbackTarget
         let layoutSide = max(resolvedTarget.layoutFrame.width, 1)
         let side = lerp(
             sourceArtworkFrame.width,
             resolvedTarget.visualFrame.width,
-            p
+            sideAp
         )
         let scale = side / layoutSide
         let visualRadius = lerp(
             Theme.Radius.small,
             resolvedTarget.visualCornerRadius,
-            p
+            sideAp
+        )
+        // 顶锚定：封面顶边贴锚定顶边，中心=锚定顶
+        // +边长/2，底边恒不越过歌名行；低 p 段与
+        // 迷你缩略图中心交叉混合。
+        let anchoredCenter = CGPoint(
+            x: resolvedTarget.visualFrame.midX,
+            y: anchoredTop + side / 2
+        )
+        let center = CGPoint(
+            x: lerp(sourceArtworkFrame.midX, anchoredCenter.x, centerBlendX),
+            y: lerp(sourceArtworkFrame.midY, anchoredCenter.y, centerBlendY)
         )
         return ArtworkMorphGeometry(
             layoutSide: layoutSide,
             scale: scale,
-            center: CGPoint(
-                x: lerp(
-                    sourceArtworkFrame.midX,
-                    resolvedTarget.visualFrame.midX,
-                    p
-                ),
-                y: lerp(
-                    sourceArtworkFrame.midY,
-                    resolvedTarget.visualFrame.midY,
-                    p
-                )
-            ),
+            center: center,
             clipRadius: visualRadius / max(scale, 0.001),
-            shadowOpacity: Double(lerp(0, 0.35, p)),
-            shadowRadius: lerp(0, 28, p),
-            shadowY: lerp(0, 12, p)
+            shadowOpacity: Double(0.35 * shadowAp),
+            shadowRadius: 28 * shadowAp,
+            shadowY: 12 * shadowAp
         )
     }
 
@@ -3033,6 +3285,10 @@ private struct NowPlayingMorphCard<Content: View>: View, Animatable {
     // MARK: 插值工具
 
     private func lerp(_ from: CGFloat, _ to: CGFloat, _ p: CGFloat) -> CGFloat {
+        from + (to - from) * p
+    }
+
+    private func lerp(_ from: Double, _ to: Double, _ p: Double) -> Double {
         from + (to - from) * p
     }
 

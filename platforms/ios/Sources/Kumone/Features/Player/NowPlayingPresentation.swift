@@ -77,6 +77,41 @@ extension EnvironmentValues {
     }
 }
 
+/// fix207 overlay 形变期播放页分层时序（展开模型
+/// 用：控件最后淡入、歌名随封面落位淡入、标题/
+/// 控件组跟随封面底边上移；收起模型三值恒为
+/// 1/1/0，整页刚性平移）。由 NowPlayingMorphCard
+/// 按逐帧进度写入，NowPlayingView 分组读取——只
+/// 触发读取分组重估，不牵连整页。
+private struct NowPlayingMorphControlsOpacityKey: EnvironmentKey {
+    static let defaultValue: Double = 1
+}
+
+private struct NowPlayingMorphTitleOpacityKey: EnvironmentKey {
+    static let defaultValue: Double = 1
+}
+
+private struct NowPlayingMorphContentLiftKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    var nowPlayingMorphControlsOpacity: Double {
+        get { self[NowPlayingMorphControlsOpacityKey.self] }
+        set { self[NowPlayingMorphControlsOpacityKey.self] = newValue }
+    }
+
+    var nowPlayingMorphTitleOpacity: Double {
+        get { self[NowPlayingMorphTitleOpacityKey.self] }
+        set { self[NowPlayingMorphTitleOpacityKey.self] = newValue }
+    }
+
+    var nowPlayingMorphContentLift: CGFloat {
+        get { self[NowPlayingMorphContentLiftKey.self] }
+        set { self[NowPlayingMorphContentLiftKey.self] = newValue }
+    }
+}
+
 /// Owns only presentation chrome for Now Playing: the top drag
 /// indicator (tap to dismiss) and the left-edge swipe-to-dismiss
 /// recognizer. The presentation itself is the system zoom

@@ -139,6 +139,12 @@ extension NowPlayingView {
                             )
                             .contentShape(Rectangle())
                             .padding(.top, 18)
+                            // fix207 展开时序：歌名贴封面
+                            // 底边跟随（lift）并随封面落
+                            // 位淡入；收起时两值恒 0/1，
+                            // 整页刚性平移不受影响。
+                            .opacity(morphTitleOpacity)
+                            .offset(y: morphContentLift)
                         }
                         .modifier(measureHeight(.appleMusicGroup))
                         Spacer(minLength: Theme.Spacing.none)
@@ -303,6 +309,16 @@ extension NowPlayingView {
         .padding(.bottom, Theme.Spacing.section)
         .modifier(measureHeight(.appleMusicControls))
         .accessibilityIdentifier("immersiveControls")
+        // fix207 展开时序：控件最后淡入并跟随封面
+        // 底边（lift 与标题同量，标题-控件间距恒
+        // 定）；歌词/队列态封面目标为紧凑帧，不施
+        // lift 免锚点反馈。收起时恒 1/0。
+        .opacity(morphControlsOpacity)
+        .offset(
+            y: (showLyricsOnMobile || showQueueOnMobile)
+                ? 0
+                : morphContentLift
+        )
     }
 
     private func immersiveArtworkSurface(isExpanded: Bool) -> some View {

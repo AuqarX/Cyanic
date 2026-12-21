@@ -103,6 +103,12 @@ struct NowPlayingView: View {
     var backgroundStore = BackgroundImageStore.shared
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.dismissNowPlayingAction) private var dismissNowPlayingAction
+    /// fix207 overlay 形变分层时序（非形变期恒
+    /// 1/1/0）：展开时控件最后淡入、歌名随封面落
+    /// 位淡入、标题/控件组跟随封面底边上移。
+    @Environment(\.nowPlayingMorphControlsOpacity) var morphControlsOpacity
+    @Environment(\.nowPlayingMorphTitleOpacity) var morphTitleOpacity
+    @Environment(\.nowPlayingMorphContentLift) var morphContentLift
     #endif
 
     @State var artworkImage: PlatformImage?
@@ -982,7 +988,13 @@ struct NowPlayingView: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
-        .shadow(color: .black.opacity(0.35), radius: 28, y: 12)
+        // fix207：externalArtwork 时槽位不投影——overlay
+        // 封面自带阴影，槽位影子与封面错位会读成双影。
+        .shadow(
+            color: externalArtwork ? .clear : .black.opacity(0.35),
+            radius: 28,
+            y: 12
+        )
         .scaleEffect(pauseScale)
         .animation(AppAnimation.bouncy, value: player.isPlaying)
         .animation(AppAnimation.bouncy, value: appSettings.shrinksPausedArtwork)
