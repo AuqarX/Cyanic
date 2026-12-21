@@ -344,10 +344,11 @@ final class CodaChainQueuePrefetcher {
         }
     }
 
+    /// 统一受限判定（fix227-B）：与 fix222 分析
+    /// 延迟、渲染面降档共用 `PowerConstraintPolicy`
+    /// 单一来源（含应用内省电开关）。
     private var powerConstrained: Bool {
-        ProcessInfo.processInfo.isLowPowerModeEnabled
-            || ProcessInfo.processInfo.thermalState.rawValue
-            >= ProcessInfo.ThermalState.serious.rawValue
+        PowerConstraintPolicy.isConstrainedNow
     }
 
     private func isCurrent(_ ticket: Int) -> Bool {
