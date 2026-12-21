@@ -452,8 +452,9 @@ enum NowPlayingWidgetStore {
     /// 读取侧探针：把解析结果与读到的曲目写进首个可写容器，
     /// 主 App 下次发布时读回并写入诊断日志（扩展进程无日志通道）。
     /// 内容未变不重复写。
-    static func writeProbe(state: NowPlayingWidgetState?) {
-        let probe = "group=\(groupID) candidates=\(candidateGroupIDs.joined(separator: ",")) title=\(state?.title ?? "nil") terminal=\(terminalState.logName) profilePresent=\(profileDiscovery.profilePresent) profileGroups=\(profileDiscovery.groups.joined(separator: ","))"
+    static func writeProbe(state: NowPlayingWidgetState?,
+                           families: String = "") {
+        let probe = "group=\(groupID) candidates=\(candidateGroupIDs.joined(separator: ",")) title=\(state?.title ?? "nil") terminal=\(terminalState.logName) profilePresent=\(profileDiscovery.profilePresent) profileGroups=\(profileDiscovery.groups.joined(separator: ",")) families=\(families)"
         // 写全部可写候选：扩展与 App 候选集不一致时探针仍可见。
         for id in candidateGroupIDs {
             guard let container = containerURL(for: id) else { continue }

@@ -10,14 +10,25 @@ import WidgetKit
 /// 按钮走 AppIntent 只控制不打开 App。
 struct NowPlayingHomeWidget: Widget {
     /// iOS 27 起 iPhone 亦有 extra-large portrait 家族
-    /// （部署目标 26.0，符号须可用性门控）。
-    private var families: [WidgetFamily] {
+    /// （部署目标 26.0，符号须可用性门控）。fix196：
+    /// 主屏家族按尺寸序连续声明（小/中/大/超大/超大竖版），
+    /// 锁屏家族殿后；超大横版（iPad）一并声明、视图走
+    /// 中尺寸横排布局，避免图库超大页缺位。
+    static var families: [WidgetFamily] {
         var result: [WidgetFamily] = [.systemSmall, .systemMedium, .systemLarge,
-                                      .accessoryRectangular, .accessoryCircular]
+                                      .systemExtraLarge]
         if #available(iOS 27, *) {
             result.append(.systemExtraLargePortrait)
         }
+        result.append(.accessoryCircular)
+        result.append(.accessoryRectangular)
         return result
+    }
+
+    /// 图库注册诊断串（fix196）：扩展探针带上运行时
+    /// 家族清单，真机日志可核超大竖版是否真注册。
+    static var familiesProbeText: String {
+        families.map { String($0.rawValue) }.joined(separator: "+")
     }
 
     var body: some WidgetConfiguration {
@@ -27,7 +38,7 @@ struct NowPlayingHomeWidget: Widget {
         }
         .configurationDisplayName("正在播放")
         .description("封面、歌名与播放控制")
-        .supportedFamilies(families)
+        .supportedFamilies(Self.families)
         .contentMarginsDisabled()
     }
 }
@@ -81,7 +92,9 @@ struct NowPlayingProvider: TimelineProvider {
 
     private func loadEntry() -> NowPlayingEntry {
         let state = NowPlayingWidgetStore.loadState()
-        NowPlayingWidgetStore.writeProbe(state: state)
+        NowPlayingWidgetStore.writeProbe(
+            state: state,
+            families: NowPlayingHomeWidget.familiesProbeText)
         return NowPlayingEntry(date: Date(),
                                state: state,
                                artworkData: NowPlayingWidgetStore.loadArtworkData())
@@ -117,6 +130,9 @@ struct NowPlayingWidgetView: View {
                     mediumView
                 case .systemLarge:
                     largeView
+                case .systemExtraLarge:
+                    // iPad 超大横版：横排布局自适应宽高。
+                    mediumView
                 case .accessoryRectangular:
                     accessoryRectangularView
                 case .accessoryCircular:
@@ -135,24 +151,40 @@ struct NowPlayingWidgetView: View {
     private var smallView: some View {
         GeometryReader { geo in
             VStack(spacing: 0) {
-                Color.clear.frame(height: 8)
-                // 定高行合计 90pt（8+20+14+44+4），封面吃
+                // fix196：封面贴顶铺满（删顶部留白带），
+                // 定高行合计 82pt（20+14+44+4），封面吃
                 // 剩余高度，三键锚底 y 恒定不随状态跳。
-                arcCover(height: max(geo.size.height - 90, 40))
+                arcCover(width: geo.size.width,
+                         height: max(geo.size.height - 82, 40))
                 if let state = entry.state {
-                    titleRow(state: state, titleSize: 13, iconSize: 13,
-                             centered: true)
-                        .frame(height: 20)
-                        .padding(.horizontal, 10)
-                    Text(verbatim: state.artist)
-                        .font(.system(size: 11))
-                        .lineLimit(1)
-                        .foregroundStyle(.white.opacity(0.75))
-                        .frame(height: 14)
-                    Spacer(minLength: 0)
-                    controlsRow(playSize: 21, skipSize: 15, spacing: -7)
-                        .frame(height: 44)
-                    Color.clear.frame(height: 4)
+                    // 平台图标在下凹弧下方区域的右侧
+                    // （fix196，用户定版位），歌名居中不带图标。
+                    ZStack(alignment: .topTrailing) {
+                        VStack(spacing: 0) {
+                            Text(verbatim: state.title)
+                                .font(.system(size: 13, weight: .semibold))
+                                .lineLimit(1)
+                                .foregroundStyle(.white)
+                                .frame(height: 20)
+                                .frame(maxWidth: .infinity)
+                                .padding(.horizontal, 30)
+                            Text(verbatim: state.artist)
+                                .font(.system(size: 11))
+                                .lineLimit(1)
+                                .foregroundStyle(.white.opacity(0.75))
+                                .frame(height: 14)
+                                .padding(.horizontal, 10)
+                            Spacer(minLength: 0)
+                            controlsRow(playSize: 21, skipSize: 15, spacing: -7)
+                                .frame(height: 44)
+                            Color.clear.frame(height: 4)
+                        }
+                        if let platform = state.platform {
+                            platformIcon(platform, size: 16)
+                                .padding(.top, 2)
+                                .padding(.trailing, 10)
+                        }
+                    }
                 } else {
                     Spacer(minLength: 0)
                     emptyText
@@ -164,28 +196,28 @@ struct NowPlayingWidgetView: View {
         .containerBackground(for: .widget) { coverWashBackground }
     }
 
-    /// 上半整块真封面：铺满宽度，底部下凹弧形收边；
-    /// 进度沿同一弧线描边（fix192 删独立进度条）。
-    private func arcCover(height: CGFloat) -> some View {
+    /// 上半整块真封面：定宽定高铺满（含顶部圆角由
+    /// 系统小组件外形裁剪），底部下凹弧形收边；进度
+    /// 沿同一弧线描边（fix192 删独立进度条）。
+    private func arcCover(width: CGFloat, height: CGFloat) -> some View {
         ZStack {
             artworkImage
-                .frame(maxWidth: .infinity)
-                .frame(height: height)
+                .frame(width: width, height: height)
+                .clipped()
                 .clipShape(CoverArcShape(dip: 11.5))
             if let state = entry.state {
                 CoverArcProgressShape(dip: 11.5)
                     .stroke(Color.white.opacity(0.30),
                             style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: height)
+                    .frame(width: width, height: height)
                 CoverArcProgressShape(dip: 11.5)
                     .trim(from: 0, to: state.fraction(at: entry.date))
                     .stroke(Color.white,
                             style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: height)
+                    .frame(width: width, height: height)
             }
         }
+        .frame(width: width, height: height)
     }
 
     // MARK: - 中尺寸（v5 图1 横排：左方形封面、右歌名歌手、
@@ -212,8 +244,7 @@ struct NowPlayingWidgetView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                 VStack(alignment: .leading, spacing: 0) {
                     if let state = entry.state {
-                        titleRow(state: state, titleSize: 17, iconSize: 25,
-                                 centered: false)
+                        titleRow(state: state, titleSize: 17, iconSize: 25)
                             .frame(height: 24)
                         Text(verbatim: state.artist)
                             .font(.system(size: 13))
@@ -246,7 +277,7 @@ struct NowPlayingWidgetView: View {
     // 图标、带时间进度、星星真按钮+三键、底部输出胶囊）
 
     private var largeView: some View {
-        largeLayout(coverCap: 195)
+        largeLayout
     }
 
     // MARK: - 超大尺寸（iOS 27 extra-large portrait，按
@@ -331,18 +362,43 @@ struct NowPlayingWidgetView: View {
         .containerBackground(for: .widget) { coverWashBackground }
     }
 
-    /// 超大进度时间行：已播左、-剩余右（照参考图分列
-    /// 进度条下方）。
+    /// 进度时间行（fix196 单一时间源）：已播左、-剩余右，
+    /// 分列进度条下方。播放中走系统 timerInterval 文本
+    /// 自走（不靠逐秒 entry 重渲染、无双写闪烁），暂停
+    /// 或时长未知时静态文本；等宽数字 + 定宽框防跳动。
     private func timeLabels(state: NowPlayingWidgetState) -> some View {
-        HStack {
-            Text(verbatim: Self.timeText(state.elapsedSeconds(at: entry.date)))
+        HStack(spacing: 0) {
+            elapsedText(state: state)
+                .frame(width: 52, alignment: .leading)
             Spacer(minLength: 0)
-            Text(verbatim: "-" + Self.timeText(
-                max(state.duration - state.elapsedSeconds(at: entry.date), 0)))
+            remainingText(state: state)
+                .frame(width: 58, alignment: .trailing)
         }
         .font(.system(size: 12).monospacedDigit())
         .foregroundStyle(.white.opacity(0.75))
-        .frame(height: 16)
+        .frame(height: 15)
+    }
+
+    @ViewBuilder
+    private func elapsedText(state: NowPlayingWidgetState) -> some View {
+        if let range = state.progressRange {
+            Text(timerInterval: range, countsDown: false, showsHours: false)
+        } else {
+            Text(verbatim: Self.timeText(state.elapsedSeconds(at: entry.date)))
+        }
+    }
+
+    @ViewBuilder
+    private func remainingText(state: NowPlayingWidgetState) -> some View {
+        if let range = state.progressRange {
+            HStack(spacing: 0) {
+                Text(verbatim: "-")
+                Text(timerInterval: range, countsDown: true, showsHours: false)
+            }
+        } else {
+            Text(verbatim: "-" + Self.timeText(
+                max(state.duration - state.elapsedSeconds(at: entry.date), 0)))
+        }
     }
 
     /// 显示型音量条（fix192 能力缺口：主屏小组件可交互
@@ -368,54 +424,57 @@ struct NowPlayingWidgetView: View {
         .frame(height: 20)
     }
 
-    /// 定高行合计 153pt，封面吃剩余高度（338 高时 ≈185pt），
-    /// 各行 y 恒定。
-    private func largeCoverSide(height: CGFloat, cap: CGFloat) -> CGFloat {
-        min(max(height - 153, 120), cap)
+    /// 大尺寸封面边长（fix196）：去 195pt 死上限，按
+    /// 画布宽高自适应——宽内留 18pt 边距，高内扣定高行
+    /// 合计 171pt（顶12+距8+歌名22+副行15+距4+进度5+
+    /// 距3+时间15+控件48+距4+胶囊25+底10），封面吃
+    /// 剩余高度保持方形。
+    private func largeCoverSide(width: CGFloat, height: CGFloat) -> CGFloat {
+        min(width - 36, max(height - 171, 150))
     }
 
-    private func largeLayout(coverCap: CGFloat) -> some View {
+    private var largeLayout: some View {
         GeometryReader { geo in
             VStack(spacing: 0) {
                 artworkImage
-                    .frame(width: largeCoverSide(height: geo.size.height, cap: coverCap),
-                           height: largeCoverSide(height: geo.size.height, cap: coverCap))
+                    .frame(width: largeCoverSide(width: geo.size.width,
+                                                 height: geo.size.height),
+                           height: largeCoverSide(width: geo.size.width,
+                                                  height: geo.size.height))
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .padding(.top, 12)
                 if let state = entry.state {
                     VStack(alignment: .leading, spacing: 0) {
-                        titleRow(state: state, titleSize: 19, iconSize: 22,
-                                 centered: false)
-                            .frame(height: 24)
+                        titleRow(state: state, titleSize: 19, iconSize: 22)
+                            .frame(height: 22)
                         Text(verbatim: subtitleLine(state: state))
                             .font(.system(size: 13))
                             .lineLimit(1)
                             .foregroundStyle(.white.opacity(0.75))
-                            .frame(height: 16)
-                        HStack(spacing: 8) {
-                            Text(verbatim: Self.timeText(state.elapsedSeconds(at: entry.date)))
-                            progressBar(state: state)
-                            Text(verbatim: "-" + Self.timeText(
-                                max(state.duration - state.elapsedSeconds(at: entry.date), 0)))
-                        }
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.75))
-                        .frame(height: 18)
-                        HStack(spacing: 0) {
-                            favoriteButton(state: state)
-                            Spacer()
-                            controlsRow(playSize: 30, skipSize: 21, spacing: 30)
-                            Spacer()
-                            Color.clear.frame(width: 44, height: 44)
-                        }
-                        .frame(height: 44)
+                            .frame(height: 15)
                     }
                     .padding(.horizontal, 18)
                     .padding(.top, 8)
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 4)
+                    VStack(spacing: 0) {
+                        progressBar(state: state)
+                            .frame(height: 5)
+                        timeLabels(state: state)
+                            .padding(.top, 3)
+                        HStack(spacing: 0) {
+                            favoriteButton(state: state)
+                            Spacer(minLength: 0)
+                            controlsRow(playSize: 30, skipSize: 21, spacing: 30)
+                            Spacer(minLength: 0)
+                            Color.clear.frame(width: 44, height: 44)
+                        }
+                        .frame(height: 48)
+                    }
+                    .padding(.horizontal, 18)
+                    Spacer(minLength: 4)
                     routePill(state: state)
                         .frame(maxWidth: .infinity)
-                        .padding(.bottom, 12)
+                        .padding(.bottom, 10)
                 } else {
                     Spacer(minLength: 0)
                     emptyText
@@ -566,35 +625,19 @@ struct NowPlayingWidgetView: View {
         }
     }
 
-    /// 歌名行 + 平台来源图标（fix192）：小尺寸居中、图标在
-    /// 歌名右上；中/大左对齐、图标在行右端。本地/LX 无
-    /// 平台归属时不显示图标。
-    @ViewBuilder
+    /// 歌名行 + 平台来源图标（fix192）：左对齐、图标在
+    /// 行右端（中/大尺寸用；小尺寸图标在弧下右侧单独
+    /// 定位，fix196）。本地/LX 无平台归属时不显示图标。
     private func titleRow(state: NowPlayingWidgetState,
-                          titleSize: CGFloat, iconSize: CGFloat,
-                          centered: Bool) -> some View {
-        if centered {
-            HStack(spacing: 4) {
-                Text(verbatim: state.title)
-                    .font(.system(size: titleSize, weight: .semibold))
-                    .lineLimit(1)
-                    .foregroundStyle(.white)
-                if let platform = state.platform {
-                    platformIcon(platform, size: iconSize)
-                        .offset(y: -3)
-                }
-            }
-            .frame(maxWidth: .infinity)
-        } else {
-            HStack(spacing: 8) {
-                Text(verbatim: state.title)
-                    .font(.system(size: titleSize, weight: .semibold))
-                    .lineLimit(1)
-                    .foregroundStyle(.white)
-                Spacer(minLength: 0)
-                if let platform = state.platform {
-                    platformIcon(platform, size: iconSize)
-                }
+                          titleSize: CGFloat, iconSize: CGFloat) -> some View {
+        HStack(spacing: 8) {
+            Text(verbatim: state.title)
+                .font(.system(size: titleSize, weight: .semibold))
+                .lineLimit(1)
+                .foregroundStyle(.white)
+            Spacer(minLength: 0)
+            if let platform = state.platform {
+                platformIcon(platform, size: iconSize)
             }
         }
     }
@@ -642,10 +685,18 @@ struct NowPlayingWidgetView: View {
         }
     }
 
+    /// 进度条（fix196）：timerInterval 自走但标签双空——
+    /// 默认 currentValueLabel 会自带一份已播时间文本，
+    /// 与时间行叠成双写闪烁（179 真机视频实证），
+    /// 时间只由 timeLabels 单一来源呈现。
     @ViewBuilder
     private func progressBar(state: NowPlayingWidgetState) -> some View {
         if let range = state.progressRange {
-            ProgressView(timerInterval: range, countsDown: false)
+            ProgressView(timerInterval: range, countsDown: false) {
+                EmptyView()
+            } currentValueLabel: {
+                EmptyView()
+            }
             .tint(.white)
         } else {
             ProgressView(value: state.progressFraction)
