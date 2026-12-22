@@ -522,6 +522,13 @@ final class PlayerService {
         }
     }
 
+    /// fix231: a manual drag reorder (or a smart-order pick)
+    /// breaks the album's own sequencing, so the
+    /// album-order no-transition rule stops applying for
+    /// the rest of this queue. Reset when a new queue
+    /// starts in `play(tracks:source:...)`.
+    private var albumOrderBrokenByReorder = false
+
     /// Apple Music AutoPlay: when the effective order runs out
     /// with repeat off, similar songs are appended and playback
     /// continues. Persisted like shuffle/repeat.
@@ -4122,6 +4129,7 @@ final class PlayerService {
         isFMMode = false
         queue = tracks
         self.source = source
+        albumOrderBrokenByReorder = false
         playNextIndices = []
         pendingCycleOrder = nil
         if shuffleOrder {
@@ -6456,6 +6464,7 @@ final class PlayerService {
     /// gate, and exempts the play-next target so its
     /// preparation starts immediately.
     private func noteManualQueueReorder() {
+        albumOrderBrokenByReorder = true
         autoMixCoordinator.noteManualReorder()
         refreshManualExemptNextKey()
         orderPickGeneration = -1
@@ -6488,6 +6497,7 @@ final class PlayerService {
         let winnerIndex = effectiveOrder.remove(at: winnerPosition)
         effectiveOrder.insert(winnerIndex, at: target)
         pendingCycleOrder = nil
+        albumOrderBrokenByReorder = true
         BatteryUsageStore.shared.noteOrderPick()
         persistState()
         DiagnosticLogStore.shared.append(
@@ -6505,8 +6515,19 @@ final class PlayerService {
 
     // MARK: Album-order detection
 
+    /// fix231: album-order no-transition applies only when
+    /// the queue itself came from playing a whole album
+    /// (`source == .album`) in its own order. Ordinary
+    /// playlists — liked songs included — search and
+    /// recommendation queues always transition, even when
+    /// consecutive tracks happen to be same-album neighbours
+    /// by track number; the old same-album fallback below
+    /// misjudged exactly those queues. Shuffle, a manual
+    /// drag reorder or a smart-order pick also restore
+    /// transitions for the rest of the queue.
     private func isAlbumSegue() -> Bool {
-        guard !shuffleEnabled, !isFMMode, repeatMode != .one,
+        guard case .album = source, !albumOrderBrokenByReorder,
+              !shuffleEnabled, !isFMMode, repeatMode != .one,
               let outgoing = currentTrack,
               let incoming = peekNextTrack() else { return false }
         let landingPosition = currentIndex + 1 < effectiveOrder.count
@@ -6515,35 +6536,15 @@ final class PlayerService {
         // playNextIndices holds queue indices, not order
         // positions.
         if playNextIndices.contains(effectiveOrder[landingPosition]) { return false }
-        if case .album = source {
-            return trackNumbersAdjacent(outgoing: outgoing, incoming: incoming)
-        }
-        guard albumSegueKey(outgoing) != nil,
-              albumSegueKey(outgoing) == albumSegueKey(incoming) else { return false }
         return trackNumbersAdjacent(outgoing: outgoing, incoming: incoming)
-    }
-
-    private func albumSegueKey(_ track: Track) -> String? {
-        let sourceKey = (track.source ?? track.sourceMetadata["source"] ?? "wy")
-            .lowercased()
-        if track.album.id > 0 { return "\(sourceKey)|id\(track.album.id)" }
-        if let mid = track.sourceMetadata["albumMid"] ?? track.sourceMetadata["albumId"],
-           !mid.isEmpty {
-            return "\(sourceKey)|mid\(mid)"
-        }
-        let name = track.album.name
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        guard !name.isEmpty else { return nil }
-        return "\(sourceKey)|name\(name)|\(track.artistNames.lowercased())"
     }
 
     private func trackNumbersAdjacent(outgoing: Track, incoming: Track) -> Bool {
         guard outgoing.trackNo > 0, incoming.trackNo > 0 else {
-            // No track numbers: only the album play source
-            // (handled by the caller branch) proves order.
-            if case .album = source { return true }
-            return false
+            // No track numbers: the caller already proved
+            // the queue is a whole-album play, so queue
+            // order itself is the album order.
+            return true
         }
         let sameDisc = (outgoing.disc ?? "") == (incoming.disc ?? "")
         if sameDisc { return incoming.trackNo == outgoing.trackNo + 1 }
