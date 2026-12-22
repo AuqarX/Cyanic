@@ -704,16 +704,16 @@ private struct TrackSwipeReveal<Content: View>: View {
     }
 
     private var swipeGesture: some Gesture {
-        DragGesture(minimumDistance: 14, coordinateSpace: .local)
+        DragGesture(minimumDistance: 18, coordinateSpace: .local)
             .onChanged { value in
                 if gestureLockedOut { return }
                 if !isSwiping {
                     // 首帧定轴（2026-12-19 详情页滚动
                     // 治理）：横向位移须明显占优（> 纵向
-                    // 1.5 倍）才进入左滑，斜向起手一律
+                    // 2 倍）才进入左滑，斜向起手一律
                     // 让给纵向滚动，行上起手纵滑不被
                     // 左滑手势拖住。
-                    if abs(value.translation.width) < abs(value.translation.height) * 1.5 {
+                    if abs(value.translation.width) < abs(value.translation.height) * 2.0 {
                         gestureLockedOut = true
                         return
                     }

@@ -116,8 +116,8 @@ private enum FullScreenPopGesture {
                   navigationController.transitionCoordinator == nil else { return false }
 
             // 横向意图明确才接管：向右且横向明显占优
-            // （> 纵向 1.5 倍，与曲目行左滑的方向锁定
-            // 同口径，fix176），竖滑与斜向起手一律
+            // （> 纵向 2 倍，与曲目行左滑的方向锁定
+            // 同口径，fix176/fix262），竖滑与斜向起手一律
             // 留给滚动——旧 1.0 倍口径下斜向纵滑起手
             // 的瞬时横向速度偶超纵向即被 pop 抢走，
             // 滚动整段失效、表现为滑动不灵敏。快速
@@ -131,10 +131,10 @@ private enum FullScreenPopGesture {
             let velocity = pan.velocity(in: navigationController.view)
             let translation = pan.translation(in: navigationController.view)
             let startX = pan.location(in: navigationController.view).x - translation.x
-            let dominance: CGFloat = startX < 28 ? 1.0 : 1.5
+            let dominance: CGFloat = startX < 28 ? 1.0 : 2.0
             let velocityDominant = velocity.x > 0
                 && abs(velocity.x) > abs(velocity.y) * dominance
-            let translationDominant = translation.x > 4
+            let translationDominant = translation.x > 10
                 && abs(translation.x) > abs(translation.y) * dominance
             guard velocityDominant || translationDominant else { return false }
 
