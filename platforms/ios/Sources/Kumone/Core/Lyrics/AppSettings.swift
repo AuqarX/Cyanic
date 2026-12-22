@@ -1567,11 +1567,16 @@ final class AppSettings {
         if defaults.bool(forKey: Key.lyricsRefreshRate120RestoredV1) {
             lyricsRefreshRate = storedLyricsRefreshRate ?? .defaultValue
         } else {
-            lyricsRefreshRate = storedLyricsRefreshRate == .fps60
+            // 先落局部值再赋值/写盘：init 中段读
+            // self.lyricsRefreshRate 会因其后存储属性
+            // 尚未初始化被编译器拒绝（build #189）。
+            let resolvedLyricsRefreshRate: LyricsRefreshRate =
+                storedLyricsRefreshRate == .fps60
                 ? .fps120
                 : (storedLyricsRefreshRate ?? .defaultValue)
+            lyricsRefreshRate = resolvedLyricsRefreshRate
             defaults.set(
-                lyricsRefreshRate.rawValue,
+                resolvedLyricsRefreshRate.rawValue,
                 forKey: Key.lyricsRefreshRate
             )
             defaults.set(
