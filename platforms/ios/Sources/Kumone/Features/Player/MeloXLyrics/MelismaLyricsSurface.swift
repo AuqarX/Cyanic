@@ -314,9 +314,10 @@ struct MelismaSurfaceUpdater {
     /// the fpsCap degrades in sync with the SwiftUI
     /// timelines; the fix225 static-frame hold overlays
     /// on top of this cap. The default lyric rate
-    /// is 60 (fix223 F3), so the surface defaults to a
-    /// 60 FPS cap; only an explicit user 120 setting
-    /// reaches the native-rate 0.
+    /// is 120 (fix254 restored the ProMotion
+    /// default), so the surface defaults to the
+    /// native-rate 0; only an explicit lower user
+    /// setting or the constraint cap lowers it.
     private static func energyCappedFPSCap(
         effectiveRate: LyricsRefreshRate
     ) -> Int {

@@ -6,14 +6,16 @@ enum LyricsRefreshRate: Int, CaseIterable, Identifiable {
     case fps90 = 90
     case fps120 = 120
 
-    /// 默认 60fps（fix223 F3）：逐字高亮是字级离散
-    /// 事件（每秒数次），120Hz 时间线把「等下一个
-    /// 字」变成每帧重算文本渲染器参数；60fps 下
-    /// 逐字推进与弹簧插值观感无差，时间线开销减
-    /// 半。fps120 仍可由用户在设置里显式选（其
-    /// timelineMinimumInterval 为 nil、走原生
-    /// ProMotion）。低电量模式仍降到 30。
-    static let defaultValue = LyricsRefreshRate.fps60
+    /// 默认 120fps（fix254 恢复 ProMotion 默认）：
+    /// fix223 F3 曾把默认降到 60 省电，但逐字前沿
+    /// 推进与行切换弹簧在 60 下步进感明显（真机
+    /// 判定），故常态稳态帧率恢复 120
+    /// （timelineMinimumInterval 为 nil、走原生
+    /// ProMotion 节拍）。发热收益面保留：受限档
+    /// （低电量 / serious 热 / 应用内省电）仍封
+    /// 30，静止门控与长间奏降帧不变；用户仍可
+    /// 在设置里显式选 30/60/90。
+    static let defaultValue = LyricsRefreshRate.fps120
     static let lowPowerValue = LyricsRefreshRate.fps30
 
     var id: Int { rawValue }
@@ -55,7 +57,7 @@ enum LyricsRefreshRate: Int, CaseIterable, Identifiable {
     /// caps it at 30 FPS. Injected as
     /// `effectiveLyricsRefreshRate` by MeloXLyricsHost;
     /// without that injection every SwiftUI lyric timeline
-    /// silently runs at the 60 FPS environment default.
+    /// silently runs at the 120 FPS environment default.
     /// The Melisma surface derives its fpsCap from this
     /// same effective rate, so both lyric surfaces degrade
     /// together; the fix225 static-frame skip overlays on

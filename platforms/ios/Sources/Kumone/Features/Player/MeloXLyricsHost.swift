@@ -51,7 +51,9 @@ struct MeloXLyricsHost: View, Equatable {
     /// serious-or-worse thermal state, or the in-app
     /// power-saving switch). This injection is what makes
     /// the setting reach the SwiftUI lyric timelines at
-    /// all; without it they ran at the 120 FPS default.
+    /// all; without it they fall back to the 120 FPS
+    /// environment default (fix254) and ignore both
+    /// the user setting and the constraint cap.
     /// Reading the switch here registers the settings
     /// dependency, so toggling it re-injects immediately.
     private var effectiveRefreshRate: LyricsRefreshRate {

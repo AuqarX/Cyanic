@@ -235,6 +235,8 @@ final class AppSettings {
         static let lyricsLRCLIBSourceEnabled = "lyricsLRCLIBSourceEnabled"
         static let lyricsQQMusicSourceEnabled = "lyricsQQMusicSourceEnabled"
         static let lyricsRefreshRate = "lyricsRefreshRate"
+        static let lyricsRefreshRate120RestoredV1 =
+            "lyricsRefreshRate120RestoredV1"
         static let lyricsStaticFrameSkipEnabled =
             "lyricsStaticFrameSkipEnabled"
         static let lyricsRomanizationDisplayMode =
@@ -995,8 +997,9 @@ final class AppSettings {
 
     /// 静止帧跳过（fix225）：逐字歌词字间静止段
     /// 把渲染降到事件驱动，事件时刻恢复连续帧。
-    /// 默认开；关时恢复 fix223 的连续帧率行为
-    /// （默认 60fps / Melisma fpsCap 60、间奏 15）。
+    /// 默认开；关时恢复连续帧率行为（默认
+    /// 120fps / Melisma fpsCap 0 原生节拍、长
+    /// 间奏仍 15）。
     var lyricsStaticFrameSkipEnabled: Bool {
         didSet {
             defaults.set(
@@ -1551,9 +1554,31 @@ final class AppSettings {
             defaults.object(
                 forKey: Key.lyricsAdvanceTimeAppliesToWordByWord
             ) as? Bool ?? false
-        lyricsRefreshRate = LyricsRefreshRate(
+        // fix254 一次性存量迁移：fix223 把默认降到
+        // 60 后，点过刷新率 Picker 或跑过恢复默认的
+        // 存量值是 60，只改 defaultValue 对他们无效。
+        // 未迁移且存量 == 60 时抬回 120 一次；存量
+        // 30/90/120 视为显式选择、不动。标记置位后
+        // 用户再选 60 不会被二次迁移。init 内赋值
+        // 不触发 didSet，故显式写盘。
+        let storedLyricsRefreshRate = LyricsRefreshRate(
             rawValue: defaults.object(forKey: Key.lyricsRefreshRate) as? Int ?? 0
-        ) ?? .defaultValue
+        )
+        if defaults.bool(forKey: Key.lyricsRefreshRate120RestoredV1) {
+            lyricsRefreshRate = storedLyricsRefreshRate ?? .defaultValue
+        } else {
+            lyricsRefreshRate = storedLyricsRefreshRate == .fps60
+                ? .fps120
+                : (storedLyricsRefreshRate ?? .defaultValue)
+            defaults.set(
+                lyricsRefreshRate.rawValue,
+                forKey: Key.lyricsRefreshRate
+            )
+            defaults.set(
+                true,
+                forKey: Key.lyricsRefreshRate120RestoredV1
+            )
+        }
         lyricsStaticFrameSkipEnabled =
             defaults.object(
                 forKey: Key.lyricsStaticFrameSkipEnabled
