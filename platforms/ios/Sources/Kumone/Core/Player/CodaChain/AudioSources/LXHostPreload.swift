@@ -102,14 +102,19 @@ globalThis.__cyanic_setup__ = (key, scriptInfo) => {
     throw new Error('Unsupported data type: ' + typeof data)
   }
 
-  // Timers run on the native queue.
+  // Timers run on the native queue. The script-visible
+  // API (setTimeout/clearTimeout/setInterval/
+  // clearInterval) is unchanged; the bridge additionally
+  // carries the repeat flag (fix249: background idle
+  // intervals floor at 15 s native-side) and a true
+  // cancel, so a cleared timer never fires natively.
   const timers = new Map()
   let timerSeq = 1
   const setTimeout_ = (callback, delay = 0, ...args) => {
     if (typeof callback !== 'function') throw new Error('callback required a function')
     const id = timerSeq++
     timers.set(id, { callback, args, repeat: 0 })
-    host.setTimeout(key, id, Math.max(0, Number(delay) || 0))
+    host.setTimeout(key, id, Math.max(0, Number(delay) || 0), false)
     return id
   }
   const setInterval_ = (callback, delay = 0, ...args) => {
@@ -117,14 +122,19 @@ globalThis.__cyanic_setup__ = (key, scriptInfo) => {
     const id = timerSeq++
     const interval = Math.max(10, Number(delay) || 0)
     timers.set(id, { callback, args, repeat: interval })
-    host.setTimeout(key, id, interval)
+    host.setTimeout(key, id, interval, true)
     return id
   }
-  const clearTimer = (id) => { timers.delete(id) }
+  const clearTimer = (id) => {
+    // Only bridge the cancel when a live timer was
+    // actually cleared; unknown or already-fired ids
+    // stay a silent no-op.
+    if (timers.delete(id)) host.cancelTimeout(key, id)
+  }
   const fireTimer = (id) => {
     const timer = timers.get(id)
     if (!timer) return
-    if (timer.repeat) host.setTimeout(key, id, timer.repeat)
+    if (timer.repeat) host.setTimeout(key, id, timer.repeat, true)
     else timers.delete(id)
     timer.callback(...timer.args)
   }

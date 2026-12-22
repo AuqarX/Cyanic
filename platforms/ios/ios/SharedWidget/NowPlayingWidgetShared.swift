@@ -600,8 +600,15 @@ enum NowPlayingWidgetStore {
         let staleText = state.map { String($0.isStale(at: Date())) } ?? "nil"
         // fix234：探针带状态年龄（秒），真机可核心跳是否
         // 在推进 updatedEpoch、过期判定是否触发。
+        // fix249-C ③：age 量化到 15 秒桶。旧口径
+        // 整秒 age 每 timeline 刷新必变，探针串
+        // 恒不同、下方 existing == probe 去重永不
+        // 生效，每刷新全候选写探针文件；量化后
+        // 同桶同串去重生效，诊断粒度 15 秒
+        // （stale 布尔仍精确报过期判定）。
         let ageText = state.map {
-            String(Int(Date().timeIntervalSince($0.updatedDate)))
+            let age = Date().timeIntervalSince($0.updatedDate)
+            return String(Int((age / 15).rounded(.down)) * 15)
         } ?? "nil"
         let rateText = state.map { String(format: "%.2f", $0.rate) } ?? "nil"
         let probe = "group=\(groupID) candidates=\(candidateGroupIDs.joined(separator: ",")) title=\(state?.title ?? "nil") playing=\(state?.isPlaying ?? false) rate=\(rateText) stale=\(staleText) age=\(ageText) terminal=\(terminalState.logName) profilePresent=\(profileDiscovery.profilePresent) profileGroups=\(profileDiscovery.groups.joined(separator: ",")) families=\(families)"

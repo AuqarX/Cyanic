@@ -160,6 +160,26 @@ final class LyricsLiveActivityController {
         data: Data, address: Int, fingerprint: Int)?
     private var publishedPublication:
         LyricsLiveActivityPublication?
+    // fix249-C ①：已真正送达 Activity 的封面指纹
+    // （apply/request 成功时记录，end 时清零）。
+    // 封面 ingest/prepare 完成回调重同步前与之比对：
+    // 相同说明 Activity 已带这份封面，回调的
+    // synchronize 只是重复 update，跳过；不同（首
+    // 次落图、换图）才重同步，封面到达时序不变。
+    private var publishedArtworkFingerprint: Int?
+    // fix249-C ①：已送达封面的缓冲身份（持有
+    // Data 防地址复用）。apply 每行都记录指纹，
+    // 同缓冲直接沿用已记录值，不逐行重哈希、亦
+    // 不冲掉 artworkFingerprintCache 的原始封面
+    // 指纹（两份 Data 交替入缓存会逐行双哈希）。
+    private var publishedArtworkIdentity: (
+        data: Data, address: Int)?
+    /// fix249-C ①：是否已发布 inactive。调用方在
+    /// LA 未启用且已 inactive 时跳过 update 调用；
+    /// 首次（nil）仍须调用以结束残留活动。
+    var hasPublishedInactive: Bool {
+        publishedPublication == .inactive
+    }
     private let artworkStore = LyricsLiveActivityArtworkStore()
 
     /// True only while the current line's compact text overflows its
@@ -296,7 +316,9 @@ final class LyricsLiveActivityController {
             ) { [weak self] in
                 guard let self,
                       let latestSnapshot = self.latestSnapshot,
-                      latestSnapshot.songID == song.id else {
+                      latestSnapshot.songID == song.id,
+                      !self.artworkAlreadyPublished(
+                          for: latestSnapshot) else {
                     return
                 }
                 self.synchronize(with: latestSnapshot)
@@ -319,6 +341,57 @@ final class LyricsLiveActivityController {
             address: address,
             fingerprint: fingerprint)
         return fingerprint
+    }
+
+    /// fix249-C ①：当前缓存封面（apply 将发送的
+    /// 那份）指纹是否已送达 Activity。无封面时
+    /// 两边同为 nil 亦算已发布——重同步不会带入
+    /// 新图，只会重复 update。
+    private func artworkAlreadyPublished(
+        for snapshot: LyricsLiveActivitySnapshot
+    ) -> Bool {
+        let cached = snapshot.presentation.showsArtwork
+            ? artworkStore.cachedData(
+                songID: snapshot.songID,
+                url: snapshot.artworkURL)
+            : nil
+        guard let cached else {
+            return publishedArtworkFingerprint == nil
+        }
+        if let identity = publishedArtworkIdentity,
+           identity.data.count == cached.count,
+           identity.address == Self.bufferAddress(of: cached),
+           identity.address != 0 {
+            return true
+        }
+        return artworkFingerprint(for: cached)
+            == publishedArtworkFingerprint
+    }
+
+    /// fix249-C ①：记录已送达 Activity 的封面
+    /// （apply/request 成功时调用）。同缓冲沿用
+    /// 已记录指纹零哈希；换缓冲才算一次。
+    private func recordPublishedArtwork(_ data: Data?) {
+        guard let data else {
+            publishedArtworkFingerprint = nil
+            publishedArtworkIdentity = nil
+            return
+        }
+        let address = Self.bufferAddress(of: data)
+        if let identity = publishedArtworkIdentity,
+           identity.data.count == data.count,
+           identity.address == address, address != 0 {
+            return
+        }
+        publishedArtworkFingerprint =
+            artworkFingerprint(for: data)
+        publishedArtworkIdentity = (data: data, address: address)
+    }
+
+    private static func bufferAddress(of data: Data) -> Int {
+        data.withUnsafeBytes { buffer in
+            buffer.baseAddress.map { Int(bitPattern: $0) } ?? 0
+        }
     }
 
     func stop() {
@@ -565,6 +638,9 @@ final class LyricsLiveActivityController {
                 return
             }
 
+            // fix249-C ①：update 已送达，记录封面
+            // 指纹供完成回调去重比对。
+            recordPublishedArtwork(artworkData)
             for duplicate in activities.dropFirst() {
                 await duplicate.end(
                     nil,
@@ -609,6 +685,9 @@ final class LyricsLiveActivityController {
             )
             currentActivity = activity
             lastFailedRequestDate = nil
+            // fix249-C ①：request 已送达，记录封面
+            // 指纹供完成回调去重比对。
+            recordPublishedArtwork(artworkData)
             Self.logger.notice(
                 "Started Live Activity \(activity.id, privacy: .public)"
             )
@@ -641,7 +720,9 @@ final class LyricsLiveActivityController {
             guard let self,
                   let latestSnapshot = self.latestSnapshot,
                   latestSnapshot.songID == snapshot.songID,
-                  latestSnapshot.artworkURL == snapshot.artworkURL
+                  latestSnapshot.artworkURL == snapshot.artworkURL,
+                  !self.artworkAlreadyPublished(
+                      for: latestSnapshot)
             else {
                 return
             }
@@ -657,6 +738,10 @@ final class LyricsLiveActivityController {
         }
         currentActivity = nil
         lastFailedRequestDate = nil
+        // fix249-C ①：活动已结束，封面指纹清零，
+        // 下次落图回调不得误判已发布。
+        publishedArtworkFingerprint = nil
+        publishedArtworkIdentity = nil
         artworkStore.clear()
     }
 

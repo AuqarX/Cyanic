@@ -342,12 +342,17 @@ actor ImageCache {
     private nonisolated(unsafe) let bucketRegistry = ResidentBucketRegistry()
     private nonisolated(unsafe) let byteLedger = MemoryByteLedger()
     /// 封面内存缓存总字节硬上限（fix222 面 C，电池
-    /// 报告 §3.2-13）：150MB 绝对天花板。现行分档软
-    /// 上限（32–40MB）低于此值，日常由 NSCache 软
-    /// 上限先行淘汰；账本硬顶兜住 NSCache 超发与
-    /// 分档调高后的失控驻留。淘汰豁免当前/下一首
-    /// 封面（fix205 protectedDiskFileNames 口径）。
-    private static let memoryHardCapBytes = 150 * 1024 * 1024
+    /// 报告 §3.2-13；fix249 面B⑥ 改口径）：分档软
+    /// 上限（NSCache totalCostLimit，32–40MB）的
+    /// 1.5 倍。旧 150MB 绝对天花板距软上限太远，
+    /// NSCache 超发与视图引用驻留可涨到软上限数倍
+    /// 才被账本拦下；1.5 倍给系统超发留半档余量、
+    /// 同时把失控驻留封在软上限量级。淘汰豁免
+    /// 当前/下一首封面（fix205 protectedDiskFileNames
+    /// 口径）。
+    private static var memoryHardCapBytes: Int {
+        DeviceMemoryTier.current.imageCacheCostLimit * 3 / 2
+    }
     private nonisolated(unsafe) let colorStore = DominantColorStore()
     private nonisolated(unsafe) let keyMemo = CacheKeyMemo()
     private let diskURL: URL
@@ -381,8 +386,9 @@ actor ImageCache {
         // 见 ResidentBucketRegistry 与 trimLargeBuckets。
         let tier = DeviceMemoryTier.current
         memory.countLimit = tier.imageCacheCountLimit
-        // fix222 面 C：软上限取分档值与 150MB 硬顶的
-        // 较小者，硬顶另由 MemoryByteLedger 强制执行。
+        // fix222 面 C / fix249 面B⑥：软上限为分档值，
+        // 硬顶为软上限 1.5 倍、由 MemoryByteLedger
+        // 强制执行（min 保留作口径自洽兜底）。
         memory.totalCostLimit = min(tier.imageCacheCostLimit,
                                     Self.memoryHardCapBytes)
         MemoryWarningReclaimer.install()
@@ -1092,8 +1098,9 @@ actor ImageCache {
 
     /// 内存层统一落点（fix222 面 C）：写 NSCache +
     /// 同封面大档互斥（fix166，行档 ≤160 保留）+
-    /// 总字节账本硬顶淘汰（150MB，当前/下一首封面
-    /// 豁免）。三处淘汰同步账本与档位登记。取图与
+    /// 总字节账本硬顶淘汰（软上限 1.5 倍，当前/
+    /// 下一首封面豁免）。三处淘汰同步账本与档位
+    /// 登记。取图与
     /// 重试逻辑不变，只加内存上限。
     private nonisolated func storeInMemory(
         _ image: PlatformImage, memoryKey: String, diskKey: String, bucket: Int

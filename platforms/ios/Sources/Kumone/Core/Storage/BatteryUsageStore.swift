@@ -63,6 +63,13 @@ struct BatteryDailySnapshot: Codable, Sendable {
     // 后台墙钟秒数）与分桶计数。字段只增，旧快照缺失按 0。
     var backgroundTickCount = 0
     var backgroundTickSeconds: Double = 0
+    // fix249：三环 per-kind 后台计数（位置/AutoMix
+    // 时钟/歌词采样），与 backgroundTickCount 同口径
+    // （只记后台），三者之和应等于总数；字段只增，
+    // 旧快照缺失按 0。
+    var backgroundTickPositionCount = 0
+    var backgroundTickAutoMixClockCount = 0
+    var backgroundTickLyricSampleCount = 0
     var bgTaskPlaybackStarts = 0
     var bgTaskPlaybackSeconds: Double = 0
     var bgTaskAnalysisStarts = 0
@@ -185,6 +192,9 @@ extension BatteryDailySnapshot {
         tickPeakPerSecond = try container.decodeIfPresent(Double.self, forKey: .tickPeakPerSecond) ?? 0
         backgroundTickCount = try container.decodeIfPresent(Int.self, forKey: .backgroundTickCount) ?? 0
         backgroundTickSeconds = try container.decodeIfPresent(Double.self, forKey: .backgroundTickSeconds) ?? 0
+        backgroundTickPositionCount = try container.decodeIfPresent(Int.self, forKey: .backgroundTickPositionCount) ?? 0
+        backgroundTickAutoMixClockCount = try container.decodeIfPresent(Int.self, forKey: .backgroundTickAutoMixClockCount) ?? 0
+        backgroundTickLyricSampleCount = try container.decodeIfPresent(Int.self, forKey: .backgroundTickLyricSampleCount) ?? 0
         bgTaskPlaybackStarts = try container.decodeIfPresent(Int.self, forKey: .bgTaskPlaybackStarts) ?? 0
         bgTaskPlaybackSeconds = try container.decodeIfPresent(Double.self, forKey: .bgTaskPlaybackSeconds) ?? 0
         bgTaskAnalysisStarts = try container.decodeIfPresent(Int.self, forKey: .bgTaskAnalysisStarts) ?? 0
@@ -848,6 +858,14 @@ final class BatteryUsageStore: @unchecked Sendable {
             let rate = trailingTickRateLocked(nowSecond: second)
             withTodayLocked {
                 $0.backgroundTickCount += 1
+                // fix249：per-kind 分桶落盘，报告行
+                // 「三环分环计数」直接读此三数定位哪环
+                // 在后台密唤醒。
+                switch kind {
+                case .position: $0.backgroundTickPositionCount += 1
+                case .autoMixClock: $0.backgroundTickAutoMixClockCount += 1
+                case .lyricSample: $0.backgroundTickLyricSampleCount += 1
+                }
                 if rate > $0.tickPeakPerSecond { $0.tickPeakPerSecond = rate }
             }
         }
@@ -1313,6 +1331,11 @@ final class BatteryUsageStore: @unchecked Sendable {
             : (today.coverInconclusiveAttempts >= 3 ? .warning : .normal)
         // fix222：三环均值与分桶行的展示串。
         let tickAverage = today.backgroundTickAveragePerSecond
+        // fix249：三环 per-kind 后台计数行。
+        let tickKindsText = "位置 \(today.backgroundTickPositionCount) · AutoMix时钟 \(today.backgroundTickAutoMixClockCount) · 歌词采样 \(today.backgroundTickLyricSampleCount)"
+        let tickKindsTotal = today.backgroundTickPositionCount
+            + today.backgroundTickAutoMixClockCount
+            + today.backgroundTickLyricSampleCount
         let bgTaskBucketText = [
             "播放 \(today.bgTaskPlaybackStarts) 次·\(formatSeconds(today.bgTaskPlaybackSeconds))",
             "分析 \(today.bgTaskAnalysisStarts) 次·\(formatSeconds(today.bgTaskAnalysisSeconds))",
@@ -1429,7 +1452,7 @@ final class BatteryUsageStore: @unchecked Sendable {
                 "\(today.jsPeakPerMinuteLX)/分钟",
                 Double(today.jsPeakPerMinuteLX) / 120, 0.5,
                 graded(Double(today.jsPeakPerMinuteLX), warning: 30, critical: 60),
-                "后台 5s 下限未生效，或解析期豁免窗口过长、脚本在后台高频轮询"),
+                "后台下限（one-shot 5s / interval 15s）未生效，或解析期豁免窗口过长、脚本在后台高频轮询"),
             row("jsPlugin", .background, "JS 定时器插件",
                 "\(today.jsPeakPerMinutePlugin)/分钟",
                 Double(today.jsPeakPerMinutePlugin) / 120, 0.5,
@@ -1449,6 +1472,9 @@ final class BatteryUsageStore: @unchecked Sendable {
                 (tickAverage ?? 0) / 2.4, 0.5,
                 tickAverage.map { graded($0, warning: 1.2, critical: 2.0) } ?? .normal,
                 "后台全天均值超稳态参考线，三环未对齐 1s 网格或后台唤醒偏密"),
+            row("tickKinds", .background, "三环分环计数（后台）",
+                tickKindsText,
+                Double(tickKindsTotal) / 10_000, nil, .normal, nil),
             row("bgTasks", .background, "BGTask",
                 "\(today.bgTaskStarts) 次 · \(formatSeconds(today.bgTaskSeconds))",
                 Double(today.bgTaskStarts) / 40, nil, .normal, nil),
@@ -1558,6 +1584,10 @@ final class BatteryUsageStore: @unchecked Sendable {
         case "jsPlugin": return Double(snapshot.jsPeakPerMinutePlugin)
         case "tickRate": return snapshot.tickPeakPerSecond
         case "tickAverage": return snapshot.backgroundTickAveragePerSecond ?? 0
+        case "tickKinds":
+            return Double(snapshot.backgroundTickPositionCount
+                + snapshot.backgroundTickAutoMixClockCount
+                + snapshot.backgroundTickLyricSampleCount)
         case "bgTasks": return Double(snapshot.bgTaskStarts)
         case "bgTaskBuckets":
             return Double(snapshot.bgTaskPlaybackStarts + snapshot.bgTaskAnalysisStarts
@@ -1640,7 +1670,7 @@ final class BatteryUsageStore: @unchecked Sendable {
         lines.append("Cyanic 电池用量报告 · \(stampFormatter.string(from: now))")
         lines.append("今日播放 \(formatDuration(today.totalPlaySeconds))（前台 \(formatDuration(today.foregroundPlaySeconds)) · 后台 \(formatDuration(today.backgroundPlaySeconds))）· 每播放小时电量估算 \(estimate)")
         lines.append("播放链：播放时长 \(value("playDuration")) · 切歌 \(value("trackChanges")) · 缓冲等待 \(value("buffering")) · AutoMix 分析 \(value("autoMixAnalysis")) · 智能顺序重排 \(value("orderPicks")) · 预取作废 \(value("prefetchDiscards")) · 解析 LX \(value("lxResolutions")) · 解析插件 \(value("pluginResolutions"))（含宿主平台源）· 解析失败重试 \(value("resolutionRetries"))")
-        lines.append("后台与系统：JS 定时器 LX \(value("jsLX")) · 插件 \(value("jsPlugin")) · 三环峰值 \(value("tickRate")) · 三环后台全天均值 \(value("tickAverage")) · BGTask \(value("bgTasks")) · 后台唤醒 \(value("backgroundWakes")) · 小组件刷新 \(value("widgetRefreshes"))（解码 \(today.widgetDecodes)）· Live Activity \(value("liveActivity"))")
+        lines.append("后台与系统：JS 定时器 LX \(value("jsLX")) · 插件 \(value("jsPlugin")) · 三环峰值 \(value("tickRate")) · 三环后台全天均值 \(value("tickAverage")) · 三环分环 \(value("tickKinds")) · BGTask \(value("bgTasks")) · 后台唤醒 \(value("backgroundWakes")) · 小组件刷新 \(value("widgetRefreshes"))（解码 \(today.widgetDecodes)）· Live Activity \(value("liveActivity"))")
         lines.append("BGTask 分用途：\(value("bgTaskBuckets"))")
         lines.append("任务生命周期：\(value("taskLifecycle"))")
         lines.append("低电量/热延迟：\(value("analysisDeferred"))")
@@ -1662,7 +1692,7 @@ final class BatteryUsageStore: @unchecked Sendable {
         }.joined(separator: " · ")
         lines.append("近 7 天后台播放（小时）：\(trendText)")
         lines.append(overheadText)
-        lines.append("口径：JS 速率为后台峰值（非解析期 5s 下限）；三环峰值为满 60s 窗口径（后台不足 60s 不计峰值，曲末 10s 快速道窗口设计内可超稳态参考线），三环均值为后台全天 tick/后台时长并按稳态参考线判定；封面墙钟占比 = 后台封面墙钟/后台播放；电量估算由系统电量变化采样折算，累计下降 <5% 不出估算，非系统全天占比。")
+        lines.append("口径：JS 速率为后台峰值（非解析期下限 LX one-shot 5s / interval 15s、插件 5s）；三环峰值为满 60s 窗口径（后台不足 60s 不计峰值，曲末 10s 快速道窗口设计内可超稳态参考线），三环均值为后台全天 tick/后台时长并按稳态参考线判定；封面墙钟占比 = 后台封面墙钟/后台播放；电量估算由系统电量变化采样折算，累计下降 <5% 不出估算，非系统全天占比。")
         return lines.joined(separator: "\n")
     }
 

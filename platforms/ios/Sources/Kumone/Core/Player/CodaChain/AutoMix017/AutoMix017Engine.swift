@@ -32,6 +32,19 @@ enum WakeBeatGrid {
         return max(fraction == 0 ? 1 : 1 - fraction, 0.02)
     }
 
+    /// Seconds until the next `interval`-second uptime
+    /// boundary, in (0, interval] (fix249: the AutoMix
+    /// hand-over clock sleeps on a 5 s grid while
+    /// backgrounded with nothing prepared / not
+    /// playing; 5 s boundaries are also 1 s beat
+    /// boundaries, so the wake still coalesces with
+    /// the position ticker).
+    static func delayToNextBeat(multipleOf interval: TimeInterval) -> TimeInterval {
+        let now = ProcessInfo.processInfo.systemUptime
+        let remainder = now.truncatingRemainder(dividingBy: interval)
+        return max(remainder == 0 ? interval : interval - remainder, 0.02)
+    }
+
     /// `delay` rounded up so the wake lands on a beat
     /// boundary: never earlier than requested, at most
     /// one second later.
@@ -79,12 +92,24 @@ final class AutoMix017Engine {
     /// fix203: background beat-grid alignment for the
     /// hand-over clock, driven by PlayerService's
     /// lifecycle observers. Foreground timing is
-    /// unchanged; an in-flight sleep keeps its old
-    /// deadline (≤ 1 s stale) when the flag flips.
+    /// unchanged; fix249 restarts the clock on a flip
+    /// so no in-flight sleep keeps a stale deadline.
     private var backgroundBeatAligned = false
 
     func setBackgroundBeatAligned(_ aligned: Bool) {
+        guard aligned != backgroundBeatAligned else { return }
         backgroundBeatAligned = aligned
+        // fix249: a lifecycle flip must not leave the
+        // clock in a stale sleep — backgrounded it may
+        // be mid 1 s beat when it should drop to the
+        // 5 s idle grid, foregrounded it may be mid
+        // 5 s grid when the 1 s cadence resumes.
+        // Restarting ticks once immediately (the tick's
+        // startIfNeeded only fires a transition that
+        // is actually due) and re-derives the sleep
+        // from the new alignment; the seam sleep math
+        // is unchanged.
+        if clockTask != nil { restartClock() }
     }
 
     private var decks: [CodaChainDeck] { controller.decks }
@@ -232,9 +257,13 @@ final class AutoMix017Engine {
                                  staging: staging,
                                  seamCompensation: seamCompensation,
                                  eqEnabled: eqEnabled)
-        // A transition is now prepared: make sure the
-        // hand-over clock is running to fire it (H01).
-        startClock()
+        // A transition is now prepared: wake the
+        // hand-over clock to fire it (H01; fix249:
+        // restart rather than start — the clock may
+        // be asleep on the 5 s background idle grid,
+        // and a seam inside that window must not wait
+        // it out).
+        restartClock()
         controller.startIfNeeded(wantsPlayback: wantsPlayback)
     }
 
@@ -265,7 +294,9 @@ final class AutoMix017Engine {
     /// background included. It now stops outright when
     /// playback is not running (pause()/clear() cancel it;
     /// play()/load() restart it) and, while playing with
-    /// no transition prepared, sleeps in 1 s steps; with
+    /// no transition prepared, sleeps in 1 s steps
+    /// (fix249: 5 s grid in the background, woken by
+    /// prepare / deck-playing restarts); with
     /// a transition prepared it sleeps until just before
     /// the plan's start point, then polls tightly so the
     /// seam still lands on the first tick past it.
@@ -305,6 +336,18 @@ final class AutoMix017Engine {
         clockTask = nil
     }
 
+    /// fix249: cancel any in-flight clock sleep and
+    /// tick immediately. Main-actor confined like the
+    /// clock itself, so the cancelled task can only be
+    /// suspended in its sleep (which then throws) —
+    /// it cannot run another tick body after the
+    /// restart, and its catch path does not clear the
+    /// new task reference.
+    private func restartClock() {
+        stopClock()
+        startClock()
+    }
+
     /// Sleep until the next clock check is due. The 1 s
     /// cap bounds drift from rate changes and seeks
     /// (a seek cancels the prepared transition anyway);
@@ -322,12 +365,14 @@ final class AutoMix017Engine {
     /// tick as before — dual-deck seam timing error
     /// stays at the old ≤ 20 ms, not the ≤ 1 s the
     /// grid would otherwise allow. The loading recheck
-    /// also rides the grid: `load` cancels any prepared
-    /// transition and `prepareAutoMix` calls
-    /// `startIfNeeded` immediately, so noticing
-    /// `.playing` up to 1 s later cannot miss a seam
-    /// (a prepared start is position-based and cannot
-    /// pass while the deck is not playing).
+    /// rides the 5 s grid in the background (fix249):
+    /// `load` cancels any prepared transition,
+    /// `prepareAutoMix` restarts the clock and calls
+    /// `startIfNeeded` immediately, and the deck
+    /// reporting `.playing` restarts it too, so the
+    /// longer recheck cannot miss a seam (a prepared
+    /// start is position-based and cannot pass while
+    /// the deck is not playing).
     private func clockDelay() -> TimeInterval {
         guard activeDeck.state == .playing else {
             // fix223 item X2: not playing (loading, or a
@@ -337,13 +382,30 @@ final class AutoMix017Engine {
             // prepared start is position-based), and the
             // state-change binding restarts the clock the
             // moment the deck reports `.playing`, so the
-            // 1 s recheck never delays a seam. A plain
+            // recheck never delays a seam. A plain
             // pause stops the clock outright in
             // `pause()`; this branch only covers the
             // wanted-but-not-yet-playing window.
-            return backgroundBeatAligned ? WakeBeatGrid.delayToNextBeat() : 1.0
+            // fix249: backgrounded, that recheck drops
+            // to the 5 s grid — the deck-playing restart
+            // is the wake path, not the poll.
+            return backgroundBeatAligned
+                ? WakeBeatGrid.delayToNextBeat(multipleOf: 5)
+                : 1.0
         }
         guard let until = controller.secondsUntilPreparedStart else {
+            // fix249: playing with nothing prepared —
+            // backgrounded, sleep on the 5 s grid;
+            // prepareAutoMix restarts the clock the
+            // moment a transition exists, so no seam
+            // waits out the grid. An active transition
+            // (or a prepared one whose position is not
+            // readable yet) also lands here via the nil
+            // above: hasPreparedTransition keeps those
+            // on the old 1 s beat, seam path untouched.
+            if backgroundBeatAligned, !controller.hasPreparedTransition {
+                return WakeBeatGrid.delayToNextBeat(multipleOf: 5)
+            }
             return backgroundBeatAligned ? WakeBeatGrid.delayToNextBeat() : 1.0
         }
         if until <= 0 { return 0.02 }
@@ -365,14 +427,19 @@ final class AutoMix017Engine {
                 // `.playing` without a play()/load() call
                 // (stall recovery, rate restore) revives
                 // the hand-over clock immediately instead
-                // of waiting out the 1 s not-playing
-                // recheck. `startClock` is a no-op while
-                // the clock already runs, and the tight
-                // 20 ms seam poll takes over from the
-                // first playing tick, so seam timing is
-                // unchanged.
+                // of waiting out the not-playing recheck.
+                // fix249: restart rather than start — the
+                // clock may be asleep on the 5 s
+                // background idle grid (not-playing or
+                // nothing-prepared), and the first
+                // playing tick must re-derive the seam
+                // sleep now; the tight 20 ms seam poll
+                // then takes over, so seam timing is
+                // unchanged. State transitions into
+                // `.playing` fire once per entry, so the
+                // restart cannot spin.
                 if deck.state == .playing, self.wantsPlayback {
-                    self.startClock()
+                    self.restartClock()
                     self.controller.startIfNeeded(
                         wantsPlayback: self.wantsPlayback)
                 }

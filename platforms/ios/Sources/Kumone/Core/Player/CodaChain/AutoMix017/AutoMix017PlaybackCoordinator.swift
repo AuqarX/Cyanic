@@ -138,6 +138,18 @@ final class AutoMix017PlaybackCoordinator {
     /// A hand-over is under way or ready; the player must not advance alone.
     var isEngaged: Bool { transitionHasBegun || preparedContext != nil }
 
+    /// fix249 面B⑤：已规划（plan 已成、incoming 源已
+    /// 解析持有）或已备 deck 的 incoming 身份。宿主
+    /// 据此跳过同曲的重复预解析（LX ladder 与衔接
+    /// 预备），规划被取消后此值回 nil、预解析下个
+    /// tick 自动恢复。仅 planning 在途不算已规划：
+    /// 规划失败/无 plan 时 attempt 会留置，算进去会
+    /// 把该曲预解析永久堵死。
+    var plannedIncomingKey: String? {
+        preparedContext?.incoming.playbackKey
+            ?? plannedTransition?.attempt.incomingKey
+    }
+
     // MARK: - Preparation
 
     func prepareIfNeeded(
@@ -399,7 +411,13 @@ final class AutoMix017PlaybackCoordinator {
         deckPreparationTask?.cancel()
         deckPreparationTask = nil
         if let context = preparedContext ?? plannedTransition?.context, !hasHandedOff {
-            BatteryUsageStore.shared.notePrefetchDiscarded()
+            // fix249 面B⑤：仅 preparedContext（deck 已备、
+            // 字节已预取）cancel 计预取作废；plannedTransition
+            // 只是 plan+已解析地址，取消是重排/改设置的
+            // 正常 churn，不计作废（源释放照旧）。
+            if preparedContext != nil {
+                BatteryUsageStore.shared.notePrefetchDiscarded()
+            }
             discard(context.source)
         }
         attempt = nil

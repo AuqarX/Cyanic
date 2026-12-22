@@ -28,9 +28,10 @@ import UIKit
 /// (fix203), shared by the LX and plugin runtimes. JS queues
 /// must not read `UIApplication` state directly, so lifecycle
 /// notifications maintain this flag and timer scheduling
-/// consults it: in the background idle JS timers
-/// (setTimeout and interval re-arms alike) get a 5 s
-/// effective floor (fix222 §3.1-6, was 1 s) — callers
+/// consults it: in the background idle JS timers get an
+/// effective floor (fix222 §3.1-6, was 1 s; fix249:
+/// one-shot 5 s, repeating interval re-arms 15 s) —
+/// callers
 /// lift the floor while a host
 /// resolve call is in flight — while foreground
 /// scheduling is byte-for-byte unchanged.
@@ -45,9 +46,6 @@ final class JSAppActivityMonitor: @unchecked Sendable {
     private let inBackground = OSAllocatedUnfairLock(initialState: false)
 
     private init() {
-        if Thread.isMainThread {
-            inBackground.withLock { $0 = UIApplication.shared.applicationState == .background }
-        }
         let flag = inBackground
         NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil
@@ -59,6 +57,25 @@ final class JSAppActivityMonitor: @unchecked Sendable {
         ) { _ in
             flag.withLock { $0 = false }
         }
+        // fix249: the initial value must not depend on
+        // which thread first touches the singleton. The
+        // observers above are registered first so no
+        // transition is missed; off the main thread the
+        // current state is re-read on the main queue
+        // (live read at execution time, so a lifecycle
+        // notification delivered in between cannot leave
+        // a stale value behind — both run on the main
+        // queue and the read reflects the state then).
+        // Before this, a first touch off-main while
+        // already backgrounded left the flag false for
+        // the whole background stint.
+        if Thread.isMainThread {
+            inBackground.withLock { $0 = UIApplication.shared.applicationState == .background }
+        } else {
+            DispatchQueue.main.async {
+                flag.withLock { $0 = UIApplication.shared.applicationState == .background }
+            }
+        }
     }
 
     var isInBackground: Bool { inBackground.withLock { $0 } }
@@ -66,16 +83,25 @@ final class JSAppActivityMonitor: @unchecked Sendable {
     /// Effective timer delay in milliseconds after the
     /// background floor. Callers apply their own delay caps
     /// first; the floor never exceeds them.
-    func throttledDelayMilliseconds(_ delay: Double) -> Double {
+    func throttledDelayMilliseconds(_ delay: Double,
+                                    repeating: Bool = false) -> Double {
         // fix222 §3.1-6：后台非解析期下限 1s→5s。
         // 解析期豁免在调用方（host call 在飞时不走
         // 本函数），播放底线不受影响。
+        // fix249：后台空闲 interval（repeating）下限
+        // 抬到 15 s——心跳/轮询类 interval 是空闲唤醒
+        // 大头，one-shot 仍 5 s；前台 interval 不加
+        // 后台下限。插件运行时不传 repeating，口径
+        // 不变。
         // fix241 热降载扩面：空闲下限随热分档抬高
         // （fair 2 s / 受限 5 s / critical 10 s），
-        // 与后台 5 s 下限取较大值；前台发热时空闲
+        // 与后台下限取较大值；前台发热时空闲
         // 脚本心跳同样被压。
+        let backgroundFloor: Double = isInBackground
+            ? (repeating ? 15_000 : 5000)
+            : 0
         let floor = max(
-            isInBackground ? 5000 : 0,
+            backgroundFloor,
             PowerConstraintPolicy.tierNow
                 .idleJSTimerFloorMilliseconds)
         return max(delay, floor)
@@ -139,9 +165,19 @@ final class LXScriptRuntime: @unchecked Sendable {
     private var tasks: [String: URLSessionTask] = [:]
     private var isClosed = false
     /// Native timers currently scheduled (fix203 runaway
-    /// brake). Queue-confined: the setTimeout host block
-    /// and its fire closure both run on `queue`.
-    private var pendingTimerCount = 0
+    /// brake; fix249 true cancellation). Queue-confined:
+    /// the setTimeout/cancelTimeout host blocks and the
+    /// fire closures all run on `queue`. Each entry
+    /// carries a generation token: a fire closure whose
+    /// token no longer matches the registry (cancelled,
+    /// superseded by a re-arm, or closed) returns
+    /// without counting or calling into JS.
+    private struct TimerEntry {
+        let item: DispatchWorkItem
+        let generation: Int
+    }
+    private var timerEntries: [Int: TimerEntry] = [:]
+    private var nextTimerGeneration = 0
     private var timerBrakeLogged = false
     /// Pending-timer brake threshold: far beyond any real
     /// script's usage (the 2026-12-21 audit measured ~990
@@ -279,6 +315,12 @@ final class LXScriptRuntime: @unchecked Sendable {
     func close() {
         queue.async { [self] in
             isClosed = true
+            // fix249: cancel every pending JS timer for
+            // real; a fire closure already dequeued sees
+            // isClosed / a missing registry entry and
+            // neither counts nor calls into JS.
+            for entry in timerEntries.values { entry.item.cancel() }
+            timerEntries.removeAll()
             tasks.values.forEach { $0.cancel() }
             tasks.removeAll()
             finishInit(.failure(RuntimeError.notLoaded))
@@ -347,40 +389,67 @@ final class LXScriptRuntime: @unchecked Sendable {
             guard let self, key == self.key else { return }
             self.handle(action, payload)
         }
-        let setTimeout: @convention(block) (String, Int, Double) -> Void = { [weak self] key, id, delay in
-            guard let self, key == self.key else { return }
-            // fix203/222: background timers (interval
-            // re-arms included — the preload re-arms
-            // through this same host call) get a 5 s
-            // effective floor;
-            // foreground scheduling is unchanged. The
-            // floor lifts while a host call is in flight
-            // (resolve or lyric request, init included):
-            // the audit's recommendation was background
-            // throttling outside resolve periods, so a
-            // timer-paced resolve keeps its native latency
-            // and only idle timers slow down. The 600 s
-            // cap and the JSTimerFire counter stay.
+        let setTimeout: @convention(block) (String, Int, Double, Bool) -> Void = { [weak self] key, id, delay, repeating in
+            guard let self, key == self.key, !self.isClosed else { return }
+            // fix203/222: background idle timers get an
+            // effective floor (fix249: one-shot 5 s,
+            // interval re-arms 15 s — the preload passes
+            // the repeat flag through this same host
+            // call); foreground scheduling is unchanged.
+            // The floor lifts while a host call is in
+            // flight (resolve or lyric request, init
+            // included): the audit's recommendation was
+            // background throttling outside resolve
+            // periods, so a timer-paced resolve keeps
+            // its native latency and only idle timers
+            // slow down. The 600 s cap and the
+            // JSTimerFire counter stay.
             let clamped = min(max(0, delay), 600_000)
             let resolving = !self.calls.isEmpty
                 || !self.lyricCalls.isEmpty
                 || self.initContinuation != nil
             var effective = resolving
                 ? clamped
-                : JSAppActivityMonitor.shared.throttledDelayMilliseconds(clamped)
-            if self.pendingTimerCount >= Self.pendingTimerBrakeThreshold {
+                : JSAppActivityMonitor.shared
+                    .throttledDelayMilliseconds(clamped,
+                                                repeating: repeating)
+            if self.timerEntries.count >= Self.pendingTimerBrakeThreshold {
                 effective = max(effective, 1000)
                 if !self.timerBrakeLogged {
                     self.timerBrakeLogged = true
                     Self.log.warning("script=\(self.name, privacy: .public) pending JS timers over brake threshold \(Self.pendingTimerBrakeThreshold); new timers floored to 1s")
                 }
             }
-            self.pendingTimerCount += 1
-            self.queue.asyncAfter(deadline: .now() + .milliseconds(Int(effective))) { [weak self] in
-                self?.pendingTimerCount -= 1
+            // fix249: register the work item so
+            // clearTimeout/clearInterval can cancel it
+            // for real. A same-id entry can only be a
+            // stale arm (ids are monotonic in the
+            // preload); cancel it before replacing.
+            self.timerEntries.removeValue(forKey: id)?.item.cancel()
+            self.nextTimerGeneration += 1
+            let generation = self.nextTimerGeneration
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, !self.isClosed,
+                      self.timerEntries[id]?.generation == generation
+                else { return }
+                self.timerEntries.removeValue(forKey: id)
                 EnergyDiagnostics.shared.noteJSTimerFire(.lx)
-                self?.callJS("timer", id)
+                self.callJS("timer", id)
             }
+            self.timerEntries[id] = TimerEntry(item: item,
+                                               generation: generation)
+            self.queue.asyncAfter(deadline: .now() + .milliseconds(Int(effective)),
+                                  execute: item)
+        }
+        let cancelTimeout: @convention(block) (String, Int) -> Void = { [weak self] key, id in
+            guard let self, key == self.key else { return }
+            // fix249: true cancellation — the pending
+            // work item is cancelled and dropped from
+            // the registry, so it never fires, never
+            // counts, and no longer inflates the brake
+            // count. Unknown ids are a no-op, matching
+            // clearTimeout semantics.
+            self.timerEntries.removeValue(forKey: id)?.item.cancel()
         }
         let md5: @convention(block) (String) -> String = { text in
             Insecure.MD5.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -393,6 +462,7 @@ final class LXScriptRuntime: @unchecked Sendable {
         }
         host?.setObject(call, forKeyedSubscript: "call" as NSString)
         host?.setObject(setTimeout, forKeyedSubscript: "setTimeout" as NSString)
+        host?.setObject(cancelTimeout, forKeyedSubscript: "cancelTimeout" as NSString)
         host?.setObject(md5, forKeyedSubscript: "md5" as NSString)
         host?.setObject(aes, forKeyedSubscript: "aesEncrypt" as NSString)
         host?.setObject(rsa, forKeyedSubscript: "rsaEncrypt" as NSString)

@@ -189,7 +189,6 @@ struct NowPlayingProvider: TimelineProvider {
         NowPlayingWidgetStore.writeProbe(
             state: rawState,
             families: NowPlayingHomeWidget.familiesProbeText)
-        let artworkData = NowPlayingWidgetStore.loadArtworkData()
         let now = Date()
         // fix221：过期状态（App 已被划掉后台、心跳停止）
         // 冻结为暂停渲染——进度停在最后心跳时刻的投影
@@ -205,9 +204,20 @@ struct NowPlayingProvider: TimelineProvider {
         // fix222 面 C：封面先经预渲染缓存（指纹键）取
         // 512 档 + 模糊底，命中时零原图解码；亮度判定
         // 改吃预渲染图/缓存亮度，不再逐 reload 解原图。
-        let prerender = WidgetArtworkPrerenderCache.prerender(
-            fingerprint: state?.artworkFingerprint,
-            artworkData: artworkData)
+        // fix249-C ④：原图懒读——先按指纹查预渲染
+        // 缓存（内存/磁盘），命中不读 1000 档原图
+        // 文件、entry 亦不持有原图 Data（视图上屏
+        // 吃 coverImage）；未命中才读原图走预渲染，
+        // 渲染失败时 entry 仍带原图供视图回退解码。
+        let cachedPrerender = WidgetArtworkPrerenderCache
+            .cachedPrerender(
+                fingerprint: state?.artworkFingerprint)
+        let artworkData = cachedPrerender == nil
+            ? NowPlayingWidgetStore.loadArtworkData() : nil
+        let prerender = cachedPrerender
+            ?? WidgetArtworkPrerenderCache.prerender(
+                fingerprint: state?.artworkFingerprint,
+                artworkData: artworkData)
         return NowPlayingEntry(
             date: now,
             state: state,
@@ -327,12 +337,34 @@ enum WidgetArtworkPrerenderCache {
         init(_ value: Prerender) { self.value = value }
     }
 
+    /// fix249-C ④：只查缓存（内存 → 磁盘）不读
+    /// 原图。指纹缺失/none- 时缓存键须靠原图内容
+    /// 哈希、无法预查，返回 nil 由调用方读原图
+    /// 走 prerender 全路径（行为与改前一致）。
+    static func cachedPrerender(fingerprint: String?) -> Prerender? {
+        guard let key = cacheKey(
+            fingerprint: fingerprint, artworkData: nil) else {
+            return nil
+        }
+        if let hit = memory.object(forKey: key as NSString) {
+            return hit.value
+        }
+        if let diskHit = loadFromDisk(key: key) {
+            memory.setObject(PrerenderBox(diskHit), forKey: key as NSString)
+            return diskHit
+        }
+        return nil
+    }
+
     /// 按指纹取预渲染产物：内存 → 磁盘 → 原图预渲染
     /// （未命中记一次解码并回填两级）。无封面数据或
     /// 预渲染失败返回 nil，视图走占位（与改前一致）。
     static func prerender(fingerprint: String?, artworkData: Data?) -> Prerender? {
         guard let artworkData, !artworkData.isEmpty else { return nil }
-        let key = cacheKey(fingerprint: fingerprint, artworkData: artworkData)
+        guard let key = cacheKey(
+            fingerprint: fingerprint, artworkData: artworkData) else {
+            return nil
+        }
         if let hit = memory.object(forKey: key as NSString) {
             return hit.value
         }
@@ -354,17 +386,23 @@ enum WidgetArtworkPrerenderCache {
     /// App 侧 artworkFingerprint 同算法形态。文件名
     /// 再做安全化（只留字母数字与连字符）+ 全键哈希
     /// 后缀防撞。
-    private static func cacheKey(fingerprint: String?, artworkData: Data) -> String {
+    private static func cacheKey(
+        fingerprint: String?, artworkData: Data?
+    ) -> String? {
         let raw: String
         if let fingerprint, !fingerprint.isEmpty, !fingerprint.hasPrefix("none-") {
             raw = fingerprint
-        } else {
+        } else if let artworkData {
             var hash: UInt64 = 0xcbf29ce484222325
             for byte in artworkData {
                 hash ^= UInt64(byte)
                 hash = hash &* 0x100000001b3
             }
             raw = "data-\(artworkData.count)-\(String(hash, radix: 16))"
+        } else {
+            // fix249-C ④：无有效指纹且未读原图，
+            // 无从算键（懒读预查落空）。
+            return nil
         }
         var hash: UInt64 = 0xcbf29ce484222325
         for byte in raw.utf8 {

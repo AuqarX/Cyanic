@@ -1487,7 +1487,19 @@ final class PlayerService {
         let sourceMode: PlaybackSourceMode
         let resolved: ResolvedSource
         let preparedAt: Date
-        var isFresh: Bool { Date().timeIntervalSince(preparedAt) < 150 }
+        /// fix249 面B⑤：新鲜期取地址实际有效期与
+        /// 600 秒上限的较小者——min(expiresAt-30s,
+        /// preparedAt+600s)。旧 150 秒一刀切让长效
+        /// 地址被反复重解析（预取 churn）；expiresAt
+        /// 未知（本地/无签名）按 600 秒封顶，临期
+        /// 地址提前 30 秒失效留重解析余量。
+        var isFresh: Bool {
+            let cap = preparedAt.addingTimeInterval(600)
+            let deadline = resolved.expiresAt
+                .map { min($0.addingTimeInterval(-30), cap) }
+                ?? cap
+            return Date() < deadline
+        }
     }
     @ObservationIgnored private var preparedNextResolved: PreparedNextResolved?
 #endif
@@ -2053,7 +2065,9 @@ final class PlayerService {
         // its chance before the fallback plays.
         if prepared.resolved.officialFallback,
            SettingsManager.shared.playbackSourceMode == .thirdParty {
-            dropPreparedNextResolved()
+            // fix249 面B⑤：官方兜底起播前重问是既定
+            // 流程、不是预取浪费，不计作废。
+            dropPreparedNextResolved(countAsDiscard: false)
             DiagnosticLogStore.shared.append(
                 level: .info, category: "后台衔接",
                 message: "预备为官方兜底，起播前重问自定义源",
@@ -2081,8 +2095,8 @@ final class PlayerService {
         return prepared.resolved
     }
 
-    private func dropPreparedNextResolved() {
-        if preparedNextResolved != nil {
+    private func dropPreparedNextResolved(countAsDiscard: Bool = true) {
+        if countAsDiscard, preparedNextResolved != nil {
             BatteryUsageStore.shared.notePrefetchDiscarded()
         }
         if let lease = preparedNextResolved?.resolved.cacheLease {
@@ -3239,15 +3253,22 @@ final class PlayerService {
         // 但 Live Activity 的进度条必须用引擎真实位置：此前
         // 传 advance 调整后的进度，灵动岛进度被提前量顶偏，
         // 与声音和锁屏对不上。
-        lyricsLiveActivityController.update(
-            song: song, lyrics: lines, highlightedID: highlightedID,
-            isPlaying: isPlaying,
-            // fix235：解析中/续播 seek 未落地/缓冲时位置
-            // 冻结，环不得外推；与 NowPlaying 锚点速率
-            // 同口径（另加缓冲冻结同 timelineEffectiveRate）。
-            isAdvancing: timelineEffectiveRate > 0,
-            progress: livePlaybackTime, duration: duration,
-            artworkData: lyricArtworkData, settings: AppSettings.shared)
+        // fix249-C ①：LA 未启用且控制器已发布
+        // inactive 时跳过 update 调用（每歌词行
+        // 不再进控制器）；首次未启用仍调用一次，
+        // 由控制器结束残留活动，关开关时序不变。
+        if AppSettings.shared.lyricsLiveActivityEnabled
+            || !lyricsLiveActivityController.hasPublishedInactive {
+            lyricsLiveActivityController.update(
+                song: song, lyrics: lines, highlightedID: highlightedID,
+                isPlaying: isPlaying,
+                // fix235：解析中/续播 seek 未落地/缓冲时位置
+                // 冻结，环不得外推；与 NowPlaying 锚点速率
+                // 同口径（另加缓冲冻结同 timelineEffectiveRate）。
+                isAdvancing: timelineEffectiveRate > 0,
+                progress: livePlaybackTime, duration: duration,
+                artworkData: lyricArtworkData, settings: AppSettings.shared)
+        }
         lyricsNotificationController.update(
             song: song, lyrics: lines, highlightedID: highlightedID,
             isPlaying: isPlaying, settings: AppSettings.shared)
@@ -5999,7 +6020,11 @@ final class PlayerService {
         // never make the next resolve late.
         updateOrderSettle(remaining: remaining, configuration: configuration)
 #if os(iOS)
-        if let next = peeked.next, orderGateAllows(next) {
+        // fix249 面B⑤：coordinator 已规划同 incoming
+        // （源已解析持有）时跳过 LX 预解析，不重复
+        // 解析同一首；规划取消后下 tick 自动恢复。
+        if let next = peeked.next, orderGateAllows(next),
+           autoMixCoordinator.plannedIncomingKey != next.playbackKey {
             LXHostCoordinator.shared.schedulePreResolve(
                 next: next,
                 quality: SettingsManager.shared.effectiveAudioQuality,
@@ -7072,6 +7097,13 @@ final class PlayerService {
         // window.
         guard orderGateAllows(next) else { return }
         let key = next.playbackKey
+        // fix249 面B⑤：coordinator 已规划同 incoming
+        // 时衔接预备亦跳过——incoming 源已由规划
+        // 持有，重复预解析只添 churn；规划取消后
+        // 下 tick 自动恢复预备。
+        if autoMixCoordinator.plannedIncomingKey == key {
+            return
+        }
 #if os(iOS)
         if let prepared = preparedNextResolved, prepared.trackKey == key, prepared.isFresh {
             return
@@ -7171,7 +7203,10 @@ final class PlayerService {
         lastPrepareDuration = Date().timeIntervalSince(startedAt)
         // 预备成功清零该曲失败退避计数（复核 S-f）。
         preResolveFailures[key] = nil
-        dropPreparedNextResolved()
+        // fix249 面B⑤：同 key 刷新替换旧预备不计作废
+        // （地址续期是预取的正常周转）；换了曲才计。
+        dropPreparedNextResolved(
+            countAsDiscard: preparedNextResolved?.trackKey != key)
         preparedNextResolved = PreparedNextResolved(
             trackKey: key,
             requestedQuality: requested,

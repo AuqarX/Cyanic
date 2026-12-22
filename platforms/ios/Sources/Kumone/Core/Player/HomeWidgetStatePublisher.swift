@@ -16,6 +16,14 @@ final class HomeWidgetStatePublisher {
     static let shared = HomeWidgetStatePublisher()
 
     private var lastSignature: String?
+    // fix249-C ⑤：publish 封面指纹缓存（trackKey +
+    // count + 缓冲地址，并持有 Data 防地址复用误
+    // 判，与 LA 控制器同口径）。每歌词行 publish
+    // 不再对整份 1000 档封面跑 FNV 全量哈希，同一
+    // Data（COW 同缓冲）直接复用，换图/换曲重算。
+    private var artworkFingerprintCache: (
+        trackKey: String, data: Data, address: Int,
+        fingerprint: String)?
     private var lastTrackKey: String?
     private var lastIsPlaying = false
     private var lastArtworkFingerprint: String?
@@ -298,13 +306,14 @@ final class HomeWidgetStatePublisher {
             }
             return
         }
+        // fix249-C ②：签名去锚点（与 publish 同
+        // 口径同步）——心跳直写后下一次 publish
+        // 不因锚点推进误判签名变化多刷 reload。
         lastSignature = [
             track.playbackKey,
             "1",
             parts.fingerprint,
             lastNext?.playbackKey ?? "",
-            String(format: "%.1f", anchorElapsed),
-            String(Int(anchorDate.timeIntervalSince1970)),
             String(format: "%.3f", bodyRate),
             String(format: "%.1f", lastDuration),
             parts.platform ?? "",
@@ -372,6 +381,14 @@ final class HomeWidgetStatePublisher {
         // 不打扰自走（签名守卫照常吞掉）。
         let isDriftCorrection = track.playbackKey == lastTrackKey
             && abs(clampedElapsed - extrapolatedElapsed) > 1
+        // fix249-C ②：显式重锚且锚点实移 >0.5 秒
+        // （暂停态小 seek 落地等，速率/播放态均未
+        // 变、签名去锚点后无分量变化）仍须落盘
+        // reload 保同步 ≤1 秒；republishCached 的
+        // 重锚位置即外推值、实移≈0，不触发。
+        let isExplicitReanchorMove = reanchor
+            && track.playbackKey == lastTrackKey
+            && abs(clampedElapsed - extrapolatedElapsed) > 0.5
 
         if reanchor || track.playbackKey != lastTrackKey
             || isPlaying != lastIsPlaying
@@ -395,19 +412,25 @@ final class HomeWidgetStatePublisher {
             stopHeartbeat()
         }
 
-        let fingerprint = Self.artworkFingerprint(trackKey: track.playbackKey,
-                                                  data: artworkData)
+        let fingerprint = cachedArtworkFingerprint(
+            trackKey: track.playbackKey, data: artworkData)
         let platform = Self.platformKey(for: track)
         let isFavorite = TrackFavoriteAction.isLiked(track)
         let route = Self.currentRoute()
         let volume = Double(AVAudioSession.sharedInstance().outputVolume)
+        // fix249-C ②：签名去锚点——剔除
+        // anchorElapsed/anchorEpoch 两分量。旧口径
+        // 每歌词行 publish 锚点必变、签名必变，
+        // 稳态播放逐行落盘 + reloadTimelines；
+        // 去锚点后稳态签名不变由守卫吞掉，锚点
+        // 新鲜度由 10 秒心跳直写维持（40 秒窗
+        // 不变）。seek/漂移/显式重锚实移走下方
+        // 守卫旁路 + 硬 flush，时序不动。
         let signature = [
             track.playbackKey,
             isPlaying ? "1" : "0",
             fingerprint,
             next?.playbackKey ?? "",
-            String(format: "%.1f", anchorElapsed),
-            String(Int(anchorDate.timeIntervalSince1970)),
             String(format: "%.3f", safeRate),
             String(format: "%.1f", effectiveDuration),
             platform ?? "",
@@ -446,7 +469,13 @@ final class HomeWidgetStatePublisher {
             lastProbeReadDate = now
             logExtensionProbeIfChanged()
         }
-        guard signature != lastSignature else {
+        // fix249-C ②：seek 跳变/漂移纠正/显式重
+        // 锚实移即使签名未变也放行（硬 flush 在
+        // 下方判定，seek 时序与改前一致）。
+        guard signature != lastSignature
+            || isSeekJump
+            || isDriftCorrection
+            || isExplicitReanchorMove else {
             // fix222 面 C：状态已回到上次落盘签名（如
             // 音量滑回原量化步），待发快照作废，避免
             // 窗尾把中间态写成最终态。
@@ -503,6 +532,7 @@ final class HomeWidgetStatePublisher {
         // 同为硬变更即时 flush+reload，不等合并窗/心跳。
         let isHardChange = isSeekJump
             || isDriftCorrection
+            || isExplicitReanchorMove
             || pending.trackKey != lastFlushedTrackKey
             || pending.isPlaying != lastFlushedIsPlaying
             || pending.fingerprint != lastFlushedFingerprint
@@ -919,6 +949,35 @@ final class HomeWidgetStatePublisher {
         if succeeded {
             lastArtworkFingerprint = fingerprint
         }
+    }
+
+    /// fix249-C ⑤：封面指纹缓存入口。无封面时
+    /// 指纹为 none-<trackKey> 本就廉价不入缓存；
+    /// 有封面时 trackKey+count+地址全同才复用
+    /// （缓存持有 Data，地址在持有期不被复用，
+    /// 同址同长必同缓冲）。
+    private func cachedArtworkFingerprint(
+        trackKey: String, data: Data?
+    ) -> String {
+        guard let data, !data.isEmpty else {
+            return Self.artworkFingerprint(
+                trackKey: trackKey, data: data)
+        }
+        let address = data.withUnsafeBytes { buffer in
+            buffer.baseAddress.map { Int(bitPattern: $0) } ?? 0
+        }
+        if let cache = artworkFingerprintCache,
+           cache.trackKey == trackKey,
+           cache.data.count == data.count,
+           cache.address == address, address != 0 {
+            return cache.fingerprint
+        }
+        let fingerprint = Self.artworkFingerprint(
+            trackKey: trackKey, data: data)
+        artworkFingerprintCache = (
+            trackKey: trackKey, data: data,
+            address: address, fingerprint: fingerprint)
+        return fingerprint
     }
 
     private static func artworkFingerprint(trackKey: String, data: Data?) -> String {

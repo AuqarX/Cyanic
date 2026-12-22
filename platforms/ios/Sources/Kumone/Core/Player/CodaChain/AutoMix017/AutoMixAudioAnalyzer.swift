@@ -273,6 +273,21 @@ actor AutoMix017AudioAnalyzer {
     private var activeAnalysisCount = 0
     private var stagedSourceURLs: [String: URL] = [:]
     private var stagedSourceOrder: [String] = []
+    /// fix249 面B③ 分析 asset 复用：同一 trackKey 的
+    /// 4 个分析窗（头/尾各两窗）共用一个 AVURLAsset，
+    /// 资产属性（轨道/格式/时长）与底层连接只建一次，
+    /// 不再每窗新建 asset 重探远程文件。cap 2（pair
+    /// 两曲各一），LRU 淘汰；淘汰只断缓存引用，正在
+    /// 读取的窗由局部强引用保活。URL 或 headers 变了
+    /// （重解析换链/换腿 staged/本地缓存）即换新 asset。
+    private struct CachedAnalysisAsset {
+        let url: URL
+        let headers: [String: String]
+        let asset: AVURLAsset
+    }
+    private static let maximumCachedAssets = 2
+    private var cachedAssets: [String: CachedAnalysisAsset] = [:]
+    private var cachedAssetOrder: [String] = []
     private var model: MLModel?
     private var featureExtractor: BeatNet017FeatureExtractor?
     private let stagingDirectory: URL
@@ -308,6 +323,26 @@ actor AutoMix017AudioAnalyzer {
         outgoing: AutoMix017AnalysisRequest,
         incoming: AutoMix017AnalysisRequest
     ) async throws -> AutoMix017PairAnalysis {
+        // fix249 面B④：双远程改串行——两路远程直解/
+        // staging 并发是流量与解码峰值双叠（且与播放
+        // 流抢带宽）；任一本地（本地文件/staged/音乐
+        // 缓存已落盘）保持并发，本地解码不占网络、
+        // 串行只会拖长 seam 规划。串行序 outgoing 先
+        // （其尾窗是 seam 的近端证据），失败语义不变：
+        // 任一失败整 pair 失败、规划走既有回退档。
+        let outgoingRemote = await isRemoteDecode(outgoing)
+        let incomingRemote = await isRemoteDecode(incoming)
+        if outgoingRemote, incomingRemote {
+            let outgoingAnalysis =
+                try await analyzeFullTrack(outgoing)
+            try Task.checkCancellation()
+            let incomingAnalysis =
+                try await analyzeFullTrack(incoming)
+            return AutoMix017PairAnalysis(
+                outgoing: outgoingAnalysis,
+                incoming: incomingAnalysis
+            )
+        }
         async let outgoingAnalysis =
             analyzeFullTrack(outgoing)
         async let incomingAnalysis =
@@ -316,6 +351,28 @@ actor AutoMix017AudioAnalyzer {
             outgoing: try await outgoingAnalysis,
             incoming: try await incomingAnalysis
         )
+    }
+
+    /// fix249 面B③④：该请求最终是否走远程解码。
+    /// 本地文件、已 staged 文件、音乐缓存已落盘
+    /// （anyCachedFileURL 命中）都算本地；内存中已有
+    /// 全曲分析结果亦不解码，按本地计不拖串行。
+    private func isRemoteDecode(
+        _ request: AutoMix017AnalysisRequest
+    ) async -> Bool {
+        if request.source.url.isFileURL { return false }
+        if cachedFullTrackAnalyses[request.trackKey] != nil {
+            return false
+        }
+        if let stagedURL = stagedSourceURLs[request.trackKey],
+           FileManager.default.fileExists(atPath: stagedURL.path) {
+            return false
+        }
+        if await MusicCacheManager.shared
+            .anyCachedFileURL(playbackKey: request.trackKey) != nil {
+            return false
+        }
+        return true
     }
 
     /// Cache-only analysis lookup (fix223 item X3): the
@@ -1157,9 +1214,33 @@ actor AutoMix017AudioAnalyzer {
            ) {
             return try await extractFeatures(
                 from: stagedURL,
+                trackKey: request.trackKey,
+                headers: [:],
                 startTime: startTime,
                 duration: duration
             )
+        }
+
+        // fix249 面B③ 本地缓存优先：音乐缓存已落盘
+        // （播放镜像/预取完成件）时直接本地解码，零
+        // 远程流量、也不受 staging 计量门影响。缓存件
+        // 解码失败（文件被修剪/损坏）不吞错到底——
+        // 落回下方远程直解/staging 既有路径，AutoMix
+        // 行为不因缓存件坏掉而降级；取消照常上抛。
+        if !request.source.url.isFileURL,
+           let cachedURL = await MusicCacheManager.shared
+               .anyCachedFileURL(playbackKey: request.trackKey) {
+            do {
+                return try await extractFeatures(
+                    from: cachedURL,
+                    trackKey: request.trackKey,
+                    headers: [:],
+                    startTime: startTime,
+                    duration: duration
+                )
+            } catch {
+                try Task.checkCancellation()
+            }
         }
 
         // fix247: the remote direct-decode leg is
@@ -1171,8 +1252,13 @@ actor AutoMix017AudioAnalyzer {
         // metered-gated; if direct decode fails there,
         // the seam falls back to the plain fade.
         do {
+            // fix249 面B②：源 headers 透传到远程 asset
+            // （网易/QQ CDN 拒无头请求，此前分析直解
+            // 裸连失败后整曲 staging 兜底，白付整曲流量）。
             return try await extractFeatures(
                 from: request.source.url,
+                trackKey: request.trackKey,
+                headers: request.source.headers,
                 startTime: startTime,
                 duration: duration
             )
@@ -1188,6 +1274,8 @@ actor AutoMix017AudioAnalyzer {
             try Task.checkCancellation()
             return try await extractFeatures(
                 from: stagedURL,
+                trackKey: request.trackKey,
+                headers: [:],
                 startTime: startTime,
                 duration: duration
             )
@@ -1219,6 +1307,12 @@ actor AutoMix017AudioAnalyzer {
         var downloadRequest = URLRequest(url: request.source.url)
         downloadRequest.allowsExpensiveNetworkAccess = false
         downloadRequest.allowsConstrainedNetworkAccess = false
+        // fix249 面B②：staging 下载同样透传源 headers，
+        // 与直解 asset 同口径（拒无头请求的 CDN 不再
+        // 让兜底腿也 403）。
+        for (field, value) in request.source.headers {
+            downloadRequest.setValue(value, forHTTPHeaderField: field)
+        }
 
         let temporaryURL: URL
         let response: URLResponse
@@ -1315,6 +1409,39 @@ actor AutoMix017AudioAnalyzer {
         }
     }
 
+    /// fix249 面B②③：取（或建）该 trackKey 的分析
+    /// asset。远程 asset 带源 headers
+    /// （AVURLAssetHTTPHeaderFieldsKey，与播放格式
+    /// 探测同口径）；本地文件不带。命中同 URL+headers
+    /// 直接复用并刷新 LRU 序；cap 2 淘汰最旧。
+    private func analysisAsset(
+        trackKey: String,
+        url: URL,
+        headers: [String: String]
+    ) -> AVURLAsset {
+        if let cached = cachedAssets[trackKey],
+           cached.url == url,
+           cached.headers == headers {
+            cachedAssetOrder.removeAll { $0 == trackKey }
+            cachedAssetOrder.append(trackKey)
+            return cached.asset
+        }
+        let options: [String: Any]? =
+            !url.isFileURL && !headers.isEmpty
+            ? [AVURLAssetHTTPHeaderFieldsKey: headers]
+            : nil
+        let asset = AVURLAsset(url: url, options: options)
+        cachedAssets[trackKey] = CachedAnalysisAsset(
+            url: url, headers: headers, asset: asset)
+        cachedAssetOrder.removeAll { $0 == trackKey }
+        cachedAssetOrder.append(trackKey)
+        while cachedAssetOrder.count > Self.maximumCachedAssets {
+            let evicted = cachedAssetOrder.removeFirst()
+            cachedAssets.removeValue(forKey: evicted)
+        }
+        return asset
+    }
+
     /// Streams one window through the feature extractor
     /// (fix222 item 13): each sample buffer's PCM is fed
     /// to the streaming session and released, so peak
@@ -1322,6 +1449,8 @@ actor AutoMix017AudioAnalyzer {
     /// instead of the whole 32 s window.
     private func extractFeatures(
         from url: URL,
+        trackKey: String,
+        headers: [String: String],
         startTime: TimeInterval,
         duration: TimeInterval
     ) async throws -> BeatNet017Features {
@@ -1346,7 +1475,8 @@ actor AutoMix017AudioAnalyzer {
                     failed: !directDecodeCompleted)
             }
         }
-        let asset = AVURLAsset(url: url)
+        let asset = analysisAsset(
+            trackKey: trackKey, url: url, headers: headers)
         let tracks = try await asset.loadTracks(
             withMediaType: .audio
         )

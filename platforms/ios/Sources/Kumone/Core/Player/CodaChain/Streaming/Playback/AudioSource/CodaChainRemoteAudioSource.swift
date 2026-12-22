@@ -71,6 +71,23 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
     private let httpBody: Data?
     private let networkingClient: CodaChainNetworkingClient
     private var streamRequest: CodaChainNetworkDataStream?
+    /// fix249 面B① 流媒体背压：已入队待解析的字节记账。
+    /// 网络交付快于解析/渲染消费时（暂停、渲染缓冲满），
+    /// 队列曾无界堆积整曲字节（内存与流量双耗）；queuedBytes
+    /// 超高水位 suspend 网络任务、回落到低水位以下 resume，
+    /// 迟滞避免阈值附近反复启停。判定与 pause（suspend/
+    /// resume）、seek/close（generation）合并：用户暂停期间
+    /// 不 resume 网络（暂停预载封顶在高水位），旧 generation
+    /// 或已被替换的任务永不被误 resume——resume 只发给
+    /// 当初被 suspend 的同一任务且 generation 未变时。
+    private static let backpressureHighWaterBytes = 8 * 1024 * 1024
+    private static let backpressureLowWaterBytes = 2 * 1024 * 1024
+    private let backpressureLock = NSLock()
+    private var queuedBytes = 0
+    private var backpressureLatched = false
+    private var userSuspended = false
+    private var backpressureSuspendedRequest: CodaChainNetworkDataStream?
+    private var backpressureSuspendedGeneration = -1
     /// Advanced by every `close()` (and so every seek). A request keeps the
     /// value it was opened under; its events and the bytes it already queued
     /// are dropped once it no longer matches. Cancelling a request does not
@@ -233,6 +250,20 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
 
     public func close() {
         requestGeneration.write { $0 &+= 1 }
+        // fix249 面B①：close/seek 作废旧任务的同时清背压
+        // 账本——排队字节随 cancelAllOperations 一并作废，
+        // 新 generation 的任务由 doPerfomOpen 正常 resume，
+        // 不继承旧任务的 suspend 闩。userSuspended 一并清：
+        // 本源重开只经 seek（seek 的 transient suspend 由
+        // 新 generation 取代，队列由 close/response 解挂），
+        // 暂停态由播放器层持有，不在此跨 generation 残留。
+        backpressureLock.lock()
+        queuedBytes = 0
+        backpressureLatched = false
+        userSuspended = false
+        backpressureSuspendedRequest = nil
+        backpressureSuspendedGeneration = -1
+        backpressureLock.unlock()
         retrierTimeout.cancel()
         streamOperationQueue.isSuspended = false
         streamOperationQueue.cancelAllOperations()
@@ -263,11 +294,97 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
     }
 
     public func suspend() {
+        // fix249 面B①：只挂解析队列（既有语义不变，暂停
+        // 预载照旧）；网络任务等 queuedBytes 涨过高水位
+        // 才被背压 suspend，暂停期间背压不 resume 网络。
+        backpressureLock.lock()
+        userSuspended = true
+        backpressureLock.unlock()
         streamOperationQueue.isSuspended = true
     }
 
     public func resume() {
         streamOperationQueue.isSuspended = false
+        // fix249 面B①：解除用户暂停后，若队列已回落到
+        // 低水位以下且背压闩还挂着，当场 resume 被挂的
+        // 同一任务（generation 未变才发）；队列仍高于
+        // 低水位时由排空路径在跨过低水位时 resume。
+        backpressureLock.lock()
+        userSuspended = false
+        var toResume: CodaChainNetworkDataStream?
+        if backpressureLatched,
+           queuedBytes < Self.backpressureLowWaterBytes {
+            backpressureLatched = false
+            if let suspended = backpressureSuspendedRequest,
+               suspended === streamRequest,
+               backpressureSuspendedGeneration == requestGeneration.value {
+                toResume = suspended
+            }
+            backpressureSuspendedRequest = nil
+            backpressureSuspendedGeneration = -1
+        }
+        backpressureLock.unlock()
+        toResume?.resume()
+    }
+
+    /// fix249 面B① 入队记账：字节入解析队列时累计，超
+    /// 高水位闩住并 suspend 当前网络任务。闩已挂但任务
+    /// 尚未存在（初始数据先行）或已被同 generation 的
+    /// 新任务替换时，改挂当前任务（doPerfomOpen 开新
+    /// 任务时亦查闩，双保险）。
+    private func noteQueuedBytes(_ count: Int, generation: Int) {
+        guard count > 0 else { return }
+        backpressureLock.lock()
+        // 旧 generation 的迟到入队不记新账、不挂新闩
+        // （其操作执行时亦被 generation 检查丢弃）。
+        guard isCurrent(generation) else {
+            backpressureLock.unlock()
+            return
+        }
+        queuedBytes += count
+        var toSuspend: CodaChainNetworkDataStream?
+        if queuedBytes > Self.backpressureHighWaterBytes {
+            backpressureLatched = true
+            if let request = streamRequest,
+               backpressureSuspendedRequest !== request {
+                backpressureSuspendedRequest = request
+                backpressureSuspendedGeneration = generation
+                toSuspend = request
+            }
+        }
+        backpressureLock.unlock()
+        toSuspend?.suspend()
+    }
+
+    /// fix249 面B① 出队记账：操作真正执行（或同
+    /// generation 内被判定过期丢弃）时扣减；旧
+    /// generation 的残余操作不扣新账（close 已清零）。
+    /// 回落到低水位以下且非用户暂停时 resume 被挂的
+    /// 同一任务；身份或 generation 对不上只清闩、
+    /// 不误 resume 旧/新任务（新任务开时已查闩）。
+    private func noteDequeuedBytes(_ count: Int, generation: Int) {
+        guard count > 0 else { return }
+        backpressureLock.lock()
+        guard isCurrent(generation) else {
+            backpressureLock.unlock()
+            return
+        }
+        queuedBytes = max(0, queuedBytes - count)
+        var toResume: CodaChainNetworkDataStream?
+        if backpressureLatched,
+           queuedBytes < Self.backpressureLowWaterBytes,
+           !userSuspended {
+            backpressureLatched = false
+            if let suspended = backpressureSuspendedRequest,
+               suspended === streamRequest,
+               backpressureSuspendedGeneration == generation {
+                toResume = suspended
+            }
+            backpressureSuspendedRequest = nil
+            backpressureSuspendedGeneration = -1
+        }
+        backpressureLock.unlock()
+        toResume?.resume()
     }
 
     // MARK: Private
@@ -331,7 +448,7 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
                     let total = self.parsedHeaderOutput?.fileLength ?? 0
                     if total > 0, initial.count >= total {
                         let full = Data(initial.prefix(total))
-                        self.addStreamOperation(generation: generation) {
+                        self.addStreamOperation(generation: generation, byteCount: full.count) {
                             let audioCount = self.processAudio(data: full)
                             self.relativePosition += audioCount
                         }
@@ -341,7 +458,7 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
                         }
                         self.streamOperationQueue.isSuspended = false
                     } else {
-                        self.addStreamOperation(generation: generation) {
+                        self.addStreamOperation(generation: generation, byteCount: initial.count) {
                             let audioCount = self.processAudio(data: initial)
                             self.relativePosition += audioCount
                         }
@@ -362,12 +479,43 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
         guard isCurrent(generation) else { return }
         hasReceivedResponse = false
         let urlRequest = buildUrlRequest(with: activeURL, seekIfNeeded: seekOffset)
-        streamRequest = networkingClient.stream(request: urlRequest)
+        let task = networkingClient.stream(request: urlRequest)
             .responseStream { [weak self] event in
                 guard let self = self, self.isCurrent(generation) else { return }
                 self.handleResponse(event: event, generation: generation)
             }
-            .resume()
+        streamRequest = task
+        // fix249 面B①：同 generation 内初始数据已把队列
+        // 顶过高水位时，新开的流任务直接以 suspend 态
+        // 起步（身份登记为被挂任务，排空到低水位以下
+        // 由出队路径 resume）；闩挂着但队列已低于低水位
+        // 且非用户暂停时清闩正常 resume，不留无出队
+        // 事件可解的死闩。
+        backpressureLock.lock()
+        var startSuspended = false
+        if backpressureLatched, isCurrent(generation) {
+            if queuedBytes >= Self.backpressureLowWaterBytes {
+                backpressureSuspendedRequest = task
+                backpressureSuspendedGeneration = generation
+                startSuspended = true
+            } else if !userSuspended {
+                backpressureLatched = false
+                backpressureSuspendedRequest = nil
+                backpressureSuspendedGeneration = -1
+            }
+        }
+        backpressureLock.unlock()
+        if startSuspended {
+            // 先 resume 再 suspend：URLSessionTask 以挂起
+            // 计数管理启停，未启动任务直接 suspend 后
+            // 单次 resume 未必能启动；同线程连发两调用
+            // 净效果为已启动后被背压挂住，排空时单次
+            // resume 即可续流。
+            task.resume()
+            task.suspend()
+        } else {
+            task.resume()
+        }
 
         metadataStreamProcessor.delegate = self
     }
@@ -414,7 +562,7 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
             switch result {
             case let .success(value):
                 if let value {
-                    self.addStreamOperation(generation: generation) {
+                    self.addStreamOperation(generation: generation, byteCount: value.initialData.count) {
                         let audioCount = self.processAudio(data: value.initialData)
                         self.relativePosition += audioCount
                     }
@@ -469,7 +617,7 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
         }
         if let status = response.response?.statusCode, status >= 300 { return }
         if !audioData.isEmpty { consecutiveFailures = 0 }
-        addStreamOperation(generation: generation) { [weak self] in
+        addStreamOperation(generation: generation, byteCount: audioData.count) { [weak self] in
             guard let self = self else { return }
             if self.shouldTryParsingIcycastHeaders {
                 let (header, extractedAudio) = self.icycastHeadersProcessor.process(data: audioData)
@@ -692,9 +840,15 @@ class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
     /// - Parameter block: A closure to be executed
     /// Runs on the source's queue, after any `close()` issued before it, so
     /// the generation check there is the one that keeps stale bytes out.
-    private func addStreamOperation(generation: Int, _ block: @escaping () -> Void) {
+    private func addStreamOperation(generation: Int, byteCount: Int,
+                                    _ block: @escaping () -> Void) {
+        // fix249 面B①：入队即记账（超高水位 suspend 网络），
+        // 操作执行时出队扣账（回落低水位 resume）。
+        noteQueuedBytes(byteCount, generation: generation)
         let operation = BlockOperation { [weak self] in
-            guard let self, self.isCurrent(generation) else { return }
+            guard let self else { return }
+            self.noteDequeuedBytes(byteCount, generation: generation)
+            guard self.isCurrent(generation) else { return }
             block()
         }
         operation.qualityOfService = .userInitiated
