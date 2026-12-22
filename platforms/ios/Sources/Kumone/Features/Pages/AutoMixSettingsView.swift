@@ -12,7 +12,7 @@ struct AutoMixSettingsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Spacing.section) {
+            VStack(alignment: .leading, spacing: 16) {
                 masterGroup
                 modeGroup
                 transitionGroup
@@ -55,18 +55,18 @@ struct AutoMixSettingsView: View {
         _ title: String,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+        VStack(alignment: .leading, spacing: 7) {
             Text(title)
                 .font(AppFont.font(.headline))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, Theme.Spacing.xxl)
-            VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
+            VStack(alignment: .leading, spacing: 10) {
                 content()
             }
             .padding(.horizontal, Theme.Spacing.page)
-            .padding(.vertical, Theme.Spacing.page)
+            .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(cardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
+            .background(cardFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
     }
 
@@ -233,7 +233,7 @@ struct AutoMixSettingsView: View {
             HStack {
                 Text("分析失败")
                 Spacer()
-                Picker("分析失败时", selection: $prefs.fallbackBehavior) {
+                Picker("分析失败", selection: $prefs.fallbackBehavior) {
                     ForEach(AutoMixFallbackBehavior.allCases) { fallback in
                         Text(fallback.title).tag(fallback)
                     }
@@ -241,7 +241,7 @@ struct AutoMixSettingsView: View {
                 .pickerStyle(.menu)
                 .labelsHidden()
                 .settingFeedback(of: prefs.fallbackBehavior, message: { (fallback: AutoMixFallbackBehavior) in
-                    "分析失败时已设置为\(fallback.title)"
+                    "分析失败已设置为\(fallback.title)"
                 })
             }
             caption(prefs.fallbackBehavior.description)

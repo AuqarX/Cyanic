@@ -14,6 +14,33 @@ struct SettingsItemDivider: View {
     }
 }
 
+/// fix260 合并页：顶部液态分段切换两组设置，各组保留
+/// 自身滚动与搜索脚手架，避免嵌套滚动。
+struct MergedSettingsPage<First: View, Second: View>: View {
+    let firstTitle: String
+    let secondTitle: String
+    @ViewBuilder let first: () -> First
+    @ViewBuilder let second: () -> Second
+    @State private var selection = 0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("", selection: $selection) {
+                Text(firstTitle).tag(0)
+                Text(secondTitle).tag(1)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            if selection == 0 {
+                first()
+            } else {
+                second()
+            }
+        }
+    }
+}
+
 #if os(iOS)
 /// 设置以底部浮出 sheet 呈现（MeloX 形态）：large 全屏档位贴边
 /// （非 large 档位在 iOS 26 下是带边距的浮动卡片，会露出下层页面）、
@@ -160,7 +187,7 @@ struct SettingsView: View {
                         }
                     }
                 } else {
-                    let matchedPages = SettingsPage.allCases.filter { isPageVisible($0) }
+                    let matchedPages = Self.sections.flatMap(\.pages).filter { isPageVisible($0) }
                     if matchedPages.isEmpty && !isRestoreRowVisible {
                         Text("没有找到匹配的设置项")
                             .font(AppFont.font(.subheadline))
@@ -445,29 +472,31 @@ struct SettingsView: View {
             switch page {
             case .lyrics:
                 LyricsSettingsView()
-            case .systemLyrics:
-                SystemPlaybackSettingsView {
-                    lockScreenAppearanceGroup
+            case .systemLyrics, .floatingLyrics:
+                // fix260：锁屏与悬浮歌词同页，分段切换两组。
+                MergedSettingsPage(firstTitle: "锁屏歌词", secondTitle: "悬浮窗") {
+                    SystemPlaybackSettingsView {
+                        lockScreenAppearanceGroup
+                    }
+                } second: {
+                    FloatingLyricsSettingsView()
                 }
-            case .floatingLyrics:
-                FloatingLyricsSettingsView()
             case .autoMix:
                 AutoMixSettingsView()
-            case .plugins:
-                // Coda 形态：设置里直达「自定义源管理」页，
-                // 不再经旧「音乐插件源」中间页与 sheet。
-                CodaChainCustomSourcesView(showsDoneButton: false)
-            case .pluginManager:
-                // 插件 A 方案阶段2：Coda 插件宿主的管理界面
-                // （源/安装/三态/日志/卸载），平台职责阶段3 接管。
-                PluginManagerView()
+            case .plugins, .pluginManager:
+                // fix260：音源与插件同页，分段切换两组。
+                MergedSettingsPage(firstTitle: "自定义源", secondTitle: "插件") {
+                    CodaChainCustomSourcesView(showsDoneButton: false)
+                } second: {
+                    PluginManagerView()
+                }
             case .batteryUsage:
                 // fix204：电池用量详情页（入口行在设置列表，
                 // 分析内容点进二级页才展开）。
                 BatteryUsageView()
             default:
                 ScrollView {
-                    VStack(alignment: .leading, spacing: Theme.Spacing.huge) {
+                    VStack(alignment: .leading, spacing: 16) {
                         pageGroups(page)
                         if !page.groups.contains(where: { isGroupVisible($0) }) {
                             Text("没有找到匹配的设置项")
@@ -545,6 +574,8 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
         case .playerInterface:
+            // fix260：播放行为（原第 3 板块）放最上面。
+            playbackBehaviorGroup
             playerBackgroundGroup
             melismaControlsGroup
             playerScreenGroup
@@ -575,9 +606,8 @@ struct SettingsView: View {
         case .storage:
             storageGroup
             backupGroup
-        case .pageAndTabBar:
+        case .pageAndTabBar, .general:
             pageAndTabBarGroup
-        case .general:
             generalGroup
             wallpaperGroup
         case .about:
@@ -603,18 +633,19 @@ struct SettingsView: View {
         @ViewBuilder content: () -> Content
     ) -> some View {
         if isGroupVisible(title) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+            // fix260 紧凑版：标题距 7、卡内边距 10、圆角 16。
+            VStack(alignment: .leading, spacing: 7) {
                 Text(title)
                     .font(AppFont.font(.headline))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, Theme.Spacing.xxl)
-                VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
+                VStack(alignment: .leading, spacing: 10) {
                     content()
                 }
                 .padding(.horizontal, Theme.Spacing.page)
-                .padding(.vertical, Theme.Spacing.page)
+                .padding(.vertical, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(settingsCardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
+                .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
         }
     }
@@ -806,7 +837,7 @@ struct SettingsView: View {
         SettingsItemDivider()
         Toggle("省电渲染", isOn: $appSettings.powerSavingRenderEnabled)
             .settingFeedback(of: appSettings.powerSavingRenderEnabled, name: "省电渲染")
-        Text("开启后与系统低电量、设备发热同列受限状态：背景降至 12fps、歌词 30fps、背景像素封顶，非必要分析与预取延迟。关闭时不影响现行画质。")
+        Text("受限时降低背景与歌词帧率、延迟非必要分析与预取。")
             .font(AppFont.font(.caption))
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
@@ -835,7 +866,7 @@ struct SettingsView: View {
         @Bindable var appSettings = appSettings
         Toggle("物理弹簧播放控件", isOn: $appSettings.melismaControlsEnabled)
             .settingFeedback(of: appSettings.melismaControlsEnabled, name: "物理弹簧播放控件")
-        Text("播放/暂停形变与上一曲/下一曲三箭头接力由 MelismaKit 的 Core Animation 弹簧驱动；关闭时回退经典字形按钮。")
+        Text("播放/暂停与切歌的弹簧形变动效；关闭回退经典按钮。")
             .font(AppFont.font(.caption))
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
@@ -844,7 +875,7 @@ struct SettingsView: View {
             HStack {
                 Text("触感反馈")
                 Spacer()
-                Picker("触觉反馈", selection: $appSettings.melismaControlHaptics) {
+                Picker("触感反馈", selection: $appSettings.melismaControlHaptics) {
                     ForEach(MelismaControlHaptics.allCases) { haptics in
                         Text(haptics.title).tag(haptics)
                     }
@@ -852,7 +883,7 @@ struct SettingsView: View {
                 .pickerStyle(.menu)
                 .labelsHidden()
                 .settingFeedback(of: appSettings.melismaControlHaptics, message: { (haptics: MelismaControlHaptics) in
-                    "触觉反馈已切换为\(haptics.title)"
+                    "触感反馈已切换为\(haptics.title)"
                 })
             }
             SettingsItemDivider()
@@ -888,7 +919,7 @@ struct SettingsView: View {
         SettingsItemDivider()
         Toggle("单画布舞台", isOn: $appSettings.melismaStageEnabled)
             .settingFeedback(of: appSettings.melismaStageEnabled, name: "单画布舞台")
-        Text("流体背景与歌词在同一 Metal 画布合成。MelismaKit 歌词渲染开启且歌词列可见时生效（竖屏歌词态、横屏歌词列与宽屏双栏）；背景参数跟随上方背景设置，音乐响应随播放电平驱动。")
+        Text("流体背景与歌词同层合成，音乐响应随电平驱动。")
             .font(AppFont.font(.caption))
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
@@ -1115,7 +1146,7 @@ struct SettingsView: View {
                 let loaded = await StorageSpaceManager.shared.snapshot()
                 storageTotalText = StorageSpaceManager.formatBytes(loaded.totalBytes)
             }
-            Text("查看 Cyanic 占用、清理数据与音乐缓存、设置数据与音乐缓存上限。")
+            Text("占用、清理与缓存上限。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             SettingsItemDivider()
@@ -1145,7 +1176,7 @@ struct SettingsView: View {
         settingsGroupCard("数据备份与恢复") {
             Toggle("自动备份到 iCloud", isOn: $backupStore.automaticICloudBackup)
                 .settingFeedback(of: backupStore.automaticICloudBackup, name: "自动备份到 iCloud")
-            Text("只备份收藏、歌单和应用设置；账号 Cookie、Token 和密码不会导出或上传。未启用 iCloud 时仍可使用文件备份。")
+            Text("只备份收藏、歌单和应用设置；登录凭证和密码不会导出或上传。未启用 iCloud 时仍可使用文件备份。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1554,12 +1585,13 @@ struct SettingsView: View {
         var id: String { title }
     }
 
+    // fix260：4 板块 9 页（播放行为并入播放页、悬浮窗并入锁屏、
+    // 自定义源与插件并页、页面标签栏并入外观、电池用量移外观与性能）。
     private static let sections: [SettingsSection] = [
-        SettingsSection(title: "播放器", pages: [.playbackAudio, .autoMix, .playerInterface, .lyrics]),
-        SettingsSection(title: "系统与扩展歌词", pages: [.systemLyrics, .floatingLyrics]),
-        SettingsSection(title: "内容与存储", pages: [.plugins, .pluginManager, .storage]),
-        SettingsSection(title: "界面与应用", pages: [.pageAndTabBar, .general]),
-        SettingsSection(title: "关于与开发", pages: [.about, .batteryUsage])
+        SettingsSection(title: "播放", pages: [.playerInterface, .autoMix, .lyrics, .systemLyrics]),
+        SettingsSection(title: "音源与数据", pages: [.plugins, .storage]),
+        SettingsSection(title: "外观与性能", pages: [.general, .batteryUsage]),
+        SettingsSection(title: "关于", pages: [.about])
     ]
 
     enum SettingsPage: String, CaseIterable, Identifiable, Hashable {
@@ -1583,15 +1615,15 @@ struct SettingsView: View {
             switch self {
             case .playbackAudio: return "播放行为"
             case .autoMix: return "AutoMix"
-            case .playerInterface: return "播放器界面"
+            case .playerInterface: return "播放"
             case .lyrics: return "歌词"
-            case .systemLyrics: return "系统歌词显示"
+            case .systemLyrics: return "锁屏与悬浮歌词"
             case .floatingLyrics: return "悬浮窗歌词"
-            case .plugins: return "自定义源管理"
+            case .plugins: return "音源与插件"
             case .pluginManager: return "插件"
             case .storage: return "存储管理"
             case .pageAndTabBar: return "页面与标签栏"
-            case .general: return "通用"
+            case .general: return "外观与界面"
             case .about: return "关于 Cyanic"
             case .batteryUsage: return "电池用量"
             }
@@ -1618,18 +1650,18 @@ struct SettingsView: View {
         var summary: String {
             switch self {
             case .playbackAudio: return "同时播放、淡入淡出、续播与耳机暂停"
-            case .autoMix: return "歌曲之间平滑过渡"
-            case .playerInterface: return "播放器界面背景屏幕常亮"
+            case .autoMix: return "混音方式、过渡长度与分析"
+            case .playerInterface: return "播放行为、背景封面与屏幕常亮"
             case .lyrics: return "外观、内容、交互与动画"
-            case .systemLyrics: return "锁屏与控制中心歌词、实时活动与通知"
+            case .systemLyrics: return "锁屏歌词、实时活动、悬浮窗与通知"
             case .floatingLyrics: return "画中画悬浮歌词的显示与字号"
-            case .plugins: return "导入脚本、管理自定义音源"
+            case .plugins: return "自定义音源、插件源与平台插件"
             case .pluginManager: return "插件源、平台插件与权限管理"
             case .storage: return "缓存、下载与数据备份"
             case .pageAndTabBar: return "底栏、液态模式与刷新率"
-            case .general: return "主题、强调色、语言、字体与壁纸"
+            case .general: return "主题、底栏、字体与壁纸"
             case .about: return "版本与诊断日志"
-            case .batteryUsage: return "播放、封面、JS 与网络的能耗归因"
+            case .batteryUsage: return "耗电去向与能耗报告"
             }
         }
 
@@ -1637,15 +1669,15 @@ struct SettingsView: View {
             switch self {
             case .playbackAudio: return ["播放行为"]
             case .autoMix: return ["AutoMix"]
-            case .playerInterface: return ["背景与封面", "屏幕"]
+            case .playerInterface: return ["播放行为", "背景与封面", "Melisma 播放控件", "屏幕"]
             case .lyrics: return ["歌词"]
-            case .systemLyrics: return ["系统歌词显示"]
+            case .systemLyrics: return ["锁屏与悬浮歌词", "悬浮窗歌词"]
             case .floatingLyrics: return ["悬浮窗歌词"]
-            case .plugins: return ["自定义源管理"]
+            case .plugins: return ["音源与插件", "自定义源管理", "插件"]
             case .pluginManager: return ["插件"]
             case .storage: return ["存储管理", "数据备份与恢复"]
             case .pageAndTabBar: return ["页面与标签栏"]
-            case .general: return ["通用", "壁纸"]
+            case .general: return ["页面与标签栏", "通用", "壁纸"]
             case .about: return ["关于 Cyanic"]
             case .batteryUsage: return ["电池用量"]
             }
@@ -1660,7 +1692,7 @@ struct SettingsView: View {
             isPresented: $isExportingBackup,
             document: exportDocument,
             contentType: .json,
-            defaultFilename: "EchoMusic-Backup"
+            defaultFilename: "Cyanic-Backup"
         ) { result in
             switch result {
             case .success:

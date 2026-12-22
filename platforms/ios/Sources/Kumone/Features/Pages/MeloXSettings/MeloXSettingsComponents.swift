@@ -17,10 +17,10 @@ struct MeloXSettingsScaffold<Content: View>: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Spacing.huge) {
+            VStack(alignment: .leading, spacing: 16) {
                 content()
             }
-            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.horizontal, 16)
             .padding(.top, Theme.Spacing.xxl)
             .padding(.bottom, searchQuery == nil ? 24 : 88)
         }
@@ -94,22 +94,22 @@ struct MeloXSettingsCard<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+        VStack(alignment: .leading, spacing: 7) {
             if let title {
                 Text(title)
                     .font(AppFont.font(.headline))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, Theme.Spacing.xxl)
             }
-            VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
+            VStack(alignment: .leading, spacing: 10) {
                 content()
             }
             .padding(.horizontal, Theme.Spacing.page)
-            .padding(.vertical, Theme.Spacing.page)
+            .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 Color(uiColor: .secondarySystemGroupedBackground),
-                in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
             )
             if let footer {
                 footer
@@ -141,7 +141,7 @@ struct MeloXSettingsListCard<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+        VStack(alignment: .leading, spacing: 7) {
             if let title {
                 Text(title)
                     .font(AppFont.font(.headline))
@@ -153,7 +153,7 @@ struct MeloXSettingsListCard<Content: View>: View {
             }
             .background(
                 Color(uiColor: .secondarySystemGroupedBackground),
-                in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
             )
             if let footerText {
                 Text(footerText)
@@ -209,7 +209,7 @@ struct MeloXSettingsNavRowLabel: View {
         }
         .padding(.horizontal, Theme.Spacing.page)
         .padding(.vertical, Theme.Spacing.xxl)
-        .frame(minHeight: 68)
+        .frame(minHeight: 46)
         .contentShape(.rect)
     }
 }
