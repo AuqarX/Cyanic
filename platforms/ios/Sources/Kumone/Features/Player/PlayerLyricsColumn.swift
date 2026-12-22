@@ -38,8 +38,22 @@ extension NowPlayingView {
     }
 
     /// 接收各槽位实测高度并合并（消失的槽位保留旧值）。
+    /// 评论态控件簇只剩四功能键、实测高骤减（fix256）：
+    /// 控件槽位在评论态不吸收小高度，保留完整簇实测值。
+    /// 否则返回封面页首帧 topSpace 按小高度计算、封面组
+    /// 最小高与回插的完整控件簇叠加溢出整屏，呈现层
+    /// .resizes 把整卡缩放露底（顶部白带+底部 tab 栏
+    /// 闪现、封面与控件重影、四功能键被顶移）。保留完整
+    /// 值后开合两向布局总高恒定，四功能键底锚零位移；
+    /// 评论态内旋转/字号变化的高度更新延到退出评论后
+    /// 首帧吸收（兜底值覆盖冷启动直达评论的极端情形）。
     func absorbMeasuredHeights(_ values: [PlayerHeightSlot: CGFloat]) {
         for (slot, height) in values where height > 0 {
+            if showCommentsOnMobile,
+               slot == .appleMusicControls
+                || slot == .landscapeControls {
+                continue
+            }
             playerMeasuredHeights[slot] = height
         }
     }
@@ -356,9 +370,12 @@ extension NowPlayingView {
 
     /// 评论开合（fix239）：评论区渐隐浮现/淡出，
     /// 播放控件渐隐消失/恢复，同一动画事务；
-    /// 封面/歌名行形变与歌词态同口径。
+    /// 封面/歌名行形变与歌词态同口径。动画曲线与
+    /// 歌词/队列开合同用形变曲线（fix256）：此前
+    /// 独用 smooth，与封面/头部隐式形变曲线不一致，
+    /// 返回时评论淡出与封面展开两速叠加成重影。
     func toggleAppleMusicComments() {
-        withAnimation(Theme.Animation.smooth) {
+        withAnimation(ImmersiveArtworkTransition.animation) {
             if showCommentsOnMobile {
                 showCommentsOnMobile = false
             } else {

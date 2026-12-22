@@ -774,6 +774,15 @@ struct NowPlayingView: View {
             .frame(maxWidth: .infinity)
             .frame(height: contentHeight)
 
+            // 评论态控件簇变矮（fix256）：弹性占位吸收
+            // 高度差，头部/内容区与四功能键位置全程
+            // 固定；非评论态不挂占位，布局与原口径一致。
+            // contentHeight 公式已预扣三段间距，含占位
+            // 的总高恰好填满，不溢出不露底。
+            if showCommentsOnMobile {
+                Spacer(minLength: Theme.Spacing.none)
+            }
+
             autoHideControls {
                 VStack(spacing: Theme.Spacing.sm) {
                     if !showCommentsOnMobile {
