@@ -31,6 +31,12 @@ final class HomeWidgetStatePublisher {
     private var lastNext: Track?
     private var lastArtworkData: Data?
     private var lastDuration: TimeInterval = 0
+    // fix245：锚点推进速率（本体 timelineEffectiveRate
+    // 同口径，出声=倍速、缓冲/暂停=0）。lastRate 供
+    // 心跳/重发拼 payload，lastFlushedRate 供硬变更
+    // 判定（速率翻转即时 reload，不等心跳）。
+    private var lastRate: Double = 0
+    private var lastFlushedRate: Double = 0
     // fix241-C ①：心跳瘦身缓存——上次全量 publish
     // 算好的签名分量与原始音量，心跳拍直接拼签名
     // 与 payload，不再跑 publish 前半程（封面指纹
@@ -74,6 +80,7 @@ final class HomeWidgetStatePublisher {
         let trackName: String
         let isPlaying: Bool
         let isFavorite: Bool
+        let rate: Double
         // fix221：心跳写只刷新共享区新鲜度，不重载
         // timeline、不刷发布日志。
         let suppressReload: Bool
@@ -161,11 +168,11 @@ final class HomeWidgetStatePublisher {
 
     private func republishCached() {
         guard let track = lastTrack else { return }
-        let elapsed = lastIsPlaying
-            ? anchorElapsed + Date().timeIntervalSince(anchorDate)
-            : anchorElapsed
+        let elapsed = anchorElapsed
+            + Date().timeIntervalSince(anchorDate) * lastRate
         publish(track: track, isPlaying: lastIsPlaying,
                 duration: lastDuration, elapsed: elapsed,
+                rate: lastRate,
                 artworkData: lastArtworkData, next: lastNext,
                 reanchor: true)
     }
@@ -218,13 +225,28 @@ final class HomeWidgetStatePublisher {
         // 口径用缓存分量拼并消费，下一次真实 publish
         // 不因锚点已推进而误判签名变化多刷一轮。
         let now = Date()
-        let elapsed = anchorElapsed
-            + now.timeIntervalSince(anchorDate)
+        // fix245：心跳锚点回读本体真实位置，不再靠
+        // 自身锚点 1x 外推——旧口径缓冲/倍速/引擎
+        // 漂移全累积进小组件进度，与播放页分叉。
+        // estimatedPlaybackTime 读外推时钟（位置环
+        // 100ms 喂入、零引擎查询），与播放页进度同源；
+        // 速率读 timelineEffectiveRate 同口径。心跳
+        // 频次不变（10 秒），回读零新增唤醒。
+        let bodyElapsed = PlayerService.shared.estimatedPlaybackTime(at: now)
+        // 拖动进度预览期本体位置冻结在预览点，速率
+        // 同归零，防心跳误判漂移逐拍 reload。
+        let bodyRate = PlayerService.shared.isScrubbing
+            ? 0 : PlayerService.shared.timelineEffectiveRate
+        let extrapolated = anchorElapsed
+            + now.timeIntervalSince(anchorDate) * lastRate
+        let drift = abs(bodyElapsed - extrapolated)
+        let rateChanged = abs(bodyRate - lastRate) > 0.001
         let clampedElapsed = min(
-            max(elapsed, 0),
-            lastDuration > 0 ? lastDuration : max(elapsed, 0))
+            max(bodyElapsed, 0),
+            lastDuration > 0 ? lastDuration : max(bodyElapsed, 0))
         anchorElapsed = clampedElapsed
         anchorDate = now
+        lastRate = bodyRate
         var payload: [String: Any] = [
             "trackKey": track.playbackKey,
             "title": track.name,
@@ -234,6 +256,7 @@ final class HomeWidgetStatePublisher {
             "duration": lastDuration,
             "anchorElapsed": anchorElapsed,
             "anchorEpoch": anchorDate.timeIntervalSince1970,
+            "rate": bodyRate,
             "artworkFingerprint": parts.fingerprint,
             "updatedEpoch": now.timeIntervalSince1970,
             "isFavorite": parts.isFavorite,
@@ -282,6 +305,7 @@ final class HomeWidgetStatePublisher {
             lastNext?.playbackKey ?? "",
             String(format: "%.1f", anchorElapsed),
             String(Int(anchorDate.timeIntervalSince1970)),
+            String(format: "%.3f", bodyRate),
             String(format: "%.1f", lastDuration),
             parts.platform ?? "",
             parts.isFavorite ? "1" : "0",
@@ -289,14 +313,22 @@ final class HomeWidgetStatePublisher {
             parts.volumeQuantized
         ].joined(separator: "|")
         lastFlushDate = now
-        // fix244：每 12 拍（约 120 秒）主动 reload
-        // 一次作安全网——timeline 恢复原本只靠
-        // policy 重读，WidgetKit 预算延迟时预置
-        // 暂停 entry 会一直显示（无故暂停主因）。
-        // 主动 reload 与 policy 双路，任一到达即
-        // 续上自走；120 秒一发不显著吃预算。
+        lastFlushedRate = bodyRate
+        // fix245：漂移 >1 秒或速率翻转（缓冲进出/
+        // 倍速变化漏发）本拍即 reload 纠正，小组件
+        // 与本体差收敛到 ≤1 秒；正常稳态不 reload。
+        // 耗电抵消（用户 11:47 硬约束净增 ≤0）：
+        // 纠正 reload 重置安全 reload 计数、替代
+        // 下一次安全 reload，且安全 reload 由每
+        // 12 拍（120 秒）放宽到每 24 拍（240 秒）
+        // 减半——稳态 reload 频次净减，异常纠正
+        // 由减半额度覆盖。心跳写频次不变。
         heartbeatBeatCount += 1
-        if heartbeatBeatCount >= 12 {
+        if drift > 1 || rateChanged {
+            heartbeatBeatCount = 0
+            WidgetCenter.shared.reloadTimelines(
+                ofKind: Self.widgetKind)
+        } else if heartbeatBeatCount >= 24 {
             heartbeatBeatCount = 0
             WidgetCenter.shared.reloadTimelines(
                 ofKind: Self.widgetKind)
@@ -306,7 +338,8 @@ final class HomeWidgetStatePublisher {
     /// 发布当前播放状态。`track` 为 nil 时保留上一份快照
     /// （小组件空态显示上次那首、点按续播）。
     func publish(track: Track?, isPlaying: Bool, duration: TimeInterval,
-                 elapsed: TimeInterval, artworkData: Data?,
+                 elapsed: TimeInterval, rate: Double,
+                 artworkData: Data?,
                  next: Track?, reanchor: Bool) {
         guard let track else { return }
         let now = Date()
@@ -320,22 +353,34 @@ final class HomeWidgetStatePublisher {
         let effectiveDuration = rawDuration.isFinite ? max(rawDuration, 0) : 0
         let clampedElapsed = min(safeElapsed,
                                  effectiveDuration > 0 ? effectiveDuration : safeElapsed)
+        // fix245：速率净化——非有限/负值按 0（冻结），
+        // 暂停态恒 0，与本体 timelineEffectiveRate 同口径。
+        let safeRate = (isPlaying && rate.isFinite) ? max(rate, 0) : 0
 
         // fix222 面 C：seek 跳变判定（硬变更）——同曲
         // 同播放态下，新位置与旧锚点外推位置差 >1.5s
         // 即 seek；republishCached 的重锚位置就是外推
         // 值，差≈0，不误判。须在锚点更新前取旧值。
-        let extrapolatedElapsed = lastIsPlaying
-            ? anchorElapsed + now.timeIntervalSince(anchorDate)
-            : anchorElapsed
+        let extrapolatedElapsed = anchorElapsed
+            + now.timeIntervalSince(anchorDate) * lastRate
         let isSeekJump = track.playbackKey == lastTrackKey
             && isPlaying == lastIsPlaying
             && abs(clampedElapsed - extrapolatedElapsed) > 1.5
+        // fix245：漂移纠正——非重锚发布（歌词行同步点）
+        // 携带的本体位置与锚点外推差 >1 秒时强制重锚，
+        // 锚点不再靠硬事件才纠正；差 ≤1 秒维持旧锚点
+        // 不打扰自走（签名守卫照常吞掉）。
+        let isDriftCorrection = track.playbackKey == lastTrackKey
+            && abs(clampedElapsed - extrapolatedElapsed) > 1
 
-        if reanchor || track.playbackKey != lastTrackKey || isPlaying != lastIsPlaying {
+        if reanchor || track.playbackKey != lastTrackKey
+            || isPlaying != lastIsPlaying
+            || abs(safeRate - lastRate) > 0.001
+            || isDriftCorrection {
             anchorElapsed = clampedElapsed
             anchorDate = now
         }
+        lastRate = safeRate
         lastTrackKey = track.playbackKey
         lastIsPlaying = isPlaying
         lastTrack = track
@@ -363,6 +408,7 @@ final class HomeWidgetStatePublisher {
             next?.playbackKey ?? "",
             String(format: "%.1f", anchorElapsed),
             String(Int(anchorDate.timeIntervalSince1970)),
+            String(format: "%.3f", safeRate),
             String(format: "%.1f", effectiveDuration),
             platform ?? "",
             isFavorite ? "1" : "0",
@@ -419,6 +465,7 @@ final class HomeWidgetStatePublisher {
             "duration": effectiveDuration,
             "anchorElapsed": anchorElapsed,
             "anchorEpoch": anchorDate.timeIntervalSince1970,
+            "rate": safeRate,
             "artworkFingerprint": fingerprint,
             "updatedEpoch": now.timeIntervalSince1970,
             "isFavorite": isFavorite,
@@ -450,12 +497,17 @@ final class HomeWidgetStatePublisher {
             trackName: track.name,
             isPlaying: isPlaying,
             isFavorite: isFavorite,
+            rate: safeRate,
             suppressReload: suppressReload)
+        // fix245：速率翻转（缓冲进出/倍速）与漂移纠正
+        // 同为硬变更即时 flush+reload，不等合并窗/心跳。
         let isHardChange = isSeekJump
+            || isDriftCorrection
             || pending.trackKey != lastFlushedTrackKey
             || pending.isPlaying != lastFlushedIsPlaying
             || pending.fingerprint != lastFlushedFingerprint
             || pending.isFavorite != lastFlushedIsFavorite
+            || abs(pending.rate - lastFlushedRate) > 0.001
         if isHardChange || now.timeIntervalSince(lastFlushDate) >= 0.3 {
             pendingFlushTask?.cancel()
             pendingFlushTask = nil
@@ -495,6 +547,7 @@ final class HomeWidgetStatePublisher {
         lastFlushedIsPlaying = pending.isPlaying
         lastFlushedFingerprint = pending.fingerprint
         lastFlushedIsFavorite = pending.isFavorite
+        lastFlushedRate = pending.rate
         lastFlushDate = Date()
         // fix221：心跳写不刷发布日志（每 10 秒一条无信息量，
         // 失败日志不受影响照常出）、不重载 timeline

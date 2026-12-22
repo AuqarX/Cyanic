@@ -23,6 +23,13 @@ struct NowPlayingWidgetState: Codable, Sendable {
     /// timerInterval 从锚点自外推，不逐秒刷新。
     var anchorElapsed: Double
     var anchorEpoch: Double
+    /// fix245：锚点推进速率，与本体 timelineEffectiveRate
+    /// 同口径——真正出声时为倍速（0.5–2.0），缓冲/加载/
+    /// seek 未落地/暂停时为 0。旧口径状态无速率字段，
+    /// 小组件恒按 1x 外推：缓冲时本体冻结小组件假跑、
+    /// 倍速时两边分叉（用户 2026-12-22 11:45 定版：
+    /// 播放页多少进度小组件就多少）。
+    var rate: Double
     /// 封面指纹（曲目 key + 内容哈希），扩展据此判封面新旧。
     var artworkFingerprint: String
     var nextTitle: String?
@@ -43,19 +50,34 @@ struct NowPlayingWidgetState: Codable, Sendable {
 
     var anchorDate: Date { Date(timeIntervalSince1970: anchorEpoch) }
 
-    /// 虚拟起播时刻：进度自走区间下界。
-    var virtualStartDate: Date { anchorDate.addingTimeInterval(-anchorElapsed) }
+    /// 有效推进速率：播放态且 rate>0 才推进。
+    var effectiveRate: Double { isPlaying ? max(rate, 0) : 0 }
+
+    /// 虚拟起播时刻：进度自走区间下界（按速率折算，
+    /// rate=0 时无自走区间、返回锚点时刻）。
+    var virtualStartDate: Date {
+        guard effectiveRate > 0 else { return anchorDate }
+        return anchorDate.addingTimeInterval(-anchorElapsed / effectiveRate)
+    }
+
+    /// 投影曲终时刻（按速率折算）；不推进时为 nil。
+    var projectedEndDate: Date? {
+        guard effectiveRate > 0, duration > 0 else { return nil }
+        return anchorDate.addingTimeInterval(
+            max(duration - anchorElapsed, 0) / effectiveRate)
+    }
 
     var progressFraction: Double {
         guard duration > 0 else { return 0 }
         return min(max(anchorElapsed / duration, 0), 1)
     }
 
-    /// 播放中的自走进度区间；暂停或时长未知时为 nil（静态显示）。
+    /// 播放中的自走进度区间；暂停/缓冲冻结（rate=0）或
+    /// 时长未知时为 nil（静态显示，与本体同冻结）。
     var progressRange: ClosedRange<Date>? {
-        guard isPlaying, duration > 0 else { return nil }
+        guard effectiveRate > 0, duration > 0,
+              let end = projectedEndDate else { return nil }
         let start = virtualStartDate
-        let end = start.addingTimeInterval(duration)
         guard end > start else { return nil }
         return start...end
     }
@@ -64,18 +86,16 @@ struct NowPlayingWidgetState: Codable, Sendable {
     /// 日期取数）：播放中按虚拟起播时刻外推，暂停取锚点。
     func fraction(at date: Date) -> Double {
         guard duration > 0 else { return 0 }
-        let elapsed = isPlaying
-            ? date.timeIntervalSince(virtualStartDate)
-            : anchorElapsed
+        let elapsed = anchorElapsed
+            + date.timeIntervalSince(anchorDate) * effectiveRate
         return min(max(elapsed / duration, 0), 1)
     }
 
     /// 某时刻的已播秒数（fix192 大尺寸时间标签按 entry 日期）。
     func elapsedSeconds(at date: Date) -> Double {
         guard duration > 0 else { return anchorElapsed }
-        let value = isPlaying
-            ? date.timeIntervalSince(virtualStartDate)
-            : anchorElapsed
+        let value = anchorElapsed
+            + date.timeIntervalSince(anchorDate) * effectiveRate
         return min(max(value, 0), duration)
     }
 
@@ -110,9 +130,8 @@ struct NowPlayingWidgetState: Codable, Sendable {
     /// timeline 时域收紧到此时刻重读，不再自走到曲终。
     var freshnessDeadline: Date {
         var deadline = updatedDate.addingTimeInterval(Self.freshnessWindow)
-        if duration > 0 {
-            deadline = min(deadline,
-                           virtualStartDate.addingTimeInterval(duration + Self.endGrace))
+        if let end = projectedEndDate {
+            deadline = min(deadline, end.addingTimeInterval(Self.endGrace))
         }
         return deadline
     }
@@ -132,8 +151,8 @@ struct NowPlayingWidgetState: Codable, Sendable {
         if age >= Self.freshnessWindow {
             return true
         }
-        if duration > 0, age > Self.heartbeatInterval,
-           now >= virtualStartDate.addingTimeInterval(duration + Self.endGrace) {
+        if let end = projectedEndDate, age > Self.heartbeatInterval,
+           now >= end.addingTimeInterval(Self.endGrace) {
             return true
         }
         return false
@@ -148,6 +167,7 @@ struct NowPlayingWidgetState: Codable, Sendable {
         copy.anchorElapsed = elapsedSeconds(at: date)
         copy.anchorEpoch = date.timeIntervalSince1970
         copy.isPlaying = false
+        copy.rate = 0
         return copy
     }
 
@@ -178,6 +198,10 @@ struct NowPlayingWidgetState: Codable, Sendable {
         nextTitle = try container.decodeIfPresent(String.self, forKey: .nextTitle)
         nextArtist = try container.decodeIfPresent(String.self, forKey: .nextArtist)
         updatedEpoch = try container.decode(Double.self, forKey: .updatedEpoch)
+        // fix245：旧版状态无 rate 键，播放态按 1x、
+        // 暂停按 0 兜底（升级首帧不落空态）。
+        rate = try container.decodeIfPresent(Double.self, forKey: .rate)
+            ?? (isPlaying ? 1 : 0)
         platform = try container.decodeIfPresent(String.self, forKey: .platform)
         isFavorite = try container.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
         routeKind = try container.decodeIfPresent(String.self, forKey: .routeKind) ?? "speaker"
@@ -199,6 +223,7 @@ struct NowPlayingWidgetState: Codable, Sendable {
         try container.encodeIfPresent(nextTitle, forKey: .nextTitle)
         try container.encodeIfPresent(nextArtist, forKey: .nextArtist)
         try container.encode(updatedEpoch, forKey: .updatedEpoch)
+        try container.encode(rate, forKey: .rate)
         try container.encodeIfPresent(platform, forKey: .platform)
         try container.encode(isFavorite, forKey: .isFavorite)
         try container.encode(routeKind, forKey: .routeKind)
@@ -209,7 +234,7 @@ struct NowPlayingWidgetState: Codable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case trackKey, title, artist, album, isPlaying, duration
         case anchorElapsed, anchorEpoch, artworkFingerprint
-        case nextTitle, nextArtist, updatedEpoch
+        case nextTitle, nextArtist, updatedEpoch, rate
         case platform, isFavorite, routeKind, routeName, volume
     }
 }
@@ -578,7 +603,8 @@ enum NowPlayingWidgetStore {
         let ageText = state.map {
             String(Int(Date().timeIntervalSince($0.updatedDate)))
         } ?? "nil"
-        let probe = "group=\(groupID) candidates=\(candidateGroupIDs.joined(separator: ",")) title=\(state?.title ?? "nil") playing=\(state?.isPlaying ?? false) stale=\(staleText) age=\(ageText) terminal=\(terminalState.logName) profilePresent=\(profileDiscovery.profilePresent) profileGroups=\(profileDiscovery.groups.joined(separator: ",")) families=\(families)"
+        let rateText = state.map { String(format: "%.2f", $0.rate) } ?? "nil"
+        let probe = "group=\(groupID) candidates=\(candidateGroupIDs.joined(separator: ",")) title=\(state?.title ?? "nil") playing=\(state?.isPlaying ?? false) rate=\(rateText) stale=\(staleText) age=\(ageText) terminal=\(terminalState.logName) profilePresent=\(profileDiscovery.profilePresent) profileGroups=\(profileDiscovery.groups.joined(separator: ",")) families=\(families)"
         // 写全部可写候选：扩展与 App 候选集不一致时探针仍可见。
         for id in candidateGroupIDs {
             guard let container = containerURL(for: id) else { continue }

@@ -413,7 +413,8 @@ final class PlayerService {
 #if os(iOS)
             HomeWidgetStatePublisher.shared.publish(
                 track: currentTrack, isPlaying: isPlaying, duration: duration,
-                elapsed: livePlaybackTime, artworkData: lyricArtworkData,
+                elapsed: livePlaybackTime, rate: timelineEffectiveRate,
+                artworkData: lyricArtworkData,
                 next: naturalNextTrack, reanchor: true)
 #endif
         }
@@ -423,6 +424,17 @@ final class PlayerService {
             updateSystemLyric()
             BatteryUsageStore.shared.notePlayback(
                 playing: isPlaying, rendering: backendIsRenderingAudio)
+#if os(iOS)
+            guard oldValue != isBuffering else { return }
+            // fix245：缓冲进出即时发布小组件——速率
+            // 翻转硬变更即时 reload，缓冲期小组件与
+            // 本体同冻结、恢复同推进，不等心跳纠正。
+            HomeWidgetStatePublisher.shared.publish(
+                track: currentTrack, isPlaying: isPlaying, duration: duration,
+                elapsed: livePlaybackTime, rate: timelineEffectiveRate,
+                artworkData: lyricArtworkData,
+                next: naturalNextTrack, reanchor: true)
+#endif
         }
     }
     private(set) var duration: TimeInterval = 0
@@ -712,6 +724,15 @@ final class PlayerService {
             // The sampler's sleep was scaled by the old rate.
             restartLyricSampling()
             NowPlayingManager.shared.updateElapsed(nowPlayingAnchorElapsed, rate: nowPlayingAnchorRate)
+#if os(iOS)
+            // fix245：倍速变化即时发布小组件新速率，
+            // 外推与本体同倍速，不再恒 1x 分叉。
+            HomeWidgetStatePublisher.shared.publish(
+                track: currentTrack, isPlaying: isPlaying, duration: duration,
+                elapsed: livePlaybackTime, rate: timelineEffectiveRate,
+                artworkData: lyricArtworkData,
+                next: naturalNextTrack, reanchor: true)
+#endif
         }
     }
 
@@ -773,7 +794,8 @@ final class PlayerService {
     /// 续播 seek 未落地时为 0，时钟冻结在引擎实测位置，
     /// 不外推假进度（与 nowPlayingAnchorRate 同口径，
     /// 另加缓冲冻结）。
-    private var timelineEffectiveRate: Double {
+    /// fix245：internal 供小组件发布器心跳回读同口径速率。
+    var timelineEffectiveRate: Double {
         (isPlaying && backendIsAudiblyPlaying && !isBuffering && !isRestoringSeek)
             ? Double(playbackRate) : 0
     }
@@ -2712,7 +2734,8 @@ final class PlayerService {
 #if os(iOS)
             HomeWidgetStatePublisher.shared.publish(
                 track: currentTrack, isPlaying: isPlaying, duration: duration,
-                elapsed: livePlaybackTime, artworkData: lyricArtworkData,
+                elapsed: livePlaybackTime, rate: timelineEffectiveRate,
+                artworkData: lyricArtworkData,
                 next: naturalNextTrack, reanchor: true)
 #endif
     }
@@ -2854,6 +2877,16 @@ final class PlayerService {
         // 0 冻结，落地后由 beginSeekVerification 以引擎
         // 落点重锚并恢复速率。
         reanchorTimelineClock(to: seconds, rate: 0)
+#if os(iOS)
+        // fix245：seek 起点即时发布小组件——锚点落
+        // 目标位置速率 0 冻结，与播放页乐观锚同帧；
+        // 落地后 reanchorSystemSurfaces 恢复速率发布。
+        HomeWidgetStatePublisher.shared.publish(
+            track: currentTrack, isPlaying: isPlaying, duration: duration,
+            elapsed: seconds, rate: 0,
+            artworkData: lyricArtworkData,
+            next: naturalNextTrack, reanchor: true)
+#endif
         lyricSeekTarget = (seconds, Date().addingTimeInterval(5))
         // A new seek supersedes any verification still running
         // for the previous landing.
@@ -3206,7 +3239,8 @@ final class PlayerService {
 #if os(iOS)
             HomeWidgetStatePublisher.shared.publish(
                 track: currentTrack, isPlaying: isPlaying, duration: duration,
-                elapsed: livePlaybackTime, artworkData: lyricArtworkData,
+                elapsed: livePlaybackTime, rate: timelineEffectiveRate,
+                artworkData: lyricArtworkData,
                 next: naturalNextTrack, reanchor: false)
 #endif
     }
@@ -3217,7 +3251,8 @@ final class PlayerService {
 #if os(iOS)
         HomeWidgetStatePublisher.shared.publish(
             track: currentTrack, isPlaying: isPlaying, duration: duration,
-            elapsed: livePlaybackTime, artworkData: lyricArtworkData,
+            elapsed: livePlaybackTime, rate: timelineEffectiveRate,
+            artworkData: lyricArtworkData,
             next: naturalNextTrack, reanchor: true)
 #endif
     }
@@ -3245,7 +3280,8 @@ final class PlayerService {
 #if os(iOS)
             HomeWidgetStatePublisher.shared.publish(
                 track: currentTrack, isPlaying: isPlaying, duration: duration,
-                elapsed: livePlaybackTime, artworkData: lyricArtworkData,
+                elapsed: livePlaybackTime, rate: timelineEffectiveRate,
+                artworkData: lyricArtworkData,
                 next: naturalNextTrack, reanchor: true)
 #endif
 
@@ -7441,7 +7477,7 @@ final class PlayerService {
         // 切歌同步点：新曲目立即发布到桌面小组件（封面未到先占位）。
         HomeWidgetStatePublisher.shared.publish(
             track: currentTrack, isPlaying: isPlaying, duration: duration,
-            elapsed: progress, artworkData: nil,
+            elapsed: progress, rate: 0, artworkData: nil,
             next: naturalNextTrack, reanchor: true)
 #endif
         #if os(iOS)
@@ -9028,7 +9064,8 @@ final class PlayerService {
 #if os(iOS)
             HomeWidgetStatePublisher.shared.publish(
                 track: currentTrack, isPlaying: isPlaying, duration: duration,
-                elapsed: livePlaybackTime, artworkData: lyricArtworkData,
+                elapsed: livePlaybackTime, rate: timelineEffectiveRate,
+                artworkData: lyricArtworkData,
                 next: naturalNextTrack, reanchor: true)
 #endif
         }
