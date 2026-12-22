@@ -48,8 +48,8 @@ struct LyricsContentSettingsView: View {
                 )
 
                 if usesCustomAppleMusicPresentation,
-                    SettingsItemDivider()
                    settings.lyricsRomanizationEnabled {
+                    SettingsItemDivider()
                     Picker(
                         "ui.settings.lyrics.content.romanization_display_range",
                         selection:
@@ -68,8 +68,8 @@ struct LyricsContentSettingsView: View {
                 }
 
                 if usesCustomAppleMusicPresentation,
-                    SettingsItemDivider()
                    settings.lyricsTranslationEnabled {
+                    SettingsItemDivider()
                     Picker(
                         "ui.settings.lyrics.content.translation_display_range",
                         selection:

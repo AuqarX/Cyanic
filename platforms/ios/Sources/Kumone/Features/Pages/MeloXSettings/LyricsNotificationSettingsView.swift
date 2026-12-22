@@ -160,8 +160,8 @@ struct LyricsNotificationSettingsView: View {
                 )
 
                 if !preferences.showsInForeground
-                    SettingsItemDivider()
                     && !preferences.showsInBackground {
+                    SettingsItemDivider()
                     Label(
                         "ui.settings.lyrics_notification.no_scene.warning",
                         systemImage:
