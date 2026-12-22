@@ -107,12 +107,12 @@ struct IOSNowPlayingPresentation<Content: View>: View {
     /// 洪泛。
     @State private var lastDismissSignalAt = Date.distantPast
 
-    /// 封面以上区域下拉跟手位移（fix233）：拖动中整页
-    /// 内容随手指下移，松手过阈值收起、未过回弹。
-    /// 收起仍走系统 zoom 反向形变，不自绘转场。
-    @State private var topDragOffsetY: CGFloat = 0
-    /// 本次拖动已锁定竖直主导（方向锁，水平主导不
-    /// 跟手、不收起，左边缘手势照常）。
+    /// 本次顶部拖动已锁定竖直主导（方向锁，水平主导
+    /// 不收起，左边缘手势照常）。fix237：不再做内容
+    /// offset 跟手下移——与原收起形态不一致（原收起
+    /// 为整卡 zoom 缩小回迷你栏）；手势改 simultaneous
+    /// 放行系统 .resizes 交互式缩放，阈值 dismiss
+    /// 作系统未接管时的兜底，收起动画与原收起相同。
     @State private var topDragDirectionLocked = false
 
     init(
@@ -136,7 +136,6 @@ struct IOSNowPlayingPresentation<Content: View>: View {
             ZStack(alignment: .top) {
                 content
                     .environment(\.dismissNowPlayingAction, dismiss)
-                    .offset(y: topDragOffsetY)
                     // 封面以上整片区域下拉收起（fix233）：
                     // 拖动面高度由展开封面锚点顶边定（歌词/
                     // 队列态展开锚点高为零、不挂面，顶部只
@@ -152,8 +151,7 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                                 if artworkFrame.height > 0 {
                                     topDragSurface(
                                         height: max(
-                                            artworkFrame.minY
-                                                - topDragOffsetY,
+                                            artworkFrame.minY,
                                             NowPlayingPresentationMetrics
                                                 .indicatorHitHeight
                                         )
@@ -180,9 +178,10 @@ struct IOSNowPlayingPresentation<Content: View>: View {
     }
 
     /// 官方同款顶部拖动条：点按收回播放页（系统 zoom
-    /// 反向形变回迷你栏）；下拉拖动同样收起（fix233，
-    /// 与封面以上区域同一手势：跟手下移、过阈值收起、
-    /// 未过回弹；歌词页顶部靠此条拖动，歌词滚动区
+    /// 反向形变回迷你栏）；下拉拖动同样收起（fix233
+    /// 加、fix237 统一形态：与封面以上区域同一手势，
+    /// 系统交互式缩放跟手、过阈值收起；歌词页顶部
+    /// 靠此条拖动，歌词滚动区
     /// 只滚歌词）。点按以 simultaneous 识别，不被拖动
     /// 识别延迟；起手信号（F4-10）由拖动方向锁定时
     /// 发出，Melisma 表面据此装转场模糊门。
@@ -192,7 +191,7 @@ struct IOSNowPlayingPresentation<Content: View>: View {
             .simultaneousGesture(
                 TapGesture().onEnded { dismiss() }
             )
-            .gesture(topDragGesture)
+            .simultaneousGesture(topDragGesture)
             .accessibilityElement()
             .accessibilityLabel("收起播放页")
             .accessibilityHint("点按收回迷你播放器")
@@ -227,7 +226,7 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: height)
                 .contentShape(Rectangle())
-                .gesture(topDragGesture)
+                .simultaneousGesture(topDragGesture)
                 .simultaneousGesture(
                     TapGesture().onEnded {
                         NotificationCenter.default.post(
@@ -241,10 +240,16 @@ struct IOSNowPlayingPresentation<Content: View>: View {
         }
     }
 
-    /// 顶部下拉收起手势（抓手条与封面以上区域共用）：
-    /// 竖直主导才锁定跟手，水平主导不跟手（左边缘
-    /// 手势照常）；松手位移过 90pt、或位移过 40pt 且
-    /// 预测落点过 220pt（甩动）即收起，未过弹簧回弹。
+    /// 顶部下拉收起手势（抓手条与封面以上区域共用，
+    /// fix237 与原收起统一形态）：simultaneous 挂载
+    /// 放行系统 .resizes 交互——拖动中整卡 zoom 缩小
+    /// 跟手，与系统下滑/左边缘同形态，不再内容
+    /// offset 整页下滑。竖直主导才锁定（水平主导不
+    /// 收起，左边缘手势照常）；松手位移过 90pt、或
+    /// 位移过 40pt 且预测落点过 220pt（甩动）即
+    /// dismiss 兜底（系统已收起时重复置位无害，
+    /// 动画同为系统 zoom 反向形变），未过不位移、
+    /// 系统自行回弹。
     private var topDragGesture: some Gesture {
         DragGesture(minimumDistance: 10)
             .onChanged { value in
@@ -255,7 +260,6 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                     topDragDirectionLocked = true
                     signalDismissalDrag()
                 }
-                topDragOffsetY = max(0, translation.height)
             }
             .onEnded { value in
                 let wasLocked = topDragDirectionLocked
@@ -273,11 +277,6 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                     onGestureLog(
                         "顶部拖动回弹 dy=\(Int(height))"
                     )
-                    withAnimation(
-                        .spring(response: 0.35, dampingFraction: 0.85)
-                    ) {
-                        topDragOffsetY = 0
-                    }
                 }
             }
     }
