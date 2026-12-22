@@ -72,7 +72,7 @@ extension NowPlayingView {
         let controlsHeightForArtwork = measuredHeight(.appleMusicControls, fallback: 270)
         let heightCap = size.height - topInsetForArtwork - controlsHeightForArtwork - 88
         let artworkDimension = max(120, min(size.width * 0.853, heightCap))
-        let showsExpandedArtwork = !showLyricsOnMobile && !showQueueOnMobile
+        let showsExpandedArtwork = !showLyricsOnMobile && !showQueueOnMobile && !showCommentsOnMobile
 
         return VStack(spacing: Theme.Spacing.none) {
             // 纯占位顶距：不挡命中，背景层点按恢复
@@ -175,7 +175,15 @@ extension NowPlayingView {
                             ) { [.expanded: $0] }
                             .accessibilityHidden(true)
 
-                        if showQueueOnMobile {
+                        if showCommentsOnMobile, let track = player.currentTrack {
+                            // 评论区渐隐浮现（fix239）：
+                            // 与播放控件渐隐同事务（见
+                            // toggleAppleMusicComments 与
+                            // appleMusicControls）。
+                            SongCommentsView(track: track)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .transition(.opacity)
+                        } else if showQueueOnMobile {
                             CompactQueueContent()
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .simultaneousGesture(
@@ -235,6 +243,10 @@ extension NowPlayingView {
     /// 功能行（歌词、评论、AirPlay、队列）。
     private var appleMusicControls: some View {
         VStack(spacing: Theme.Spacing.xxl) {
+            // 评论态播放控件渐隐消失（fix239），
+            // 下方四功能键不动；渐隐与评论区淡入
+            // 同一 withAnimation 事务。
+            if !showCommentsOnMobile {
             NowPlayingScrubber(
                 onShowQuality: { openQualityPicker() },
                 onInteraction: { noteControlsInteraction() },
@@ -243,11 +255,16 @@ extension NowPlayingView {
                     if !open { lastControlsInteraction = Date() }
                 }
             )
+            .transition(.opacity)
             CompactTransportControls(onInteraction: { noteControlsInteraction() })
+                .transition(.opacity)
             CompactVolumeControl(onInteraction: { noteControlsInteraction() })
+                .transition(.opacity)
+            }
             CompactSecondaryControls(
                 showsLyrics: showLyricsOnMobile,
                 showsQueue: showQueueOnMobile,
+                showsComments: showCommentsOnMobile,
                 onToggleLyrics: {
                     noteControlsInteraction()
                     toggleAppleMusicLyrics()
@@ -258,7 +275,7 @@ extension NowPlayingView {
                 },
                 onComments: {
                     noteControlsInteraction()
-                    activeSheet = .comments
+                    toggleAppleMusicComments()
                 },
                 onInteraction: { noteControlsInteraction() }
             )
@@ -327,8 +344,9 @@ extension NowPlayingView {
 
     private func toggleAppleMusicLyrics() {
         withAnimation(ImmersiveArtworkTransition.animation) {
-            if showQueueOnMobile {
+            if showQueueOnMobile || showCommentsOnMobile {
                 showQueueOnMobile = false
+                showCommentsOnMobile = false
                 showLyricsOnMobile = true
             } else {
                 showLyricsOnMobile.toggle()
@@ -336,9 +354,25 @@ extension NowPlayingView {
         }
     }
 
+    /// 评论开合（fix239）：评论区渐隐浮现/淡出，
+    /// 播放控件渐隐消失/恢复，同一动画事务；
+    /// 封面/歌名行形变与歌词态同口径。
+    func toggleAppleMusicComments() {
+        withAnimation(Theme.Animation.smooth) {
+            if showCommentsOnMobile {
+                showCommentsOnMobile = false
+            } else {
+                showQueueOnMobile = false
+                showLyricsOnMobile = false
+                showCommentsOnMobile = true
+            }
+        }
+    }
+
     private func showAppleMusicLyrics() {
         withAnimation(ImmersiveArtworkTransition.animation) {
             showQueueOnMobile = false
+            showCommentsOnMobile = false
             showLyricsOnMobile = true
         }
     }
@@ -347,12 +381,18 @@ extension NowPlayingView {
         withAnimation(ImmersiveArtworkTransition.animation) {
             showQueueOnMobile = false
             showLyricsOnMobile = false
+            showCommentsOnMobile = false
         }
     }
 
     func toggleAppleMusicQueue() {
         withAnimation(ImmersiveArtworkTransition.animation) {
-            showQueueOnMobile.toggle()
+            if showCommentsOnMobile {
+                showCommentsOnMobile = false
+                showQueueOnMobile = true
+            } else {
+                showQueueOnMobile.toggle()
+            }
         }
     }
 
@@ -362,6 +402,7 @@ extension NowPlayingView {
         // 横屏歌词列恢复默认显示（横屏旧口径恒显示）。
         showLyricsOnMobile = false
         showQueueOnMobile = false
+        showCommentsOnMobile = false
         landscapeShowsLyrics = true
     }
 
@@ -564,7 +605,6 @@ private struct HeaderMorphModifier: ViewModifier {
 struct CompactTrackHeader: View {
     private enum ActiveSheet: String, Identifiable {
         case addToPlaylist
-        case comments
         case lyricsOptions
         case downloads
         case lyricPoster
@@ -767,12 +807,6 @@ struct CompactTrackHeader: View {
                 #else
                 EmptyView()
                 #endif
-            case .comments:
-                if let track = player.currentTrack {
-                    SongCommentsSheet(track: track)
-                } else {
-                    EmptyView()
-                }
             case .lyricsOptions:
                 LyricPresentationSheet()
             case .downloads:

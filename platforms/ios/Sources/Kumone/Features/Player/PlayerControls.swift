@@ -46,7 +46,8 @@ extension NowPlayingView {
         // 镜像。
         if embedded || !player.isPlaying || activeSheet != nil
             || artistPresentation != nil
-            || showQueueOnMobile || moreMenuOpen || headerSheetOpen
+            || showQueueOnMobile || showCommentsOnMobile
+            || moreMenuOpen || headerSheetOpen
             || player.isScrubbing {
             return true
         }
@@ -829,6 +830,7 @@ struct CompactSecondaryControls: View {
     private var player = PlayerService.shared
     let showsLyrics: Bool
     let showsQueue: Bool
+    var showsComments: Bool = false
     let onToggleLyrics: () -> Void
     let onToggleQueue: () -> Void
     var onComments: (() -> Void)? = nil
@@ -839,6 +841,7 @@ struct CompactSecondaryControls: View {
     init(
         showsLyrics: Bool,
         showsQueue: Bool,
+        showsComments: Bool = false,
         onToggleLyrics: @escaping () -> Void,
         onToggleQueue: @escaping () -> Void,
         onComments: (() -> Void)? = nil,
@@ -846,6 +849,7 @@ struct CompactSecondaryControls: View {
     ) {
         self.showsLyrics = showsLyrics
         self.showsQueue = showsQueue
+        self.showsComments = showsComments
         self.onToggleLyrics = onToggleLyrics
         self.onToggleQueue = onToggleQueue
         self.onComments = onComments
@@ -862,7 +866,11 @@ struct CompactSecondaryControls: View {
             ) { onToggleLyrics() }
 
             if let onComments {
-                secondaryButton(icon: "text.bubble", label: "评论") { onComments() }
+                secondaryButton(
+                    icon: showsComments ? "text.bubble.fill" : "text.bubble",
+                    label: showsComments ? "关闭评论" : "评论",
+                    isActive: showsComments
+                ) { onComments() }
             }
 
             #if os(iOS)

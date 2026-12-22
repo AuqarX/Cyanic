@@ -50,7 +50,6 @@ struct NowPlayingView: View {
     }
 
     enum ActiveSheet: String, Identifiable {
-        case comments
         case lyricsOptions
         case downloads
         case addToPlaylist
@@ -124,6 +123,10 @@ struct NowPlayingView: View {
     /// 之上盖一层歌手页，播放页不收起，返回即回到播放页。
     @State var artistPresentation: PlayerArtistPresentation?
     @State var showQueueOnMobile = false
+    /// 评论态（fix239）：与歌词/队列同级内嵌播放页，
+    /// 旧评论 sheet 已删。开合与播放控件渐隐同事务，
+    /// 下方四功能键不动。
+    @State var showCommentsOnMobile = false
     /// 横屏歌词列显隐（F4-02）：横屏默认与旧口径
     /// 一致显示歌词列，功能行歌词键可收起让封面
     /// 居中；队列打开时右列换队列层。
@@ -243,11 +246,13 @@ struct NowPlayingView: View {
             && ((!stagePhoneLandscape
                     && !stageWideLyricsLayout
                     && showLyricsOnMobile
-                    && !showQueueOnMobile)
+                    && !showQueueOnMobile
+                    && !showCommentsOnMobile)
                 || (stagePhoneLandscape
                     && landscapeShowsLyrics
                     && hasLyricsColumn
-                    && !showQueueOnMobile)
+                    && !showQueueOnMobile
+                    && !showCommentsOnMobile)
                 || (stageWideLyricsLayout && hasLyricsColumn))
     }
     #endif
@@ -404,6 +409,9 @@ struct NowPlayingView: View {
         .onChange(of: showLyricsOnMobile) { _ in
             freezeMarqueeBriefly(milliseconds: 500)
         }
+        .onChange(of: showCommentsOnMobile) { _ in
+            freezeMarqueeBriefly(milliseconds: 500)
+        }
         .task(id: beatAnalysisTaskID) {
             await loadBeatTimeline()
         }
@@ -470,12 +478,6 @@ struct NowPlayingView: View {
                 #else
                 EmptyView()
                 #endif
-            case .comments:
-                if let track = player.currentTrack {
-                    SongCommentsSheet(track: track)
-                } else {
-                    EmptyView()
-                }
             case .lyricsOptions:
                 LyricPresentationSheet()
             case .downloads:
@@ -727,7 +729,11 @@ struct NowPlayingView: View {
                     .onTapGesture { noteControlsInteraction() }
 
                 #if os(iOS)
-                if showQueueOnMobile {
+                if showCommentsOnMobile, let track = player.currentTrack {
+                    SongCommentsView(track: track)
+                        .frame(maxWidth: .infinity, maxHeight: contentHeight)
+                        .transition(.opacity)
+                } else if showQueueOnMobile {
                     // 横屏队列与竖屏同形态（F4-02）：右列
                     // 换成同一队列层（CompactQueueContent），
                     // 封面留在左列。
@@ -755,6 +761,7 @@ struct NowPlayingView: View {
 
             autoHideControls {
                 VStack(spacing: Theme.Spacing.sm) {
+                    if !showCommentsOnMobile {
                     NowPlayingScrubber(
                         onShowQuality: { openQualityPicker() },
                         onInteraction: { noteControlsInteraction() },
@@ -764,19 +771,28 @@ struct NowPlayingView: View {
                         }
                     )
                         .padding(.horizontal, Theme.Spacing.page)
+                        .transition(.opacity)
+                    }
                     #if os(iOS)
                     // 传输 + 音量（含 AirPlay）+ 功能行
                     // （歌词/评论/悬浮/队列）同行紧凑排
                     // 布（F4-02）：行高由传输键 72 决定，
                     // 音量与功能行 44 居中对齐。
                     HStack(spacing: Theme.Spacing.section) {
-                        CompactTransportControls(onInteraction: { noteControlsInteraction() })
-                            .frame(maxWidth: 320)
-                        CompactVolumeControl(onInteraction: { noteControlsInteraction() })
-                            .frame(maxWidth: .infinity)
+                        if !showCommentsOnMobile {
+                            CompactTransportControls(onInteraction: { noteControlsInteraction() })
+                                .frame(maxWidth: 320)
+                                .transition(.opacity)
+                            CompactVolumeControl(onInteraction: { noteControlsInteraction() })
+                                .frame(maxWidth: .infinity)
+                                .transition(.opacity)
+                        } else {
+                            Spacer(minLength: Theme.Spacing.none)
+                        }
                         CompactSecondaryControls(
                             showsLyrics: landscapeShowsLyrics,
                             showsQueue: showQueueOnMobile,
+                            showsComments: showCommentsOnMobile,
                             onToggleLyrics: {
                                 noteControlsInteraction()
                                 toggleLandscapeLyrics()
@@ -787,7 +803,7 @@ struct NowPlayingView: View {
                             },
                             onComments: {
                                 noteControlsInteraction()
-                                activeSheet = .comments
+                                toggleAppleMusicComments()
                             },
                             onInteraction: { noteControlsInteraction() }
                         )
@@ -811,8 +827,9 @@ struct NowPlayingView: View {
     #if os(iOS)
     private func toggleLandscapeLyrics() {
         withAnimation(ImmersiveArtworkTransition.animation) {
-            if showQueueOnMobile {
+            if showQueueOnMobile || showCommentsOnMobile {
                 showQueueOnMobile = false
+                showCommentsOnMobile = false
                 landscapeShowsLyrics = true
             } else {
                 landscapeShowsLyrics.toggle()
@@ -912,12 +929,18 @@ struct NowPlayingView: View {
             }
     }
 
+    @ViewBuilder
     private var padSplitLyrics: some View {
-        IOSImmersiveLyricsColumn(
+        if showCommentsOnMobile, let track = player.currentTrack {
+            SongCommentsView(track: track)
+                .transition(.opacity)
+        } else {
+            IOSImmersiveLyricsColumn(
             isInterfaceHidden: controlsHidden,
             stageActive: melismaStageActive,
-            onInterfaceInteraction: { noteControlsInteraction() }
-        )
+                onInterfaceInteraction: { noteControlsInteraction() }
+            )
+        }
     }
     #endif
 
