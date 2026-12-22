@@ -711,9 +711,8 @@ struct SettingsView: View {
                 }
                 .settingFeedback(of: mixWithOthers, name: "与其他音频同时播放")
             SettingsItemDivider()
-            Toggle("播放暂停淡入淡出", isOn: $fadeEnabled)
-                .settingFeedback(of: fadeEnabled, name: "播放暂停淡入淡出")
-                .foregroundStyle(.secondary)
+            Toggle("播放与暂停音效淡入淡出", isOn: $fadeEnabled)
+                .settingFeedback(of: fadeEnabled, name: "播放与暂停音效淡入淡出")
             SettingsItemDivider()
             Toggle("启动时自动播放上次歌曲", isOn: $settings.resumePlaybackPosition)
                 .settingFeedback(of: settings.resumePlaybackPosition, name: "启动时自动播放上次歌曲")
