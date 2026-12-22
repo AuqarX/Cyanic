@@ -150,6 +150,14 @@ final class LyricsLiveActivityController {
     private var isSynchronizing = false
     private var lastFailedRequestDate: Date?
     private var latestSnapshot: LyricsLiveActivitySnapshot?
+    // fix241-C ⑥：封面指纹缓存（count + 缓冲地址，
+    // 并持有 Data 本身防地址复用误判：缓存持有期
+    // 间该地址不可能被另一份数据占用，同址必同
+    // 缓冲）。update 每歌词行/心跳都对整份封面
+    // Data 求 hashValue 是逐字节哈希；同一 Data
+    // （COW 同缓冲）直接复用指纹，换图才重算。
+    private var artworkFingerprintCache: (
+        data: Data, address: Int, fingerprint: Int)?
     private var publishedPublication:
         LyricsLiveActivityPublication?
     private let artworkStore = LyricsLiveActivityArtworkStore()
@@ -250,7 +258,7 @@ final class LyricsLiveActivityController {
                 Int(compactScrollDistance.rounded()),
             artworkURL: artworkURL,
             artworkDataFingerprint: artworkData.map {
-                $0.count ^ $0.hashValue
+                artworkFingerprint(for: $0)
             },
             preferences: preferences,
             durationMilliseconds: Int((duration * 1_000).rounded())
@@ -273,7 +281,15 @@ final class LyricsLiveActivityController {
             duration: duration,
             staleDate: nil
         )
-        if preferences.showsArtwork {
+        // fix241-C ⑥：ingest 移到去重之后——签名未变
+        // 的 update（心跳/重复采样）不再触碰封面
+        // ingest；封面真变化时指纹进签名、publish
+        // 必放行，ingest 随之执行不丢图。publish 先
+        // 行也保证 latestSnapshot 已更新，ingest
+        // 完成回调重同步的是本份快照。
+        let didPublish = publish(
+            .content(signature), snapshot: snapshot)
+        if didPublish, preferences.showsArtwork {
             artworkStore.ingest(
                 songID: song.id,
                 artworkData: artworkData
@@ -286,7 +302,23 @@ final class LyricsLiveActivityController {
                 self.synchronize(with: latestSnapshot)
             }
         }
-        publish(.content(signature), snapshot: snapshot)
+    }
+
+    private func artworkFingerprint(for data: Data) -> Int {
+        let address = data.withUnsafeBytes { buffer in
+            buffer.baseAddress.map { Int(bitPattern: $0) } ?? 0
+        }
+        if let cache = artworkFingerprintCache,
+           cache.data.count == data.count,
+           cache.address == address, address != 0 {
+            return cache.fingerprint
+        }
+        let fingerprint = data.count ^ data.hashValue
+        artworkFingerprintCache = (
+            data: data,
+            address: address,
+            fingerprint: fingerprint)
+        return fingerprint
     }
 
     func stop() {
@@ -310,6 +342,13 @@ final class LyricsLiveActivityController {
     /// 超过半秒即强制发布重锚。
     private var lastPublishedSnapshot:
         LyricsLiveActivitySnapshot?
+    // fix241-C ⑥：上次漂移强制发布时刻。缓冲停滞
+    // 时投影差单调增大，旧逻辑每次 update 都绕过
+    // 去重强制推；封顶为最小间隔（normal/fair
+    // 4 秒，受限档逐级加宽，见 PowerConstraintPolicy
+    // 分档表），停滞期至多按间隔重锚。行变化等
+    // 签名变化发布不受封顶影响。
+    private var lastDriftForcedPublishDate = Date.distantPast
 
     private func anchorDrifted(
         to snapshot: LyricsLiveActivitySnapshot?
@@ -326,26 +365,40 @@ final class LyricsLiveActivityController {
         return abs(snapshot.playbackPosition - projected) > 0.5
     }
 
+    @discardableResult
     private func publish(
         _ publication: LyricsLiveActivityPublication,
         snapshot: LyricsLiveActivitySnapshot?
-    ) {
+    ) -> Bool {
+        let drifted = anchorDrifted(to: snapshot)
+        let driftInterval = PowerConstraintPolicy.tierNow
+            .liveActivityDriftMinInterval
+        let driftAllowed = drifted
+            && Date.now.timeIntervalSince(
+                lastDriftForcedPublishDate) >= driftInterval
         if case .content(let new) = publication,
            case .content(let published) = publishedPublication,
            new.isEqualIgnoringScrollDistance(published),
            abs(new.compactScrollDistancePoints
                - published.compactScrollDistancePoints)
                < Self.scrollPublishThresholdPoints,
-           !anchorDrifted(to: snapshot) {
-            return
+           !driftAllowed {
+            return false
         }
         guard publication != publishedPublication
-            || anchorDrifted(to: snapshot) else {
-            return
+            || driftAllowed else {
+            return false
+        }
+        // 本次发布已按新锚点重锚（无论签名变化还是
+        // 漂移强制），漂移封顶计时从此刻起算，停滞
+        // 期下一次强制推不早于最小间隔。
+        if drifted {
+            lastDriftForcedPublishDate = .now
         }
         publishedPublication = publication
         lastPublishedSnapshot = snapshot
         synchronize(with: snapshot)
+        return true
     }
 
     private func compactScrollDistance(

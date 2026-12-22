@@ -66,6 +66,10 @@ struct SynchronizedLyricText: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(PlayerStore.self) private var player
     @Environment(AppSettings.self) private var settings
+    /// 静止预排重估触发器（fix241）：定时任务到
+    /// 落定/事件时刻自增，强制 body 按当时歌词
+    /// 时刻重算静止计划，不等父视图 2Hz 节拍。
+    @State private var staticReevaluationTick = 0
 
     let line: LyricLine
     let isPlaybackLine: Bool
@@ -293,37 +297,78 @@ struct SynchronizedLyricText: View {
     /// 逐字同步精度不变（同一时刻、同一公式）；
     /// 非逐字行时间线恒暂停、只渲染一次，视图
     /// 结构恒定不随逐字开关切换身份。
-    /// 静止段唤醒时刻（fix225）：静止帧跳过开、
-    /// 播放中、逐字呈现且本行处于已落定的字间
-    /// 静止段时，返回下一视觉事件对应的墙钟时
-    /// 刻，时间线改走显式事件调度（静止段内不
-    /// 再逐帧重算文本渲染器）；其余情况返回 nil
-    /// 走连续动画时间线。唤醒时刻按播放速率换
-    /// 算，事件帧由显式条目在事件时刻直接呈现，
-    /// 随后的短突发条目覆盖父视图切回连续时间
-    /// 线前的数百毫秒，逐字推进零延迟。
-    private var staticWakeDate: Date? {
+    /// 静止调度（fix225 + fix241 事件预排）：静
+    /// 止帧跳过开、播放中、逐字呈现时按门控计
+    /// 划二选一——已在字间静止段则给出下一视
+    /// 觉事件的墙钟唤醒时刻，时间线改走显式事
+    /// 件调度（静止段内不再逐帧重算文本渲染
+    /// 器）；尚未静止则给出下一落定时刻，定时
+    /// 任务到时主动重估 body 进入静止段，不等
+    /// 父视图 2Hz 节拍（原判定窗口被 2Hz 漏检
+    /// 1s 级字间间隙）。唤醒/重估时刻按播放速
+    /// 率换算；事件帧由显式条目在事件时刻直接
+    /// 呈现，随后的短突发条目覆盖切回连续时间
+    /// 线前的数百毫秒，逐字推进零延迟。任务键
+    /// 含行身份、计划时刻、seek 修订与速率：
+    /// 2Hz 重估下键不变、任务不重启，seek/变速
+    /// /切行即重排。
+    private struct StaticSchedule {
+        var wakeDate: Date?
+        var targetDate: Date?
+        var key: String
+    }
+
+    private var staticSchedule: StaticSchedule {
+        let idle = StaticSchedule(
+            wakeDate: nil,
+            targetDate: nil,
+            key: "idle-\(line.id)"
+        )
         guard settings.lyricsStaticFrameSkipEnabled,
               presentsTimedLyrics,
               player.isPlaying,
               isAnimationActive,
-              scenePhase == .active else { return nil }
+              scenePhase == .active else { return idle }
         let now = Date()
         let advance = settings.wordByWordLyricsAdvanceTime
             + (motionProfile?.animationHeadstart ?? 0)
         let lyricTime = player.estimatedProgress(at: now) + advance
-        guard let until = LyricsStaticFrameGate.staticUntil(
+        let plan = LyricsStaticFrameGate.plan(
             line: line,
             time: lyricTime
-        ) else { return nil }
+        )
         let rate = max(player.playbackRate, 0.1)
-        let delay = max((until - lyricTime) / rate, 0.05)
-        return now.addingTimeInterval(delay)
+        let key = "\(line.id)|\(plan.holdUntil ?? -1)"
+            + "|\(plan.reevaluateAt ?? -1)"
+            + "|\(player.seekRevision)|\(rate)"
+        if let until = plan.holdUntil {
+            let delay = max((until - lyricTime) / rate, 0.05)
+            let wakeDate = now.addingTimeInterval(delay)
+            return StaticSchedule(
+                wakeDate: wakeDate,
+                targetDate: wakeDate,
+                key: key
+            )
+        }
+        if let reevaluateAt = plan.reevaluateAt {
+            // +15ms 余量确保重估时刻已越过落定点。
+            let delay = max((reevaluateAt - lyricTime) / rate, 0.01) + 0.015
+            return StaticSchedule(
+                wakeDate: nil,
+                targetDate: now.addingTimeInterval(delay),
+                key: key
+            )
+        }
+        return idle
     }
 
     private var primaryContent: some View {
-        Group {
-            if let wakeDate = staticWakeDate {
+        // 读触发器登记依赖：定时重估自增后 body
+        // 按当时歌词时刻重算静止计划。
+        let _ = staticReevaluationTick
+        let schedule = staticSchedule
+        return Group {
+            if let wakeDate = schedule.wakeDate {
                 TimelineView(
                     .explicit(
                         (0..<20).map {
@@ -353,6 +398,19 @@ struct SynchronizedLyricText: View {
                     supplementalContent(playbackTime: playbackTime)
                 }
             }
+        }
+        // 事件预排定时重估（fix241）：落定时刻到
+        // 时重估进入静止段；静止段内则在事件时刻
+        // 重估切回连续时间线并预排下一段，链式事
+        // 件驱动。视图消失/键变化自动取消。
+        .task(id: schedule.key) {
+            guard let targetDate = schedule.targetDate else { return }
+            let delay = targetDate.timeIntervalSinceNow
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard !Task.isCancelled else { return }
+            staticReevaluationTick += 1
         }
     }
 

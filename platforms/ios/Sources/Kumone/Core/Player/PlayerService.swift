@@ -894,7 +894,9 @@ final class PlayerService {
     /// 中断（currentIndex 跟随出现位置、下一首按新
     /// 位置之后取）。顺序规划走纯函数层，预取/分析
     /// 作废与 LX 预解析刷新走既有手动重排路径。
-    func moveQueueEntries(fromOffsets: IndexSet, toOffset: Int) {
+    func moveQueueEntries(
+        fromOffsets: IndexSet, toOffset: Int, settle: Bool = true
+    ) {
         guard let planned = PlaybackQueuePlan.moveEntries(
             order: effectiveOrder, block: playNextIndices,
             currentIndex: currentIndex,
@@ -904,10 +906,51 @@ final class PlayerService {
         playNextIndices = planned.block
         currentIndex = planned.currentIndex
         pendingCycleOrder = nil
+        // fix241-C ④ 队列拖动去抖：手柄拖动跨行只改
+        // 本地生效序（settle=false），中间顺序不付
+        // AutoMix 作废 + LX 预解析刷新；松手由
+        // settleQueueDragReorder 一次结算。onMove
+        // （VoiceOver）等非拖动调用 settle=true 即时
+        // 结算，语义不变。
+        guard settle else {
+            queueDragReorderPending = true
+            armQueueDragSettleBackstop()
+            return
+        }
+        queueDragReorderPending = false
+        queueDragSettleTask?.cancel()
+        queueDragSettleTask = nil
         noteManualQueueReorder()
 #if os(iOS)
         refreshLXPreResolves()
 #endif
+    }
+
+    /// fix241-C ④：拖动松手一次结算。未跨行（无待
+    /// 结算重排）时无操作。
+    func settleQueueDragReorder() {
+        queueDragSettleTask?.cancel()
+        queueDragSettleTask = nil
+        guard queueDragReorderPending else { return }
+        queueDragReorderPending = false
+        noteManualQueueReorder()
+#if os(iOS)
+        refreshLXPreResolves()
+#endif
+    }
+
+    /// 拖动手势被打断（onEnded 不来）的结算兜底：
+    /// 末次跨行后 1.5 秒无新跨行即结算，避免顺序
+    /// 改了却永不作废旧预取。正常松手先于兜底结算
+    /// 并取消本任务；按住不动超过 1.5 秒会中途结算
+    /// 一次，后续跨行重新记待结算、松手再结算。
+    private func armQueueDragSettleBackstop() {
+        queueDragSettleTask?.cancel()
+        queueDragSettleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard let self, !Task.isCancelled else { return }
+            self.settleQueueDragReorder()
+        }
     }
 
     var upcomingTracks: [Track] {
@@ -1329,6 +1372,9 @@ final class PlayerService {
     /// longer discard work started for the displaced
     /// next track. Manual targets are exempt.
     @ObservationIgnored private var orderSettled = true
+    /// fix241-C ④：队列拖动待结算标记与兜底任务。
+    @ObservationIgnored private var queueDragReorderPending = false
+    @ObservationIgnored private var queueDragSettleTask: Task<Void, Never>?
     @ObservationIgnored private var orderSettleDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var currentStartWasManual = false
     /// Normalized playback key of the manual next target
@@ -1462,13 +1508,35 @@ final class PlayerService {
             }
         }
         bindChainEvents()
-        _ = autoMixCoordinator
+        // fix241-C ②：冷启动不强制创建 AutoMix 协调
+        // 器、不预跑自检——协调器 lazy 首次真用（起播
+        // 后 drive/warmUp）时创建，自检随首次起播
+        // 后台补跑（runAutoMixSelfChecksOnce）。
         startPositionTicker()
-        // 自检是纯计算+日志，不占首帧后主线程（fix165
-        // 性能 B1-3）：首帧后后台跑，日志走线程安全的
-        // DiagnosticLogStore.append。
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "播放链",
+            message: "CodaChain 播放链已加载",
+            detail: "Coda 0.1.7 Streaming 流式管线 + LXHostPreload + AutoMix017（AGPL-3.0），双 deck 引擎驱动", runCategory: .playback)
+        // LX host warm-up is not done here (perf fix
+        // 4.2 + fix241-C ②): refreshLXPreResolves
+        // gates warm-up/pre-resolve until first play
+        // or entering the queue surface; a tap before
+        // that waits on the host-readiness gate in
+        // the resolve path. IOSMainWindow still calls
+        // LXHostCoordinator.warmUp() directly at cold
+        // start — that call site is outside this
+        // face's file list and needs the same gate.
+    }
+
+    @ObservationIgnored private var autoMixSelfChecksDone = false
+
+    /// AutoMix017 自检（fix241-C ② 延迟到首次起播）：
+    /// 纯计算+日志，detached utility 后台跑，不占
+    /// 起播关键路径；每进程只跑一次。
+    private func runAutoMixSelfChecksOnce() {
+        guard !autoMixSelfChecksDone else { return }
+        autoMixSelfChecksDone = true
         Task.detached(priority: .utility) {
-            await StartupTiming.waitForFirstFrame()
             let check = AutoMix017SelfChecks.runSelfChecks()
             DiagnosticLogStore.shared.append(
                 level: check.passed == check.total ? .info : .warning,
@@ -1478,15 +1546,6 @@ final class PlayerService {
                     ? "Coda 0.1.7 规划器/过渡控制器/协调器 15 项等价物自检"
                     : "未通过：\(check.failures.joined(separator: "；"))", runCategory: .playback)
         }
-        DiagnosticLogStore.shared.append(
-            level: .info, category: "播放链",
-            message: "CodaChain 播放链已加载",
-            detail: "Coda 0.1.7 Streaming 流式管线 + LXHostPreload + AutoMix017（AGPL-3.0），双 deck 引擎驱动", runCategory: .playback)
-        // LX host warm-up is not done here (perf fix 4.2):
-        // the 1200 ms cold-start tier in IOSMainWindow owns
-        // it, so script loading stays out of the first-frame
-        // window. A tap before the tier lands waits on the
-        // host-readiness gate in the resolve path.
     }
 
     /// Installs or removes the engine spectrum tap to
@@ -1507,8 +1566,9 @@ final class PlayerService {
     /// Folds the music-cache limit into the engine settings
     /// (cache switch + per-file cap). The user agent stays the
     /// chain default (the LX agent the CDNs expect) and the
-    /// output sample-rate cap stays off — Cyanic has no such
-    /// setting, so the chain keeps Coda's behaviour.
+    /// output sample-rate cap keeps the settings default
+    /// (fix241: 96 kHz, user-approved deviation from
+    /// Coda); this fold never overrides it.
     ///
     /// Heat fix H34: called from the 10 Hz position
     /// tick, this used to spawn a Task + actor hop +
@@ -2721,6 +2781,7 @@ final class PlayerService {
     }
 
     private func backendPlay() {
+        didStartPlaybackThisProcess = true
         // Rate changes while paused do not reach the deck (the
         // didSet only applies while playing), so re-assert it.
         autoMixEngine.rate = playbackRate
@@ -3098,14 +3159,19 @@ final class PlayerService {
             pushSystemLyricSurfaces(lines: lines, highlightedID: highlightedID)
             return
         }
+        // fix241-C ⑤：合并窗按热分档加宽（normal
+        // 1 秒不变，fair 1.5 / 受限 2.5 / critical
+        // 4 秒）；窗尾尾随推送恒带最新行，锁屏行
+        // 不丢。播放态变化仍 immediate 不经本窗。
+        let window = powerTier.liveActivityCoalesceWindow
         let elapsed = Date().timeIntervalSince(lastLiveActivityPushAt)
-        if elapsed >= 1 {
+        if elapsed >= window {
             pushSystemLyricSurfaces(lines: lines, highlightedID: highlightedID)
             return
         }
         pendingLyricSurfacePush = (lines, highlightedID)
         guard pendingLyricSurfacePushTask == nil else { return }
-        let wait = max(0.05, 1 - elapsed)
+        let wait = max(0.05, window - elapsed)
         pendingLyricSurfacePushTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(wait))
             guard let self, !Task.isCancelled else { return }
@@ -3249,11 +3315,17 @@ final class PlayerService {
     @ObservationIgnored private var preResolveTask: Task<Void, Never>?
     /// playbackKey of the track the in-flight pre-resolve targets.
     @ObservationIgnored private var preResolveTargetKey: String?
-    /// Last pre-resolve failure per track, so a failing source is
-    /// retried on a backoff instead of every position tick (which
-    /// would also burn the track's resolve-burst budget before its
-    /// real start).
-    @ObservationIgnored private var preResolveFailure: (key: String, at: Date, attempts: Int)?
+    /// Pre-resolve failures by track key, so a failing
+    /// source is retried on a backoff instead of every
+    /// position tick (which would also burn the track's
+    /// resolve-burst budget before its real start).
+    /// fix241-C ③：单槽改按曲字典——两首交替成为
+    /// 下一首（重排/随机）时单槽互相覆盖、退避计数
+    /// 清零，同一首反复预备-失败循环（日志《两三
+    /// 句》10/10、《黄昏晓》6/6）；字典按曲记账，
+    /// 成功或起播后清该曲，上限 32 条防无界增长。
+    @ObservationIgnored private var preResolveFailures:
+        [String: (at: Date, attempts: Int)] = [:]
     /// Safety net for a missed end-of-track event.
     @ObservationIgnored private var endWatchdogTask: Task<Void, Never>?
     /// resolveGeneration whose end event was already handled, so the
@@ -3456,6 +3528,26 @@ final class PlayerService {
         var nextAttemptAt: Date?
     }
     @ObservationIgnored private var runtimeStarted = false
+    /// fix241-C ② 冷启动未起播门：本进程尚未首次
+    /// 起播、用户也未进入播放相关面（队列面）时，
+    /// LX 宿主预热/预解析/预取窗不预跑（日志实证
+    /// 冷启动首分钟 JS 爆发与 AutoMix 时钟空转）。
+    /// 首次起播（startPlaying/backendPlay）或进入
+    /// 相关面后放行；自动起播开关开时起播即放行，
+    /// 不延迟续播。IOSMainWindow 的 LX 宿主预热
+    /// 直调不在本面文件内，须由该面同口径门控。
+    @ObservationIgnored private var didStartPlaybackThisProcess = false
+    @ObservationIgnored private var playbackSurfaceEntered = false
+
+    /// 用户进入播放相关面（队列面）：放行冷启动
+    /// 延迟的 LX 预热/预解析并立即补刷一次。
+    func notePlaybackSurfaceEntered() {
+        guard !playbackSurfaceEntered else { return }
+        playbackSurfaceEntered = true
+#if os(iOS)
+        refreshLXPreResolves()
+#endif
+    }
     /// 运行时系统面（音频会话/引擎接线/远程命令）是否已
     /// 激活（fix166 冷启动）：startRuntime 只启动续播解码
     /// 并排队激活，激活在首帧后执行；用户首帧后抢先点播
@@ -5855,9 +5947,14 @@ final class PlayerService {
         }
         if CodaChainSourceResolver.shared.prefetchPermitted,
            !SettingsManager.shared.alwaysHighestQuality {
+            // fix241-C ⑤：fair 档起预取窗只留下一首，
+            // 下下首字节预取延迟到恢复。
+            let windowUpcoming = powerTier.defersBeyondNextPrefetch
+                ? Array(peeked.upcoming.prefix(1))
+                : peeked.upcoming
             CodaChainSourceResolver.shared.updatePrefetchWindow(
                 current: outgoing,
-                upcoming: peeked.upcoming,
+                upcoming: windowUpcoming,
                 quality: SettingsManager.shared.effectiveAudioQuality,
                 held: isBuffering)
         } else {
@@ -6202,8 +6299,40 @@ final class PlayerService {
         PowerConstraintPolicy.isConstrainedNow
     }
 
+    /// fix241-C ⑤ 热降载分档（与 powerConstrained
+    /// 同源三输入：低电量、热状态、应用内省电
+    /// 开关，统一走 PowerConstraintPolicy）：fair
+    /// 档即延迟非必要分析与下下首预取、加宽 LA
+    /// 合并窗，serious/critical 逐级加强。
+    private var powerTier: PowerConstraintPolicy.Tier {
+        PowerConstraintPolicy.tierNow
+    }
+
+    /// 上次已记日志的分档（fix241-C ⑦）：分档变化
+    /// 才记一行，日志可回答「当时 thermal 几档、
+    /// 降载动没动」。
+    @ObservationIgnored private var lastLoggedPowerTier:
+        PowerConstraintPolicy.Tier?
+
+    private func logPowerTierIfChanged(reason: String) {
+        let tier = powerTier
+        guard tier != lastLoggedPowerTier else { return }
+        let previous = lastLoggedPowerTier
+        lastLoggedPowerTier = tier
+        let info = ProcessInfo.processInfo
+        DiagnosticLogStore.shared.append(
+            level: tier >= .constrained ? .warning : .info,
+            category: "热降载",
+            message: "热状态分档 \(previous?.logName ?? "-") → \(tier.logName)（\(reason)）",
+            detail: "thermal=\(PowerConstraintPolicy.thermalLogName(info.thermalState)) 低电量=\(info.isLowPowerModeEnabled ? "开" : "关") 应用内省电=\(PowerConstraintPolicy.appPowerSavingEnabled ? "开" : "关")；动作：分析延迟=\(tier.defersNonEssentialAnalysis ? "是" : "否") 下下首预取延迟=\(tier.defersBeyondNextPrefetch ? "是" : "否") LA合并窗=\(tier.liveActivityCoalesceWindow)s JS空闲下限=\(Int(tier.idleJSTimerFloorMilliseconds))ms 自动网络整轮暂停=\(tier.pausesAutomaticNetworkRounds ? "是" : "否")",
+            runCategory: .energy)
+    }
+
     private func registerPowerStateObservers() {
         guard powerStateObservers.isEmpty else { return }
+        // fix241-C ⑦：冷启动记一行初始热状态分档，
+        // 降载链从日志可见（此前热/低电量零日志行）。
+        logPowerTierIfChanged(reason: "启动采样")
         let center = NotificationCenter.default
         for name in [
             Notification.Name.NSProcessInfoPowerStateDidChange,
@@ -6246,7 +6375,12 @@ final class PlayerService {
     /// settle deadline, catch the seam analyses up and
     /// resume the full prefetch window.
     private func handlePowerStateChange() {
-        guard !powerConstrained else { return }
+        // fix241-C ⑤⑦：分档变化先记日志；fair 档起
+        // 即降载（分析/预取延迟在各门控读实时分档
+        // 生效），只有恢复到 normal 才补跑被延迟的
+        // pick 与预取（fair 仍延迟，不提前补跑）。
+        logPowerTierIfChanged(reason: "状态变化")
+        guard powerTier == .normal else { return }
         let wasDeferred = pickDeferredByPower
         pickDeferredByPower = false
 #if os(iOS)
@@ -6392,8 +6526,9 @@ final class PlayerService {
                 // the listed order for this track.
                 outgoingAnalysis = await AutoMix017AnalysisDiskStore.shared
                     .loadAnalysis(forTrackKey: outgoing.playbackKey)
-            } else if self.powerConstrained {
-                // fix222 power deferral: smart-order
+            } else if self.powerTier.defersNonEssentialAnalysis {
+                // fix222 power deferral（fix241-C ⑤ 扩到
+                // fair 档）：smart-order
                 // analysis is non-essential — cached
                 // analyses still score, but a fresh
                 // decode waits for power recovery. The
@@ -6638,8 +6773,18 @@ final class PlayerService {
     /// the foreground/background rule (background warms the
     /// next track only).
     private func refreshLXPreResolves(limitOverride: Int? = nil) {
+        // fix241-C ②：冷启动未起播且未进入相关面时
+        // 不起 LX 宿主/预解析/预取窗；首次起播落地
+        // （scheduleTrackChangePreResolves）与进入
+        // 队列面都会补刷，不丢预备。
+        guard didStartPlaybackThisProcess
+            || playbackSurfaceEntered else { return }
         LXHostCoordinator.shared.warmUp()
-        let limit = limitOverride ?? (isInBackground ? 1 : 2)
+        // fix241-C ⑤：fair 档起下下首预解析/预取延迟，
+        // 只暖下一首保衔接。
+        let tierLimit = powerTier.defersBeyondNextPrefetch ? 1 : 2
+        let limit = min(
+            limitOverride ?? (isInBackground ? 1 : 2), tierLimit)
         let upcoming = peekUpcomingTracks(limit: limit)
             .map { $0.normalizedForLXPlayback() }
         let quality = SettingsManager.shared.effectiveAudioQuality
@@ -6873,11 +7018,27 @@ final class PlayerService {
         }
 #endif
         if preResolveTargetKey == key, preResolveTask != nil { return }
-        // 失败退避递增（build-164）：同一首下一曲预备连续失败时
-        // 间隔 6→12→24→48→96→120 秒封顶，避免源不可用期每
-        // 6 秒重问一轮解析（日志 ×345 重试风暴）；换曲或成功
-        // 后计数清零，正常预备节奏不受影响。
-        if let failure = preResolveFailure, failure.key == key {
+#if os(iOS)
+        // fix241-C ③ 计量暂停不循环重试：计量网络下
+        // 预备解析注定被门控暂停时不启动解析、不刷
+        // 开始/失败日志，只按曲记一笔长退避（尝试数
+        // 抬到 4 档 = 48 秒起、后续每窗至多廉价复查
+        // 一次计量状态）；离开计量网络后退避届满即
+        // 正常预备，曲末真起播解析不受影响。
+        if CodaChainSourceResolver.shared.meteredNow {
+            let existing = preResolveFailures[key]
+            preResolveFailures[key] = (
+                at: Date(),
+                attempts: max(existing?.attempts ?? 0, 4))
+            return
+        }
+#endif
+        // 失败退避递增（build-164，fix241-C ③ 按曲
+        // 记账）：同一首下一曲预备连续失败时间隔
+        // 6→12→24→48→96→120 秒封顶，避免源不可用期
+        // 每 6 秒重问一轮解析（日志 ×345 重试风暴）；
+        // 成功后清该曲计数，正常预备节奏不受影响。
+        if let failure = preResolveFailures[key] {
             let backoff = min(120.0, 6.0 * pow(2.0, Double(min(failure.attempts - 1, 5))))
             if Date().timeIntervalSince(failure.at) < backoff {
                 return
@@ -6948,8 +7109,8 @@ final class PlayerService {
         }
         recordResolveDuration(Date().timeIntervalSince(startedAt))
         lastPrepareDuration = Date().timeIntervalSince(startedAt)
-        // 预备成功清零失败退避计数（复核 S-f）。
-        if preResolveFailure?.key == key { preResolveFailure = nil }
+        // 预备成功清零该曲失败退避计数（复核 S-f）。
+        preResolveFailures[key] = nil
         dropPreparedNextResolved()
         preparedNextResolved = PreparedNextResolved(
             trackKey: key,
@@ -6992,14 +7153,22 @@ final class PlayerService {
     }
 
     private func logPreResolveFailure(next: Track, reason: String) {
-        let attempts = (preResolveFailure?.key == next.playbackKey ? preResolveFailure!.attempts : 0) + 1
-        preResolveFailure = (next.playbackKey, Date(), attempts)
+        let attempts = (preResolveFailures[next.playbackKey]?.attempts ?? 0) + 1
+        preResolveFailures[next.playbackKey] = (Date(), attempts)
+        // 字典上限：超 32 条淘汰最旧记账，防长队列
+        // 逐曲失败无界增长。
+        if preResolveFailures.count > 32,
+           let oldest = preResolveFailures.min(
+               by: { $0.value.at < $1.value.at })?.key {
+            preResolveFailures[oldest] = nil
+        }
+        let backoff = min(120.0, 6.0 * pow(2.0, Double(min(attempts - 1, 5))))
         // A failed preparation is not yet a failed handoff: the real
         // start resolves again (and its failure path retries/skips).
         DiagnosticLogStore.shared.append(
             level: .warning, category: "后台衔接",
             message: "下一首预备失败：《\(next.name)》",
-            detail: "\(reason)\n曲末将按正常流程重新解析。", runCategory: .source)
+            detail: "\(reason)\n同曲第 \(attempts) 次预备失败，退避 \(Int(backoff)) 秒后再预备；曲末将按正常流程重新解析。", runCategory: .source)
     }
 
     /// Backstop for a missed end-of-track event. The chain's
@@ -7169,6 +7338,12 @@ final class PlayerService {
                               resumeAt: TimeInterval? = nil,
                               autoAdvance: Bool = false,
                               transitionEntry: Bool = false) {
+        // fix241-C ②：首次起播放行 LX/AutoMix 预跑门；
+        // AutoMix 自检随首次起播后台补跑（冷启动不预跑）。
+        if !didStartPlaybackThisProcess {
+            didStartPlaybackThisProcess = true
+            runAutoMixSelfChecksOnce()
+        }
         cancelBackgroundTailForPlayback()
         // Every start path funnels here (fix166 review
         // S4): queue jumps and FM starts that skip the

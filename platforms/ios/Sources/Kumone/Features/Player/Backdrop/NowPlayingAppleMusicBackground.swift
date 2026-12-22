@@ -1,7 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #if os(iOS)
 import Combine
+import Observation
 import SwiftUI
+
+/// 评论/队列态背景遮挡状态（fix241）：评论列/
+/// 队列列大面积盖住背景 shader 时降帧。走共
+/// 享可观察状态而非环境值——背景经 Equatable
+/// 的 MeloXPlayerBackgroundView 隔离层挂载，
+/// 环境变化可能被 == 短路挡在隔离层外；可观
+/// 察属性在背景 body 内直读登记依赖，状态翻
+/// 转直接失效背景 body。由 NowPlayingView 在
+/// 评论/队列开合时同步（多实例并存时后写者
+/// 为准，嵌入常驻与全屏同态翻转无冲突面）。
+@MainActor
+@Observable
+final class PlayerBackdropOcclusionState {
+    static let shared = PlayerBackdropOcclusionState()
+    var isOccluded = false
+}
 
 struct NowPlayingAppleMusicBackground: View {
     private static let standardRenderDimension: CGFloat = 480
@@ -212,6 +229,15 @@ struct NowPlayingAppleMusicBackground: View {
                 constrained: isPowerConstrained
             ) {
             return constrainedInterval
+        }
+        // 评论/队列态降帧（fix241）：背景被评论列/
+        // 队列列透明层大面积遮挡，原先照常 20fps
+        // （高帧/音频响应 60fps）渲染且玻璃面逐帧
+        // 重采样移动背景；封 15fps 与低动态档同
+        // 值，慢速形变观感近零差。捏合转场与受限
+        // 档在上优先，转场平滑度不受影响。
+        if PlayerBackdropOcclusionState.shared.isOccluded {
+            return 0.85 / 15.0
         }
         // 低动态档（fix223 F2）：最低运动强度且无
         // 音频响应时降至 15fps，不全停、保微动；

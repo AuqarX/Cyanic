@@ -351,12 +351,12 @@ public struct IOSMainWindow: View {
             PluginAccountBridge.shared.install()
             await PluginManager.shared.bootstrap()
             StartupTiming.markPluginReady()
-            // LX 宿主预热随插件就绪立即并行启动（fix168）：
-            // 此前预热被压到首页加载完成后 +600ms，冷启动
-            // 后首播仍撞上未预热的宿主；解析路径已有界
-            // 重试兜底，预热提前只与账号恢复的网络等待
-            // 重叠，不与首帧布局抢主线程。
-            LXHostCoordinator.shared.warmUp()
+            // fix241 冷启动未起播不起 LX 宿主（原 fix168
+            // 随插件就绪立即预热）：日志实证冷启动首分钟
+            // JS 爆发、没播也在烧。预热改由首次起播/
+            // 进入队列面（PlayerService.refreshLXPreResolves）
+            // 与解析入口（CodaChainSourceResolver）触发，
+            // 首播解析路径有界重试兜底。
             // AccountStore.bootstrap 非幂等（完成即清
             // task）：HomeView 的双门可能已先行完成，
             // 此处守卫防冷启动内重复全量恢复。

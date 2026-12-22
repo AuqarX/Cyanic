@@ -48,6 +48,131 @@ enum PowerConstraintPolicy {
     static var isCriticalNow: Bool {
         ProcessInfo.processInfo.thermalState == .critical
     }
+
+    // MARK: - 热降载分档（fix241-C ⑤）
+
+    /// 热降载四档：fair 档即开始动作（此前 fair
+    /// 零动作、设备烫手仍全速），serious/低电量/
+    /// 应用内省电为受限档，critical 再加强一档。
+    /// `isConstrainedNow` 口径不变（受限档及以上，
+    /// 渲染降档表不动）；分析/预取/LA/JS/自动
+    /// 网络整轮按本分档逐级收，播放本体、下一首
+    /// 预备与接缝头尾分析永不延迟（播放底线）。
+    enum Tier: Int, Comparable, Sendable {
+        case normal = 0
+        case fair = 1
+        case constrained = 2
+        case critical = 3
+
+        static func < (lhs: Tier, rhs: Tier) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+
+        var logName: String {
+            switch self {
+            case .normal: return "normal"
+            case .fair: return "fair"
+            case .constrained: return "constrained"
+            case .critical: return "critical"
+            }
+        }
+
+        /// 非必要分析（智能重排 pick 的新分析）延迟：
+        /// fair 起只读缓存分析，恢复到 normal 后补跑。
+        var defersNonEssentialAnalysis: Bool { self >= .fair }
+
+        /// 下下首及以后的预取/预解析延迟：fair 起
+        /// 只暖下一首（衔接必需），其余等恢复。
+        var defersBeyondNextPrefetch: Bool { self >= .fair }
+
+        /// 自动网络整轮暂停（QQ 官方读侧整轮、冷
+        /// 启动/回前台自动搜索等非用户发起的整轮）：
+        /// fair 起暂停，用户手动搜索/刷新不经此门。
+        var pausesAutomaticNetworkRounds: Bool { self >= .fair }
+
+        /// Live Activity 歌词行合并窗（秒）：normal
+        /// 沿用 1 秒，fair 起逐级加宽；窗尾尾随推送
+        /// 恒带最新行，锁屏行不丢、只晚到窗尾。
+        var liveActivityCoalesceWindow: TimeInterval {
+            switch self {
+            case .normal: return 1
+            case .fair: return 1.5
+            case .constrained: return 2.5
+            case .critical: return 4
+            }
+        }
+
+        /// LA 锚点漂移强制发布的最小间隔（秒，
+        /// fix241-C ⑥）：缓冲停滞时漂移单调增大，
+        /// 封顶后至多按此间隔重锚，不逐调用推。
+        var liveActivityDriftMinInterval: TimeInterval {
+            switch self {
+            case .normal, .fair: return 4
+            case .constrained: return 6
+            case .critical: return 8
+            }
+        }
+
+        /// 空闲 JS 定时器下限（毫秒）：解析在飞时
+        /// 调用方照旧抬升下限保解析时延，只压空闲
+        /// 定时器（脚本心跳/轮询）。normal 为 0，
+        /// 沿用各运行时现行后台 1 秒下限；fair 起
+        /// 逐级抬高，消费方取两者较大值。
+        var idleJSTimerFloorMilliseconds: Double {
+            switch self {
+            case .normal: return 0
+            case .fair: return 2_000
+            case .constrained: return 5_000
+            case .critical: return 10_000
+            }
+        }
+    }
+
+    static func tier(
+        lowPower: Bool,
+        thermalState: ProcessInfo.ThermalState,
+        appPowerSaving: Bool
+    ) -> Tier {
+        if thermalState == .critical {
+            return .critical
+        }
+        if isConstrained(
+            lowPower: lowPower,
+            thermalState: thermalState,
+            appPowerSaving: appPowerSaving
+        ) {
+            return .constrained
+        }
+        if thermalState == .fair {
+            return .fair
+        }
+        return .normal
+    }
+
+    /// 实时分档：与 `isConstrainedNow` 同源三输入
+    /// （低电量、热状态、应用内省电开关），各面
+    /// 门控每次读实时值，恢复后自然放行。
+    static var tierNow: Tier {
+        let info = ProcessInfo.processInfo
+        return tier(
+            lowPower: info.isLowPowerModeEnabled,
+            thermalState: info.thermalState,
+            appPowerSaving: appPowerSavingEnabled
+        )
+    }
+
+    /// 热状态日志名（fix241-C ⑦ 可见性）。
+    static func thermalLogName(
+        _ state: ProcessInfo.ThermalState
+    ) -> String {
+        switch state {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown(\(state.rawValue))"
+        }
+    }
 }
 
 /// 渲染面受限降档表与像素预算（fix227-B ⑤⑥）：

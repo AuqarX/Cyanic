@@ -31,6 +31,23 @@ final class HomeWidgetStatePublisher {
     private var lastNext: Track?
     private var lastArtworkData: Data?
     private var lastDuration: TimeInterval = 0
+    // fix241-C ①：心跳瘦身缓存——上次全量 publish
+    // 算好的签名分量与原始音量，心跳拍直接拼签名
+    // 与 payload，不再跑 publish 前半程（封面指纹
+    // 全量哈希、收藏判定、路由/音量读取、探针读）。
+    // 路由/音量/收藏变化各自有 republishCached 全量
+    // 路径刷新本缓存，心跳用缓存值不丢变化。
+    private var lastSignatureParts: (
+        fingerprint: String, platform: String?,
+        isFavorite: Bool, routeKind: String,
+        routeName: String, volume: Double,
+        volumeQuantized: String)?
+    // fix241-C ①：扩展探针确认过的候选 group——
+    // 探针文件由扩展写入其容器，读到探针即证明
+    // 扩展读的是该候选；确认后状态/封面只写该
+    // 候选（终局 ok 时 5 候选双写降为 1 候选
+    // 双写），未确认前维持全候选冗余保重签容错。
+    private var confirmedGroupID: String?
     private var routeObserver: NSObjectProtocol?
     private var volumeObservation: NSKeyValueObservation?
     // fix222 面 C：300ms reload 合并窗（电池报告
@@ -74,7 +91,6 @@ final class HomeWidgetStatePublisher {
     // 划掉后台后冻结时限约 40 秒（旧口径约 75–105 秒）。
     private static let heartbeatInterval: TimeInterval = 15
     private var heartbeatTask: Task<Void, Never>?
-    private var suppressTimelineReloadOnce = false
 
     private init() {
         routeObserver = NotificationCenter.default.addObserver(
@@ -156,7 +172,14 @@ final class HomeWidgetStatePublisher {
         guard heartbeatTask == nil else { return }
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(Self.heartbeatInterval))
+                // fix241-C ①：15 秒心跳加 5 秒 tolerance
+                // 合并唤醒（fix227-8 漏网项）；新鲜度窗
+                // 40 秒按漏拍容错设计，晚 5 秒不破
+                // 40 秒冻结时限（最坏拍距 20 秒，窗内
+                // 仍至少落一拍）。
+                try? await Task.sleep(
+                    for: .seconds(Self.heartbeatInterval),
+                    tolerance: .seconds(5))
                 guard let self, !Task.isCancelled else { return }
                 await self.heartbeatTick()
             }
@@ -173,12 +196,75 @@ final class HomeWidgetStatePublisher {
     /// 截止排好重读，重载只留给真实状态变化（切歌/暂停/
     /// seek/收藏），心跳不额外唤醒扩展渲染。
     private func heartbeatTick() {
-        guard lastIsPlaying, lastTrack != nil else {
+        guard lastIsPlaying, let track = lastTrack,
+              let parts = lastSignatureParts else {
             stopHeartbeat()
             return
         }
-        suppressTimelineReloadOnce = true
-        republishCached()
+        // fix241-C ① 心跳瘦身：只重锚 + 拼 payload +
+        // 写已确认候选，不跑 publish 前半程（指纹
+        // 哈希/收藏/路由/探针读全跳过）、不 reload
+        // timeline、不刷发布日志。签名按 publish 同
+        // 口径用缓存分量拼并消费，下一次真实 publish
+        // 不因锚点已推进而误判签名变化多刷一轮。
+        let now = Date()
+        let elapsed = anchorElapsed
+            + now.timeIntervalSince(anchorDate)
+        let clampedElapsed = min(
+            max(elapsed, 0),
+            lastDuration > 0 ? lastDuration : max(elapsed, 0))
+        anchorElapsed = clampedElapsed
+        anchorDate = now
+        var payload: [String: Any] = [
+            "trackKey": track.playbackKey,
+            "title": track.name,
+            "artist": track.artistNames,
+            "album": track.album.name,
+            "isPlaying": true,
+            "duration": lastDuration,
+            "anchorElapsed": anchorElapsed,
+            "anchorEpoch": anchorDate.timeIntervalSince1970,
+            "artworkFingerprint": parts.fingerprint,
+            "updatedEpoch": now.timeIntervalSince1970,
+            "isFavorite": parts.isFavorite,
+            "routeKind": parts.routeKind,
+            "routeName": parts.routeName,
+            "volume": parts.volume
+        ]
+        if let platform = parts.platform {
+            payload["platform"] = platform
+        }
+        if let next = lastNext {
+            payload["nextTitle"] = next.name
+            payload["nextArtist"] = next.artistNames
+        }
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: payload) else { return }
+        // 待发软快照已被本拍更新的锚点取代，作废防
+        // 窗尾把旧锚点写回。
+        pendingFlushTask?.cancel()
+        pendingFlushTask = nil
+        pendingFlush = nil
+        let writtenTargets = writeStateToCandidates(data)
+        guard writtenTargets > 0 else {
+            logPublishFailure(
+                "心跳无可写 App Group 候选（\(track.name)）")
+            return
+        }
+        lastSignature = [
+            track.playbackKey,
+            "1",
+            parts.fingerprint,
+            lastNext?.playbackKey ?? "",
+            String(format: "%.1f", anchorElapsed),
+            String(Int(anchorDate.timeIntervalSince1970)),
+            String(format: "%.1f", lastDuration),
+            parts.platform ?? "",
+            parts.isFavorite ? "1" : "0",
+            parts.routeKind + ":" + parts.routeName,
+            parts.volumeQuantized
+        ].joined(separator: "|")
+        lastFlushDate = now
     }
 
     /// 发布当前播放状态。`track` 为 nil 时保留上一份快照
@@ -188,11 +274,9 @@ final class HomeWidgetStatePublisher {
                  next: Track?, reanchor: Bool) {
         guard let track else { return }
         let now = Date()
-        // fix221：心跳写消费抑制标记（见 heartbeatTick）；
-        // 在此捕获并清零，写失败或签名守卫提前返回都不
-        // 残留到下一次真实发布。
-        let suppressReload = suppressTimelineReloadOnce
-        suppressTimelineReloadOnce = false
+        // fix241-C ①：心跳已走 heartbeatTick 直写，
+        // 不再经 publish；真实发布恒 reload。
+        let suppressReload = false
         // NaN/无穷会让 JSONSerialization 整包失败：先净化再算签名，
         // 否则一次坏值会让本曲所有发布静默丢失。
         let safeElapsed = elapsed.isFinite ? max(elapsed, 0) : 0
@@ -253,13 +337,30 @@ final class HomeWidgetStatePublisher {
             // 落盘时音量条取最新原始值。
             String(format: "%.2f", (volume / 0.05).rounded() * 0.05)
         ].joined(separator: "|")
+        // fix241-C ①：缓存签名分量供心跳直写拼签名。
+        lastSignatureParts = (
+            fingerprint: fingerprint,
+            platform: platform,
+            isFavorite: isFavorite,
+            routeKind: route.kind,
+            routeName: route.name,
+            volume: volume,
+            volumeQuantized: String(
+                format: "%.2f",
+                (volume / 0.05).rounded() * 0.05))
         // 探针回读在签名守卫之前：停播后最后一首的探针也能进日志。
         // fix202 节流：原每行歌词的 publish 都遍历全部候选
         // group 读探针文件（后台同样，约 0.2–0.5Hz 的磁盘
         // 唤醒）；回读降到至多每 10 秒一次，探针内容变化
         // 仍会在下一次 publish 的节流窗后进日志，诊断
         // 语义不变、只晚 ≤10 秒。
-        if now.timeIntervalSince(lastProbeReadDate) >= 10 {
+        // fix241-C ① 探针读降频：已确认候选后探针
+        // 只剩诊断价值，10 秒降到 60 秒且只读已确认
+        // 候选；未确认时维持 10 秒全候选读，尽快
+        // 确认扩展实际读取的候选。
+        let probeInterval: TimeInterval =
+            confirmedGroupID == nil ? 10 : 60
+        if now.timeIntervalSince(lastProbeReadDate) >= probeInterval {
             lastProbeReadDate = now
             logExtensionProbeIfChanged()
         }
@@ -372,15 +473,26 @@ final class HomeWidgetStatePublisher {
         }
     }
 
-    /// 状态冗余写入全部候选：defaults 与容器文件双写，
-    /// 任一成功即计一个目标。fix201：去掉 synchronize()
-    /// 阻塞刷盘（每候选一次、最多 5 次，是星星翻面延迟
-    /// 的一环）——defaults 经 cfprefsd 跨进程传播、容器
-    /// 文件原子写立即可见，扩展 loadState 双通道按
-    /// updatedEpoch 取最新，去掉不影响可见性。
+    /// fix241-C ① 实际写入候选：探针已确认扩展
+    /// 读取的候选时只写该候选（defaults+容器文件
+    /// 双写保留）；未确认维持全候选冗余。
+    private var writeCandidateIDs: [String] {
+        if let confirmedGroupID {
+            return [confirmedGroupID]
+        }
+        return Self.candidateGroupIDs
+    }
+
+    /// 状态写入候选（fix241-C ① 已确认时单候选）：
+    /// defaults 与容器文件双写，任一成功即计一个
+    /// 目标。fix201：去掉 synchronize() 阻塞刷盘
+    /// （每候选一次、最多 5 次，是星星翻面延迟的
+    /// 一环）——defaults 经 cfprefsd 跨进程传播、
+    /// 容器文件原子写立即可见，扩展 loadState 双
+    /// 通道按 updatedEpoch 取最新，去掉不影响可见性。
     private func writeStateToCandidates(_ data: Data) -> Int {
         var written = 0
-        for id in Self.candidateGroupIDs {
+        for id in writeCandidateIDs {
             // 容器不可用时该 suite 的 defaults 也不共享，不计成功。
             guard let container = Self.containerURL(for: id) else { continue }
             var targetWritten = false
@@ -402,6 +514,12 @@ final class HomeWidgetStatePublisher {
                 written += 1
             }
         }
+        // 已确认候选突然不可写（重签换组等）：撤销
+        // 确认并全候选重试一次，不把瘦身变成断写。
+        if written == 0, confirmedGroupID != nil {
+            confirmedGroupID = nil
+            return writeStateToCandidates(data)
+        }
         return written
     }
 
@@ -416,11 +534,16 @@ final class HomeWidgetStatePublisher {
     /// 扩展读取侧探针回读：探针内容变化时写入诊断日志，
     /// 使「扩展读到了什么」在 App 侧可核。
     private func logExtensionProbeIfChanged() {
-        for id in Self.candidateGroupIDs {
+        for id in writeCandidateIDs {
             guard let container = Self.containerURL(for: id) else { continue }
             let url = container.appendingPathComponent(Self.probeRelativePath)
             guard let probe = try? String(contentsOf: url, encoding: .utf8) else {
                 continue
+            }
+            // fix241-C ①：读到探针即确认扩展读的是
+            // 该候选，此后只写该候选。
+            if confirmedGroupID == nil {
+                confirmedGroupID = id
             }
             if probe != lastLoggedProbes[id] {
                 lastLoggedProbes[id] = probe
@@ -685,7 +808,7 @@ final class HomeWidgetStatePublisher {
     private func writeArtworkIfNeeded(fingerprint: String, data: Data?) {
         guard fingerprint != lastArtworkFingerprint else { return }
         var succeeded = false
-        for id in Self.candidateGroupIDs {
+        for id in writeCandidateIDs {
             guard let container = Self.containerURL(for: id) else { continue }
             let url = container.appendingPathComponent(Self.artworkRelativePath)
             if let data {

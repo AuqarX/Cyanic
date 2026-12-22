@@ -6,7 +6,9 @@
 // snapshot, and the integration stage fills it from `SettingsManager`
 // and `MusicCacheManager` when it wires `CodaChainEngine` into
 // `PlayerService`. Defaults below reproduce Coda 0.1.7's shipped
-// behavior, so the engine is fully functional before that wiring.
+// behavior, so the engine is fully functional before that wiring
+// (one user-approved exception: the 96 kHz output-rate cap,
+// fix241 — see `maximumOutputSampleRate`).
 //
 // Integration wiring checklist (values to fill from Cyanic settings):
 // - `enableAudioCache` / `maximumCacheFileBytes`: from
@@ -56,9 +58,23 @@ struct CodaChainEngineSettings {
     var userAgent: String = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/69.0.3497.100 Safari/537.36"
     /// Cap on the deck output sample rate; 0 keeps the source rate
     /// (Coda behavior: a 192 kHz FLAC decodes and converts at
-    /// 192 kHz, the engine resamples at the output). Set 48_000 to
-    /// trade CPU for a fixed graph rate on high-rate sources.
-    var maximumOutputSampleRate: Double = 0
+    /// 192 kHz, the engine resamples at the output).
+    ///
+    /// fix241 (heat, user-approved deviation from Coda
+    /// 0.1.7): the default caps the graph at 96 kHz.
+    /// Sources at or below 96 kHz are untouched; a
+    /// 192 kHz Hi-Res source decodes and runs the
+    /// rate/EQ/limiter chain at 96 kHz instead of
+    /// 192 kHz, roughly halving that leg's CPU. The
+    /// served tier itself is unchanged — resolution
+    /// still picks the highest playable quality, only
+    /// the in-graph processing rate is capped. No
+    /// assignment point overrides this default today
+    /// (`PlayerService.refreshChainSettings` folds
+    /// only the cache limit into the snapshot), and
+    /// the battery report's 采样率封顶 row reads this
+    /// same default so the cap stays visible.
+    var maximumOutputSampleRate: Double = 96_000
     /// Enables the chain's OSLog debug lines. Error lines always
     /// reach `DiagnosticLogStore` through `CodaChainLog`.
     var enableStreamingLogs: Bool = false

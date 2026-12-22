@@ -123,6 +123,10 @@ enum DiagnosticLogImportance: String, Codable, CaseIterable, Identifiable, Senda
         // 须在默认（仅重要）筛选下可见，供入账验收核对。
         "已接收", "已入账",
         "无可问", "落空", "耗尽", "重试", "导入音源", "启用音源",
+        // fix241-C ⑦：热降载分档与备份触发/写入行
+        // 须在默认（仅重要）筛选下可见，供发热复盘
+        // 对账（此前两面零日志行）。
+        "热降载", "热状态分档", "备份触发", "备份已写入",
         "停用音源", "删除音源", "已迁移", "宿主就绪", "播放链",
         "failed", "failure", "timeout", "error", "stall", "unplayable", "retry",
     ]
@@ -441,7 +445,15 @@ final class DiagnosticLogStore {
             let imageStats = ImageCache.diskStats()
             let logStats = ImageCache.directoryStats(logsDirectory)
             let memoryMB = Self.physFootprintMB()
+            // fix241-C ⑦：长时采样带热状态/低电量/
+            // 分档，发热时段与内存/缓存曲线同行对照。
+            let thermalText = PowerConstraintPolicy.thermalLogName(
+                ProcessInfo.processInfo.thermalState)
+            let tierText = PowerConstraintPolicy.tierNow.logName
+            let lowPowerText = ProcessInfo.processInfo
+                .isLowPowerModeEnabled ? "低电量开" : "低电量关"
             let message = "内存 \(String(format: "%.0f", memoryMB))MB · "
+                + "thermal \(thermalText) · 分档 \(tierText) · \(lowPowerText) · "
                 + "图片磁盘缓存 \(imageStats.files) 个/\(Self.megabytes(imageStats.bytes))MB · "
                 + "诊断日志 \(logStats.files) 个/\(Self.megabytes(logStats.bytes))MB · "
                 + "收藏 \(favoriteCount) · 待同步 \(pendingCount) · 队列 \(queueCount) 首 · "

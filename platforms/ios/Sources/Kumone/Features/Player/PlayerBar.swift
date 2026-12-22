@@ -290,7 +290,9 @@ struct ScrubberLane: View {
     }
 
     var body: some View {
-        TimelineView(.animation(paused: !player.isPlaying || isDragging)) { context in
+        // fix241 封顶 30Hz，与播放页进度轨道同口径
+        // （宽屏/mac 路径同样不再无上限逐帧）。
+        TimelineView(.animation(minimumInterval: 0.85 / 30.0, paused: !player.isPlaying || isDragging)) { context in
             HStack(spacing: Theme.Spacing.md) {
                 timeLabel(elapsedDisplay(at: context.date))
                 track(at: context.date)

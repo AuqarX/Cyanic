@@ -153,6 +153,18 @@ struct NowPlayingView: View {
     /// Apple Music 头部自带菜单的弹窗（歌词设置等）打开期间同样不收起。
     @State var headerSheetOpen = false
 
+    /// 评论/队列态背景遮挡同步（fix241）：背景
+    /// shader 据此封 15fps。开合经 onChange 同
+    /// 步、进入播放页经 onAppear 对齐初值；离
+    /// 开播放页不清除（评论/队列态保留，下次进
+    /// 入 onAppear 重对齐，页外无背景消费方）。
+    private func syncBackdropOcclusion() {
+        #if os(iOS)
+        PlayerBackdropOcclusionState.shared.isOccluded =
+            showQueueOnMobile || showCommentsOnMobile
+        #endif
+    }
+
     /// 背景层（拆出 body 防类型检查超时，行为不变）。
     /// MelismaStage 单画布舞台开启且处于歌词态时，背景
     /// 层换舞台（流体背景+歌词同画布，歌词区帧由歌词
@@ -405,12 +417,14 @@ struct NowPlayingView: View {
         }
         .onChange(of: showQueueOnMobile) { _ in
             freezeMarqueeBriefly(milliseconds: 500)
+            syncBackdropOcclusion()
         }
         .onChange(of: showLyricsOnMobile) { _ in
             freezeMarqueeBriefly(milliseconds: 500)
         }
         .onChange(of: showCommentsOnMobile) { _ in
             freezeMarqueeBriefly(milliseconds: 500)
+            syncBackdropOcclusion()
         }
         .task(id: beatAnalysisTaskID) {
             await loadBeatTimeline()
@@ -418,6 +432,7 @@ struct NowPlayingView: View {
         #if os(iOS)
         .onAppear {
             syncModePresentation()
+            syncBackdropOcclusion()
             lastControlsInteraction = Date()
             startControlsAutoHideLoop()
         }

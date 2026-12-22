@@ -472,6 +472,19 @@ actor AutoMix017AudioAnalyzer {
                 && abs(headStats.bpm - tailStats.bpm)
                     / max(headStats.bpm, tailStats.bpm) > 0.06
             if bpmDisagrees || stats.confidence < 0.42 {
+                // fix241: the fallback rate was invisible
+                // (heat audit B3) — count it by trigger
+                // in the battery report and name it in
+                // the log, so a retest analysis overrun
+                // can be attributed instead of guessed.
+                BatteryUsageStore.shared.recordAnalysisFullFallback(
+                    bpmDisagrees: bpmDisagrees,
+                    lowConfidence: stats.confidence < 0.42)
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "自动过渡",
+                    message: "分析全曲回退",
+                    detail: "BPM分歧=\(bpmDisagrees ? "是" : "否")（头 \(String(format: "%.1f", headStats.bpm)) / 尾 \(String(format: "%.1f", tailStats.bpm))）· 合并置信度 \(String(format: "%.2f", stats.confidence))",
+                    runCategory: .energy)
                 let windowDuration =
                     BeatNet017FeatureExtractor.windowDuration
                 let covered = Set(segments.map {
@@ -1126,7 +1139,14 @@ actor AutoMix017AudioAnalyzer {
     /// otherwise the source decodes directly (remote
     /// assets range-read the window where the server
     /// allows) and only a direct-decode failure pays
-    /// the whole-file staging download.
+    /// the whole-file staging download. Remote direct
+    /// decode is prefetch-class traffic (fix241): on
+    /// a metered path it does not start — the same
+    /// `isMeteredNow`口径 the staging download already
+    /// consulted — and the seam falls back to the
+    /// plain fade. Local and staged files cost no
+    /// traffic and are never gated; playback itself
+    /// never reaches this gate.
     private func extractFeatures(
         for request: AutoMix017AnalysisRequest,
         startTime: TimeInterval,
@@ -1142,6 +1162,20 @@ actor AutoMix017AudioAnalyzer {
                 startTime: startTime,
                 duration: duration
             )
+        }
+
+        // fix241: metered gate for the remote direct
+        // decode leg (the staging leg below has had
+        // it since fix227). A CDN without Range
+        // support can turn each window into a whole
+        // download, so on cellular / Low Data Mode
+        // the analysis is skipped whole — first
+        // window throws, no window pulls traffic.
+        if !request.source.url.isFileURL,
+           await CodaChainSourceResolver.shared.meteredNow {
+            BatteryUsageStore.shared.recordMeteredGateSkip(
+                gate: "分析直解")
+            throw URLError(.dataNotAllowed)
         }
 
         do {
@@ -1299,12 +1333,41 @@ actor AutoMix017AudioAnalyzer {
         startTime: TimeInterval,
         duration: TimeInterval
     ) async throws -> BeatNet017Features {
+        // fix241: remote direct-decode traffic counts
+        // in the analysisDownload bucket (it was
+        // invisible before — heat audit B3). AVURLAsset
+        // exposes no transferred-byte count, so bytes
+        // are the window estimate from the track's
+        // estimated data rate; a CDN without Range
+        // support can transfer more than the estimate,
+        // never less than the window itself. Local and
+        // staged files record nothing.
+        var directDecodeCompleted = false
+        var estimatedWindowBytes: Int64 = 0
+        defer {
+            if !url.isFileURL, !Task.isCancelled {
+                BatteryUsageStore.shared.recordNetwork(
+                    bucket: .analysisDownload,
+                    bytesIn: directDecodeCompleted
+                        ? estimatedWindowBytes : 0,
+                    bytesOut: 0,
+                    failed: !directDecodeCompleted)
+            }
+        }
         let asset = AVURLAsset(url: url)
         let tracks = try await asset.loadTracks(
             withMediaType: .audio
         )
         guard let track = tracks.first else {
             throw AutoMix017AnalysisError.audioTrackMissing
+        }
+        if !url.isFileURL {
+            let dataRate = (try? await track.load(
+                .estimatedDataRate)) ?? 0
+            if dataRate > 0 {
+                estimatedWindowBytes = Int64(
+                    Double(dataRate) * max(duration, 0) / 8)
+            }
         }
         let reader = try AVAssetReader(asset: asset)
         reader.timeRange = CMTimeRange(
@@ -1393,7 +1456,9 @@ actor AutoMix017AudioAnalyzer {
         guard receivedSamples > 0 else {
             throw AutoMix017AnalysisError.invalidAudioBuffer
         }
-        return session.finish()
+        let features = session.finish()
+        directDecodeCompleted = true
+        return features
     }
 }
 

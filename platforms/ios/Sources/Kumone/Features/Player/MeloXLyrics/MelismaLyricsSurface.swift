@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import QuartzCore
+#endif
 import MelismaKit
 import MelismaBackground
 import MelismaStage
@@ -75,6 +78,16 @@ struct MelismaLyricsSurface {
         var staticHoldWakeTask: Task<Void, Never>?
         var staticHoldUntil: TimeInterval?
         var staticHoldRate: Double = 1
+        /// 静止预排重估（fix241）：未静止时按门控
+        /// 计划在下一落定时刻定时主动重跑 update()
+        /// 进入静止段，不等 2Hz 进度发布 tick；
+        /// 重估动作由每次 update() 刷新（捕获当次
+        /// 更新器快照，设置/播放器为引用类型读现
+        /// 值，歌词文档变化必经 update() 换新）。
+        var staticReevaluateTask: Task<Void, Never>?
+        var staticReevaluateAt: TimeInterval?
+        var staticReevaluateRate: Double = 1
+        var staticReevaluateAction: (@MainActor () -> Void)?
         // onLineTap 闭包在双端引用这两项（macOS 恒为默认 false/nil），
         // 故不放进 iOS 条件编译块。
         var isInterfaceHidden = false
@@ -114,16 +127,42 @@ struct MelismaLyricsSurface {
 
         #if os(iOS)
         /// fix204 电池用量逐字帧探针：表面可见、播放中且
-        /// 逐字歌词时挂 CADisplayLink 数帧间隔，>33ms
-        /// （或 >2.5 倍刷新间隔）记异常帧。只记数不记
-        /// 内容；表面不可见即停，不进后台路径。
+        /// 逐字歌词时挂 CADisplayLink 采样帧间隔。只记
+        /// 数不记内容；表面不可见即停，不进后台路径。
+        /// fix241 降采样：原探针未设帧率范围、以原生
+        /// 120Hz 逐 vsync 回调主线程，且静止停链路段
+        /// 不停、自身维持一条显示链路唤醒。现封顶
+        /// 10Hz 采样（诊断计数不需要逐帧），静止段
+        /// 随显示链路一并停、事件唤醒时恢复。采样口
+        /// 径随之变化：异常帧改判采样间隔 >250ms
+        /// （显示链路级停滞），不再能分辨 33ms 级单
+        /// 帧抖动——电池报告的异常帧数与 fix241 前
+        /// 不可直接同口径比较。
         private var frameProbeLink: CADisplayLink?
         private var lastFrameTimestamp: CFTimeInterval = 0
+        /// 探针期望态（update() 按可见/播放/逐字置
+        /// 位）与静止段停探针标志分开记：静止进入/
+        /// 唤醒发生在 update() 之外（定时任务），
+        /// 两路都经 refreshFrameProbe 落地。
+        private var frameProbeWanted = false
+        private var frameProbeStaticHold = false
 
         @MainActor func updateFrameProbe(active: Bool) {
-            if active {
+            frameProbeWanted = active
+            refreshFrameProbe()
+        }
+
+        @MainActor func setFrameProbeStaticHold(_ holding: Bool) {
+            frameProbeStaticHold = holding
+            refreshFrameProbe()
+        }
+
+        @MainActor private func refreshFrameProbe() {
+            if frameProbeWanted && !frameProbeStaticHold {
                 guard frameProbeLink == nil else { return }
                 let link = CADisplayLink(target: self, selector: #selector(frameProbeTick(_:)))
+                link.preferredFrameRateRange = CAFrameRateRange(
+                    minimum: 5, maximum: 10, preferred: 10)
                 link.add(to: .main, forMode: .common)
                 frameProbeLink = link
                 lastFrameTimestamp = 0
@@ -138,7 +177,7 @@ struct MelismaLyricsSurface {
             let timestamp = link.timestamp
             if lastFrameTimestamp > 0 {
                 let interval = timestamp - lastFrameTimestamp
-                let threshold = max(0.033, link.duration * 2.5)
+                let threshold = max(0.25, link.duration * 2.5)
                 BatteryUsageStore.shared.noteLyricFrame(abnormal: interval > threshold)
             }
             lastFrameTimestamp = timestamp
@@ -380,10 +419,33 @@ struct MelismaSurfaceUpdater {
             becameVisible = active && !view.automaticDisplayUpdates
         }
         state.previousActive = active
-        if displayActive != view.automaticDisplayUpdates {
+        // fix241：静止停链路期间不由本处把显示链
+        // 路重新打开——原先每次 2Hz update() 先置
+        // true、静止段再置 false，停链路段每 0.5s
+        // 仍呈现一帧。静止解除由下方静止段 else
+        // 分支与事件唤醒任务负责恢复；displayActive
+        // 为假（不可见/非前台）时照常关闭。
+        if displayActive != view.automaticDisplayUpdates,
+           !(displayActive && state.staticHoldUntil != nil) {
             view.automaticDisplayUpdates = displayActive
         }
-        guard active else { return }
+        guard active else {
+            // 表面不可见：静止预排/唤醒任务与帧探
+            // 针一并停（原先直接 return，探针与唤醒
+            // 任务残留到 dismantle 才清）；回可见时
+            // update() 按当时歌词时刻重新预排。
+            state.staticHoldWakeTask?.cancel()
+            state.staticHoldWakeTask = nil
+            state.staticHoldUntil = nil
+            state.staticReevaluateTask?.cancel()
+            state.staticReevaluateTask = nil
+            state.staticReevaluateAt = nil
+            #if os(iOS)
+            state.setFrameProbeStaticHold(false)
+            state.updateFrameProbe(active: false)
+            #endif
+            return
+        }
         state.lyricsView = view
         if becameVisible {
             view.prepareWakeEntryAnimation()
@@ -628,18 +690,23 @@ struct MelismaSurfaceUpdater {
         }
         state.wasGated = gated
         if view.configuration != config { view.configuration = config }
-        // 静止帧跳过（fix225）：字间已落定的静止段
-        // 停显示链路，下一歌词事件时刻由唤醒任务
-        // 恢复，事件帧零延迟呈现（渲染器按时钟样
-        // 本插值，恢复首帧即事件时刻画面）。长间
-        // 奏不进静止停启——间奏点呼吸动画走
-        // fix223 的 15fps；手动浏览、转场门控、暂
-        // 停与非逐字歌词不进。开关关时恒不进，
-        // 行为与 fix223 一致。update() 随进度发布
-        // 节拍重估：静止解除（滚动/暂停/切歌/门
-        // 控/开关关）即取消唤醒并恢复显示链路。
+        // 静止帧跳过（fix225，fix241 改事件预排）：
+        // 字间已落定的静止段停显示链路，下一歌词
+        // 事件时刻由唤醒任务恢复，事件帧零延迟呈
+        // 现（渲染器按时钟样本插值，恢复首帧即事
+        // 件时刻画面）；未静止时按门控计划在下一
+        // 落定时刻定时主动重估进入静止段，不等
+        // 2Hz 进度发布 tick（原判定窗口被 2Hz 节
+        // 拍漏检 1s 级字间间隙）。长间奏不进静止
+        // 停启——间奏点呼吸动画走 fix223 的
+        // 15fps；手动浏览、转场门控、暂停与非逐
+        // 字歌词不进。开关关时恒不进，行为与
+        // fix223 一致。静止解除（滚动/暂停/切歌/
+        // 门控/开关关）经 update() 重估取消唤醒与
+        // 预排并恢复显示链路；seek/变速同理由计
+        // 划时刻变化触发重排。
         let lyricTimeNow = max(0, player.estimatedProgress() + state.advance)
-        let staticUntil: TimeInterval? = {
+        let staticPlan: LyricsStaticFrameGate.Plan = {
             guard settings.lyricsStaticFrameSkipEnabled,
                   displayActive,
                   !gated,
@@ -649,15 +716,38 @@ struct MelismaSurfaceUpdater {
                   !Self.isInLongInterlude(
                     lines: lines,
                     time: lyricTimeNow
-                  ) else { return nil }
-            return LyricsStaticFrameGate.staticUntil(
+                  ) else { return LyricsStaticFrameGate.Plan() }
+            return LyricsStaticFrameGate.plan(
                 lines: lines,
                 time: lyricTimeNow
             )
         }()
-        if let staticUntil {
+        // 预排/唤醒后的重估动作：以当次更新器快
+        // 照重跑 update()（环境值为快照、仅供颜
+        // 色解析；设置与播放器为引用类型读现值；
+        // 文档变化必经 update() 刷新本动作）。
+        state.staticReevaluateAction = { [weak state, weak view] in
+            guard let state, let view,
+                  state.previousActive == true,
+                  state.lastScenePhase == .active else { return }
+            self.update(
+                view,
+                state: state,
+                hostBlend: hostBlend,
+                edgeFades: edgeFades
+            )
+        }
+        if let staticUntil = staticPlan.holdUntil {
             if view.automaticDisplayUpdates {
                 view.automaticDisplayUpdates = false
+            }
+            #if os(iOS)
+            state.setFrameProbeStaticHold(true)
+            #endif
+            if state.staticReevaluateAt != nil {
+                state.staticReevaluateAt = nil
+                state.staticReevaluateTask?.cancel()
+                state.staticReevaluateTask = nil
             }
             let rate = max(player.playbackRate, 0.1)
             if state.staticHoldUntil != staticUntil
@@ -674,18 +764,59 @@ struct MelismaSurfaceUpdater {
                           let state, let view else { return }
                     state.staticHoldUntil = nil
                     state.staticHoldWakeTask = nil
+                    #if os(iOS)
+                    state.setFrameProbeStaticHold(false)
+                    #endif
                     if state.previousActive == true,
                        state.lastScenePhase == .active {
                         view.automaticDisplayUpdates = true
+                        // 事件时刻立即重估：预排下一静
+                        // 止段的落定重估，链式事件驱动
+                        // 不靠 2Hz tick 补挂。
+                        state.staticReevaluateAction?()
                     }
                 }
             }
-        } else if state.staticHoldUntil != nil {
-            state.staticHoldUntil = nil
-            state.staticHoldWakeTask?.cancel()
-            state.staticHoldWakeTask = nil
-            if view.automaticDisplayUpdates != displayActive {
-                view.automaticDisplayUpdates = displayActive
+        } else {
+            if state.staticHoldUntil != nil {
+                state.staticHoldUntil = nil
+                state.staticHoldWakeTask?.cancel()
+                state.staticHoldWakeTask = nil
+                #if os(iOS)
+                state.setFrameProbeStaticHold(false)
+                #endif
+                if view.automaticDisplayUpdates != displayActive {
+                    view.automaticDisplayUpdates = displayActive
+                }
+            }
+            if let reevaluateAt = staticPlan.reevaluateAt {
+                let rate = max(player.playbackRate, 0.1)
+                if state.staticReevaluateAt != reevaluateAt
+                    || state.staticReevaluateRate != rate {
+                    state.staticReevaluateAt = reevaluateAt
+                    state.staticReevaluateRate = rate
+                    state.staticReevaluateTask?.cancel()
+                    // +15ms 余量确保重估时刻已越过落
+                    // 定点（时钟漂移下不提前判负）。
+                    let delay = max((reevaluateAt - lyricTimeNow) / rate, 0.01) + 0.015
+                    state.staticReevaluateTask = Task { @MainActor [weak state] in
+                        try? await Task.sleep(
+                            for: .seconds(delay)
+                        )
+                        guard !Task.isCancelled,
+                              let state else { return }
+                        // 先清预排登记再重估：漂移下计
+                        // 划仍为同一时刻时能重新挂任务，
+                        // 不因登记相等而漏挂。
+                        state.staticReevaluateAt = nil
+                        state.staticReevaluateTask = nil
+                        state.staticReevaluateAction?()
+                    }
+                }
+            } else if state.staticReevaluateAt != nil {
+                state.staticReevaluateAt = nil
+                state.staticReevaluateTask?.cancel()
+                state.staticReevaluateTask = nil
             }
         }
         // The renderer interpolates between the player's published clock samples.
@@ -829,6 +960,7 @@ extension MelismaLyricsSurface: UIViewRepresentable {
     static func dismantleUIView(_ view: LyricsView, coordinator: Coordinator) {
         coordinator.gateTask?.cancel()
         coordinator.staticHoldWakeTask?.cancel()
+        coordinator.staticReevaluateTask?.cancel()
         #if os(iOS)
         MainActor.assumeIsolated { coordinator.updateFrameProbe(active: false) }
         #endif
@@ -1022,6 +1154,7 @@ extension MelismaStageSurface: UIViewRepresentable {
     ) {
         coordinator.gateTask?.cancel()
         coordinator.staticHoldWakeTask?.cancel()
+        coordinator.staticReevaluateTask?.cancel()
         #if os(iOS)
         MainActor.assumeIsolated { coordinator.updateFrameProbe(active: false) }
         #endif
@@ -1035,6 +1168,7 @@ extension MelismaLyricsSurface: NSViewRepresentable {
     static func dismantleNSView(_ view: LyricsView, coordinator: Coordinator) {
         coordinator.gateTask?.cancel()
         coordinator.staticHoldWakeTask?.cancel()
+        coordinator.staticReevaluateTask?.cancel()
         view.releaseRenderingResources()
     }
 }

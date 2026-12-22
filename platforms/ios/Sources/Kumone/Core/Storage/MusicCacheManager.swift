@@ -311,6 +311,30 @@ actor MusicCacheManager {
             "\(String(hash, radix: 16)).mirror")
     }
 
+    /// Resumable-download partial for an entry (fix222
+    /// item 4 lane, fix241 fallback joins it): lives in
+    /// the background staging directory as
+    /// `<hash>.partial` with a `<hash>.partial.json`
+    /// sidecar — the exact shapes `sweepExpiredPartials`
+    /// already ages out. The hash is the same FNV-1a
+    /// the staging/mirror names use, so one entry maps
+    /// to one partial across lanes and launches.
+    private static func partialFileURL(entryID: String) -> URL {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in entryID.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        return BackgroundDownloadService.stagingDirectory
+            .appendingPathComponent(
+                "\(String(hash, radix: 16)).partial")
+    }
+
+    private static func partialSidecarURL(entryID: String) -> URL {
+        partialFileURL(entryID: entryID)
+            .appendingPathExtension("json")
+    }
+
     // MARK: - Lookup
 
     /// Returns a validated cache entry for the track at the
@@ -650,8 +674,8 @@ actor MusicCacheManager {
         // the same entry resumes with a Range request
         // instead of discarding them (the old whole-file
         // `download(for:)` threw partials away).
-        let partial = BackgroundDownloadService.partialURL(entryID: id)
-        let partialSidecar = BackgroundDownloadService.partialSidecarURL(entryID: id)
+        let partial = Self.partialFileURL(entryID: id)
+        let partialSidecar = Self.partialSidecarURL(entryID: id)
         let outcome: PrefetchPartialDownload.Outcome
         do {
             outcome = try await PrefetchPartialDownload.download(
@@ -839,9 +863,27 @@ actor MusicCacheManager {
         await finalizeBackgroundDownload(entryID: entryID)
     }
 
-    /// Background-download fallback shared by abandon and
-    /// mirror hand-off failure, with the old second
-    /// download's energy gate.
+    /// Download fallback shared by abandon and mirror
+    /// hand-off failure, with the old second download's
+    /// energy gate.
+    ///
+    /// fix241: the fallback runs the prefetch lane's
+    /// resumable `.partial` download (Range + If-Range
+    /// resume, fix222 item 4) instead of a fresh
+    /// whole-file background download. An interrupted
+    /// attempt keeps its partial + sidecar, and the
+    /// next trigger for the same entry and URL resumes
+    /// from the retained bytes instead of re-pulling
+    /// the whole track. The mirror file itself is not
+    /// seeded into the partial: mirror bytes land at
+    /// their original offsets and may contain holes
+    /// (seek / standby-deck starts), and the coverage
+    /// ranges live in the cache writer, which does not
+    /// hand a contiguous-prefix length to this manager
+    /// — seeding blind would risk a corrupt entry.
+    /// Fire-and-forget like the background enqueue it
+    /// replaces; the pending record lands first so a
+    /// relaunch reconciles (and resumes) the entry.
     private func enqueueFallbackDownload(pending: PendingCacheDownload) async {
         guard pending.generation == generation,
               effectiveLimitBytes() > 0, entries[pending.id] == nil,
@@ -860,17 +902,113 @@ actor MusicCacheManager {
                 return
             }
         }
-        guard let url = URL(string: pending.streamURLString) else { return }
+        guard URL(string: pending.streamURLString) != nil else { return }
         pendingDownloads[pending.id] = pending
         savePending()
         EnergyDiagnostics.shared.noteCacheDownloadStarted()
-        BackgroundDownloadService.shared.enqueueMusicCacheDownload(entryID: pending.id, url: url)
+        Task { await self.runPartialFallbackDownload(pending: pending) }
+    }
+
+    /// One resumable fallback attempt (fix241). Success
+    /// hands the completed partial to the same staging
+    /// validation the background lane uses; failure
+    /// keeps the partial + sidecar for the next
+    /// trigger's Range resume and clears the pending
+    /// record so the entry is not blocked in-process
+    /// (the prefetch lane's failure semantics).
+    private func runPartialFallbackDownload(pending: PendingCacheDownload) async {
+        guard pending.generation == generation,
+              entries[pending.id] == nil,
+              !inFlight.contains(pending.id),
+              let url = URL(string: pending.streamURLString) else { return }
+        inFlight.insert(pending.id)
+        defer { inFlight.remove(pending.id) }
+        // No allowsExpensive/Constrained refusal here:
+        // the energy gate above already decided (low
+        // power never, metered only in the foreground),
+        // matching the background fallback this
+        // replaces. Playback is never gated either way.
+        let request = URLRequest(url: url)
+        let partial = Self.partialFileURL(entryID: pending.id)
+        let partialSidecar = Self.partialSidecarURL(entryID: pending.id)
+        let outcome: PrefetchPartialDownload.Outcome
+        do {
+            outcome = try await PrefetchPartialDownload.download(
+                request: request, partialURL: partial,
+                sidecarURL: partialSidecar)
+        } catch let partialError as PrefetchPartialDownload.Failure {
+            BatteryUsageStore.shared.recordNetwork(
+                bucket: .prefetch,
+                bytesIn: partialError.receivedBytes, bytesOut: 0,
+                failed: !(partialError.underlying is CancellationError))
+            if pendingDownloads[pending.id]?.generation == pending.generation {
+                pendingDownloads[pending.id] = nil
+                savePending()
+            }
+            return
+        } catch {
+            if pendingDownloads[pending.id]?.generation == pending.generation {
+                pendingDownloads[pending.id] = nil
+                savePending()
+            }
+            return
+        }
+        BatteryUsageStore.shared.recordNetwork(
+            bucket: .prefetch,
+            bytesIn: outcome.receivedBytes, bytesOut: 0, failed: false)
+        if let downloadedSize = (try? fileManager.attributesOfItem(atPath: partial.path))?[.size] as? NSNumber {
+            BatteryUsageStore.shared.noteDownloadCompleted(bytes: downloadedSize.int64Value)
+        }
+        guard pending.generation == generation else {
+            try? fileManager.removeItem(at: partial)
+            try? fileManager.removeItem(at: partialSidecar)
+            if pendingDownloads[pending.id]?.generation == pending.generation {
+                pendingDownloads[pending.id] = nil
+                savePending()
+            }
+            return
+        }
+        let staging = BackgroundDownloadService.stagingURL(entryID: pending.id)
+        try? fileManager.createDirectory(
+            at: BackgroundDownloadService.stagingDirectory,
+            withIntermediateDirectories: true)
+        try? fileManager.removeItem(at: staging)
+        do {
+            try fileManager.moveItem(at: partial, to: staging)
+        } catch {
+            if pendingDownloads[pending.id]?.generation == pending.generation {
+                pendingDownloads[pending.id] = nil
+                savePending()
+            }
+            return
+        }
+        try? fileManager.removeItem(at: partialSidecar)
+        let sidecar: [String: String] = [
+            "statusCode": "200",
+            "mimeType": outcome.mimeType,
+            "url": pending.streamURLString
+        ]
+        if let data = try? JSONEncoder().encode(sidecar) {
+            try? data.write(
+                to: BackgroundDownloadService.stagingSidecarURL(entryID: pending.id),
+                options: .atomic)
+        }
+        // The pending record must be present for
+        // finalize; a reconcile-spawned attempt already
+        // has it, an enqueue-spawned one saved it above.
+        if pendingDownloads[pending.id] == nil {
+            pendingDownloads[pending.id] = pending
+            savePending()
+        }
+        await finalizeBackgroundDownload(entryID: pending.id)
     }
 
     /// Playback ended before the mirror completed. The
-    /// partial file is discarded; if the cache slice had
-    /// passed, the background download takes over (with the
-    /// same energy gate as the old second download).
+    /// mirror file is discarded (its bytes may contain
+    /// holes — see `enqueueFallbackDownload`); if the
+    /// cache slice had passed, the resumable partial
+    /// download takes over (with the same energy gate
+    /// as the old second download).
     func abandonMirror(entryID: String) async {
         ensureLoaded()
         guard let mirror = activeMirrors.removeValue(forKey: entryID) else { return }
@@ -928,8 +1066,14 @@ actor MusicCacheManager {
                 pendingDownloads[pending.id] = nil
                 changed = true
             } else if !live.contains(pending.id),
-                      let url = URL(string: pending.streamURLString) {
-                BackgroundDownloadService.shared.enqueueMusicCacheDownload(entryID: pending.id, url: url)
+                      URL(string: pending.streamURLString) != nil {
+                // fix241: resume through the partial lane
+                // (Range from retained bytes) instead of
+                // a whole-file background re-download. A
+                // still-live background task (cacheStream
+                // lane) is left alone above, so the two
+                // lanes never pull the same entry twice.
+                Task { await self.runPartialFallbackDownload(pending: pending) }
             }
         }
         if changed { savePending() }
@@ -1126,6 +1270,12 @@ actor MusicCacheManager {
             BackgroundDownloadService.shared.cancelMusicCacheDownload(entryID: entryID)
             try? fileManager.removeItem(at: BackgroundDownloadService.stagingURL(entryID: entryID))
             try? fileManager.removeItem(at: BackgroundDownloadService.stagingSidecarURL(entryID: entryID))
+            // fix241: retained partial bytes are cache
+            // too — a clear drops them with the staging
+            // files (an in-flight partial attempt sees
+            // the generation bump and discards itself).
+            try? fileManager.removeItem(at: Self.partialFileURL(entryID: entryID))
+            try? fileManager.removeItem(at: Self.partialSidecarURL(entryID: entryID))
         }
         pendingDownloads = [:]
         savePending()

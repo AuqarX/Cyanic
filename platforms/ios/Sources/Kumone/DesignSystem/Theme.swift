@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import Observation
+#endif
 
 /// Design tokens: color, radius, spacing, layout metrics.
 enum Theme {
@@ -235,6 +238,80 @@ final class TabTransitionGate {
     }
 }
 
+/// 滚动玻璃降级门控（fix241）：滚动中玻璃面逐
+/// 帧重采样背后移动内容，是浏览段可控功耗主
+/// 项之一；滚动期间 compatGlass 临时降静态材
+/// 质（复用 tab 过渡降级机制：结构恒定只切参
+/// 数），滚动停后恢复。感知不靠各滚动容器逐
+/// 个接线——UIKit 滚动（含减速段）把主运行循
+/// 环切到 tracking 模式，挂一个只听该模式
+/// entry/exit 的 CFRunLoopObserver 即全局感知，
+/// 非滚动期零唤醒、零周期任务。程序化滚动动
+/// 画（scrollTo）不进 tracking 模式、不降级，
+/// 时长短可接受；按钮按压等其它 tracking 段
+/// 同样短暂降级，无观感害。恢复带 120ms 防抖，
+/// 连滑/抬指再按之间不闪烁材质。
+#if os(iOS)
+@MainActor
+@Observable
+final class ScrollGlassDowngradeGate {
+    static let shared = ScrollGlassDowngradeGate()
+
+    private(set) var isScrolling = false
+
+    @ObservationIgnored private var trackingDepth = 0
+    @ObservationIgnored private var observerInstalled = false
+    @ObservationIgnored private var restoreTask: Task<Void, Never>?
+
+    /// 首个玻璃面出现时安装观察者（此后常驻，
+    /// 非 tracking 期不产生任何回调）。
+    func ensureInstalled() {
+        guard !observerInstalled else { return }
+        observerInstalled = true
+        let activities = CFRunLoopActivity.entry.rawValue
+            | CFRunLoopActivity.exit.rawValue
+        let observer = CFRunLoopObserverCreateWithHandler(
+            nil, activities, true, 0
+        ) { _, activity in
+            // 主运行循环回调恒在主线程派发。
+            MainActor.assumeIsolated {
+                ScrollGlassDowngradeGate.shared.noteTracking(
+                    entry: activity == .entry
+                )
+            }
+        }
+        // UITrackingRunLoopMode 为 UIKit 公开常量的
+        // 原始值；以字面量构造免为单个常量引入
+        // UIKit 依赖面。
+        CFRunLoopAddObserver(
+            CFRunLoopGetMain(),
+            observer,
+            CFRunLoopMode(rawValue: "UITrackingRunLoopMode" as CFString)
+        )
+    }
+
+    private func noteTracking(entry: Bool) {
+        if entry {
+            trackingDepth += 1
+            restoreTask?.cancel()
+            restoreTask = nil
+            if !isScrolling { isScrolling = true }
+        } else {
+            trackingDepth = max(0, trackingDepth - 1)
+            guard trackingDepth == 0 else { return }
+            restoreTask?.cancel()
+            restoreTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled, let self,
+                      self.trackingDepth == 0 else { return }
+                self.isScrolling = false
+                self.restoreTask = nil
+            }
+        }
+    }
+}
+#endif
+
 /// tab 过渡进行中标记（fix176）：玻璃修饰符据此
 /// 在过渡期降级为静态材质，避免整页移动时玻璃
 /// 背板逐帧重渲染；过渡结束恢复玻璃。
@@ -280,6 +357,18 @@ private struct CompatGlassModifier: ViewModifier {
     private var flatTint: Bool { false }
     #endif
 
+    /// 滚动降级（fix241）：可观察属性在 body 内
+    /// 经本属性直读登记依赖，滚动起止直接失效
+    /// 全部玻璃面；macOS 无 tracking 模式概念，
+    /// 恒假维持原口径。
+    private var isScrollingDowngrade: Bool {
+        #if os(iOS)
+        ScrollGlassDowngradeGate.shared.isScrolling
+        #else
+        false
+        #endif
+    }
+
     init(
         interactive: Bool,
         flattenOnWallpaper: Bool,
@@ -303,7 +392,13 @@ private struct CompatGlassModifier: ViewModifier {
         // （模糊+折射）逐帧重渲染是切换掉帧主因
         // 之一（fix176）。
         let downgraded = disableLiquid || tabTransitionActive
+            || isScrollingDowngrade
         stableGlass(content, downgraded: downgraded)
+            .onAppear {
+                #if os(iOS)
+                ScrollGlassDowngradeGate.shared.ensureInstalled()
+                #endif
+            }
     }
 
     @ViewBuilder

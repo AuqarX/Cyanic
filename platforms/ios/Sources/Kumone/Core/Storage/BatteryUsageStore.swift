@@ -90,6 +90,13 @@ struct BatteryDailySnapshot: Codable, Sendable {
     // 配对计数（悬挂任务在电池报告可见）。
     var analysisDeferredLowPower = 0
     var analysisDeferredThermal = 0
+    // fix241: head/tail seam analysis that fell back
+    // to full-track windows, by trigger. Both triggers
+    // can fire on one track, so the two counts may sum
+    // above the fallback track count; the report row
+    // shows both. Field-additive, old snapshots read 0.
+    var analysisFullFallbackBPM = 0
+    var analysisFullFallbackLowConfidence = 0
     var taskLifecycle: [String: TaskLifecycleStats] = [:]
     var bgTaskStarts = 0
     var bgTaskSeconds: Double = 0
@@ -195,6 +202,8 @@ extension BatteryDailySnapshot {
         batteryDrainSteps = try container.decodeIfPresent(Int.self, forKey: .batteryDrainSteps) ?? 0
         analysisDeferredLowPower = try container.decodeIfPresent(Int.self, forKey: .analysisDeferredLowPower) ?? 0
         analysisDeferredThermal = try container.decodeIfPresent(Int.self, forKey: .analysisDeferredThermal) ?? 0
+        analysisFullFallbackBPM = try container.decodeIfPresent(Int.self, forKey: .analysisFullFallbackBPM) ?? 0
+        analysisFullFallbackLowConfidence = try container.decodeIfPresent(Int.self, forKey: .analysisFullFallbackLowConfidence) ?? 0
         taskLifecycle = try container.decodeIfPresent([String: TaskLifecycleStats].self, forKey: .taskLifecycle) ?? [:]
         bgTaskStarts = try container.decodeIfPresent(Int.self, forKey: .bgTaskStarts) ?? 0
         bgTaskSeconds = try container.decodeIfPresent(Double.self, forKey: .bgTaskSeconds) ?? 0
@@ -991,6 +1000,25 @@ final class BatteryUsageStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 分析全曲回退计数（fix241）：头尾窗 BPM 分歧
+    /// >6% 或合并置信度 <0.42 时分析扩到全曲窗口，
+    /// 成本回弹到旧口径；按触发原因分别计数（同曲
+    /// 可双触发），复测分析时长超标时可归因回退率。
+    func recordAnalysisFullFallback(bpmDisagrees: Bool,
+                                    lowConfidence: Bool) {
+        lock.lock()
+        noteCallCount += 1
+        withTodayLocked {
+            if bpmDisagrees {
+                $0.analysisFullFallbackBPM += 1
+            }
+            if lowConfidence {
+                $0.analysisFullFallbackLowConfidence += 1
+            }
+        }
+        lock.unlock()
+    }
+
     /// 任务级 start/end 配对计数（fix222，用户 23:43
     /// 点名核查）：面 B TaskLifecycleLedger 的 begin/end
     /// 转发至此，电池报告「任务生命周期」行逐类显示
@@ -1315,6 +1343,15 @@ final class BatteryUsageStore: @unchecked Sendable {
             }
             return parts.isEmpty ? "—" : parts.joined(separator: " / ")
         }()
+        // fix241: the output sample-rate cap is a
+        // settings default with no override point, so
+        // the report reads the same default the decks
+        // load with — the cap stays visible beside the
+        // analysis rows it trades against.
+        let sampleRateCap = CodaChainEngineSettings.default.maximumOutputSampleRate
+        let sampleRateCapText = sampleRateCap > 0
+            ? "\(Int((sampleRateCap / 1_000).rounded()))kHz"
+            : "不封顶"
         let lyricCacheText = today.lyricCacheHitPercent.map {
             String(format: "命中率 %.0f%%（命中 %d / 未命中 %d）", $0, today.lyricCacheHits, today.lyricCacheMisses)
         } ?? "—"
@@ -1352,6 +1389,14 @@ final class BatteryUsageStore: @unchecked Sendable {
             row("autoMixAnalysis", .playback, "AutoMix 分析",
                 "\(today.autoMixAnalyses) 次 · \(formatSeconds(Double(today.autoMixAnalysisMs) / 1000))",
                 Double(today.autoMixAnalyses) / 60, nil, .normal, nil),
+            row("analysisFullFallback", .playback, "分析全曲回退",
+                "BPM分歧 \(today.analysisFullFallbackBPM) 次 · 低置信 \(today.analysisFullFallbackLowConfidence) 次",
+                Double(today.analysisFullFallbackBPM
+                    + today.analysisFullFallbackLowConfidence) / 20,
+                nil, .normal, nil),
+            row("sampleRateCap", .playback, "输出采样率封顶",
+                sampleRateCapText,
+                sampleRateCap / 192_000, nil, .normal, nil),
             row("orderPicks", .playback, "智能顺序重排",
                 "\(today.orderPicks) 次",
                 Double(today.orderPicks) / 10, 0.2,
@@ -1495,6 +1540,13 @@ final class BatteryUsageStore: @unchecked Sendable {
         case "trackChanges": return Double(snapshot.trackChanges)
         case "buffering": return snapshot.bufferingSeconds
         case "autoMixAnalysis": return Double(snapshot.autoMixAnalyses)
+        case "analysisFullFallback":
+            return Double(snapshot.analysisFullFallbackBPM
+                + snapshot.analysisFullFallbackLowConfidence)
+        case "sampleRateCap":
+            return CodaChainEngineSettings.default.maximumOutputSampleRate / 1_000
+        case "meteredGate":
+            return Double(snapshot.meteredGateSkips.values.reduce(0, +))
         case "orderPicks": return Double(snapshot.orderPicks)
         case "prefetchDiscards": return Double(snapshot.prefetchDiscards)
         case "lxResolutions": return Double(snapshot.lxResolutions)
@@ -1546,6 +1598,7 @@ final class BatteryUsageStore: @unchecked Sendable {
             return String(format: "近 7 天最高 %.2f/s · 满 60s 窗峰值，曲末 10s 快速道窗口设计内可超稳态参考线", peak)
         case "tickAverage":
             return String(format: "近 7 天最高 %.2f/s · 后台全天均值，按稳态参考线（1.2/2.0）判定", peak)
+        case "sampleRateCap": return String(format: "当前封顶 %.0fkHz（设置默认值）", peak)
         case "lyricCache": return String(format: "近 7 天最高命中率 %.0f%%", peak)
         case "coverWallRatio", "lyricAbnormal": return String(format: "近 7 天最高 %.1f%%", peak)
         case "networkTraffic", "downloads", "cacheMaintenance":
@@ -1591,6 +1644,7 @@ final class BatteryUsageStore: @unchecked Sendable {
         lines.append("BGTask 分用途：\(value("bgTaskBuckets"))")
         lines.append("任务生命周期：\(value("taskLifecycle"))")
         lines.append("低电量/热延迟：\(value("analysisDeferred"))")
+        lines.append("分析全曲回退：\(value("analysisFullFallback")) · 输出采样率封顶：\(value("sampleRateCap")) · 计量门控停预取：\(value("meteredGate"))")
         lines.append("封面与歌词：真动态命中·合成 \(value("coverHits")) · 熔断 \(value("coverCircuit")) · 未确证重试 \(value("coverInconclusive")) · 封面墙钟占比 \(value("coverWallRatio")) · 取词请求 \(value("lyricFetches")) · 取词缓存 \(value("lyricCache")) · 逐字异常帧 \(value("lyricAbnormal"))")
         lines.append("网络与存储：请求 \(value("networkRequests"))（失败 \(today.networkFailures)）· 流量 \(value("networkTraffic")) · 失败重试 \(value("networkRetries")) · 下载 \(value("downloads")) · 缓存清扫·淘汰 \(value("cacheMaintenance")) · 内存峰值 \(value("memoryPeak"))")
         lines.append("网络分桶：\(value("networkBuckets"))")

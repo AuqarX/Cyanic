@@ -855,6 +855,94 @@ final class QQDurationReporter {
     /// Session-expired wire codes (plugin EXPIRED_CODES).
     private static let expiredSessionCodes: Set<Int> = [1000, 4000, 104400, 104401]
 
+    // MARK: - Read-side circuit breaker + single flight (fix241)
+
+    /// Known must-fail read endpoints (2026-12-22 log:
+    /// GetBar 123 failures, QueryHugevipLevelRule 47,
+    /// re-asked every round with no negative cache).
+    /// A breaker opens after consecutive wire-code
+    /// rejections — the server answered and refused —
+    /// and stops asking for the cooldown; the first
+    /// ask after the cooldown is a half-open probe, a
+    /// success closes the breaker and clears the
+    /// count, another wire rejection reopens it.
+    /// Transport failures (no wire code: offline,
+    /// timeout) never trip it, so a network outage
+    /// does not mute the endpoint after reconnect.
+    /// Playback-purpose resolution never passes
+    /// through here, so the playback floor is
+    /// untouched. Keys distinguish GetBar legs: the
+    /// week leg (type 2) breaks per call, the year
+    /// leg (type 4) breaks per whole shape ladder —
+    /// breaking mid-ladder would starve the later
+    /// shapes that exist to find a winning form.
+    private var readEndpointBreakers:
+        [String: (failures: Int, openUntil: Date)] = [:]
+    private static let readBreakerCooldown: TimeInterval = 30 * 60
+
+    private func readBreakerRemaining(key: String) -> TimeInterval? {
+        guard let breaker = readEndpointBreakers[key] else { return nil }
+        let remaining = breaker.openUntil.timeIntervalSinceNow
+        return remaining > 0 ? remaining : nil
+    }
+
+    private func recordReadBreakerSuccess(key: String) {
+        readEndpointBreakers[key] = nil
+    }
+
+    private func recordReadBreakerWireFailure(key: String, threshold: Int) {
+        var breaker = readEndpointBreakers[key]
+            ?? (failures: 0, openUntil: .distantPast)
+        breaker.failures += 1
+        if breaker.failures >= threshold {
+            breaker.openUntil = Date().addingTimeInterval(
+                Self.readBreakerCooldown)
+            logRead("\(key) 熔断打开",
+                    "连续 \(breaker.failures) 次服务端拒绝，停问 \(Int(Self.readBreakerCooldown / 60)) 分钟后半开重试")
+        }
+        readEndpointBreakers[key] = breaker
+    }
+
+    /// Whole-round single flight (fix241): concurrent
+    /// profile refreshes used to each run the full
+    /// ~17-endpoint round (44 rounds in 40 active
+    /// minutes, same-second duplicates in the log).
+    /// Concurrent callers now join the one in-flight
+    /// round, and a caller arriving within 3 s of a
+    /// finished round reuses its result instead of
+    /// starting another.
+    private var officialCountsTask: Task<QQOfficialCounts?, Never>?
+    private var officialCountsLast:
+        (finishedAt: Date, counts: QQOfficialCounts?)?
+
+    func readOfficialCounts() async -> QQOfficialCounts? {
+        if let officialCountsTask {
+            logRead("官方读侧合并", "并入在飞整轮，不重复打端点")
+            return await officialCountsTask.value
+        }
+        if let last = officialCountsLast,
+           Date().timeIntervalSince(last.finishedAt) < 3 {
+            logRead("官方读侧合并", "复用 3 秒内刚完成的整轮结果")
+            return last.counts
+        }
+        // fix241 热降载扩面：fair 档起自动整轮暂停，
+        // 有旧结果时复用旧值（账号卡不空白）；从未
+        // 成功过仍跑一轮保首屏数据。
+        if PowerConstraintPolicy.tierNow
+            .pausesAutomaticNetworkRounds,
+           let last = officialCountsLast,
+           last.counts != nil {
+            logRead("官方读侧合并", "热降载暂停自动整轮，复用上轮结果")
+            return last.counts
+        }
+        let task = Task { await self.performReadOfficialCounts() }
+        officialCountsTask = task
+        let counts = await task.value
+        officialCountsTask = nil
+        officialCountsLast = (finishedAt: Date(), counts: counts)
+        return counts
+    }
+
     /// Host official read for the account card (fix173):
     /// homepage-header counts, SoundPower today/total
     /// duration and level, with relation-list totals as
@@ -868,7 +956,7 @@ final class QQDurationReporter {
     /// wire code / fields hit / response key names, never
     /// credential values) so a device log can name the
     /// exact failing leg.
-    func readOfficialCounts() async -> QQOfficialCounts? {
+    private func performReadOfficialCounts() async -> QQOfficialCounts? {
         guard let cred = await credentials() else {
             logRead("官方读侧跳过", "无可用 QQ 登录凭证")
             return nil
@@ -949,7 +1037,8 @@ final class QQDurationReporter {
         let rule = await readCall(
             module: "music.soundPower.SoundPowerSvr",
             method: "QueryHugevipLevelRule",
-            param: [:], cred: cred)
+            param: [:], cred: cred,
+            breakerKey: "QueryHugevipLevelRule")
         if let rule {
             // currentDuration is the settled valid listening
             // duration in minutes (same unit as needDuration
@@ -1026,7 +1115,8 @@ final class QQDurationReporter {
             module: "music.individuation.ListenReportSvr",
             method: "GetBar",
             param: ["type": 2, "optionType": 1, "token": "", "uin": "", "version": "v2"],
-            cred: cred)
+            cred: cred,
+            breakerKey: "GetBar本周")
         // fix191：周报载荷自带 availableDates 与 token——年报腿
         // 的 date 形状与 token 以此为准（此前年报 date="yyyy"
         // 12 年全 code=1，周报同参却通，差异只在 type/date）。
@@ -1093,32 +1183,75 @@ final class QQDurationReporter {
     /// expired-session code refreshes credentials once
     /// and retries (fix173). Returns nil instead of
     /// throwing: each leg degrades alone.
+    ///
+    /// fix241: a `breakerKey` opts the leg into the
+    /// must-fail circuit breaker — open breakers stop
+    /// asking entirely, a success closes the breaker,
+    /// and only final wire-code rejections count
+    /// toward opening it (transport failures do not).
     private func readCall(
-        module: String, method: String, param: [String: Any], cred: QQCredentials
+        module: String, method: String, param: [String: Any], cred: QQCredentials,
+        breakerKey: String? = nil, breakerThreshold: Int = 2
     ) async -> [String: Any]? {
+        await readCallDetailed(
+            module: module, method: method, param: param, cred: cred,
+            breakerKey: breakerKey,
+            breakerThreshold: breakerThreshold).data
+    }
+
+    /// `readCall` plus whether the final failure was a
+    /// wire-code rejection (server answered and
+    /// refused) versus a transport failure — the
+    /// year-ladder breaker counts only the former.
+    private func readCallDetailed(
+        module: String, method: String, param: [String: Any], cred: QQCredentials,
+        breakerKey: String? = nil, breakerThreshold: Int = 2
+    ) async -> (data: [String: Any]?, wireRejected: Bool) {
+        if let breakerKey,
+           let remaining = readBreakerRemaining(key: breakerKey) {
+            logRead("\(method) 熔断停问",
+                    "\(breakerKey) 约 \(max(1, Int((remaining / 60).rounded()))) 分钟后半开重试，本轮不打")
+            return (nil, false)
+        }
         do {
-            return try await musicu(module: module, method: method, param: param, cred: cred)
+            let data = try await musicu(module: module, method: method, param: param, cred: cred)
+            if let breakerKey {
+                recordReadBreakerSuccess(key: breakerKey)
+            }
+            return (data, false)
         } catch let error as QQReportError {
             if let code = error.code, Self.expiredSessionCodes.contains(code),
                let refreshed = await credentials() {
                 logRead("\(method) 会话过期重试", "code=\(code) 已刷新凭证重试一次")
                 do {
-                    return try await musicu(
+                    let data = try await musicu(
                         module: module, method: method, param: param, cred: refreshed)
+                    if let breakerKey {
+                        recordReadBreakerSuccess(key: breakerKey)
+                    }
+                    return (data, false)
                 } catch let retryError as QQReportError {
                     logRead("\(method) 重试失败",
                             "code=\(retryError.code.map(String.init) ?? "无") \(retryError.detail)")
-                    return nil
+                    if let breakerKey, retryError.code != nil {
+                        recordReadBreakerWireFailure(
+                            key: breakerKey, threshold: breakerThreshold)
+                    }
+                    return (nil, retryError.code != nil)
                 } catch {
                     logRead("\(method) 重试失败", "请求未完成")
-                    return nil
+                    return (nil, false)
                 }
             }
             logRead("\(method) 失败", "code=\(error.code.map(String.init) ?? "无") \(error.detail)")
-            return nil
+            if let breakerKey, error.code != nil {
+                recordReadBreakerWireFailure(
+                    key: breakerKey, threshold: breakerThreshold)
+            }
+            return (nil, error.code != nil)
         } catch {
             logRead("\(method) 失败", "请求未完成")
-            return nil
+            return (nil, false)
         }
     }
 
@@ -1187,6 +1320,14 @@ final class QQDurationReporter {
         // shape to every year. The winning shape is logged so
         // a device log proves which wire form the official
         // service accepts.
+        // fix241: the year leg breaks as a whole ladder
+        // (threshold 1 — a full ladder of wire
+        // rejections is conclusive), never mid-ladder.
+        if let remaining = readBreakerRemaining(key: "GetBar年报") {
+            logRead("GetBar年报 熔断停问",
+                    "约 \(max(1, Int((remaining / 60).rounded()))) 分钟后半开重试，本轮不打形状阶梯")
+            return nil
+        }
         let currentYear = Calendar.current.component(.year, from: Date())
         let yearSecondsCap = 366 * 24 * 3_600
 
@@ -1233,14 +1374,18 @@ final class QQDurationReporter {
 
         var winningShape: YearDateShape?
         var currentYearBar: [String: Any]?
+        var ladderWireRejected = false
         for shape in ladder {
             if Task.isCancelled { return nil }
-            let bar = await readCall(
+            let outcome = await readCallDetailed(
                 module: "music.individuation.ListenReportSvr",
                 method: "GetBar",
                 param: yearParam(year: currentYear, shape: shape),
                 cred: cred)
-            if let bar {
+            if outcome.wireRejected {
+                ladderWireRejected = true
+            }
+            if let bar = outcome.data {
                 winningShape = shape
                 currentYearBar = bar
                 logRead("GetBar年报形状命中",
@@ -1251,8 +1396,12 @@ final class QQDurationReporter {
         guard let shape = winningShape, let firstBar = currentYearBar else {
             logRead("GetBar年报全形状失败",
                     "阶梯=\(ladder.map(shapeLabel).joined(separator: ",")) 全部无响应，累计维持今日下限兜底并明示口径")
+            if ladderWireRejected {
+                recordReadBreakerWireFailure(key: "GetBar年报", threshold: 1)
+            }
             return nil
         }
+        recordReadBreakerSuccess(key: "GetBar年报")
 
         var years = Self.reportYears(in: firstBar)
         if years.isEmpty {

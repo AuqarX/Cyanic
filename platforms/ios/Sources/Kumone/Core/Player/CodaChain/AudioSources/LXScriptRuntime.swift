@@ -70,7 +70,15 @@ final class JSAppActivityMonitor: @unchecked Sendable {
         // fix222 §3.1-6：后台非解析期下限 1s→5s。
         // 解析期豁免在调用方（host call 在飞时不走
         // 本函数），播放底线不受影响。
-        isInBackground ? max(delay, 5000) : delay
+        // fix241 热降载扩面：空闲下限随热分档抬高
+        // （fair 2 s / 受限 5 s / critical 10 s），
+        // 与后台 5 s 下限取较大值；前台发热时空闲
+        // 脚本心跳同样被压。
+        let floor = max(
+            isInBackground ? 5000 : 0,
+            PowerConstraintPolicy.tierNow
+                .idleJSTimerFloorMilliseconds)
+        return max(delay, floor)
     }
 }
 

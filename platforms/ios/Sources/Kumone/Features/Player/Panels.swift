@@ -215,6 +215,11 @@ struct QueuePanel: View {
         }
         .frame(width: 340)
         .frame(maxHeight: .infinity)
+        // fix241-C ②：用户进入队列面即相关面，放行
+        // 冷启动延迟的 LX 预热/预解析；面板消失时
+        // 结算未松手的拖动重排（手势被打断兜底）。
+        .onAppear { player.notePlaybackSurfaceEntered() }
+        .onDisappear { player.settleQueueDragReorder() }
         .background(Theme.Glass.staticMaterial)
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         .overlay(
@@ -442,9 +447,11 @@ final class QueueDragState {
 }
 
 /// 行尾随拖动手柄槽（fix232 全行）：每行都显示
-/// 手柄可拖起。拖动即时重排全量生效序
-/// （moveQueueEntries + AutoMix 预取作废走既有
-/// noteManualQueueReorder 路径）；已播行拖入待播
+/// 手柄可拖起。拖动跨行只改本地生效序
+/// （fix241-C ④ 去抖：中间顺序不付 AutoMix 作废
+/// 与 LX 预解析成本），松手一次结算
+/// noteManualQueueReorder + refreshLXPreResolves；
+/// 已播行拖入待播
 /// 段重新排入待播、待播行拖入已播段移出待播、
 /// 拖当前行只改位置不中断播放。随机模式下改的
 /// 是随机生效序，下一首按拖后顺序；关随机回原
@@ -492,11 +499,16 @@ struct QueueDragHandleSlot: View {
                 withAnimation(Theme.Animation.springSnappy) {
                     player.moveQueueEntries(
                         fromOffsets: IndexSet(integer: dragging),
-                        toOffset: desired > dragging ? desired + 1 : desired)
+                        toOffset: desired > dragging ? desired + 1 : desired,
+                        settle: false)
                 }
                 dragState.moved(to: desired)
             }
             .onEnded { _ in
+                // fix241-C ④：松手一次结算（作废+预解析
+                // 刷新只付一次）；未跨行拖动时结算为
+                // 无操作。
+                player.settleQueueDragReorder()
                 withAnimation(Theme.Animation.springSnappy) { dragState.end() }
             }
     }

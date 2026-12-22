@@ -1165,8 +1165,12 @@ private struct ScrubberTrackView: View {
     var body: some View {
         // fix227-C ⑦ 外推驱动：播放中逐帧读外推值，
         // 暂停/拖动时停表（拖动跟手走 dragProgress，
-        // 暂停读数冻结在锚点）。
-        TimelineView(.animation(paused: !clock.isPlaying || isDragging)) { context in
+        // 暂停读数冻结在锚点）。fix241 封顶 30Hz：
+        // 轨道宽约 360pt、3 分钟歌每帧位移不足
+        // 0.02pt，30Hz 与原生 120Hz 观感零差，却
+        // 不再把 ProMotion 钉在高位（0.85 系数与
+        // 歌词/背景时间线同口径防跳拍）。
+        TimelineView(.animation(minimumInterval: 0.85 / 30.0, paused: !clock.isPlaying || isDragging)) { context in
         GeometryReader { geo in
             let trackFraction = fraction(at: context.date)
             let width = geo.size.width
@@ -1316,8 +1320,11 @@ private struct ScrubberTimesView: View {
         // 时长）、右剩余。上移 10pt 使文字顶落在块顶下
         // 28pt（轨道底下 15pt）；不拦截触摸，进度拖动
         // 区不受影响。fix227-C ⑦ 播放中 TimelineView
-        // 逐帧读外推值，暂停/拖动停表。
-        TimelineView(.animation(paused: !clock.isPlaying || isDragging)) { context in
+        // 读外推值，暂停/拖动停表。fix241 封顶 2Hz：
+        // 时间行只显示秒级读数，0.85/2 与秒边界最
+        // 大偏差约 0.43s 内必刷新一帧、读数不跳秒，
+        // 不再逐帧格式化两个时长字符串。
+        TimelineView(.animation(minimumInterval: 0.85 / 2.0, paused: !clock.isPlaying || isDragging)) { context in
             HStack(alignment: .center, spacing: Theme.Spacing.md) {
                 Text(Formatters.duration(elapsedDisplay(at: context.date)))
                     .lineLimit(1)

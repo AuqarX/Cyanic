@@ -291,12 +291,16 @@ final class AppDataBackupManager {
     /// 到下次唤醒，不丢待办（内容哈希去重兜底
     /// 重复执行）。
     func scheduleAutomaticBackup() {
+        scheduleAutomaticBackup(reason: "库数据变更")
+    }
+
+    private func scheduleAutomaticBackup(reason: String) {
         guard automaticICloudBackup else { return }
         backupTask?.cancel()
         backupTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(0.85))
             guard !Task.isCancelled, let self else { return }
-            await self.performICloudBackup()
+            await self.performICloudBackup(reason: reason)
         }
     }
 
@@ -317,13 +321,28 @@ final class AppDataBackupManager {
                 for: .seconds(delay),
                 tolerance: .milliseconds(Int64(min(delay * 100, 30_000))))
             guard !Task.isCancelled, let self else { return }
-            await self.performICloudBackup()
+            await self.performICloudBackup(reason: "设置变更")
         }
     }
 
-    private func performICloudBackup() async {
+    private func performICloudBackup(reason: String) async {
         refreshAvailability()
-        guard automaticICloudBackup, isICloudAvailable else { return }
+        // fix241-C ⑦ 备份触发可见性：每次实际尝试
+        // 记一行触发原因与结果（此前日志零备份行，
+        // 治理后是否真零触发不可证）；排程防抖/
+        // 节流已合并触发量，本行量级与尝试同频。
+        guard automaticICloudBackup, isICloudAvailable else {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "备份",
+                message: "备份触发（\(reason)）：已跳过",
+                detail: "自动备份=\(automaticICloudBackup ? "开" : "关") iCloud=\(isICloudAvailable ? "可用" : "不可用")",
+                runCategory: .system)
+            return
+        }
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "备份",
+            message: "备份触发（\(reason)）：开始编码",
+            runCategory: .system)
         // fix223 B1：后台不再整段延后到回前台——
         // 排程侧已用 600 秒间隔+指纹预筛把后台
         // 触发压到 ≤12 次/日量级，编码 detached
@@ -361,11 +380,19 @@ final class AppDataBackupManager {
         }
         guard let encoded else {
             statusMessage = "iCloud 自动备份失败：编码失败"
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "备份",
+                message: "备份触发（\(reason)）：编码失败",
+                runCategory: .system)
             return
         }
         let (data, contentHash) = encoded
         guard data.count <= Self.maxKVSBytes else {
             statusMessage = "备份超过 iCloud 快速同步容量，请使用文件导出"
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "备份",
+                message: "备份触发（\(reason)）：超过 KVS 容量已跳过（\(data.count) 字节）",
+                runCategory: .system)
             return
         }
         // fix223 B1 编码哈希去重：内容（设置相关
@@ -389,6 +416,10 @@ final class AppDataBackupManager {
         lastBackupDate = now
         UserDefaults.standard.set(now, forKey: Self.lastBackupKey)
         statusMessage = "已自动备份到 iCloud"
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "备份",
+            message: "备份已写入 iCloud（\(reason)，\(data.count) 字节）",
+            runCategory: .system)
     }
 
     private var hasLocalLibraryData: Bool {

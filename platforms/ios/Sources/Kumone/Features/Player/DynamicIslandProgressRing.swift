@@ -214,9 +214,12 @@ struct DynamicIslandProgressRing: View {
         // easeInOut，不硬切、不新加动画样式。
         Group {
             if clock.isPlaying {
-                // fix227-C ⑦ 外推驱动：逐帧读外推值画弧，
+                // fix227-C ⑦ 外推驱动：读外推值画弧，
                 // 不再靠 2Hz 发布 + 0.12s 线性动画补间。
-                TimelineView(.animation(paused: !clock.isPlaying)) { context in
+                // fix241 封顶 30Hz：环在所有页面常驻，
+                // 无上限时间线浏览态也把刷新率钉在
+                // 120Hz；弧线推进 30Hz 观感零差。
+                TimelineView(.animation(minimumInterval: 0.85 / 30.0, paused: !clock.isPlaying)) { context in
                     ZStack {
                         if !layout.isIslandMode {
                             // 无岛设备胶囊压在内容之上，加一层材质保证可读性；

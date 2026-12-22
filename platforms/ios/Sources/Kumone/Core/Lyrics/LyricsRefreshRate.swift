@@ -227,4 +227,138 @@ enum LyricsStaticFrameGate {
         }
         return false
     }
+
+    /// 事件预排计划（fix241）：fix225 的静止判定
+    /// 原先只在视图重估时执行，而重估节拍被
+    /// fix227-C 的 2Hz 进度发布节流——判定窗口
+    /// [上一事件+落定窗, 下一事件-最小间隙) 长
+    /// 度为间隙-0.95s，间隙 1.0-1.45s 靠 2Hz
+    /// tick 相位运气、逐字歌词字间静止大半漏检。
+    /// 本计划把判定改事件预排：当前已静止时给
+    /// 出停链路终点；当前未静止时预先算出下一
+    /// 个「落定后可静止」的时刻，宿主在该时刻
+    /// 定时主动重估，不等 2Hz tick，1s 级字间
+    /// 间隙（>0.95s）确定性命中。落定窗与最小
+    /// 间隙口径不变，停启抖动面不扩大。
+    struct Plan: Equatable {
+        /// 当前处于已落定静止段：停渲染链路至
+        /// 此歌词时刻（下一视觉事件）。
+        var holdUntil: TimeInterval?
+        /// 当前未静止：下一落定时刻（某事件+
+        /// 落定窗，且该时刻不在音节内、其后剩
+        /// 余间隙大于最小静止间隙），宿主到时
+        /// 主动重估即进入静止段。
+        var reevaluateAt: TimeInterval?
+    }
+
+    /// 预排地平线：只预排未来 15s 内的落定时
+    /// 刻（长音/长间奏内不挂长睡任务）；地平线
+    /// 外的静止段随 2Hz 重估进入地平线后再预
+    /// 排，命中不丢、只是晚挂任务。
+    static let reevaluateHorizon: TimeInterval = 15
+
+    /// 全文档口径预排（Melisma 面用），与
+    /// `staticUntil(lines:time:)` 同事件表。
+    static func plan(
+        lines: [LyricLine],
+        time: TimeInterval
+    ) -> Plan {
+        plan(
+            events: lines.flatMap { events(of: $0) },
+            intervals: lines.flatMap { syllableIntervals(of: $0) },
+            time: time,
+            allowsOpenEndedHold: false
+        )
+    }
+
+    /// 单行口径预排（SwiftUI 逐行视图用），与
+    /// `staticUntil(line:time:)` 同口径：行尾之
+    /// 后下一事件未知，静止成立时保底 1 秒后
+    /// 唤醒重估。
+    static func plan(
+        line: LyricLine,
+        time: TimeInterval
+    ) -> Plan {
+        guard line.isSyllableSynced else { return Plan() }
+        return plan(
+            events: events(of: line),
+            intervals: syllableIntervals(of: line),
+            time: time,
+            allowsOpenEndedHold: true
+        )
+    }
+
+    private static func plan(
+        events rawEvents: [TimeInterval],
+        intervals: [(start: TimeInterval, end: TimeInterval)],
+        time: TimeInterval,
+        allowsOpenEndedHold: Bool
+    ) -> Plan {
+        let events = rawEvents.sorted()
+        func insideSyllable(at moment: TimeInterval) -> Bool {
+            intervals.contains {
+                $0.start <= moment && moment < $0.end
+            }
+        }
+        func lastEvent(atOrBefore moment: TimeInterval) -> TimeInterval? {
+            events.last { $0 <= moment }
+        }
+        func nextEvent(after moment: TimeInterval) -> TimeInterval? {
+            events.first { $0 > moment }
+        }
+        // 当前已静止：与 staticUntil 同判定。
+        if !insideSyllable(at: time),
+           let last = lastEvent(atOrBefore: time),
+           time >= last + settleInterval {
+            if let next = nextEvent(after: time) {
+                if next - time > minimumStaticGap {
+                    return Plan(holdUntil: next, reevaluateAt: nil)
+                }
+            } else if allowsOpenEndedHold {
+                return Plan(holdUntil: time + 1.0, reevaluateAt: nil)
+            }
+        }
+        // 当前未静止：逐个未来落定时刻预检——该
+        // 时刻不在音节内、其前最近事件已落定
+        // （候选事件与落定时刻之间无更新事件）、
+        // 其后剩余间隙足够，才值得挂定时重估；
+        // 第一个合格者即预排时刻（更晚的静止段
+        // 由那次重估再预排，链式推进）。
+        for event in events {
+            let candidate = event + settleInterval
+            guard candidate > time else { continue }
+            guard candidate <= time + reevaluateHorizon else { break }
+            if insideSyllable(at: candidate) { continue }
+            guard let last = lastEvent(atOrBefore: candidate),
+                  candidate >= last + settleInterval else { continue }
+            if let next = nextEvent(after: candidate) {
+                guard next - candidate > minimumStaticGap else { continue }
+            } else if !allowsOpenEndedHold {
+                continue
+            }
+            return Plan(holdUntil: nil, reevaluateAt: candidate)
+        }
+        return Plan()
+    }
+
+    /// 一行的全部音节区间（主唱、罗马音、背景
+    /// 和声），与 `isInsideSyllable` 同来源。
+    private static func syllableIntervals(
+        of line: LyricLine
+    ) -> [(start: TimeInterval, end: TimeInterval)] {
+        var result: [(start: TimeInterval, end: TimeInterval)] = []
+        for syllable in line.syllables {
+            result.append((syllable.startTime, syllable.endTime))
+        }
+        for syllable in line.romanizationSyllables {
+            result.append((syllable.startTime, syllable.endTime))
+        }
+        if let background = line.backgroundVocal {
+            for syllable in background.syllables {
+                result.append((syllable.startTime, syllable.endTime))
+            }
+        }
+        return result
+    }
+
 }
