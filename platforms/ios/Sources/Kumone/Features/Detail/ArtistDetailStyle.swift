@@ -644,20 +644,16 @@ struct ArtistFusedBackground: View {
 
 // MARK: - Hero
 
-/// 下拉封面放大回弹（fix263，QQ 式；fix264 铺顶）：
-/// Hero 顶边钉在屏幕最上沿——静止时顶边若被安全区
-/// inset 压在状态栏下方、或下拉过顶时，都以等量上移
-/// 抵消，背景图铺满到顶、不露底下取色带；同时按
-/// 过顶距离等比放大（锚点顶部），松手随滚动回弹
-/// 自然恢复；正常上滑顶边出屏不抵消、不放大。
-/// 只读全局帧位置，不参与布局，不拦截手势。量测
-/// background 挂在抵消之前，量到的是自然位置，
-/// 不与自身偏移构成反馈环。
+/// 下拉封面放大回弹（fix263，QQ 式）：Hero 顶边被
+/// 下拉过顶时按过顶距离等比放大（锚点顶部），松手
+/// 随滚动回弹自然恢复；正常滚动不放大。只读全局
+/// 帧位置，不参与布局，不拦截手势。
 struct DetailOverscrollZoomModifier: ViewModifier {
     @State private var overscroll: CGFloat = 0
 
     func body(content: Content) -> some View {
         content
+            .scaleEffect(1 + min(max(overscroll, 0), 120) / 600, anchor: .top)
             .background {
                 GeometryReader { geometry in
                     Color.clear
@@ -669,8 +665,6 @@ struct DetailOverscrollZoomModifier: ViewModifier {
                         }
                 }
             }
-            .scaleEffect(1 + min(max(overscroll, 0), 120) / 600, anchor: .top)
-            .offset(y: -max(overscroll, 0))
     }
 }
 
