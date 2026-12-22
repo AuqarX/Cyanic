@@ -139,11 +139,21 @@ struct NowPlayingProvider: TimelineProvider {
             // 时间文字取投影锚点），系统按 entry 日期
             // 渲染、无新增 App 唤醒，替代 timerInterval
             // 文本的逐秒重绘；只排到暂停 entry 之前，
-            // 划掉后台 ≤60 秒冻结不变。1x 维持原单
-            // entry + timerInterval 零 entry 膨胀。
+            // 划掉后台 ≤60 秒冻结不变。
+            // fix248：逐秒 entry 扩到全部速率——小尺寸
+            // 下凹弧为自定义 ProgressViewStyle，系统
+            // 不逐秒驱动其 fractionCompleted（只有内置
+            // 线性/环形样式自走），弧停在 entry 渲染
+            // 时刻的分数不跟本体（用户 2026-12-22
+            // 12:50 实测）。弧改静态 trim 按 entry
+            // 日期取 fraction(at:)，靠逐秒 entry 推进，
+            // 与本体差 ≤1 秒；entry 由系统按日期渲染、
+            // 无新增 App 唤醒，心跳/reload 频次不变，
+            // 耗电净变化 ≤0（fix245 安全 reload 减半
+            // 额度保留）。
             var entries = [entry]
             let rate = state.effectiveRate
-            if rate > 0, abs(rate - 1) > 0.001 {
+            if rate > 0 {
                 var step = 1
                 while step <= 240 {
                     let date = entry.date.addingTimeInterval(
@@ -611,30 +621,22 @@ struct NowPlayingWidgetView: View {
                 .clipped()
                 .clipShape(CoverArcShape(dip: 11.5))
             if let state = entry.state {
-                if let range = state.progressRange {
-                    // fix201：弧形进度改系统驱动——自定义
-                    // ProgressViewStyle 接收 timerInterval 的
-                    // fractionCompleted 逐秒更新，不靠逐秒
-                    // entry 重渲染（与进度条/时间文本同源，
-                    // 三者同拍）。
-                    ProgressView(timerInterval: range, countsDown: false) {
-                        EmptyView()
-                    } currentValueLabel: {
-                        EmptyView()
-                    }
-                    .progressViewStyle(ArcProgressStyle(dip: 11.5, tint: fg))
+                // fix248：弧恒走静态 trim 按 entry 日期
+                // 取 fraction(at:)（锚点+rate 同源），
+                // 播放中靠逐秒 timeline entry 推进。
+                // 旧路自定义 ArcProgressStyle 吃
+                // timerInterval 的 fractionCompleted，
+                // 系统只驱动内置样式、自定义样式分数
+                // 停在渲染时刻，弧不跟本体进度。
+                CoverArcProgressShape(dip: 11.5)
+                    .stroke(fg.opacity(0.30),
+                            style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
                     .frame(width: width, height: height)
-                } else {
-                    CoverArcProgressShape(dip: 11.5)
-                        .stroke(fg.opacity(0.30),
-                                style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
-                        .frame(width: width, height: height)
-                    CoverArcProgressShape(dip: 11.5)
-                        .trim(from: 0, to: state.fraction(at: entry.date))
-                        .stroke(fg,
-                                style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
-                        .frame(width: width, height: height)
-                }
+                CoverArcProgressShape(dip: 11.5)
+                    .trim(from: 0, to: state.fraction(at: entry.date))
+                    .stroke(fg,
+                            style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
+                    .frame(width: width, height: height)
             }
         }
         .frame(width: width, height: height)
@@ -1221,26 +1223,5 @@ struct CoverArcProgressShape: Shape {
         path.addQuadCurve(to: CGPoint(x: rect.maxX - inset, y: rect.maxY - dip),
                           control: CGPoint(x: rect.midX, y: rect.maxY + dip))
         return path
-    }
-}
-
-/// 弧形进度样式（fix201）：播放中由 ProgressView 的
-/// timerInterval 逐秒驱动 fractionCompleted，弧线与
-/// 进度条/时间文本同源同拍，不再靠逐秒 timeline entry
-/// 整视图重渲染。底轨与前景描边与暂停态静态形态一致。
-struct ArcProgressStyle: ProgressViewStyle {
-    var dip: CGFloat
-    var tint: Color
-
-    func makeBody(configuration: Configuration) -> some View {
-        ZStack {
-            CoverArcProgressShape(dip: dip)
-                .stroke(tint.opacity(0.30),
-                        style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
-            CoverArcProgressShape(dip: dip)
-                .trim(from: 0, to: configuration.fractionCompleted ?? 0)
-                .stroke(tint,
-                        style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
-        }
     }
 }
