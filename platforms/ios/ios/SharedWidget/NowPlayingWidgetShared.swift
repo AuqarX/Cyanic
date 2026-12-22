@@ -81,14 +81,14 @@ struct NowPlayingWidgetState: Codable, Sendable {
 
     // MARK: - 状态新鲜度（fix221）
 
-    /// App 播放中心跳刷新周期（秒）：发布器每 15 秒重写
+    /// App 播放中心跳刷新周期（秒）：发布器每 10 秒重写
     /// 状态刷新 updatedEpoch（不触发 timeline 重载）。
     /// 与 HomeWidgetStatePublisher.heartbeatInterval 同口径，
     /// 两侧须同步修改。fix234：30→15，配合新鲜度窗收紧，
     /// 划掉后台后冻结时限由约 75 秒降到约 40 秒。
-    static let heartbeatInterval: TimeInterval = 15
+    static let heartbeatInterval: TimeInterval = 10
     /// 新鲜度窗（秒）：播放中状态的 updatedEpoch 距今达到
-    /// 此值即判过期（约 2.7 个心跳周期，容一次漏拍）。
+    /// 此值即判过期（约 4 个心跳周期，容两次漏拍）。
     /// fix234：75→40。旧窗下划掉后台后进度最长假跑
     /// 75 秒、叠加截止重读竞态可达约 105 秒（用户
     /// 2026-12-22 09:30 实测仍在跑）。
@@ -96,6 +96,13 @@ struct NowPlayingWidgetState: Codable, Sendable {
     /// 曲终宽限（秒）：投影曲终后 app 应已发布下一首或
     /// 暂停态，宽限内不判过期。
     static let endGrace: TimeInterval = 15
+    /// fix244：续走宽限（秒）。timeline 在新鲜度
+    /// 截止先预置一枚播放续走 entry、宽限后再落
+    /// 暂停 entry：policy 重读被 WidgetKit 预算
+    /// 延迟时进度继续自走不误闪暂停；App 已死
+    /// 时最迟截止+宽限冻结（40+20=60 秒，明示
+    /// 较 fix234 的约 40 秒放宽 20 秒换不误判）。
+    static let continuationGrace: TimeInterval = 20
 
     var updatedDate: Date { Date(timeIntervalSince1970: updatedEpoch) }
 
@@ -141,6 +148,17 @@ struct NowPlayingWidgetState: Codable, Sendable {
         copy.anchorElapsed = elapsedSeconds(at: date)
         copy.anchorEpoch = date.timeIntervalSince1970
         copy.isPlaying = false
+        return copy
+    }
+
+    /// fix244：播放续走投影——锚点推进到 `date`
+    /// 仍为播放态，供 timeline 续走 entry 使用；
+    /// updatedEpoch 不动，过期判定口径不变。
+    func projectedPlaying(at date: Date) -> NowPlayingWidgetState {
+        var copy = self
+        copy.anchorElapsed = elapsedSeconds(at: date)
+        copy.anchorEpoch = date.timeIntervalSince1970
+        copy.isPlaying = true
         return copy
     }
 

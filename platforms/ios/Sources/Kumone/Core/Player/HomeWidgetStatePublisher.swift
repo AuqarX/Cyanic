@@ -82,15 +82,19 @@ final class HomeWidgetStatePublisher {
     // fix221：播放中心跳——稳态播放时签名守卫挡住重写，
     // updatedEpoch 停在起播时刻，App 被划掉后台后小组件
     // 无从分辨「活着但安静」与「已死」、进度按
-    // timerInterval 假跑到曲终。心跳每 15 秒重锚重写状态
+    // timerInterval 假跑到曲终。心跳每 10 秒重锚重写状态
     // 刷新 updatedEpoch（不触发 timeline 重载，小组件
     // 按新鲜度截止 policy 自行重读）；周期与扩展侧
     // NowPlayingWidgetState.heartbeatInterval 同口径，
     // 两侧须同步修改。
     // fix234：30→15，与扩展侧新鲜度窗 40 秒配套，
     // 划掉后台后冻结时限约 40 秒（旧口径约 75–105 秒）。
-    private static let heartbeatInterval: TimeInterval = 15
+    private static let heartbeatInterval: TimeInterval = 10
     private var heartbeatTask: Task<Void, Never>?
+    // fix244：心跳写失败重试防重入 + 安全 reload
+    // 拍计数（见 heartbeatTick 尾）。
+    private var heartbeatRetryScheduled = false
+    private var heartbeatBeatCount = 0
 
     private init() {
         routeObserver = NotificationCenter.default.addObserver(
@@ -172,14 +176,16 @@ final class HomeWidgetStatePublisher {
         guard heartbeatTask == nil else { return }
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
-                // fix241-C ①：15 秒心跳加 5 秒 tolerance
-                // 合并唤醒（fix227-8 漏网项）；新鲜度窗
-                // 40 秒按漏拍容错设计，晚 5 秒不破
-                // 40 秒冻结时限（最坏拍距 20 秒，窗内
-                // 仍至少落一拍）。
+                // fix244：心跳 15→10 秒、tolerance
+                // 5→1 秒。旧口径最坏拍距 20 秒，
+                // 后台定时器被系统节流再晚一拍即
+                // 超 40 秒新鲜度窗误判 stale，小组件
+                // 无故暂停（用户 2026-12-22 11:42
+                // 实测，App 一直在播放）。新口径
+                // 最坏拍距 11 秒，窗内至少落 3 拍。
                 try? await Task.sleep(
                     for: .seconds(Self.heartbeatInterval),
-                    tolerance: .seconds(5))
+                    tolerance: .seconds(1))
                 guard let self, !Task.isCancelled else { return }
                 await self.heartbeatTick()
             }
@@ -196,11 +202,15 @@ final class HomeWidgetStatePublisher {
     /// 截止排好重读，重载只留给真实状态变化（切歌/暂停/
     /// seek/收藏），心跳不额外唤醒扩展渲染。
     private func heartbeatTick() {
-        guard lastIsPlaying, let track = lastTrack,
-              let parts = lastSignatureParts else {
+        guard lastIsPlaying, let track = lastTrack else {
             stopHeartbeat()
             return
         }
+        // fix244：签名分量未就绪（首帧 publish 未
+        // 落定）只跳过本拍，不杀心跳——旧口径停
+        // 心跳后要等下一次 publish 才重启，期间
+        // updatedEpoch 停走误判 stale。
+        guard let parts = lastSignatureParts else { return }
         // fix241-C ① 心跳瘦身：只重锚 + 拼 payload +
         // 写已确认候选，不跑 publish 前半程（指纹
         // 哈希/收藏/路由/探针读全跳过）、不 reload
@@ -249,6 +259,20 @@ final class HomeWidgetStatePublisher {
         guard writtenTargets > 0 else {
             logPublishFailure(
                 "心跳无可写 App Group 候选（\(track.name)）")
+            // fix244：写失败 2 秒后重试一拍，不等
+            // 下个 10 秒周期，防单次写失败叠加
+            // 节流延迟超新鲜度窗。
+            if !heartbeatRetryScheduled {
+                heartbeatRetryScheduled = true
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(2))
+                    guard let self else { return }
+                    self.heartbeatRetryScheduled = false
+                    if self.lastIsPlaying {
+                        self.heartbeatTick()
+                    }
+                }
+            }
             return
         }
         lastSignature = [
@@ -265,6 +289,18 @@ final class HomeWidgetStatePublisher {
             parts.volumeQuantized
         ].joined(separator: "|")
         lastFlushDate = now
+        // fix244：每 12 拍（约 120 秒）主动 reload
+        // 一次作安全网——timeline 恢复原本只靠
+        // policy 重读，WidgetKit 预算延迟时预置
+        // 暂停 entry 会一直显示（无故暂停主因）。
+        // 主动 reload 与 policy 双路，任一到达即
+        // 续上自走；120 秒一发不显著吃预算。
+        heartbeatBeatCount += 1
+        if heartbeatBeatCount >= 12 {
+            heartbeatBeatCount = 0
+            WidgetCenter.shared.reloadTimelines(
+                ofKind: Self.widgetKind)
+        }
     }
 
     /// 发布当前播放状态。`track` 为 nil 时保留上一份快照
@@ -460,7 +496,7 @@ final class HomeWidgetStatePublisher {
         lastFlushedFingerprint = pending.fingerprint
         lastFlushedIsFavorite = pending.isFavorite
         lastFlushDate = Date()
-        // fix221：心跳写不刷发布日志（每 15 秒一条无信息量，
+        // fix221：心跳写不刷发布日志（每 10 秒一条无信息量，
         // 失败日志不受影响照常出）、不重载 timeline
         // （小组件按新鲜度截止 policy 自行重读）。
         if !pending.suppressReload {

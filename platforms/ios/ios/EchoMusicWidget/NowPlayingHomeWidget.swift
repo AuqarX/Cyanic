@@ -102,22 +102,41 @@ struct NowPlayingProvider: TimelineProvider {
             // 一个心跳周期冻结。policy 与冻结时刻同刻：
             // isStale 边界已改 ≥，重读时 age 达到窗长即
             // 判过期，不再与预置暂停 entry 竞态覆盖；
-            // App 存活时心跳 age ≤15 秒，重读续上自走。
+            // App 存活时心跳 age ≤10 秒，重读续上自走。
             let deadline = state.freshnessDeadline
             let freezeDate = max(
                 deadline,
                 entry.date.addingTimeInterval(
                     NowPlayingWidgetState.heartbeatInterval))
-            let pausedEntry = NowPlayingEntry(
+            // fix244：截止先落播放续走 entry、宽限
+            // 后再落暂停 entry，policy 提前一个心跳
+            // 周期请求重读。旧口径暂停 entry 与
+            // policy 同刻：重读被预算延迟多久，
+            // 小组件就误显暂停多久（App 一直在
+            // 播放也停走，用户 2026-12-22 11:42）。
+            // 新口径重读延迟 ≤30 秒（提前 10 +
+            // 续走 20）不误闪；App 已死最迟
+            // 截止+20 秒冻结（约 60 秒）。
+            let pausedDate = freezeDate.addingTimeInterval(
+                NowPlayingWidgetState.continuationGrace)
+            let continuationEntry = NowPlayingEntry(
                 date: freezeDate,
-                state: state.frozenPaused(at: freezeDate),
+                state: state.projectedPlaying(at: freezeDate),
+                artworkData: entry.artworkData,
+                prefersDarkForeground: entry.prefersDarkForeground,
+                coverImage: entry.coverImage,
+                washImage: entry.washImage)
+            let pausedEntry = NowPlayingEntry(
+                date: pausedDate,
+                state: state.frozenPaused(at: pausedDate),
                 artworkData: entry.artworkData,
                 prefersDarkForeground: entry.prefersDarkForeground,
                 coverImage: entry.coverImage,
                 washImage: entry.washImage)
             completion(Timeline(
-                entries: [entry, pausedEntry],
-                policy: .after(freezeDate)))
+                entries: [entry, continuationEntry, pausedEntry],
+                policy: .after(freezeDate.addingTimeInterval(
+                    -NowPlayingWidgetState.heartbeatInterval))))
             return
         }
         let policy: TimelineReloadPolicy = .after(Date().addingTimeInterval(900))
