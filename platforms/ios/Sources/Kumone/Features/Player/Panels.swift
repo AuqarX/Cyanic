@@ -259,7 +259,8 @@ struct QueuePanel: View {
         .modifier(QueueDragRowChrome(
             position: entry.position,
             dragState: dragState,
-            highlight: Color.primary.opacity(0.08)))
+            highlight: Color.primary.opacity(0.08),
+            highlightStroke: Color.primary.opacity(0.18)))
     }
 
     private func header(count: Int) -> some View {
@@ -508,14 +509,22 @@ struct QueueDragRowChrome: ViewModifier {
     let position: Int
     let dragState: QueueDragState
     let highlight: Color
+    let highlightStroke: Color
 
     func body(content: Content) -> some View {
         let isDragging = dragState.draggingPosition == position
         content
             .background {
+                // fix238：队列背景透明后被拖行高亮加描边
+                // 保可读（流体/玻璃底上边界清晰），非拖
+                // 动行无底色、背景全透。
                 if isDragging {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(highlight)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(highlightStroke, lineWidth: 0.5)
+                        )
                 }
             }
             .offset(y: dragState.offsetY(for: position))

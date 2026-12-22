@@ -179,13 +179,21 @@ struct CompactQueueContent: View {
             .id("queue-current")
             // F4-18：当前行不再多加纵向 padding，
             // 与普通行同高，切歌不行高跳动。
-            .modifier(QueueRowChrome())
             // fix232：当前行可拖（只改队列位置、播放
             // 不中断），拖动视觉层与普通行同口径。
             .modifier(QueueDragRowChrome(
                 position: entry.position,
                 dragState: dragState,
-                highlight: Color.white.opacity(0.12)))
+                highlight: Color.white.opacity(0.12),
+                highlightStroke: Color.white.opacity(0.28)))
+            // fix238：行背景/分隔线/缩进直接挂行最外层。
+            // 原自定义 ViewModifier 包裹时 listRow*
+            // 整组未生效（真机整块纯黑+分隔线露出），
+            // 与 Panels QueuePanel 同口径直接挂，
+            // 流体背景透出。
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
         } else {
             HStack(spacing: 0) {
                 CompactQueueRow(
@@ -204,11 +212,15 @@ struct CompactQueueContent: View {
                     dragState: dragState)
             }
             .id(entry.position)
-            .modifier(QueueRowChrome())
             .modifier(QueueDragRowChrome(
                 position: entry.position,
                 dragState: dragState,
-                highlight: Color.white.opacity(0.12)))
+                highlight: Color.white.opacity(0.12),
+                highlightStroke: Color.white.opacity(0.28)))
+            // fix238：同当前行，listRow* 直接挂行最外层。
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
             // fix230 手势仲裁：行身长按静止出菜单
             // （trackContextMenu），尾随手柄拖动排序，
             // 触发面分开不互抢。原口径指望 List
@@ -429,14 +441,5 @@ private struct CompactQueueRow: View, Equatable {
     }
 }
 
-/// List 里的队列行：去掉默认背景、分隔线与左右缩进，贴合播放页的深色浮层。
-private struct QueueRowChrome: ViewModifier {
-    func body(content: Content) -> some View {
-        content
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
-    }
-}
 
 #endif
