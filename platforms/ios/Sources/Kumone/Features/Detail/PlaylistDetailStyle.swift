@@ -111,6 +111,7 @@ struct ImmersiveCoverHero: View {
         // 滚动时随内容正常滚出。
         .mask { coverMask }
         .contentShape(Rectangle())
+        .detailOverscrollZoom()
     }
 
     /// 顶部轻压罩：顶栏图标在封面上也可读；中下部
@@ -264,6 +265,22 @@ struct LikedHeartHeroMark: View {
 struct DetailActionRow: View {
     @Environment(\.detailInk) private var ink
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.detailTopBarInset) private var statusBarInset
+
+    /// 播放行吸顶（fix263，QQ 式）：行顶滚到顶栏
+    /// 下方阈值后自偏移钉住，列表在其下滚动；未到
+    /// 阈值时零偏移随内容滚动。只读全局帧位置。
+    @State private var rowMinY: CGFloat = .greatestFiniteMagnitude
+
+    private var stickyThreshold: CGFloat {
+        (statusBarInset ?? 0) + 44 + 8
+    }
+
+    private var stickyOffset: CGFloat {
+        min(max(stickyThreshold - rowMinY, 0), 10000)
+    }
+
+    private var isStuck: Bool { stickyOffset > 0 }
 
     /// 突出播放钮的前景色：永远与胶囊色（ink）反着来——
     /// 浅色背景上黑胶囊白字、深色背景上白胶囊黑字，
@@ -297,6 +314,29 @@ struct DetailActionRow: View {
         .frame(maxWidth: 430)
         .padding(.horizontal, Theme.Spacing.section)
         .frame(maxWidth: .infinity)
+        .background {
+            if isStuck {
+                Rectangle()
+                    .fill(Theme.Glass.staticMaterial.opacity(0.72))
+                    .ignoresSafeArea(edges: .horizontal)
+            }
+        }
+        .offset(y: stickyOffset)
+        .zIndex(isStuck ? 5 : 0)
+        .background {
+            GeometryReader { geometry in
+                Color.clear
+                    .onChange(of: geometry.frame(in: .global).minY) { _, newValue in
+                        // 帧位置含自身吸顶偏移，加回偏移
+                        // 还原自然位置，避免钉住后偏移归零
+                        // 来回跳。
+                        rowMinY = newValue + stickyOffset
+                    }
+                    .onAppear {
+                        rowMinY = geometry.frame(in: .global).minY
+                    }
+            }
+        }
     }
 
     @available(iOS 26.0, macOS 26.0, *)

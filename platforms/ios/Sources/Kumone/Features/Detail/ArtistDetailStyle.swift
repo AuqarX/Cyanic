@@ -425,6 +425,14 @@ struct ArtistFusedBackground: View {
     /// 实际参与渐变、压罩与前景回报的明暗。强制
     /// 深/浅时不看封面原始亮度，首帧即为目标明暗
     /// 族背板；两者同传时深色优先（调用方互斥传入）。
+    /// QQ 式详情页背景（fix263）：详情页（未强制明暗）
+    /// 用封面取色纯色底，列表直接排在取色底上，不再
+    /// 叠全屏强模糊图；「我的」页强制明暗时保留原
+    /// 模糊融合背板，不随本轮变化。
+    private var isQQSolidStyle: Bool {
+        !forcesDarkBackdrop && !forcesLightBackdrop
+    }
+
     private var effectiveIsLight: Bool {
         if forcesDarkBackdrop { return false }
         if forcesLightBackdrop { return true }
@@ -474,8 +482,8 @@ struct ArtistFusedBackground: View {
             : min(sat * 1.1, 0.9)
         let middleSaturation = sat * (forcesDarkBackdrop ? 0.78 : 0.8)
         let bottomSaturation = sat * (forcesDarkBackdrop ? 0.58 : 0.55)
-        let middleBrightness = top * (forcesDarkBackdrop ? 0.72 : 0.68)
-        let bottomBrightness = top * (forcesDarkBackdrop ? 0.48 : 0.42)
+        let middleBrightness = top * (forcesDarkBackdrop ? 0.72 : (isQQSolidStyle ? 0.84 : 0.68))
+        let bottomBrightness = top * (forcesDarkBackdrop ? 0.48 : (isQQSolidStyle ? 0.70 : 0.42))
         return [
             .init(color: Color(hue: h, saturation: topSaturation, brightness: top), location: 0),
             .init(color: Color(hue: h, saturation: middleSaturation, brightness: middleBrightness), location: 0.5),
@@ -541,7 +549,7 @@ struct ArtistFusedBackground: View {
                     endPoint: .bottom
                 )
 
-                if let imageURL {
+                if let imageURL, !isQQSolidStyle {
                     // 封面全屏强模糊：1/12 分辨率渲染 +
                     // 半径 15 模糊 + drawingGroup 栅格化
                     // 再放大，等效半径 180，只留封面色
@@ -559,6 +567,9 @@ struct ArtistFusedBackground: View {
                         .saturation(forcesDarkBackdrop || forcesLightBackdrop ? 1.05 : 1.15)
                 }
 
+                // QQ 纯色底不叠压罩：取色渐变本身已按
+                // 明暗封顶保证对比度，列表区保持纯色。
+                if !isQQSolidStyle {
                 // 可读性压罩：浅色封面罩白、深色封面罩
                 // 黑，向下渐重，整页文字（标题、元数
                 // 据、歌名副行）都有足够对比度；不产
@@ -568,6 +579,7 @@ struct ArtistFusedBackground: View {
                     startPoint: .top,
                     endPoint: .bottom
                 )
+                }
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
             .clipped()
@@ -631,6 +643,36 @@ struct ArtistFusedBackground: View {
 }
 
 // MARK: - Hero
+
+/// 下拉封面放大回弹（fix263，QQ 式）：Hero 顶边被
+/// 下拉过顶时按过顶距离等比放大（锚点顶部），松手
+/// 随滚动回弹自然恢复；正常滚动不放大。只读全局
+/// 帧位置，不参与布局，不拦截手势。
+struct DetailOverscrollZoomModifier: ViewModifier {
+    @State private var overscroll: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(1 + min(max(overscroll, 0), 120) / 600, anchor: .top)
+            .background {
+                GeometryReader { geometry in
+                    Color.clear
+                        .onChange(of: geometry.frame(in: .global).minY) { _, newValue in
+                            overscroll = newValue
+                        }
+                        .onAppear {
+                            overscroll = geometry.frame(in: .global).minY
+                        }
+                }
+            }
+    }
+}
+
+extension View {
+    func detailOverscrollZoom() -> some View {
+        modifier(DetailOverscrollZoomModifier())
+    }
+}
 
 struct ArtistHeroButton: Identifiable {
     let id: String
@@ -736,6 +778,7 @@ struct ArtistHeroView: View {
         // 形成一条看得见的分界线。
             .mask { photoMask }
             .contentShape(Rectangle())
+            .detailOverscrollZoom()
     }
 
     /// 照片底部融合 mask：下部 alpha 渐变融进沉浸
