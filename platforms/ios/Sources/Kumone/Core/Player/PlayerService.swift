@@ -1769,9 +1769,24 @@ final class PlayerService {
                     // answer cache — the prefetcher
                     // window or the ladder may already
                     // hold this track's answer.
-                    resolved = try await CodaChainSourceResolver.shared
-                        .resolveSharedPrefetch(
-                            track: track, quality: quality, path: .autoMix)
+                    // fix247: on a metered path the
+                    // shared prefetch gate refuses new
+                    // races, which killed every seam on
+                    // cellular. The incoming resolve is
+                    // seam-essential — this song starts
+                    // playing seconds later either way —
+                    // so it resolves at playback purpose
+                    // there; beyond-next prefetch stays
+                    // gated.
+                    if CodaChainSourceResolver.shared.meteredNow {
+                        resolved = try await CodaChainSourceResolver.shared
+                            .resolve(track: track, quality: quality,
+                                     purpose: .playback)
+                    } else {
+                        resolved = try await CodaChainSourceResolver.shared
+                            .resolveSharedPrefetch(
+                                track: track, quality: quality, path: .autoMix)
+                    }
                 }
             }
         }
@@ -4297,10 +4312,19 @@ final class PlayerService {
             effectiveOrder = [startQueueIndex] + rest
             currentIndex = 0
         } else {
-            effectiveOrder = Array(tracks.indices)
-            currentIndex = startAtIndex.flatMap {
+            // fix247: the tapped song leads the queue.
+            // The whole context list stays queued; the
+            // effective order rotates at the tapped
+            // occurrence so the playing song shows first
+            // and the rest follow in list order (wrapping
+            // to the head), which also keeps album-order
+            // adjacency intact for a mid-album tap.
+            let startQueueIndex = startAtIndex.flatMap {
                 tracks.indices.contains($0) ? $0 : nil
             } ?? 0
+            effectiveOrder = Array(startQueueIndex..<tracks.count)
+                + Array(0..<startQueueIndex)
+            currentIndex = 0
         }
         startEffectivePosition(currentIndex, autoAdvance: false)
     }

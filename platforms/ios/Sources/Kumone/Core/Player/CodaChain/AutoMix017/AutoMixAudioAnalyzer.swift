@@ -1140,13 +1140,11 @@ actor AutoMix017AudioAnalyzer {
     /// assets range-read the window where the server
     /// allows) and only a direct-decode failure pays
     /// the whole-file staging download. Remote direct
-    /// decode is prefetch-class traffic (fix241): on
-    /// a metered path it does not start — the same
-    /// `isMeteredNow`口径 the staging download already
-    /// consulted — and the seam falls back to the
-    /// plain fade. Local and staged files cost no
-    /// traffic and are never gated; playback itself
-    /// never reaches this gate.
+    /// decode is window-bounded seam traffic and
+    /// runs on metered paths (fix247); only the
+    /// whole-file staging download stays gated, and
+    /// its refusal falls back to the plain fade.
+    /// Local and staged files cost no traffic.
     private func extractFeatures(
         for request: AutoMix017AnalysisRequest,
         startTime: TimeInterval,
@@ -1164,20 +1162,14 @@ actor AutoMix017AudioAnalyzer {
             )
         }
 
-        // fix241: metered gate for the remote direct
-        // decode leg (the staging leg below has had
-        // it since fix227). A CDN without Range
-        // support can turn each window into a whole
-        // download, so on cellular / Low Data Mode
-        // the analysis is skipped whole — first
-        // window throws, no window pulls traffic.
-        if !request.source.url.isFileURL,
-           await CodaChainSourceResolver.shared.meteredNow {
-            BatteryUsageStore.shared.recordMeteredGateSkip(
-                gate: "分析直解")
-            throw URLError(.dataNotAllowed)
-        }
-
+        // fix247: the remote direct-decode leg is
+        // seam-essential and window-bounded (head/tail
+        // ranges), so it runs on metered paths too —
+        // gating it (fix241) plus the shared-prefetch
+        // resolve gate killed every cellular seam.
+        // The whole-file staging download below stays
+        // metered-gated; if direct decode fails there,
+        // the seam falls back to the plain fade.
         do {
             return try await extractFeatures(
                 from: request.source.url,
