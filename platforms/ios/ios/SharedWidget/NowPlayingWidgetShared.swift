@@ -81,14 +81,18 @@ struct NowPlayingWidgetState: Codable, Sendable {
 
     // MARK: - 状态新鲜度（fix221）
 
-    /// App 播放中心跳刷新周期（秒）：发布器每 30 秒重写
+    /// App 播放中心跳刷新周期（秒）：发布器每 15 秒重写
     /// 状态刷新 updatedEpoch（不触发 timeline 重载）。
     /// 与 HomeWidgetStatePublisher.heartbeatInterval 同口径，
-    /// 两侧须同步修改。
-    static let heartbeatInterval: TimeInterval = 30
-    /// 新鲜度窗（秒）：播放中状态的 updatedEpoch 距今超过
-    /// 此值即判过期（约 2.5 个心跳周期，容一次漏拍）。
-    static let freshnessWindow: TimeInterval = 75
+    /// 两侧须同步修改。fix234：30→15，配合新鲜度窗收紧，
+    /// 划掉后台后冻结时限由约 75 秒降到约 40 秒。
+    static let heartbeatInterval: TimeInterval = 15
+    /// 新鲜度窗（秒）：播放中状态的 updatedEpoch 距今达到
+    /// 此值即判过期（约 2.7 个心跳周期，容一次漏拍）。
+    /// fix234：75→40。旧窗下划掉后台后进度最长假跑
+    /// 75 秒、叠加截止重读竞态可达约 105 秒（用户
+    /// 2026-12-22 09:30 实测仍在跑）。
+    static let freshnessWindow: TimeInterval = 40
     /// 曲终宽限（秒）：投影曲终后 app 应已发布下一首或
     /// 暂停态，宽限内不判过期。
     static let endGrace: TimeInterval = 15
@@ -114,11 +118,15 @@ struct NowPlayingWidgetState: Codable, Sendable {
     func isStale(at now: Date) -> Bool {
         guard isPlaying else { return false }
         let age = now.timeIntervalSince(updatedDate)
-        if age > Self.freshnessWindow {
+        // fix234：边界改 ≥。旧口径严格大于时，timeline
+        // policy 在新鲜度截止时刻重读、age 恰约等于窗长
+        // 未判过期，重读生成的播放 entry 覆盖预置暂停
+        // entry，进度再假跑一个 30 秒重读周期。
+        if age >= Self.freshnessWindow {
             return true
         }
         if duration > 0, age > Self.heartbeatInterval,
-           now > virtualStartDate.addingTimeInterval(duration + Self.endGrace) {
+           now >= virtualStartDate.addingTimeInterval(duration + Self.endGrace) {
             return true
         }
         return false
@@ -547,7 +555,12 @@ enum NowPlayingWidgetStore {
         // fix221：探针带播放态与新鲜度判定，真机日志可核
         // 划掉后台后扩展是否落暂停渲染。
         let staleText = state.map { String($0.isStale(at: Date())) } ?? "nil"
-        let probe = "group=\(groupID) candidates=\(candidateGroupIDs.joined(separator: ",")) title=\(state?.title ?? "nil") playing=\(state?.isPlaying ?? false) stale=\(staleText) terminal=\(terminalState.logName) profilePresent=\(profileDiscovery.profilePresent) profileGroups=\(profileDiscovery.groups.joined(separator: ",")) families=\(families)"
+        // fix234：探针带状态年龄（秒），真机可核心跳是否
+        // 在推进 updatedEpoch、过期判定是否触发。
+        let ageText = state.map {
+            String(Int(Date().timeIntervalSince($0.updatedDate)))
+        } ?? "nil"
+        let probe = "group=\(groupID) candidates=\(candidateGroupIDs.joined(separator: ",")) title=\(state?.title ?? "nil") playing=\(state?.isPlaying ?? false) stale=\(staleText) age=\(ageText) terminal=\(terminalState.logName) profilePresent=\(profileDiscovery.profilePresent) profileGroups=\(profileDiscovery.groups.joined(separator: ",")) families=\(families)"
         // 写全部可写候选：扩展与 App 候选集不一致时探针仍可见。
         for id in candidateGroupIDs {
             guard let container = containerURL(for: id) else { continue }

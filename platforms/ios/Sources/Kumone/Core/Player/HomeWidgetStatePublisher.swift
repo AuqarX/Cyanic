@@ -65,12 +65,14 @@ final class HomeWidgetStatePublisher {
     // fix221：播放中心跳——稳态播放时签名守卫挡住重写，
     // updatedEpoch 停在起播时刻，App 被划掉后台后小组件
     // 无从分辨「活着但安静」与「已死」、进度按
-    // timerInterval 假跑到曲终。心跳每 30 秒重锚重写状态
+    // timerInterval 假跑到曲终。心跳每 15 秒重锚重写状态
     // 刷新 updatedEpoch（不触发 timeline 重载，小组件
     // 按新鲜度截止 policy 自行重读）；周期与扩展侧
     // NowPlayingWidgetState.heartbeatInterval 同口径，
     // 两侧须同步修改。
-    private static let heartbeatInterval: TimeInterval = 30
+    // fix234：30→15，与扩展侧新鲜度窗 40 秒配套，
+    // 划掉后台后冻结时限约 40 秒（旧口径约 75–105 秒）。
+    private static let heartbeatInterval: TimeInterval = 15
     private var heartbeatTask: Task<Void, Never>?
     private var suppressTimelineReloadOnce = false
 
@@ -357,7 +359,7 @@ final class HomeWidgetStatePublisher {
         lastFlushedFingerprint = pending.fingerprint
         lastFlushedIsFavorite = pending.isFavorite
         lastFlushDate = Date()
-        // fix221：心跳写不刷发布日志（每 30 秒一条无信息量，
+        // fix221：心跳写不刷发布日志（每 15 秒一条无信息量，
         // 失败日志不受影响照常出）、不重载 timeline
         // （小组件按新鲜度截止 policy 自行重读）。
         if !pending.suppressReload {

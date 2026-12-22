@@ -93,25 +93,31 @@ struct NowPlayingProvider: TimelineProvider {
         // 兜底）。切歌/暂停/seek 仍由 app 侧签名变化主动
         // reloadTimelines，不靠本 policy。
         if let state = entry.state, state.isPlaying {
+            // fix234：暂停 entry 恒预置，取消旧「截止临近
+            // 单 entry + 30 秒重读」分支——该分支在 App
+            // 已死时让进度越过截止再假跑 30 秒。截止已过
+            // 但未判过期（曲终宽限刚过、心跳仍在窗内）时
+            // 暂停 entry 排在一个心跳周期后：App 存活时
+            // policy 重读先续上自走不误闪，App 已死时最迟
+            // 一个心跳周期冻结。policy 与冻结时刻同刻：
+            // isStale 边界已改 ≥，重读时 age 达到窗长即
+            // 判过期，不再与预置暂停 entry 竞态覆盖；
+            // App 存活时心跳 age ≤15 秒，重读续上自走。
             let deadline = state.freshnessDeadline
-            if deadline > entry.date.addingTimeInterval(5) {
-                let pausedEntry = NowPlayingEntry(
-                    date: deadline,
-                    state: state.frozenPaused(at: deadline),
-                    artworkData: entry.artworkData,
-                    prefersDarkForeground: entry.prefersDarkForeground,
-                    coverImage: entry.coverImage,
-                    washImage: entry.washImage)
-                completion(Timeline(entries: [entry, pausedEntry],
-                                    policy: .after(deadline)))
-            } else {
-                // 新鲜但截止已临近（曲终宽限刚过、心跳仍
-                // 在窗内）：30 秒后重读再判，不预置暂停
-                // entry 免误闪。
-                completion(Timeline(
-                    entries: [entry],
-                    policy: .after(entry.date.addingTimeInterval(30))))
-            }
+            let freezeDate = max(
+                deadline,
+                entry.date.addingTimeInterval(
+                    NowPlayingWidgetState.heartbeatInterval))
+            let pausedEntry = NowPlayingEntry(
+                date: freezeDate,
+                state: state.frozenPaused(at: freezeDate),
+                artworkData: entry.artworkData,
+                prefersDarkForeground: entry.prefersDarkForeground,
+                coverImage: entry.coverImage,
+                washImage: entry.washImage)
+            completion(Timeline(
+                entries: [entry, pausedEntry],
+                policy: .after(freezeDate)))
             return
         }
         let policy: TimelineReloadPolicy = .after(Date().addingTimeInterval(900))
@@ -130,8 +136,10 @@ struct NowPlayingProvider: TimelineProvider {
         // 位置、播放键显示播放字形，不再按 timerInterval
         // 假跑。探针写原始状态，日志可核判定。
         let state: NowPlayingWidgetState? = rawState.map { loaded -> NowPlayingWidgetState in
+            // fix234：冻结位置取新鲜度截止投影，与预置
+            // 暂停 entry 一致，不回跳到最后心跳位置。
             loaded.isStale(at: now)
-                ? loaded.frozenPaused(at: loaded.updatedDate)
+                ? loaded.frozenPaused(at: loaded.freshnessDeadline)
                 : loaded
         }
         // fix222 面 C：封面先经预渲染缓存（指纹键）取
