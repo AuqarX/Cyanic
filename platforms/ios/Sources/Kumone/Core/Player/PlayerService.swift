@@ -5009,10 +5009,27 @@ final class PlayerService {
 
     // MARK: - Personal FM
 
+    /// 漫游队列平台（fix259）：首页平台为网易/QQ
+    /// 时走各自官方私人漫游流；酷狗/酷我无官方
+    /// 个性化流，维持推荐流拼装。
+    private var fmPlatform: LXCatalogPlatform {
+#if os(iOS)
+        if SettingsManager.shared.homeRecommendationMode == .lx {
+            return SettingsManager.shared.homeRecommendationPlatform
+        }
+#endif
+        return .wy
+    }
+
+    private var fmUsesOfficialStream: Bool {
+        fmPlatform == .wy || fmPlatform == .tx
+    }
+
     func startFM() {
         guard !isFMMode || !isPlaying else { return }
 #if os(iOS)
         if SettingsManager.shared.homeRecommendationMode == .lx,
+           !fmUsesOfficialStream,
            !CodaChainCustomSourceStore.shared.hasEnabledSources {
             FeedbackCenter.shared.show("请先在设置 → 自定义源管理中启用一个音源", kind: .failure)
             return
@@ -5063,7 +5080,7 @@ final class PlayerService {
     private func refillFMUpcomingIfNeeded() async {
         guard isFMMode, fmUpcoming.count < 2 else { return }
 #if os(iOS)
-        if SettingsManager.shared.homeRecommendationMode == .lx {
+        if SettingsManager.shared.homeRecommendationMode == .lx, !fmUsesOfficialStream {
             let platform = SettingsManager.shared.homeRecommendationPlatform
             if let tracks = try? await LXCatalogService.recommendedTracks(
                 platform: platform, limit: 30), !tracks.isEmpty {
@@ -5072,14 +5089,14 @@ final class PlayerService {
             return
         }
 #endif
-        if let more = try? await LXCatalogService.personalFM(), !more.isEmpty {
+        if let more = try? await LXCatalogService.personalFM(platform: fmPlatform), !more.isEmpty {
             fmUpcoming.append(contentsOf: more)
         }
     }
 
     private func fmAdvance() async {
 #if os(iOS)
-        if SettingsManager.shared.homeRecommendationMode == .lx {
+        if SettingsManager.shared.homeRecommendationMode == .lx, !fmUsesOfficialStream {
             guard CodaChainCustomSourceStore.shared.hasEnabledSources else {
                 FeedbackCenter.shared.show("请先在设置 → 自定义源管理中启用一个音源", kind: .failure)
                 endHandoffBackgroundTask(reason: "漫游取歌失败")
@@ -5099,7 +5116,7 @@ final class PlayerService {
                 }
             }
             guard !fmUpcoming.isEmpty else {
-                FeedbackCenter.shared.show("LX 漫游暂时没有歌曲，请检查网络或更换推荐平台", kind: .failure)
+                FeedbackCenter.shared.show("漫游暂时没有歌曲，请检查网络或更换推荐平台", kind: .failure)
                 endHandoffBackgroundTask(reason: "漫游取歌失败")
                 return
             }
@@ -5110,7 +5127,7 @@ final class PlayerService {
 #endif
         if fmUpcoming.isEmpty {
             for attempt in 0..<3 {
-                if let tracks = try? await LXCatalogService.personalFM(), !tracks.isEmpty {
+                if let tracks = try? await LXCatalogService.personalFM(platform: fmPlatform), !tracks.isEmpty {
                     fmUpcoming = tracks
                     break
                 }
@@ -5129,7 +5146,7 @@ final class PlayerService {
         let track = fmUpcoming.removeFirst()
         startPlaying(track, indexUnchanged: true, autoAdvance: true)
         if fmUpcoming.count < 1 {
-            if let more = try? await LXCatalogService.personalFM() {
+            if let more = try? await LXCatalogService.personalFM(platform: fmPlatform) {
                 fmUpcoming.append(contentsOf: more)
             }
         }

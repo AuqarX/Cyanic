@@ -3147,7 +3147,18 @@ struct HomeView: View {
         let token = UUID()
         coverToken = token
         if settings.homeRecommendationMode == .lx {
-            let pool = echoCoverURLs(from: model.recommendTracks, limit: 24)
+            // 漫游卡封面与队列同源（fix259）：网易/QQ
+            // 走各自官方私人漫游流首批封面；酷狗/酷我
+            // 无官方流，维持推荐流封面。
+            let pool: [URL]
+            if model.activePlatform == .wy || model.activePlatform == .tx {
+                let fm = (try? await LXCatalogService.personalFM(platform: model.activePlatform)) ?? []
+                pool = fm.isEmpty
+                    ? echoCoverURLs(from: model.recommendTracks, limit: 24)
+                    : echoCoverURLs(from: fm, limit: 24)
+            } else {
+                pool = echoCoverURLs(from: model.recommendTracks, limit: 24)
+            }
             // 漫游卡用 LX 推荐流的封面。心动模式封面：网易平台仍是
             // 网易云红心歌曲；其余平台用本地红心歌曲 + 红心相似推荐
             // 的封面。封面不能跟着清空，否则「进软件后这两张卡一直
@@ -4233,9 +4244,9 @@ struct HomeView: View {
         } label: {
             HeroPlayCard(
                 eyebrow: nil,
-                title: "LX 漫游",
-                subtitle: "按首页平台生成漫游队列",
-                topLines: ["LX 漫游"],
+                title: "漫游",
+                subtitle: "多样频道无限畅听",
+                topLines: ["漫游"],
                 // 冷启动首帧封面兜底（fix208）：与心动
                 // 卡同口径，轮换池未落地时先用推荐流
                 // 首曲封面出图。
