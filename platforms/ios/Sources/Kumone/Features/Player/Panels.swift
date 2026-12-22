@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 
 // MARK: - Lyrics panel
@@ -152,6 +153,9 @@ struct QueuePanel: View {
     private var favorites = FavoritesStore.shared
     private var cloudFavorites = CloudFavoriteStore.shared
     private var player: PlayerService { PlayerService.shared }
+    // fix230：待播行尾随手柄拖动排序状态（与播放页
+    // 队列共用 QueueDragState，两处口径一致）。
+    @State private var dragState = QueueDragState()
 
     var body: some View {
         // 队列条目单次求值（#139 批 4）：queueEntries 为
@@ -163,16 +167,20 @@ struct QueuePanel: View {
             if player.currentTrack != nil {
                 // 完整队列（#125 不限量）：已播段在当前行
                 // 上方可向上翻看；打开时一次性定位当前行。
-                // F4-05 与播放页队列同步：List .onMove 拖动
-                // 排序 + 长按菜单两方仲裁（长按静止出菜单、
-                // 长按拖动排序），已播行与当前行
-                // moveDisabled 不可拖起，落点守卫在
-                // moveQueueEntries。原 ScrollView 无排序
-                // 能力，两处队列手势口径不一致。
+                // fix230 拖动排序：待播行尾随手柄拖动
+                // （Apple Music 同款），行身长按菜单与
+                // 左滑移除不受影响——长按静止出菜单、
+                // 拖手柄排序，两方触发面分开。原口径靠
+                // List .onMove 长按拖动，但行上
+                // contextMenu 截走长按、拖动永不触发；
+                // onMove 保留给 VoiceOver 移动动作。
+                // 已播行与当前行无手柄不可拖起，落点
+                // 守卫在 moveQueueEntries（只许落当前
+                // 行之后）。拖动中锁定列表滚动。
                 ScrollViewReader { proxy in
                     List {
                         ForEach(entries) { entry in
-                            queueRow(entry: entry)
+                            queueRow(entry: entry, count: entries.count)
                                 .listRowBackground(Color.clear)
                                 .listRowSeparator(.hidden)
                                 .listRowInsets(EdgeInsets(
@@ -188,6 +196,7 @@ struct QueuePanel: View {
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
                     .scrollIndicators(.hidden)
+                    .scrollDisabled(dragState.draggingPosition != nil)
                     // F4-06：锚点与播放页队列统一 .center；
                     // 大队列目标未物化时首帧后两次重试
                     // （约 0.5 秒窗），任务随面板消失取消。
@@ -220,7 +229,7 @@ struct QueuePanel: View {
     /// 一次性定位；已播行不可移除。行构建独立成函数，
     /// 不在 List 内容闭包内写局部声明。
     @ViewBuilder
-    private func queueRow(entry: QueueEntry) -> some View {
+    private func queueRow(entry: QueueEntry, count: Int) -> some View {
         let isCurrent = entry.position == player.currentIndex
         // 「下一首播放」走移动语义（#135）：待播行把
         // 该出现位置提到下一首；当前行、已播行与已经
@@ -229,18 +238,30 @@ struct QueuePanel: View {
             entry.position > player.currentIndex + 1
             ? .move(position: entry.position)
             : .hidden
-        QueueRow(
-            track: entry.track, isCurrent: isCurrent,
-            isPlayingCurrent: isCurrent && player.isPlaying,
-            isFavorite: favorites.contains(entry.track)
-                || cloudFavorites.displayContains(entry.track),
-            canRemove: entry.position > player.currentIndex,
-            playNextAction: playNextAction,
-            onJump: { player.jumpToQueuePosition(entry.position) },
-            onRemove: { player.removeUpcoming(atPosition: entry.position) }
-        )
-        .equatable()
+        HStack(spacing: 0) {
+            QueueRow(
+                track: entry.track, isCurrent: isCurrent,
+                isPlayingCurrent: isCurrent && player.isPlaying,
+                isFavorite: favorites.contains(entry.track)
+                    || cloudFavorites.displayContains(entry.track),
+                canRemove: entry.position > player.currentIndex,
+                playNextAction: playNextAction,
+                onJump: { player.jumpToQueuePosition(entry.position) },
+                onRemove: { player.removeUpcoming(atPosition: entry.position) }
+            )
+            .equatable()
+            QueueDragHandleSlot(
+                position: entry.position,
+                entryCount: count,
+                isMovable: entry.position > player.currentIndex,
+                tint: .secondary,
+                dragState: dragState)
+        }
         .id(isCurrent ? "queue-panel-current" : "queue-panel-\(entry.position)")
+        .modifier(QueueDragRowChrome(
+            position: entry.position,
+            dragState: dragState,
+            highlight: Color.primary.opacity(0.08)))
     }
 
     private func header(count: Int) -> some View {
@@ -376,5 +397,139 @@ private struct QueueRow: View, Equatable {
             }
         }
         .onHover { isHovering = $0 }
+    }
+}
+
+// MARK: - 队列拖动排序（fix230，两处队列共用）
+
+/// 队列手柄拖动状态盒：被拖生效序位置、起拖位置与
+/// 纵向位移。只在 MainActor 上读写（手势回调在主
+/// 线程）；rowHeight 由行几何测量写入、拖动中不更新
+/// 防反馈。offsetY 把模型已移动的行数折回视觉位移，
+/// 被拖行跟手、其余行由 List 布局让位。
+@MainActor
+@Observable
+final class QueueDragState {
+    private(set) var draggingPosition: Int?
+    private(set) var startPosition: Int?
+    private(set) var translationY: CGFloat = 0
+    @ObservationIgnored var rowHeight: CGFloat = 0
+
+    func begin(position: Int) {
+        draggingPosition = position
+        startPosition = position
+        translationY = 0
+    }
+
+    func update(translationY: CGFloat) {
+        self.translationY = translationY
+    }
+
+    func moved(to position: Int) {
+        draggingPosition = position
+    }
+
+    func end() {
+        draggingPosition = nil
+        startPosition = nil
+        translationY = 0
+    }
+
+    func offsetY(for position: Int) -> CGFloat {
+        guard draggingPosition == position, let startPosition,
+              rowHeight > 0 else { return 0 }
+        return translationY - CGFloat(position - startPosition) * rowHeight
+    }
+}
+
+/// 待播行尾随拖动手柄槽：可拖行显示手柄、其余行
+/// 留同宽空槽保行内容对齐。拖动即时重排生效序
+/// 待播段（moveQueueEntries 守卫 + AutoMix 预取
+/// 作废走既有 noteManualQueueReorder 路径）；当前
+/// 曲与已播行不可拖起、落点不进已播段。随机模式
+/// 下改的是随机生效序，下一首按拖后顺序；关随机
+/// 回原序时手动序不保留（toggleShuffle 既有口径）。
+struct QueueDragHandleSlot: View {
+    let position: Int
+    let entryCount: Int
+    let isMovable: Bool
+    let tint: Color
+    let dragState: QueueDragState
+
+    var body: some View {
+        if isMovable {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 36, height: 44)
+                .contentShape(Rectangle())
+                .highPriorityGesture(dragGesture)
+                .accessibilityLabel("拖动排序")
+        } else {
+            Color.clear
+                .frame(width: 36, height: 44)
+        }
+    }
+
+    private var dragGesture: some Gesture {
+        DragGesture(minimumDistance: 1, coordinateSpace: .global)
+            .onChanged { value in
+                let player = PlayerService.shared
+                if dragState.draggingPosition == nil {
+                    guard position > player.currentIndex else { return }
+                    dragState.begin(position: position)
+#if os(iOS)
+                    Haptics.tick()
+#endif
+                }
+                dragState.update(translationY: value.translation.height)
+                guard let dragging = dragState.draggingPosition,
+                      let start = dragState.startPosition,
+                      dragState.rowHeight > 0 else { return }
+                let steps = Int((value.translation.height
+                    / dragState.rowHeight).rounded())
+                let desired = min(
+                    max(start + steps, player.currentIndex + 1),
+                    entryCount - 1)
+                guard desired != dragging else { return }
+                withAnimation(Theme.Animation.springSnappy) {
+                    player.moveQueueEntries(
+                        fromOffsets: IndexSet(integer: dragging),
+                        toOffset: desired > dragging ? desired + 1 : desired)
+                }
+                dragState.moved(to: desired)
+            }
+            .onEnded { _ in
+                withAnimation(Theme.Animation.springSnappy) { dragState.end() }
+            }
+    }
+}
+
+/// 被拖行视觉层：跟手偏移、置顶与高亮底，行高测量
+/// 供拖动步进换算。偏移与高亮在 Equatable 行外层，
+/// 拖动帧不重渲染行内容。
+struct QueueDragRowChrome: ViewModifier {
+    let position: Int
+    let dragState: QueueDragState
+    let highlight: Color
+
+    func body(content: Content) -> some View {
+        let isDragging = dragState.draggingPosition == position
+        content
+            .background {
+                if isDragging {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(highlight)
+                }
+            }
+            .offset(y: dragState.offsetY(for: position))
+            .zIndex(isDragging ? 1 : 0)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { height in
+                if dragState.draggingPosition == nil, height > 0 {
+                    dragState.rowHeight = height
+                }
+            }
     }
 }
