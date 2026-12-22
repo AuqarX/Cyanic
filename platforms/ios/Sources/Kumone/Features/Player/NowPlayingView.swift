@@ -433,6 +433,16 @@ struct NowPlayingView: View {
             marqueeFreezeTask?.cancel()
             marqueeFreezeTask = nil
         }
+        // 封面以上拖动收起区点按（fix233）：拖动面盖住
+        // 背景层，点按经通知回到此处恢复控件，与原背景
+        // 点按同口径。
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: .cyanicNowPlayingTopAreaTapped
+            )
+        ) { _ in
+            noteControlsInteraction()
+        }
         #endif
         #if os(macOS)
         .onExitCommand {

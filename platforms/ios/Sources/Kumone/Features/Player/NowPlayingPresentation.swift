@@ -2,6 +2,14 @@ import SwiftUI
 
 #if os(iOS)
 import UIKit
+
+extension Notification.Name {
+    /// 封面以上拖动收起区点按（fix233）：拖动面盖住
+    /// 背景层后，点按恢复控件经此通知回到播放页，
+    /// 与原背景点按同口径。
+    static let cyanicNowPlayingTopAreaTapped =
+        Notification.Name("cyanic.nowPlayingTopAreaTapped")
+}
 /// Shared geometry and interaction constants for the iPhone Now Playing
 /// presentation. Keeping these values together makes the relationship between
 /// the drag indicator and the track header explicit and regression-testable.
@@ -14,9 +22,9 @@ enum NowPlayingPresentationMetrics {
     /// 60×5、白色 52%；点按命中区全宽、高 34pt。头部
     /// 起始下移至 8+5+13=26，命中区下沿多出的 8pt 落
     /// 在封面顶部留白带，不延伸进标题/歌手行（歌手名
-    /// 点按不被吞）；下滑收回走系统 zoom 呈现的
-    /// .resizes 交互，手柄点按以 simultaneous 识别、
-    /// 不挡下滑拖拽起手。
+    /// 点按不被吞）；手柄点按收回、下拉拖动收起
+    /// （fix233，与封面以上区域同一手势），收起形变
+    /// 仍走系统 zoom 反向。
     static let indicatorTopSpacing: CGFloat = 8
     static let indicatorToHeaderSpacing: CGFloat = 13
     static let indicatorWidth: CGFloat = 60
@@ -77,8 +85,9 @@ extension EnvironmentValues {
 }
 
 /// Owns only presentation chrome for Now Playing: the top drag
-/// indicator (tap to dismiss) and the left-edge swipe-to-dismiss
-/// recognizer. The presentation itself is the system zoom
+/// indicator (tap or pull down to dismiss), the above-artwork
+/// pull-down-to-dismiss surface, and the left-edge
+/// swipe-to-dismiss recognizer. The presentation itself is the system zoom
 /// (fullScreenCover + navigationTransition(.zoom) from the
 /// mini player's artwork source, with
 /// presentationContentInteraction(.resizes) providing the
@@ -97,6 +106,14 @@ struct IOSNowPlayingPresentation<Content: View>: View {
     /// Melisma 门时长 0.55s，拖动全程覆盖不重发
     /// 洪泛。
     @State private var lastDismissSignalAt = Date.distantPast
+
+    /// 封面以上区域下拉跟手位移（fix233）：拖动中整页
+    /// 内容随手指下移，松手过阈值收起、未过回弹。
+    /// 收起仍走系统 zoom 反向形变，不自绘转场。
+    @State private var topDragOffsetY: CGFloat = 0
+    /// 本次拖动已锁定竖直主导（方向锁，水平主导不
+    /// 跟手、不收起，左边缘手势照常）。
+    @State private var topDragDirectionLocked = false
 
     init(
         isPresented: Binding<Bool>,
@@ -119,6 +136,32 @@ struct IOSNowPlayingPresentation<Content: View>: View {
             ZStack(alignment: .top) {
                 content
                     .environment(\.dismissNowPlayingAction, dismiss)
+                    .offset(y: topDragOffsetY)
+                    // 封面以上整片区域下拉收起（fix233）：
+                    // 拖动面高度由展开封面锚点顶边定（歌词/
+                    // 队列态展开锚点高为零、不挂面，顶部只
+                    // 靠抓手条本体拖动，歌词滚动区不参与）。
+                    // 面挂在 content 上、抓手条在其上层，
+                    // 抓手条点按收回与拖动互不遮挡。
+                    .overlayPreferenceValue(
+                        ImmersiveArtworkFramePreferenceKey.self
+                    ) { frames in
+                        GeometryReader { proxy in
+                            if let anchor = frames[.expanded] {
+                                let artworkFrame = proxy[anchor]
+                                if artworkFrame.height > 0 {
+                                    topDragSurface(
+                                        height: max(
+                                            artworkFrame.minY
+                                                - topDragOffsetY,
+                                            NowPlayingPresentationMetrics
+                                                .indicatorHitHeight
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
 
                 if showsDismissalHandle {
                     dismissalHandle
@@ -137,24 +180,19 @@ struct IOSNowPlayingPresentation<Content: View>: View {
     }
 
     /// 官方同款顶部拖动条：点按收回播放页（系统 zoom
-    /// 反向形变回迷你栏）；下滑收回本身由系统 .resizes
-    /// 交互接管。点按以 simultaneous 识别，手柄区起手
-    /// 的下滑拖拽不被点按识别延迟、直接进入系统收回。
+    /// 反向形变回迷你栏）；下拉拖动同样收起（fix233，
+    /// 与封面以上区域同一手势：跟手下移、过阈值收起、
+    /// 未过回弹；歌词页顶部靠此条拖动，歌词滚动区
+    /// 只滚歌词）。点按以 simultaneous 识别，不被拖动
+    /// 识别延迟；起手信号（F4-10）由拖动方向锁定时
+    /// 发出，Melisma 表面据此装转场模糊门。
     private var dismissalHandle: some View {
         dragIndicatorSurface
             .contentShape(Rectangle())
             .simultaneousGesture(
                 TapGesture().onEnded { dismiss() }
             )
-            // 起手下滑信号（F4-10）：simultaneous 只发
-            // 信号不消费，下滑拖拽照常进入系统
-            // .resizes 收回；Melisma 表面据此装转场
-            // 模糊门。非手柄区起手的系统下滑无钩子，
-            // 不在此覆盖（残余）。
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 6)
-                    .onChanged { _ in signalDismissalDrag() }
-            )
+            .gesture(topDragGesture)
             .accessibilityElement()
             .accessibilityLabel("收起播放页")
             .accessibilityHint("点按收回迷你播放器")
@@ -178,6 +216,70 @@ struct IOSNowPlayingPresentation<Content: View>: View {
             height: NowPlayingPresentationMetrics.indicatorHitHeight
         )
         .accessibilityIdentifier("nowPlayingDismissIndicator")
+    }
+
+    /// 封面以上拖动面：全宽、顶边到封面顶边。点按
+    /// 恢复控件（经通知回播放页，与原背景点按同口径，
+    /// 控件渐隐行为不变）；下拉拖动收起。
+    private func topDragSurface(height: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .frame(height: height)
+                .contentShape(Rectangle())
+                .gesture(topDragGesture)
+                .simultaneousGesture(
+                    TapGesture().onEnded {
+                        NotificationCenter.default.post(
+                            name: .cyanicNowPlayingTopAreaTapped,
+                            object: nil
+                        )
+                    }
+                )
+                .accessibilityHidden(true)
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// 顶部下拉收起手势（抓手条与封面以上区域共用）：
+    /// 竖直主导才锁定跟手，水平主导不跟手（左边缘
+    /// 手势照常）；松手位移过 90pt、或位移过 40pt 且
+    /// 预测落点过 220pt（甩动）即收起，未过弹簧回弹。
+    private var topDragGesture: some Gesture {
+        DragGesture(minimumDistance: 10)
+            .onChanged { value in
+                let translation = value.translation
+                if !topDragDirectionLocked {
+                    guard abs(translation.height)
+                        > abs(translation.width) else { return }
+                    topDragDirectionLocked = true
+                    signalDismissalDrag()
+                }
+                topDragOffsetY = max(0, translation.height)
+            }
+            .onEnded { value in
+                let wasLocked = topDragDirectionLocked
+                topDragDirectionLocked = false
+                guard wasLocked else { return }
+                let height = value.translation.height
+                if height > 90
+                    || (height > 40
+                        && value.predictedEndTranslation.height > 220) {
+                    onGestureLog(
+                        "顶部拖动收起 dy=\(Int(height))"
+                    )
+                    dismiss()
+                } else {
+                    onGestureLog(
+                        "顶部拖动回弹 dy=\(Int(height))"
+                    )
+                    withAnimation(
+                        .spring(response: 0.35, dampingFraction: 0.85)
+                    ) {
+                        topDragOffsetY = 0
+                    }
+                }
+            }
     }
 
     private func signalDismissalDrag() {

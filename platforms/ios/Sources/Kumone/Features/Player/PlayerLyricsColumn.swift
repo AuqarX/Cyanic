@@ -492,12 +492,14 @@ enum ImmersiveArtworkTransition {
     static let compactHeaderSpacing: CGFloat = 13
 }
 
-private enum ImmersiveArtworkFrame: Hashable {
+/// internal：呈现层（NowPlayingPresentation）据展开封面锚点
+/// 顶边定封面以上拖动收起区的高度（fix233）。
+enum ImmersiveArtworkFrame: Hashable {
     case compact
     case expanded
 }
 
-private struct ImmersiveArtworkFramePreferenceKey: PreferenceKey {
+struct ImmersiveArtworkFramePreferenceKey: PreferenceKey {
     static var defaultValue: [ImmersiveArtworkFrame: Anchor<CGRect>] = [:]
 
     static func reduce(
