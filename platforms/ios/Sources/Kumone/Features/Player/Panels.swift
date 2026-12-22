@@ -508,7 +508,7 @@ struct QueueDragHandleSlot: View {
                 // fix241-C ④：松手一次结算（作废+预解析
                 // 刷新只付一次）；未跨行拖动时结算为
                 // 无操作。
-                player.settleQueueDragReorder()
+                PlayerService.shared.settleQueueDragReorder()
                 withAnimation(Theme.Animation.springSnappy) { dragState.end() }
             }
     }
