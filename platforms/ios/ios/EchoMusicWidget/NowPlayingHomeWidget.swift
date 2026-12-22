@@ -801,9 +801,10 @@ struct NowPlayingWidgetView: View {
                                 .foregroundStyle(fg.opacity(0.55))
                         }
                         Spacer(minLength: 0)
-                        if let platform = state.platform {
-                            platformIcon(platform, size: 22)
-                        }
+                        // fix253：超大歌手行右端平台标识换
+                        // 灵动岛式系统播放音浪（用户定版）；
+                        // 其他尺寸平台标识不动。
+                        playingWaveform(isPlaying: state.isPlaying)
                     }
                     .frame(height: 22)
                     .padding(.horizontal, 18)
@@ -1146,6 +1147,28 @@ struct NowPlayingWidgetView: View {
                 platformIcon(platform, size: iconSize)
             }
         }
+    }
+
+    /// 灵动岛式播放音浪（fix253，超大专用）：5 竖条
+    /// 圆头波形，色随封面亮度自适应 fg。WidgetKit
+    /// 无连续动画（视图按 timeline entry 静态渲染，
+    /// 逐秒 entry 已证耗尽刷新预算，fix252），故
+    /// 播放态为高低错落满不透明波形、暂停态为
+    /// 压平弱化波形，状态切换靠 app 侧硬变更
+    /// reload 即时跟随，不新增唤醒。
+    private func playingWaveform(isPlaying: Bool) -> some View {
+        let heights: [CGFloat] = isPlaying
+            ? [10, 18, 13, 20, 11]
+            : [5, 5, 5, 5, 5]
+        return HStack(alignment: .center, spacing: 3) {
+            ForEach(Array(heights.enumerated()), id: \.offset) { _, height in
+                Capsule()
+                    .fill(fg.opacity(isPlaying ? 0.95 : 0.40))
+                    .frame(width: 3.5, height: height)
+            }
+        }
+        .frame(width: 30, height: 22)
+        .accessibilityHidden(true)
     }
 
     /// 平台字形模板图（与 App 内 PlatformGlyph 同源 asset，
