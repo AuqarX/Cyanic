@@ -1411,8 +1411,9 @@ actor AutoMix017AudioAnalyzer {
 
     /// fix249 面B②③：取（或建）该 trackKey 的分析
     /// asset。远程 asset 带源 headers
-    /// （AVURLAssetHTTPHeaderFieldsKey，与播放格式
-    /// 探测同口径）；本地文件不带。命中同 URL+headers
+    /// （字面量 key "AVURLAssetHTTPHeaderFieldsKey"，
+    /// SDK 无公开常量，与播放格式探测同口径）；
+    /// 本地文件不带。命中同 URL+headers
     /// 直接复用并刷新 LRU 序；cap 2 淘汰最旧。
     private func analysisAsset(
         trackKey: String,
@@ -1428,7 +1429,7 @@ actor AutoMix017AudioAnalyzer {
         }
         let options: [String: Any]? =
             !url.isFileURL && !headers.isEmpty
-            ? [AVURLAssetHTTPHeaderFieldsKey: headers]
+            ? ["AVURLAssetHTTPHeaderFieldsKey": headers]
             : nil
         let asset = AVURLAsset(url: url, options: options)
         cachedAssets[trackKey] = CachedAnalysisAsset(
