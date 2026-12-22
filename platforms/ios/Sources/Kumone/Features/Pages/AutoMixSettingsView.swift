@@ -94,39 +94,54 @@ struct AutoMixSettingsView: View {
 
     private var modeGroup: some View {
         groupCard("模式") {
-            Picker("混音方式", selection: $prefs.mode) {
-                ForEach(AutoMixMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
+            HStack {
+                Text("混音方式")
+                Spacer()
+                Picker("混音方式", selection: $prefs.mode) {
+                    ForEach(AutoMixMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
                 }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .settingFeedback(of: prefs.mode, message: { (mode: AutoMixMode) in
+                    "混音方式已切换为\(mode.title)"
+                })
             }
-            .pickerStyle(.menu)
-            .settingFeedback(of: prefs.mode, message: { (mode: AutoMixMode) in
-                "混音方式已切换为\(mode.title)"
-            })
             caption(prefs.mode.description)
         }
     }
 
     private var transitionGroup: some View {
         groupCard("过渡") {
-            Picker("过渡长度", selection: $prefs.transitionBars) {
-                ForEach(AutoMixTransitionBars.allCases) { bars in
-                    Text(bars.title).tag(bars)
+            HStack {
+                Text("过渡长度")
+                Spacer()
+                Picker("过渡长度", selection: $prefs.transitionBars) {
+                    ForEach(AutoMixTransitionBars.allCases) { bars in
+                        Text(bars.title).tag(bars)
+                    }
                 }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .settingFeedback(of: prefs.transitionBars, message: { (bars: AutoMixTransitionBars) in
+                    "过渡长度已设置为 \(bars.rawValue) 小节"
+                })
             }
-            .pickerStyle(.menu)
-            .settingFeedback(of: prefs.transitionBars, message: { (bars: AutoMixTransitionBars) in
-                "过渡长度已设置为 \(bars.rawValue) 小节"
-            })
-            Picker("提前结束", selection: $prefs.tailCutBars) {
-                ForEach(AutoMixTailCutBars.allCases) { bars in
-                    Text(bars.title).tag(bars)
+            HStack {
+                Text("提前结束")
+                Spacer()
+                Picker("提前结束", selection: $prefs.tailCutBars) {
+                    ForEach(AutoMixTailCutBars.allCases) { bars in
+                        Text(bars.title).tag(bars)
+                    }
                 }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .settingFeedback(of: prefs.tailCutBars, message: { (bars: AutoMixTailCutBars) in
+                    bars == .none ? "上一首将播放到结尾" : "上一首提前 \(bars.rawValue) 小节结束"
+                })
             }
-            .pickerStyle(.menu)
-            .settingFeedback(of: prefs.tailCutBars, message: { (bars: AutoMixTailCutBars) in
-                bars == .none ? "上一首将播放到结尾" : "上一首提前 \(bars.rawValue) 小节结束"
-            })
             Toggle("专辑顺序播放不过渡", isOn: $prefs.albumOrderNoTransition)
                 .settingFeedback(of: prefs.albumOrderNoTransition, name: "专辑顺序播放不过渡")
             caption("过渡在上一首结束前开始：先提前结束尾部，再用过渡长度的小节数完成重叠。按专辑顺序连播时不做过渡，保留专辑本身的衔接。")
@@ -206,25 +221,35 @@ struct AutoMixSettingsView: View {
 
     private var fallbackGroup: some View {
         groupCard("失败策略") {
-            Picker("分析失败时", selection: $prefs.fallbackBehavior) {
-                ForEach(AutoMixFallbackBehavior.allCases) { fallback in
-                    Text(fallback.title).tag(fallback)
+            HStack {
+                Text("分析失败")
+                Spacer()
+                Picker("分析失败时", selection: $prefs.fallbackBehavior) {
+                    ForEach(AutoMixFallbackBehavior.allCases) { fallback in
+                        Text(fallback.title).tag(fallback)
+                    }
                 }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .settingFeedback(of: prefs.fallbackBehavior, message: { (fallback: AutoMixFallbackBehavior) in
+                    "分析失败时已设置为\(fallback.title)"
+                })
             }
-            .pickerStyle(.menu)
-            .settingFeedback(of: prefs.fallbackBehavior, message: { (fallback: AutoMixFallbackBehavior) in
-                "分析失败时已设置为\(fallback.title)"
-            })
             caption(prefs.fallbackBehavior.description)
-            Picker("淡化曲线", selection: $prefs.fadeCurve) {
-                ForEach(AutoMixFadeCurve.allCases) { curve in
-                    Text(curve.title).tag(curve)
+            HStack {
+                Text("淡化曲线")
+                Spacer()
+                Picker("淡化曲线", selection: $prefs.fadeCurve) {
+                    ForEach(AutoMixFadeCurve.allCases) { curve in
+                        Text(curve.title).tag(curve)
+                    }
                 }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .settingFeedback(of: prefs.fadeCurve, message: { (curve: AutoMixFadeCurve) in
+                    "淡化曲线已切换为\(curve.title)"
+                })
             }
-            .pickerStyle(.menu)
-            .settingFeedback(of: prefs.fadeCurve, message: { (curve: AutoMixFadeCurve) in
-                "淡化曲线已切换为\(curve.title)"
-            })
             caption(prefs.fadeCurve.description)
         }
     }

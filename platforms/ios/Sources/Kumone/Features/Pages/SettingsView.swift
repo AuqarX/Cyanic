@@ -714,15 +714,20 @@ struct SettingsView: View {
     @ViewBuilder
     private var playerBackgroundControls: some View {
         @Bindable var appSettings = appSettings
-        Picker("背景样式", selection: $appSettings.playerBackgroundStyle) {
-            ForEach(PlayerBackgroundStyle.allCases) { style in
-                Text(style.title).tag(style)
+        HStack {
+            Text("背景样式")
+            Spacer()
+            Picker("背景样式", selection: $appSettings.playerBackgroundStyle) {
+                ForEach(PlayerBackgroundStyle.allCases) { style in
+                    Text(style.title).tag(style)
+                }
             }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .settingFeedback(of: appSettings.playerBackgroundStyle, message: { (style: PlayerBackgroundStyle) in
+                "背景样式已切换为\(style.title)"
+            })
         }
-        .pickerStyle(.menu)
-        .settingFeedback(of: appSettings.playerBackgroundStyle, message: { (style: PlayerBackgroundStyle) in
-            "背景样式已切换为\(style.title)"
-        })
         playerBackgroundSlider(
             title: "背景色彩",
             value: $appSettings.playerBackgroundSaturation,
@@ -734,15 +739,20 @@ struct SettingsView: View {
             }
         )
         if appSettings.playerBackgroundStyle != .blurredArtwork {
-            Picker("背景渲染画质", selection: $appSettings.playerBackgroundRenderQuality) {
-                ForEach(PlayerBackgroundRenderQuality.allCases) { quality in
-                    Text(quality.title).tag(quality)
+            HStack {
+                Text("背景渲染画质")
+                Spacer()
+                Picker("背景渲染画质", selection: $appSettings.playerBackgroundRenderQuality) {
+                    ForEach(PlayerBackgroundRenderQuality.allCases) { quality in
+                        Text(quality.title).tag(quality)
+                    }
                 }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .settingFeedback(of: appSettings.playerBackgroundRenderQuality, message: { (quality: PlayerBackgroundRenderQuality) in
+                    "背景渲染画质已切换为\(quality.title)"
+                })
             }
-            .pickerStyle(.menu)
-            .settingFeedback(of: appSettings.playerBackgroundRenderQuality, message: { (quality: PlayerBackgroundRenderQuality) in
-                "背景渲染画质已切换为\(quality.title)"
-            })
             Text(appSettings.playerBackgroundRenderQuality.detail)
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
@@ -811,15 +821,20 @@ struct SettingsView: View {
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
         if appSettings.melismaControlsEnabled {
-            Picker("触觉反馈", selection: $appSettings.melismaControlHaptics) {
-                ForEach(MelismaControlHaptics.allCases) { haptics in
-                    Text(haptics.title).tag(haptics)
+            HStack {
+                Text("触感反馈")
+                Spacer()
+                Picker("触觉反馈", selection: $appSettings.melismaControlHaptics) {
+                    ForEach(MelismaControlHaptics.allCases) { haptics in
+                        Text(haptics.title).tag(haptics)
+                    }
                 }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .settingFeedback(of: appSettings.melismaControlHaptics, message: { (haptics: MelismaControlHaptics) in
+                    "触觉反馈已切换为\(haptics.title)"
+                })
             }
-            .pickerStyle(.menu)
-            .settingFeedback(of: appSettings.melismaControlHaptics, message: { (haptics: MelismaControlHaptics) in
-                "触觉反馈已切换为\(haptics.title)"
-            })
             playerBackgroundSlider(
                 title: "弹簧时长",
                 value: $appSettings.melismaControlSpringDuration,
@@ -1237,20 +1252,25 @@ struct SettingsView: View {
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
-            Picker(L10n.string("ui.settings.language.picker"), selection: $appLanguage) {
-                Text(L10n.string("ui.settings.language.option.system")).tag("system")
-                Text(L10n.string("ui.settings.language.option.simplified_chinese")).tag("zh-Hans")
-                Text(L10n.string("ui.settings.language.option.english")).tag("en")
-            }
-            .onChange(of: appLanguage) { value in
-                if value == "system" {
-                    UserDefaults.standard.removeObject(forKey: "AppleLanguages")
-                } else {
-                    UserDefaults.standard.set([value], forKey: "AppleLanguages")
+            HStack {
+                Text("系统语言")
+                Spacer()
+                Picker(L10n.string("ui.settings.language.picker"), selection: $appLanguage) {
+                    Text(L10n.string("ui.settings.language.option.system")).tag("system")
+                    Text(L10n.string("ui.settings.language.option.simplified_chinese")).tag("zh-Hans")
+                    Text(L10n.string("ui.settings.language.option.english")).tag("en")
                 }
-                // 恢复默认设置批量赋值期间不弹语言提示，最终只报恢复成功一条。
-                if !FeedbackCenter.shared.isSettingFeedbackSuppressed {
-                    FeedbackCenter.shared.show(L10n.string("ui.settings.language.restart_notice"), kind: .info)
+                .labelsHidden()
+                .onChange(of: appLanguage) { value in
+                    if value == "system" {
+                        UserDefaults.standard.removeObject(forKey: "AppleLanguages")
+                    } else {
+                        UserDefaults.standard.set([value], forKey: "AppleLanguages")
+                    }
+                    // 恢复默认设置批量赋值期间不弹语言提示，最终只报恢复成功一条。
+                    if !FeedbackCenter.shared.isSettingFeedbackSuppressed {
+                        FeedbackCenter.shared.show(L10n.string("ui.settings.language.restart_notice"), kind: .info)
+                    }
                 }
             }
             Text(L10n.string("ui.settings.language.footer"))
