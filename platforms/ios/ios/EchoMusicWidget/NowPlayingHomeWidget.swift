@@ -133,8 +133,39 @@ struct NowPlayingProvider: TimelineProvider {
                 prefersDarkForeground: entry.prefersDarkForeground,
                 coverImage: entry.coverImage,
                 washImage: entry.washImage)
+            // fix245：倍速 ≠1 时 timerInterval 时间文字
+            // 显示墙钟秒而非歌曲秒（区间长 duration/rate），
+            // 与本体对不上。改逐歌曲秒预置 entry（静态
+            // 时间文字取投影锚点），系统按 entry 日期
+            // 渲染、无新增 App 唤醒，替代 timerInterval
+            // 文本的逐秒重绘；只排到暂停 entry 之前，
+            // 划掉后台 ≤60 秒冻结不变。1x 维持原单
+            // entry + timerInterval 零 entry 膨胀。
+            var entries = [entry]
+            let rate = state.effectiveRate
+            if rate > 0, abs(rate - 1) > 0.001 {
+                var step = 1
+                while step <= 240 {
+                    let date = entry.date.addingTimeInterval(
+                        Double(step) / rate)
+                    if date >= pausedDate { break }
+                    if abs(date.timeIntervalSince(freezeDate)) > 0.01 {
+                        entries.append(NowPlayingEntry(
+                            date: date,
+                            state: state.projectedPlaying(at: date),
+                            artworkData: entry.artworkData,
+                            prefersDarkForeground: entry.prefersDarkForeground,
+                            coverImage: entry.coverImage,
+                            washImage: entry.washImage))
+                    }
+                    step += 1
+                }
+            }
+            entries.append(continuationEntry)
+            entries.append(pausedEntry)
+            entries.sort { $0.date < $1.date }
             completion(Timeline(
-                entries: [entry, continuationEntry, pausedEntry],
+                entries: entries,
                 policy: .after(freezeDate.addingTimeInterval(
                     -NowPlayingWidgetState.heartbeatInterval))))
             return
@@ -773,7 +804,11 @@ struct NowPlayingWidgetView: View {
 
     @ViewBuilder
     private func elapsedText(state: NowPlayingWidgetState) -> some View {
-        if let range = state.progressRange {
+        // fix245：倍速 ≠1 时 timerInterval 文字是墙钟秒
+        // 不是歌曲秒，改静态文字（逐秒 entry 投影锚点
+        // 驱动，与本体歌曲秒一致）。
+        if let range = state.progressRange,
+           abs(state.effectiveRate - 1) <= 0.001 {
             Text(timerInterval: range, countsDown: false, showsHours: false)
         } else {
             Text(verbatim: Self.timeText(state.elapsedSeconds(at: entry.date)))
@@ -788,7 +823,8 @@ struct NowPlayingWidgetView: View {
     /// 数字同段不脱节。
     @ViewBuilder
     private func remainingText(state: NowPlayingWidgetState) -> some View {
-        if let range = state.progressRange {
+        if let range = state.progressRange,
+           abs(state.effectiveRate - 1) <= 0.001 {
             (Text(verbatim: "-")
                 + Text(timerInterval: range, countsDown: true, showsHours: false))
                 .multilineTextAlignment(.trailing)
