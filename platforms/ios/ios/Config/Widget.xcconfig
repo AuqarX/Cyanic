@@ -17,3 +17,6 @@ SWIFT_OPTIMIZATION_LEVEL[config=Release] = -Osize
 GCC_OPTIMIZATION_LEVEL[config=Release] = s
 LLVM_LTO[config=Release] = YES_THIN
 SWIFT_LTO[config=Release] = YES_THIN
+
+// fix242 IPA size: actool space optimization for asset catalogs.
+ASSETCATALOG_COMPILER_OPTIMIZATION[config=Release] = space

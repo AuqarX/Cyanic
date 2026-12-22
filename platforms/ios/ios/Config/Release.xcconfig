@@ -22,3 +22,6 @@ GCC_OPTIMIZATION_LEVEL = s
 // device (build-157/158). Coda ships -O with no LTO;
 // the shell keeps -Osize at the frontend and strip
 // keeps the size win.
+
+// fix242 IPA size: actool space optimization for asset catalogs.
+ASSETCATALOG_COMPILER_OPTIMIZATION[config=Release] = space

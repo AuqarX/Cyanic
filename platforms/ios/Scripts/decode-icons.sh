@@ -35,28 +35,29 @@ decode "AppIcon-Tinted" "$APPICONSET/AppIcon-Tinted.png" "4b4dc6c70095ea028c402d
 # The launch-splash brand artwork copies are retired with the splash;
 # the AppIcon masters above remain the only consumers of these PNGs.
 
-# Platform glyph template images (512 white-on-transparent; alpha-only
+# Platform glyph template images (192 white-on-transparent, fix242 downscaled
+# from 512 for IPA size; display size is ~20pt so 192px stays >3x; alpha-only
 # tinting via foregroundStyle in PlatformGlyph). The imagesets declare
 # template-rendering-intent; PNGs materialize here before actool runs.
-decode "PlatformGlyphWy" "$ASSETS/PlatformGlyphWy.imageset/PlatformGlyphWy.png" "c0f8b934e413a5f03e46a833813754de8e20b37672cff2a68b045e6efd0c09d3"
-decode "PlatformGlyphTx" "$ASSETS/PlatformGlyphTx.imageset/PlatformGlyphTx.png" "96ddf654ea0b7b1bbe27b6b970d750afde4e2b39c90d31e5e513d9b47528deb6"
-decode "PlatformGlyphKg" "$ASSETS/PlatformGlyphKg.imageset/PlatformGlyphKg.png" "86a23fa752178920280675d20d7f01fbdf3d317095a1b12389611508686f6940"
-decode "PlatformGlyphKw" "$ASSETS/PlatformGlyphKw.imageset/PlatformGlyphKw.png" "45fa523acecce443c5aa9116ae4a00e2f3c7cd0dc5874849cb0e21bef75e38db"
+decode "PlatformGlyphWy" "$ASSETS/PlatformGlyphWy.imageset/PlatformGlyphWy.png" "a948fef6249706bc3e5054562dc6f7ee8e5ea4b243e99dc5955915383e9573d1"
+decode "PlatformGlyphTx" "$ASSETS/PlatformGlyphTx.imageset/PlatformGlyphTx.png" "6e16930c45f431abce66de9e7631c2659169852a35dadbd601408caf16ea7619"
+decode "PlatformGlyphKg" "$ASSETS/PlatformGlyphKg.imageset/PlatformGlyphKg.png" "d55a18eec5ad3aba009858393d0a72aa0099ceef7709333a32d33a0549badcb9"
+decode "PlatformGlyphKw" "$ASSETS/PlatformGlyphKw.imageset/PlatformGlyphKw.png" "95544a73e1f87ce9334116a17c196106c9cdbf3a3dcfc08df26c91bf3cba9b00"
 
 # fix192: the home-screen widget extension carries its own copy of
 # the platform glyphs (extension bundles cannot read the app asset
 # catalog); same b64 sources, same checksums.
 WIDGET_ASSETS="$IOS_ROOT/ios/EchoMusicWidget/Assets.xcassets"
-decode "PlatformGlyphWy" "$WIDGET_ASSETS/PlatformGlyphWy.imageset/PlatformGlyphWy.png" "c0f8b934e413a5f03e46a833813754de8e20b37672cff2a68b045e6efd0c09d3"
-decode "PlatformGlyphTx" "$WIDGET_ASSETS/PlatformGlyphTx.imageset/PlatformGlyphTx.png" "96ddf654ea0b7b1bbe27b6b970d750afde4e2b39c90d31e5e513d9b47528deb6"
-decode "PlatformGlyphKg" "$WIDGET_ASSETS/PlatformGlyphKg.imageset/PlatformGlyphKg.png" "86a23fa752178920280675d20d7f01fbdf3d317095a1b12389611508686f6940"
-decode "PlatformGlyphKw" "$WIDGET_ASSETS/PlatformGlyphKw.imageset/PlatformGlyphKw.png" "45fa523acecce443c5aa9116ae4a00e2f3c7cd0dc5874849cb0e21bef75e38db"
+decode "PlatformGlyphWy" "$WIDGET_ASSETS/PlatformGlyphWy.imageset/PlatformGlyphWy.png" "a948fef6249706bc3e5054562dc6f7ee8e5ea4b243e99dc5955915383e9573d1"
+decode "PlatformGlyphTx" "$WIDGET_ASSETS/PlatformGlyphTx.imageset/PlatformGlyphTx.png" "6e16930c45f431abce66de9e7631c2659169852a35dadbd601408caf16ea7619"
+decode "PlatformGlyphKg" "$WIDGET_ASSETS/PlatformGlyphKg.imageset/PlatformGlyphKg.png" "d55a18eec5ad3aba009858393d0a72aa0099ceef7709333a32d33a0549badcb9"
+decode "PlatformGlyphKw" "$WIDGET_ASSETS/PlatformGlyphKw.imageset/PlatformGlyphKw.png" "95544a73e1f87ce9334116a17c196106c9cdbf3a3dcfc08df26c91bf3cba9b00"
 
-# Lyrics translation toggle glyphs (512 white-on-transparent template
+# Lyrics translation toggle glyphs (192 white-on-transparent template, fix242
 # images extracted from the user's reference screenshot; filled =
 # translation on, outline = off).
-decode "TranslateGlyphFilled" "$ASSETS/TranslateGlyphFilled.imageset/TranslateGlyphFilled.png" "2358b104b3caf2d8c5992ce37063aff6991378ac3034f67da91fa5cc1c2bed13"
-decode "TranslateGlyphOutline" "$ASSETS/TranslateGlyphOutline.imageset/TranslateGlyphOutline.png" "adcbb6f658a17330711d728bdbbfbcdded3679a4fb0beb2c70550c3806ea64fa"
+decode "TranslateGlyphFilled" "$ASSETS/TranslateGlyphFilled.imageset/TranslateGlyphFilled.png" "c9908b65d3816546873aa2afaf7d2622a8b80a242daa6834f288a84e0ce41772"
+decode "TranslateGlyphOutline" "$ASSETS/TranslateGlyphOutline.imageset/TranslateGlyphOutline.png" "9667f294a19fe89b64b567ba59233d5046e0e52b62e18a43fd61eeb1cae54771"
 
 # Official membership badge artwork (fix172): NetEase/QQ tier
 # badges fetched from official CDN URLs (sources recorded in
