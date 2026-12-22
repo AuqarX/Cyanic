@@ -381,11 +381,15 @@ struct SongCommentsSheet: View {
     /// 整个 sheet，模糊图 1/4 尺寸渲染后放大到容器
     /// 1.35 倍溢出四边，模糊边缘的半透明带落在
     /// sheet 外，半屏/全屏两态右、下都不露空缺。
+    /// fix236：真机量测半屏态背景右缘距 sheet 容器右缘
+    /// 约 15pt 黑隙（左缘贴齐）——presentationBackground
+    /// 的提议尺寸被内容安全区收窄，maxWidth 无限只填满
+    /// 提议宽。改 containerRelativeFrame 按呈现容器定宽
+    /// 高、基底改 Rectangle 实填，左右铺满容器。
     private var commentsBackdrop: some View {
         ZStack {
-            Color.clear
-                .background(Theme.Glass.staticMaterial)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Rectangle()
+                .fill(Theme.Glass.staticMaterial)
             if let backdropImage {
                 GeometryReader { proxy in
                     Image(platformImage: backdropImage)
@@ -401,7 +405,7 @@ struct SongCommentsSheet: View {
                 .overlay(Color.black.opacity(0.22))
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .containerRelativeFrame([.horizontal, .vertical])
         .clipped()
         .ignoresSafeArea()
         .task(id: track.playbackKey) {
