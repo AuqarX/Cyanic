@@ -369,11 +369,19 @@ struct SynchronizedLyricText: View {
         let schedule = staticSchedule
         return Group {
             if let wakeDate = schedule.wakeDate {
+                // 突发条目对齐有效帧率（fix251）：
+                // 原固定 20 条/30fps，静止恢复后
+                // 数百毫秒逐字推进被封 30fps（默认
+                // 有效帧率 60）。条数随有效帧率等
+                // 比缩放（30→20、60→40、90→60、
+                // 120→80），覆盖窗恒约 0.63s 不
+                // 变，间隔与连续时间线同帧率；受
+                // 限档有效帧率 30 时与原行为一致。
                 TimelineView(
                     .explicit(
-                        (0..<20).map {
+                        (0..<(20 * effectiveLyricsRefreshRate.rawValue / 30)).map {
                             wakeDate.addingTimeInterval(
-                                Double($0) / 30.0
+                                Double($0) / Double(effectiveLyricsRefreshRate.rawValue)
                             )
                         }
                     )
