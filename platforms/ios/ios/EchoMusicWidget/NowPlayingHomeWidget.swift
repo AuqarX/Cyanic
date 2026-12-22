@@ -151,9 +151,28 @@ struct NowPlayingProvider: TimelineProvider {
             // 无新增 App 唤醒，心跳/reload 频次不变，
             // 耗电净变化 ≤0（fix245 安全 reload 减半
             // 额度保留）。
+            // fix252：逐秒 entry 只留真正需要的家族——
+            // 小尺寸下凹弧（静态 trim 靠 entry 推进）与
+            // 倍速 ≠1 的时间文字（静态歌曲秒）。中/大/
+            // 超大/超大竖的进度条与时间文字本就是内置
+            // timerInterval 自走，fix248 把逐秒 entry
+            // 扩到全部家族后，这些大视图每秒整渲染
+            // 一次（超大封面+模糊底全幅重绘），耗尽
+            // WidgetKit 刷新预算：policy 重读被延迟
+            // 超过续走宽限，timeline 落入预置暂停
+            // entry——本体一直在播，超大进度条停走、
+            // 误显暂停态（用户 2026-12-22 15:25
+            // 实测）。收回逐秒 entry 后大尺寸只靠
+            // timerInterval 自走（与本体差 ≤1 秒），
+            // 预算留给 policy 重读准时续上，播放中
+            // 不再落暂停 entry；渲染频次净减，耗电
+            // 净变化 ≤0。暂停/续播/seek/切歌仍由
+            // app 侧硬变更即时 reload 跟随。
             var entries = [entry]
             let rate = state.effectiveRate
-            if rate > 0 {
+            let needsPerSecondEntries = context.family == .systemSmall
+                || abs(rate - 1) > 0.001
+            if rate > 0, needsPerSecondEntries {
                 var step = 1
                 while step <= 240 {
                     let date = entry.date.addingTimeInterval(
@@ -1186,7 +1205,10 @@ struct NowPlayingWidgetView: View {
             }
             .tint(fg)
         } else {
-            ProgressView(value: state.progressFraction)
+            // fix252：静态兜底按 entry 日期取投影分数，
+            // 不取锚点分数——缓冲/暂停冻结位置与本体
+            // 同帧，续走/暂停 entry 落点不回跳。
+            ProgressView(value: state.fraction(at: entry.date))
                 .tint(fg)
         }
     }
