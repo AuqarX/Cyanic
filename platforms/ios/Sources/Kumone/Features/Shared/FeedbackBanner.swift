@@ -51,6 +51,9 @@ final class FeedbackCenter {
     static let shared = FeedbackCenter()
 
     private(set) var current: FeedbackItem?
+    /// fix246: extra top clearance so the banner
+    /// clears the player header in comments state.
+    var topClearance: CGFloat = 0
     @ObservationIgnored private var dismissTask: Task<Void, Never>?
 
     /// 设置页批量变更（如恢复默认设置）期间置真，抑制
@@ -248,7 +251,7 @@ struct FeedbackBannerOverlay: View {
             }
         }
         .padding(.horizontal, Theme.Spacing.page)
-        .padding(.top, Theme.Spacing.md)
+        .padding(.top, Theme.Spacing.md + center.topClearance)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(Theme.Animation.springStandard, value: center.current)
         .onChange(of: center.current) { newValue in

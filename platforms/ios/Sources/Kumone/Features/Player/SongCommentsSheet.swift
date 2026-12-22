@@ -92,6 +92,12 @@ struct SongCommentsView: View {
     @State private var isPosting = false
     @State private var pluginUnavailable = false
     @State private var showsPluginManager = false
+    /// fix246: last load ended by cancellation (pull
+    /// released / view churn) — never toast failure.
+    @State private var lastLoadCancelled = false
+    /// fix246: per-segment outcome of the last load,
+    /// so refresh judges the visible segment.
+    @State private var lastSegmentSucceeded: [Sort: Bool] = [:]
 
     /// 当前登录音乐平台头像（fix239 规格：回复框
     /// 框首）。直读单例（@Observable，body 内读
@@ -127,6 +133,8 @@ struct SongCommentsView: View {
             commentComposer
         }
         .task(id: "\(track.playbackKey)-\(retryToken)") { await loadComments() }
+        .onAppear { FeedbackCenter.shared.topClearance = 76 }
+        .onDisappear { FeedbackCenter.shared.topClearance = 0 }
         .sheet(item: $pluginLoginTarget) { target in
             PluginLoginRouting.sheetContent(for: target)
         }
@@ -766,12 +774,25 @@ struct SongCommentsView: View {
     // MARK: - Loading
 
     private func refreshComments() async {
-        let succeeded = await loadComments()
-        if succeeded {
+        var succeeded = await loadComments()
+        if lastLoadCancelled { return }
+        if !succeeded {
+            // fix246: one quiet retry — a transient
+            // plugin/network blip on either segment
+            // used to toast failure even when the
+            // visible segment had refreshed fine.
+            try? await Task.sleep(for: .milliseconds(600))
+            if Task.isCancelled { return }
+            succeeded = await loadComments()
+            if lastLoadCancelled { return }
+        }
+        // Judge by the visible segment: the other
+        // segment failing keeps its old entries and
+        // must not report the refresh as failed.
+        let visibleSucceeded = lastSegmentSucceeded[sort] ?? succeeded
+        if succeeded || visibleSucceeded {
             FeedbackCenter.shared.show("已刷新", kind: .success)
         } else if segments.values.contains(where: { !$0.entries.isEmpty }) {
-            // Partial or failed refresh with old
-            // comments still on screen (fix184 S3).
             FeedbackCenter.shared.show("评论刷新失败，已保留原评论", kind: .failure)
         } else {
             FeedbackCenter.shared.show("评论刷新失败", kind: .failure)
@@ -799,6 +820,7 @@ struct SongCommentsView: View {
             draft = ""
         }
 
+        lastLoadCancelled = false
         do {
             let source = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
             let sourceIsNetease = source.isEmpty || source == "wy" || source == "netease" || source == "163"
@@ -850,6 +872,7 @@ struct SongCommentsView: View {
             return segmentsSucceeded
         } catch is CancellationError {
             isLoading = false
+            lastLoadCancelled = true
             return false
         } catch {
             isLoading = false
@@ -874,6 +897,7 @@ struct SongCommentsView: View {
         async let hotLoad = loadSegmentPage(.hot, track: commentTrack, routePlatform: routePlatform, reset: true)
         async let latestLoad = loadSegmentPage(.latest, track: commentTrack, routePlatform: routePlatform, reset: true)
         let (hotSucceeded, latestSucceeded) = await (hotLoad, latestLoad)
+        lastSegmentSucceeded = [.hot: hotSucceeded, .latest: latestSucceeded]
         if !hotSucceeded, !latestSucceeded,
            !segments.values.contains(where: { !$0.entries.isEmpty }) {
             throw SongCommentsError.loadFailed
