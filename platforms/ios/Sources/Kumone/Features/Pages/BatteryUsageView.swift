@@ -176,7 +176,7 @@ struct BatteryUsageView: View {
                 let rows = report.rows(in: group)
                 ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                     if index > 0 {
-                        Divider()
+                        SettingsItemDivider()
                     }
                     metricRow(row)
                 }

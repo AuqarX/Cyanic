@@ -36,6 +36,7 @@ struct FloatingLyricsSettingsView: View {
                         : L10n.string("ui.common.unsupported")
                 )
 
+                SettingsItemDivider()
                 Toggle(
                     "ui.settings.floating_lyrics.show_translation",
                     isOn: $preferences.showsTranslation
@@ -44,6 +45,7 @@ struct FloatingLyricsSettingsView: View {
                     of: preferences.showsTranslation,
                     name: L10n.string("ui.settings.floating_lyrics.show_translation")
                 )
+                SettingsItemDivider()
                 Toggle(
                     "ui.settings.floating_lyrics.show_next",
                     isOn: $preferences.showsNextLine
@@ -53,6 +55,7 @@ struct FloatingLyricsSettingsView: View {
                     name: L10n.string("ui.settings.floating_lyrics.show_next")
                 )
 
+                SettingsItemDivider()
                 VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                     LabeledContent(
                         L10n.string("ui.settings.floating_lyrics.text_size"),

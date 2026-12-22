@@ -24,6 +24,7 @@ struct LyricsInteractionSettingsView: View {
                 )
 
                 if settings.lyricsStyle == .appleMusic {
+                    SettingsItemDivider()
                     Toggle(
                         "ui.settings.lyrics.interaction.long_press_share",
                         isOn: $settings.lyricsLongPressToShare
@@ -34,6 +35,7 @@ struct LyricsInteractionSettingsView: View {
                     )
                 }
 
+                SettingsItemDivider()
                 Toggle(
                     "ui.settings.lyrics.interaction.auto_follow",
                     isOn: $settings.lyricsAutoFollow
@@ -44,6 +46,7 @@ struct LyricsInteractionSettingsView: View {
                 )
 
                 if settings.lyricsAutoFollow {
+                    SettingsItemDivider()
                     valueSlider(
                         title: L10n.string("ui.settings.lyrics.interaction.follow_delay"),
                         value: $settings.lyricsFollowDelay,
@@ -69,6 +72,7 @@ struct LyricsInteractionSettingsView: View {
                     feedbackText: { v in L10n.format("ui.common.seconds_decimal", v) }
                 )
 
+                SettingsItemDivider()
                 Toggle(
                     "ui.settings.lyrics.interaction.advance_word_by_word",
                     isOn:
@@ -100,6 +104,7 @@ struct LyricsInteractionSettingsView: View {
                         feedbackText: { v in L10n.format("ui.common.seconds", Int(v)) }
                     )
 
+                    SettingsItemDivider()
                     valueSlider(
                         title: L10n.string("ui.settings.lyrics.interaction.scroll_hide_threshold"),
                         value:

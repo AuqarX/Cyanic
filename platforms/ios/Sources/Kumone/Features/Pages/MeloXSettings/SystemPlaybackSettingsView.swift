@@ -76,6 +76,7 @@ struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
                 )
 
                 if settings.systemNowPlayingLyricsEnabled {
+                    SettingsItemDivider()
                     LabeledContent("ui.settings.system_lyrics.title_format") {
                         formatField(
                             L10n.string("ui.settings.system_lyrics.title_format"),
@@ -85,6 +86,7 @@ struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
                         )
                     }
 
+                    SettingsItemDivider()
                     LabeledContent("ui.settings.system_lyrics.subtitle_format") {
                         formatField(
                             L10n.string("ui.settings.system_lyrics.subtitle_format"),
@@ -116,6 +118,7 @@ struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
                 )
 
                 if settings.lyricsNotifications.isEnabled {
+                    SettingsItemDivider()
                     NavigationLink {
                         LyricsNotificationSettingsView()
                     } label: {
@@ -153,6 +156,7 @@ struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
                 )
 
                 if settings.lyricsLiveActivityEnabled {
+                    SettingsItemDivider()
                     NavigationLink {
                         LyricsLiveActivitySettingsView()
                     } label: {

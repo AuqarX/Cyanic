@@ -5,6 +5,15 @@ import AVFoundation
 import PhotosUI
 #endif
 
+/// 设置二级页项间分割线（fix255）：左右内缩，
+/// 说明文字与所属项同侧、线在说明之后。
+struct SettingsItemDivider: View {
+    var body: some View {
+        Divider()
+            .padding(.horizontal, 8)
+    }
+}
+
 #if os(iOS)
 /// 设置以底部浮出 sheet 呈现（MeloX 形态）：large 全屏档位贴边
 /// （非 large 档位在 iOS 26 下是带边距的浮动卡片，会露出下层页面）、
@@ -670,9 +679,11 @@ struct SettingsView: View {
                     try? AVAudioSession.sharedInstance().setCategory(.playback, mode: PlayerService.audioSessionMode, policy: PlayerService.audioSessionPolicy(mixing: value), options: options)
                 }
                 .settingFeedback(of: mixWithOthers, name: "与其他音频同时播放")
+            SettingsItemDivider()
             Toggle("播放暂停淡入淡出", isOn: $fadeEnabled)
                 .settingFeedback(of: fadeEnabled, name: "播放暂停淡入淡出")
                 .foregroundStyle(.secondary)
+            SettingsItemDivider()
             Toggle("启动时自动播放上次歌曲", isOn: $settings.resumePlaybackPosition)
                 .settingFeedback(of: settings.resumePlaybackPosition, name: "启动时自动播放上次歌曲")
             Text(settings.resumePlaybackPosition
@@ -680,6 +691,7 @@ struct SettingsView: View {
                  : "重新打开应用时，当前歌曲从头播放。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
+            SettingsItemDivider()
             Toggle("拔出耳机自动暂停", isOn: $settings.autoPauseOnRouteChange)
                 .settingFeedback(of: settings.autoPauseOnRouteChange, name: "拔出耳机自动暂停")
             Text(settings.autoPauseOnRouteChange
@@ -728,6 +740,7 @@ struct SettingsView: View {
                 "背景样式已切换为\(style.title)"
             })
         }
+        SettingsItemDivider()
         playerBackgroundSlider(
             title: "背景色彩",
             value: $appSettings.playerBackgroundSaturation,
@@ -739,6 +752,7 @@ struct SettingsView: View {
             }
         )
         if appSettings.playerBackgroundStyle != .blurredArtwork {
+            SettingsItemDivider()
             HStack {
                 Text("背景渲染画质")
                 Spacer()
@@ -757,6 +771,7 @@ struct SettingsView: View {
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            SettingsItemDivider()
             playerBackgroundSlider(
                 title: "动态速度",
                 value: $appSettings.playerBackgroundMotionIntensity,
@@ -767,6 +782,7 @@ struct SettingsView: View {
                     "动态速度已调整为 \(Int((appSettings.playerBackgroundMotionIntensity * 100).rounded()))%"
                 }
             )
+            SettingsItemDivider()
             if appSettings.playerBackgroundStyle == .flowingLight {
                 Toggle("重拍暗角", isOn: $appSettings.playerBackgroundBeatEffectsEnabled)
                     .settingFeedback(of: appSettings.playerBackgroundBeatEffectsEnabled, name: "重拍暗角")
@@ -775,6 +791,7 @@ struct SettingsView: View {
                     .settingFeedback(of: appSettings.playerBackgroundAudioResponseEnabled, name: "随音乐响应")
             }
         } else {
+            SettingsItemDivider()
             playerBackgroundSlider(
                 title: "背景模糊",
                 value: $appSettings.playerBackgroundBlur,
@@ -786,12 +803,14 @@ struct SettingsView: View {
                 }
             )
         }
+        SettingsItemDivider()
         Toggle("省电渲染", isOn: $appSettings.powerSavingRenderEnabled)
             .settingFeedback(of: appSettings.powerSavingRenderEnabled, name: "省电渲染")
         Text("开启后与系统低电量、设备发热同列受限状态：背景降至 12fps、歌词 30fps、背景像素封顶，非必要分析与预取延迟。关闭时不影响现行画质。")
             .font(AppFont.font(.caption))
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
+        SettingsItemDivider()
         Toggle("暂停时缩小封面", isOn: $appSettings.shrinksPausedArtwork)
             .settingFeedback(of: appSettings.shrinksPausedArtwork, name: "暂停时缩小封面")
         Text(playerBackgroundFooter)
@@ -821,6 +840,7 @@ struct SettingsView: View {
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
         if appSettings.melismaControlsEnabled {
+            SettingsItemDivider()
             HStack {
                 Text("触感反馈")
                 Spacer()
@@ -835,6 +855,7 @@ struct SettingsView: View {
                     "触觉反馈已切换为\(haptics.title)"
                 })
             }
+            SettingsItemDivider()
             playerBackgroundSlider(
                 title: "弹簧时长",
                 value: $appSettings.melismaControlSpringDuration,
@@ -851,6 +872,7 @@ struct SettingsView: View {
                     )
                 }
             )
+            SettingsItemDivider()
             playerBackgroundSlider(
                 title: "弹簧回弹",
                 value: $appSettings.melismaControlSpringBounce,
@@ -863,6 +885,7 @@ struct SettingsView: View {
             )
         }
 #if os(iOS)
+        SettingsItemDivider()
         Toggle("单画布舞台", isOn: $appSettings.melismaStageEnabled)
             .settingFeedback(of: appSettings.melismaStageEnabled, name: "单画布舞台")
         Text("流体背景与歌词在同一 Metal 画布合成。MelismaKit 歌词渲染开启且歌词列可见时生效（竖屏歌词态、横屏歌词列与宽屏双栏）；背景参数跟随上方背景设置，音乐响应随播放电平驱动。")
@@ -972,22 +995,25 @@ struct SettingsView: View {
                     selection: $backgroundStore.photoSelection,
                     fileFlag: .light
                 )
+                SettingsItemDivider()
                 wallpaperPicker(
                     title: "深色模式壁纸",
                     image: backgroundStore.darkImage,
                     selection: $backgroundStore.darkPhotoSelection,
                     fileFlag: .dark
                 )
+                SettingsItemDivider()
                 backgroundBlurControl
                 Text("浅色和深色各自一张图。只设置其中一张时，另一种外观会沿用这张图。")
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
 
-            Divider()
+            SettingsItemDivider()
             Text("壁纸同步")
                 .font(AppFont.font(.subheadline, weight: .semibold))
             Toggle("同步到应用页面", isOn: wallpaperSyncToApp)
+            SettingsItemDivider()
             Toggle("同步到播放页", isOn: wallpaperSyncToPlayer)
             Text("这两个开关只作用于自定义静态壁纸：同步到应用页面时，应用页面背景显示所选图片；同步到播放页时，播放页优先显示壁纸。关闭后对应页面恢复默认背景。")
                 .font(AppFont.font(.caption))
@@ -1052,9 +1078,11 @@ struct SettingsView: View {
         ) {
             Toggle("锁屏沉浸式封面", isOn: $settings.lockScreenImmersiveArtwork)
                 .settingFeedback(of: settings.lockScreenImmersiveArtwork, name: "锁屏沉浸式封面")
+            SettingsItemDivider()
             Toggle("锁屏动态封面", isOn: $settings.lockScreenAnimatedArtworkAutoPlay)
                 .settingFeedback(of: settings.lockScreenAnimatedArtworkAutoPlay, name: "锁屏动态封面")
             if settings.lockScreenAnimatedArtworkAutoPlay {
+                SettingsItemDivider()
                 Toggle("动态封面使用低分辨率", isOn: $settings.lockScreenAnimatedArtworkLowResolution)
                     .settingFeedback(of: settings.lockScreenAnimatedArtworkLowResolution, name: "动态封面使用低分辨率")
                     .padding(.leading, Theme.Spacing.xl)
@@ -1090,6 +1118,7 @@ struct SettingsView: View {
             Text("查看 Cyanic 占用、清理数据与音乐缓存、设置数据与音乐缓存上限。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
+            SettingsItemDivider()
             Picker("下载音质", selection: Binding(
                 get: { settings.downloadQuality },
                 set: { settings.downloadQuality = $0 })) {
@@ -1121,6 +1150,7 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            SettingsItemDivider()
             HStack(spacing: Theme.Spacing.xl) {
                 Button {
                     exportDocument = backupStore.prepareExportDocument()
@@ -1139,6 +1169,7 @@ struct SettingsView: View {
                 }
             }
 
+            SettingsItemDivider()
             Button {
                 // iCloud 恢复会批量改写设置，抑制逐项开关反馈，只报恢复结果一条。
                 FeedbackCenter.shared.settingFeedbackSuppressed = true
@@ -1159,9 +1190,11 @@ struct SettingsView: View {
             .disabled(!backupStore.isICloudAvailable)
 
             if let lastBackupDate = backupStore.lastBackupDate {
+                SettingsItemDivider()
                 LabeledContent("上次 iCloud 备份", value: lastBackupDate.formatted(date: .abbreviated, time: .shortened))
             }
             if !backupStore.statusMessage.isEmpty {
+                SettingsItemDivider()
                 Text(backupStore.statusMessage)
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
@@ -1179,24 +1212,29 @@ struct SettingsView: View {
             if !hidesTabBarMinimizeToggle {
                 Toggle("滚动时收起底栏", isOn: $tabBarMinimizes)
                     .settingFeedback(of: tabBarMinimizes, name: "滚动时收起底栏")
+                SettingsItemDivider()
             }
             Toggle("关闭液态模式", isOn: $disableLiquid)
                 .settingFeedback(of: disableLiquid, name: "关闭液态模式")
             Text("关闭后卡片和按钮使用普通半透明材质，更省电。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
+            SettingsItemDivider()
             Toggle("全局漂浮特效", isOn: $floatingEffects)
                 .settingFeedback(of: floatingEffects, name: "全局漂浮特效")
+            SettingsItemDivider()
             Toggle("触摸反馈", isOn: $hapticsEnabled)
                 .settingFeedback(of: hapticsEnabled, name: "触摸反馈")
             Text("点击按钮、卡片时让手机轻微震动一下。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
+            SettingsItemDivider()
             Toggle("强制 120Hz", isOn: $highRefresh.isForced)
                 .settingFeedback(of: highRefresh.isForced, name: "强制 120Hz")
             Text("默认跟随系统；开启后保持最高刷新率，耗电会增加。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
+            SettingsItemDivider()
             Toggle("我的页沉浸背景", isOn: $settings.profileImmersiveBackground)
                 .settingFeedback(of: settings.profileImmersiveBackground, name: "我的页沉浸背景")
             Text("以当前歌曲封面为「我的」页背景，文字与图标随封面明暗自适应；关闭后使用普通背景。")
@@ -1221,6 +1259,7 @@ struct SettingsView: View {
                     })
             }
 #if os(iOS)
+            SettingsItemDivider()
             VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                 Text("强调色").font(AppFont.font(.subheadline, weight: .semibold))
                 HStack(spacing: Theme.Spacing.xl) {
@@ -1252,6 +1291,7 @@ struct SettingsView: View {
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
+            SettingsItemDivider()
             HStack {
                 Text("系统语言")
                 Spacer()
@@ -1277,6 +1317,7 @@ struct SettingsView: View {
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            SettingsItemDivider()
             VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                 HStack(spacing: Theme.Spacing.lg) {
                     Image(systemName: "textformat")
@@ -1356,6 +1397,7 @@ struct SettingsView: View {
             // fix191：小组件共享组签名终局与处置（Zeus 型未
             // 开通 / embedded 被删 / appex entitlement 不一致），
             // 与诊断日志「App Group 解析」行同口径。
+            SettingsItemDivider()
             VStack(alignment: .leading, spacing: 4) {
                 Label("桌面小组件共享组", systemImage: "square.grid.2x2")
                     .font(AppFont.font(.body))
@@ -1365,6 +1407,7 @@ struct SettingsView: View {
             }
 #endif
 #if os(iOS)
+            SettingsItemDivider()
             NavigationLink {
                 DiagnosticLogView()
             } label: {

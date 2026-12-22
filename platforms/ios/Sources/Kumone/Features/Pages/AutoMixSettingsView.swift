@@ -86,6 +86,7 @@ struct AutoMixSettingsView: View {
                 set: { player.setAutoMixEnabled($0) }))
                 .settingFeedback(of: prefs.isEnabled, name: "AutoMix")
             caption("在歌曲之间平滑过渡，不再生硬切歌。播放页的自动过渡胶囊与此开关同步。")
+            SettingsItemDivider()
             Toggle("自动过渡", isOn: $prefs.transitionsEnabled)
                 .settingFeedback(of: prefs.transitionsEnabled, name: "自动过渡")
             caption("关闭后只做智能顺序与响度均衡，歌曲之间无缝直切、不做重叠过渡。")
@@ -128,6 +129,7 @@ struct AutoMixSettingsView: View {
                     "过渡长度已设置为 \(bars.rawValue) 小节"
                 })
             }
+            SettingsItemDivider()
             HStack {
                 Text("提前结束")
                 Spacer()
@@ -142,6 +144,7 @@ struct AutoMixSettingsView: View {
                     bars == .none ? "上一首将播放到结尾" : "上一首提前 \(bars.rawValue) 小节结束"
                 })
             }
+            SettingsItemDivider()
             Toggle("专辑顺序播放不过渡", isOn: $prefs.albumOrderNoTransition)
                 .settingFeedback(of: prefs.albumOrderNoTransition, name: "专辑顺序播放不过渡")
             caption("过渡在上一首结束前开始：先提前结束尾部，再用过渡长度的小节数完成重叠。按专辑顺序连播时不做过渡，保留专辑本身的衔接。")
@@ -154,6 +157,7 @@ struct AutoMixSettingsView: View {
                 .settingFeedback(of: prefs.tempoMatchingEnabled, name: "速度匹配")
             caption("过渡期间微调速度，让两首歌的节拍对齐。")
             if prefs.tempoMatchingEnabled {
+                SettingsItemDivider()
                 VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                     HStack {
                         Text("最大速度调整")
@@ -181,18 +185,23 @@ struct AutoMixSettingsView: View {
         groupCard("智能分析") {
             Toggle("跳过安静的开头", isOn: $prefs.skipsQuietOpening)
                 .settingFeedback(of: prefs.skipsQuietOpening, name: "跳过安静的开头")
+            SettingsItemDivider()
             Toggle("分析在线歌曲", isOn: $prefs.analyzesStreamingTracks)
                 .settingFeedback(of: prefs.analyzesStreamingTracks, name: "分析在线歌曲")
             caption("关闭后只分析已缓存或已下载的歌曲，可节省流量。")
+            SettingsItemDivider()
             Toggle("智能顺序", isOn: $prefs.orderEnabled)
                 .settingFeedback(of: prefs.orderEnabled, name: "智能顺序")
             caption("按过渡兼容度重排后续歌曲，让相邻两首更容易自然衔接；不改变「接下来播放」与手动顺序。")
+            SettingsItemDivider()
             Toggle("响度均衡", isOn: $prefs.loudnessCompensationEnabled)
                 .settingFeedback(of: prefs.loudnessCompensationEnabled, name: "响度均衡")
             caption("按每首歌的母带响度做恒定增益补偿，避免切歌时音量突变。")
+            SettingsItemDivider()
             Toggle("乐谱手势", isOn: $prefs.scoreEnabled)
                 .settingFeedback(of: prefs.scoreEnabled, name: "乐谱手势")
             caption("条件合适时用预渲染片段做切点、静默蓄势等 DJ 手势；关闭后只做平滑重叠。")
+            SettingsItemDivider()
             VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 HStack {
                     Text("最低分析置信度")
@@ -236,6 +245,7 @@ struct AutoMixSettingsView: View {
                 })
             }
             caption(prefs.fallbackBehavior.description)
+            SettingsItemDivider()
             HStack {
                 Text("淡化曲线")
                 Spacer()
@@ -291,6 +301,7 @@ struct AutoMixSettingsView: View {
             }
             .frame(minHeight: 44)
             caption("跳到下一过渡开始前，留足预备时间，方便当场听衔接效果。")
+            SettingsItemDivider()
             HStack(spacing: Theme.Spacing.lg) {
                 Button("上一过渡好") {
                     player.markLastSeam(verdict: .good)
@@ -315,17 +326,21 @@ struct AutoMixSettingsView: View {
             Toggle("强制节拍对齐", isOn: $prefs.forceBeatMatch)
                 .settingFeedback(of: prefs.forceBeatMatch, name: "强制节拍对齐")
             caption("推开节拍对齐的准入门限，让更多曲对可以试听对齐效果；没有分析的曲对仍如实降级，不会编造节拍。")
+            SettingsItemDivider()
             Toggle("关闭过渡 EQ 包络", isOn: $prefs.disableEQEnvelope)
                 .settingFeedback(of: prefs.disableEQEnvelope, name: "关闭过渡 EQ 包络")
             caption("过渡期间不再用 EQ 包络给两首歌让频段，改回纯增益交叠。")
+            SettingsItemDivider()
             Toggle("关闭速度弯曲", isOn: $prefs.disableTempoRamp)
                 .settingFeedback(of: prefs.disableTempoRamp, name: "关闭速度弯曲")
             caption("过渡期间两首歌都保持原速，不再微调速度对齐节拍。")
+            SettingsItemDivider()
             Toggle("固定拼接延迟补偿", isOn: Binding(
                 get: { prefs.headLatencyPinMS != nil },
                 set: { prefs.headLatencyPinMS = $0 ? 19 : nil }))
                 .settingFeedback(of: prefs.headLatencyPinMS != nil, name: "固定拼接延迟补偿")
             if let pin = prefs.headLatencyPinMS {
+                SettingsItemDivider()
                 VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                     HStack {
                         Text("补偿量")
@@ -350,6 +365,7 @@ struct AutoMixSettingsView: View {
                 .frame(minHeight: 44)
             }
             caption("关闭时用引擎自己测量的补偿（自动）；开启后固定为所设毫秒数，不再学习。")
+            SettingsItemDivider()
             Toggle("记录引擎轨迹", isOn: $prefs.engineTraceEnabled)
                 .settingFeedback(of: prefs.engineTraceEnabled, name: "记录引擎轨迹")
             caption("记录每次过渡的增益与速率写入并落盘，供排查衔接问题；默认关，不改变听感。")

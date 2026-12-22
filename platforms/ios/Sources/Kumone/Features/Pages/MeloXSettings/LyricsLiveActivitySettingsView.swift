@@ -41,6 +41,7 @@ struct LyricsLiveActivitySettingsView: View {
                     )
                 }
 
+                SettingsItemDivider()
                 LabeledContent("ui.settings.system_lyrics.subtitle_format") {
                     formatField(
                         L10n.string("ui.settings.system_lyrics.subtitle_format"),
@@ -50,6 +51,7 @@ struct LyricsLiveActivitySettingsView: View {
                     )
                 }
 
+                SettingsItemDivider()
                 LabeledContent("ui.settings.live_activity.compact_format") {
                     formatField(
                         L10n.string("ui.settings.live_activity.compact_format"),
@@ -75,6 +77,7 @@ struct LyricsLiveActivitySettingsView: View {
                     name: L10n.string("ui.settings.live_activity.show_artwork")
                 )
 
+                SettingsItemDivider()
                 Picker(
                     "ui.settings.live_activity.text_size",
                     selection:
@@ -91,6 +94,7 @@ struct LyricsLiveActivitySettingsView: View {
                     "\(L10n.string("ui.settings.live_activity.text_size"))：\(size.title)"
                 }
 
+                SettingsItemDivider()
                 Toggle(
                     "ui.settings.live_activity.auto_scroll",
                     isOn:
@@ -103,6 +107,7 @@ struct LyricsLiveActivitySettingsView: View {
                 )
 
                 if settings.lyricsLiveActivityScrollsCompactText {
+                    SettingsItemDivider()
                     valueSlider(
                         title: L10n.string("ui.settings.live_activity.scroll_speed"),
                         value:
@@ -161,6 +166,7 @@ struct LyricsLiveActivitySettingsView: View {
                     of: settings.lyricsLiveActivityShowsNextLyric,
                     name: L10n.string("ui.settings.live_activity.show_next")
                 )
+                SettingsItemDivider()
                 Toggle(
                     "ui.settings.live_activity.show_progress",
                     isOn:

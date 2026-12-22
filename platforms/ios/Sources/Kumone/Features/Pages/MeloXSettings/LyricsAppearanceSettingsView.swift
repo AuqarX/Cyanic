@@ -28,6 +28,7 @@ struct LyricsAppearanceSettingsView: View {
                 }
 
                 if settings.lyricsStyle == .appleMusic {
+                    SettingsItemDivider()
                     Toggle(isOn: $settings.usesMelismaRenderer) {
                         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                             Text(verbatim: "MelismaKit")
@@ -133,6 +134,7 @@ struct LyricsAppearanceSettingsView: View {
                     }
 
                     if interlude.mode == .automatic {
+                        SettingsItemDivider()
                         valueSlider(
                             title: L10n.string("ui.settings.lyrics.appearance.minimum_lrc_gap"),
                             value:
@@ -149,6 +151,7 @@ struct LyricsAppearanceSettingsView: View {
                     }
 
                     if appleMusicLyrics.motionPreset == .custom {
+                        SettingsItemDivider()
                         valueSlider(
                             title: L10n.string("ui.settings.lyrics.appearance.current_line_scale"),
                             value: $settings.lyricsCurrentLineScale,
@@ -183,6 +186,7 @@ struct LyricsAppearanceSettingsView: View {
                     }
 
                     if appleMusicLyrics.motionPreset == .custom {
+                        SettingsItemDivider()
                         valueSlider(
                             title: L10n.string("ui.settings.lyrics.appearance.focus_vertical_position"),
                             value: $settings.lyricsFocusPosition,
@@ -226,6 +230,7 @@ struct LyricsAppearanceSettingsView: View {
                         LabeledContent(L10n.string("ui.settings.lyrics.appearance.maximum_blur"), value: L10n.format("ui.common.points", 4))
                     }
 
+                    SettingsItemDivider()
                     Toggle(
                         appleMusicLyrics.usesAppleMusic26Motion
                             ? L10n.string("ui.settings.lyrics.appearance.clear_blur_browsing")
@@ -242,6 +247,7 @@ struct LyricsAppearanceSettingsView: View {
                     )
 
                     if appleMusicLyrics.motionPreset == .custom {
+                        SettingsItemDivider()
                         valueSlider(
                             title: L10n.string("ui.settings.lyrics.appearance.distance_blur_scale"),
                             value: $settings.lyricsDistanceBlurScale,
@@ -266,6 +272,7 @@ struct LyricsAppearanceSettingsView: View {
                     }
 
                     if appleMusicLyrics.motionPreset == .custom {
+                        SettingsItemDivider()
                         valueSlider(
                             title: L10n.string("ui.settings.lyrics.appearance.unfocused_dimming"),
                             value: $settings.lyricsDimAmount,

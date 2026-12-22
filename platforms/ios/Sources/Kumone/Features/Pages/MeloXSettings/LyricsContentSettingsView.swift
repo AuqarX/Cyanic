@@ -37,6 +37,7 @@ struct LyricsContentSettingsView: View {
                     name: L10n.string("ui.settings.lyrics.content.show_romanization")
                 )
 
+                SettingsItemDivider()
                 Toggle(
                     "ui.settings.lyrics.content.show_translation",
                     isOn: $settings.lyricsTranslationEnabled
@@ -47,6 +48,7 @@ struct LyricsContentSettingsView: View {
                 )
 
                 if usesCustomAppleMusicPresentation,
+                    SettingsItemDivider()
                    settings.lyricsRomanizationEnabled {
                     Picker(
                         "ui.settings.lyrics.content.romanization_display_range",
@@ -66,6 +68,7 @@ struct LyricsContentSettingsView: View {
                 }
 
                 if usesCustomAppleMusicPresentation,
+                    SettingsItemDivider()
                    settings.lyricsTranslationEnabled {
                     Picker(
                         "ui.settings.lyrics.content.translation_display_range",
@@ -100,6 +103,7 @@ struct LyricsContentSettingsView: View {
                         feedbackText: { v in L10n.percent(v) }
                     )
 
+                    SettingsItemDivider()
                     valueSlider(
                         title: L10n.string("ui.settings.lyrics.content.romanization_brightness"),
                         value: $settings.lyricsRomanizationOpacity,
@@ -127,6 +131,7 @@ struct LyricsContentSettingsView: View {
                         feedbackText: { v in L10n.percent(v) }
                     )
 
+                    SettingsItemDivider()
                     valueSlider(
                         title: L10n.string("ui.settings.lyrics.content.translation_brightness"),
                         value: $settings.lyricsTranslationOpacity,
@@ -155,6 +160,7 @@ struct LyricsContentSettingsView: View {
                     "\(L10n.string("ui.settings.lyrics.content.default_source"))：\(preference.title)"
                 }
 
+                SettingsItemDivider()
                 Toggle(
                     "ui.settings.lyrics.content.amll_source",
                     isOn: $settings.lyricsAMLLSourceEnabled
@@ -168,6 +174,7 @@ struct LyricsContentSettingsView: View {
                 // which of the five sources join the
                 // automatic race (NetEase always attempts
                 // when an ID resolves).
+                SettingsItemDivider()
                 Toggle(
                     "QQ 音乐歌词源",
                     isOn: $settings.lyricsQQMusicSourceEnabled
@@ -177,6 +184,7 @@ struct LyricsContentSettingsView: View {
                     name: "QQ 音乐歌词源"
                 )
 
+                SettingsItemDivider()
                 Toggle(
                     "酷狗歌词源",
                     isOn: $settings.lyricsKugouSourceEnabled
@@ -186,6 +194,7 @@ struct LyricsContentSettingsView: View {
                     name: "酷狗歌词源"
                 )
 
+                SettingsItemDivider()
                 Toggle(
                     "LRCLIB 歌词源",
                     isOn: $settings.lyricsLRCLIBSourceEnabled
@@ -213,6 +222,7 @@ struct LyricsContentSettingsView: View {
                 // 对唱说话人推断（fix174）：无 TTML
                 // agent 标记时按说话人前缀推断声部，
                 // 修复管线读取此开关。
+                SettingsItemDivider()
                 Toggle(
                     "ui.settings.lyrics.content.duet_inference",
                     isOn: $settings.melismaSpeakerDuetInferenceEnabled
@@ -255,6 +265,7 @@ struct LyricsContentSettingsView: View {
                     name: L10n.string("ui.settings.lyrics.content.official_word_by_word")
                 )
 
+                SettingsItemDivider()
                 Toggle(
                     "ui.settings.lyrics.content.pseudo_word_by_word",
                     isOn: $settings.lyricsPseudoWordByWord
@@ -272,10 +283,14 @@ struct LyricsContentSettingsView: View {
                         footerText: L10n.string("ui.settings.lyrics.content.long_tone_threshold.footer")
                     ) {
                         LabeledContent(L10n.string("ui.settings.lyrics.content.highlight_gradient"), value: L10n.format("ui.common.points", 30))
+                        SettingsItemDivider()
                         LabeledContent(L10n.string("ui.settings.lyrics.content.syllable_lift"), value: L10n.format("ui.common.points", 2))
+                        SettingsItemDivider()
                         LabeledContent(L10n.string("ui.settings.lyrics.content.glow_radius"), value: L10n.format("ui.common.points", 5))
+                        SettingsItemDivider()
                         LabeledContent(L10n.string("ui.settings.lyrics.content.long_tone_maximum_emphasis"), value: "114%")
 
+                        SettingsItemDivider()
                         valueSlider(
                             title: L10n.string("ui.settings.lyrics.content.netease_yrc_long_tone_threshold"),
                             value:
@@ -310,6 +325,7 @@ struct LyricsContentSettingsView: View {
                             "\(L10n.string("ui.settings.lyrics.content.lift_mode"))：\(mode.title)"
                         }
 
+                        SettingsItemDivider()
                         valueSlider(
                             title: L10n.string("ui.settings.lyrics.content.highlight_gradient_width"),
                             value:
@@ -323,6 +339,7 @@ struct LyricsContentSettingsView: View {
                             feedbackText: { v in L10n.format("ui.common.character_widths", v) }
                         )
 
+                        SettingsItemDivider()
                         valueSlider(
                             title: L10n.string("ui.settings.lyrics.content.gradient_reduction"),
                             value:
@@ -372,6 +389,7 @@ struct LyricsContentSettingsView: View {
                             "\(L10n.string("ui.settings.lyrics.content.long_tone_detection"))：\(mode.title)"
                         }
 
+                        SettingsItemDivider()
                         valueSlider(
                             title: L10n.string("ui.settings.lyrics.content.long_tone_threshold"),
                             value:
@@ -386,6 +404,7 @@ struct LyricsContentSettingsView: View {
                             feedbackText: { v in L10n.format("ui.common.seconds_two_decimals", v) }
                         )
 
+                        SettingsItemDivider()
                         valueSlider(
                             title: L10n.string("ui.settings.lyrics.content.long_tone_expansion"),
                             value:
@@ -413,6 +432,7 @@ struct LyricsContentSettingsView: View {
                             }
                         )
 
+                        SettingsItemDivider()
                         Toggle(
                             "ui.settings.lyrics.content.glow_effect",
                             isOn: $settings.lyricsGlowEnabled
@@ -423,6 +443,7 @@ struct LyricsContentSettingsView: View {
                         )
 
                         if settings.lyricsGlowEnabled {
+                            SettingsItemDivider()
                             Toggle(
                                 "ui.settings.lyrics.content.glow_long_tones_only",
                                 isOn:

@@ -48,6 +48,7 @@ struct LyricsNotificationSettingsView: View {
                 }
 
                 if permissionStatus == .denied {
+                    SettingsItemDivider()
                     Button(
                         "ui.settings.lyrics_notification.open_settings",
                         systemImage: "gear"
@@ -68,6 +69,7 @@ struct LyricsNotificationSettingsView: View {
                     )
                 }
 
+                SettingsItemDivider()
                 Toggle(
                     "ui.settings.lyrics_notification.show_subtitle",
                     isOn: $preferences.showsSubtitle
@@ -78,6 +80,7 @@ struct LyricsNotificationSettingsView: View {
                 )
 
                 if preferences.showsSubtitle {
+                    SettingsItemDivider()
                     LabeledContent("ui.settings.system_lyrics.subtitle_format") {
                         formatField(
                             L10n.string("ui.settings.system_lyrics.subtitle_format"),
@@ -87,6 +90,7 @@ struct LyricsNotificationSettingsView: View {
                     }
                 }
 
+                SettingsItemDivider()
                 Toggle(
                     "ui.settings.lyrics_notification.show_artwork",
                     isOn: $preferences.showsArtwork
@@ -96,6 +100,7 @@ struct LyricsNotificationSettingsView: View {
                     name: L10n.string("ui.settings.lyrics_notification.show_artwork")
                 )
 
+                SettingsItemDivider()
                 Picker(
                     "ui.settings.lyrics_notification.body_content",
                     selection:
@@ -112,6 +117,7 @@ struct LyricsNotificationSettingsView: View {
                     "\(L10n.string("ui.settings.lyrics_notification.body_content"))：\(content.title)"
                 }
 
+                SettingsItemDivider()
                 Toggle(
                     "ui.settings.lyrics_notification.fallback_song_info",
                     isOn:
@@ -142,6 +148,7 @@ struct LyricsNotificationSettingsView: View {
                     name: L10n.string("ui.settings.lyrics_notification.show_foreground")
                 )
 
+                SettingsItemDivider()
                 Toggle(
                     "ui.settings.lyrics_notification.show_background",
                     isOn:
@@ -153,6 +160,7 @@ struct LyricsNotificationSettingsView: View {
                 )
 
                 if !preferences.showsInForeground
+                    SettingsItemDivider()
                     && !preferences.showsInBackground {
                     Label(
                         "ui.settings.lyrics_notification.no_scene.warning",
