@@ -2104,8 +2104,15 @@ final class PlayerService {
             }
             isRestoringSeek = false
             updateSystemLyric()
-            reanchorSystemSurfaces(landed: livePlaybackTime)
         }
+        // fix235：先落定缓冲态再重锚，否则
+        // timelineEffectiveRate 读到起播时的 isBuffering
+        // 旧值，环与外推时钟仍按冻结发布。
+        isBuffering = autoMixEngine.state == .loading
+        // fix235：落地即同帧重锚四处表面（startAt 为 0
+        // 时此前不重锚，NowPlaying 速率与灵动岛环要等
+        // 下一节拍/歌词行才从冻结翻到推进）。
+        reanchorSystemSurfaces(landed: livePlaybackTime)
         if startTransitionEntry {
             backendGain = 0
             fadeVolume(to: chainRestingGain, duration: 0.8,
@@ -2124,7 +2131,6 @@ final class PlayerService {
         // beginListeningStart 自带 startScrobbled 守
         // 卫防重复。
         beginListeningStart(track: track)
-        isBuffering = autoMixEngine.state == .loading
         if !queuedSeekCompletions.isEmpty {
             let completions = queuedSeekCompletions
             queuedSeekCompletions = []
@@ -3121,7 +3127,12 @@ final class PlayerService {
         // 与声音和锁屏对不上。
         lyricsLiveActivityController.update(
             song: song, lyrics: lines, highlightedID: highlightedID,
-            isPlaying: isPlaying, progress: livePlaybackTime, duration: duration,
+            isPlaying: isPlaying,
+            // fix235：解析中/续播 seek 未落地/缓冲时位置
+            // 冻结，环不得外推；与 NowPlaying 锚点速率
+            // 同口径（另加缓冲冻结同 timelineEffectiveRate）。
+            isAdvancing: timelineEffectiveRate > 0,
+            progress: livePlaybackTime, duration: duration,
             artworkData: lyricArtworkData, settings: AppSettings.shared)
         lyricsNotificationController.update(
             song: song, lyrics: lines, highlightedID: highlightedID,

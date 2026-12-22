@@ -17,6 +17,14 @@ struct LyricsLiveActivitySnapshot: Equatable {
     let artworkURL: URL?
     let presentation: LyricsLiveActivityPresentation
     let isPlaying: Bool
+    /// fix235：位置是否真在推进（出声中）。冷启动点播后
+    /// 音源解析/续播 seek 落地前 isPlaying 已为 true 但
+    /// 位置冻结在恢复点；此时环不得按墙钟外推，否则
+    /// 解析耗时整段算进进度、环领先声音数秒，落地推送
+    /// 又被签名去重吞掉（签名不含位置），直到下一歌词
+    /// 行才跳回。contentState 以 isPlaying && isAdvancing
+    /// 决定环是否自走。
+    let isAdvancing: Bool
     let playbackPosition: TimeInterval
     /// When `playbackPosition` was sampled. A snapshot can be
     /// republished later (artwork arrival re-synchronizes the
@@ -31,7 +39,7 @@ struct LyricsLiveActivitySnapshot: Equatable {
         artworkData: Data?
     ) -> LyricsLiveActivityAttributes.ContentState {
         let now = Date.now
-        let effectivePosition = isPlaying
+        let effectivePosition = isPlaying && isAdvancing
             ? playbackPosition + max(0, now.timeIntervalSince(capturedAt))
             : playbackPosition
         let safeDuration = max(duration, 0)
@@ -63,7 +71,7 @@ struct LyricsLiveActivitySnapshot: Equatable {
             nextLyric: nextLyric.map(limited),
             artworkData: artworkData,
             presentation: presentation,
-            isPlaying: isPlaying,
+            isPlaying: isPlaying && isAdvancing,
             playbackPosition: safePosition,
             duration: safeDuration,
             updatedAt: now
@@ -93,6 +101,7 @@ private struct LyricsLiveActivityPublicationSignature: Equatable {
     let currentLyricID: LyricLine.ID?
     let nextLyricID: LyricLine.ID?
     let isPlaying: Bool
+    let isAdvancing: Bool
     let title: String
     let subtitle: String
     let compactText: String
@@ -112,6 +121,7 @@ private struct LyricsLiveActivityPublicationSignature: Equatable {
             && currentLyricID == other.currentLyricID
             && nextLyricID == other.nextLyricID
             && isPlaying == other.isPlaying
+            && isAdvancing == other.isAdvancing
             && title == other.title
             && subtitle == other.subtitle
             && compactText == other.compactText
@@ -166,6 +176,7 @@ final class LyricsLiveActivityController {
         lyrics: [LyricLine],
         highlightedID: LyricLine.ID?,
         isPlaying: Bool,
+        isAdvancing: Bool = true,
         progress: TimeInterval,
         duration: TimeInterval,
         artworkData: Data?,
@@ -231,6 +242,7 @@ final class LyricsLiveActivityController {
                 ? nextLyric?.id
                 : nil,
             isPlaying: isPlaying,
+            isAdvancing: isAdvancing,
             title: displayText.title,
             subtitle: displayText.subtitle,
             compactText: displayText.compact,
@@ -255,6 +267,7 @@ final class LyricsLiveActivityController {
             artworkURL: artworkURL,
             presentation: preferences.presentation,
             isPlaying: isPlaying,
+            isAdvancing: isAdvancing,
             playbackPosition: progress,
             capturedAt: .now,
             duration: duration,
@@ -291,6 +304,28 @@ final class LyricsLiveActivityController {
     // 推送，静止/微动步则继续累积不推。
     private static let scrollPublishThresholdPoints = 12
 
+    /// fix235：签名不含位置，锚点漂移（续播落地、seek
+    /// 落点、缓冲停滞后恢复）会被去重吞掉，环停在旧
+    /// 锚点外推。已发布快照投影位置与新快照位置差
+    /// 超过半秒即强制发布重锚。
+    private var lastPublishedSnapshot:
+        LyricsLiveActivitySnapshot?
+
+    private func anchorDrifted(
+        to snapshot: LyricsLiveActivitySnapshot?
+    ) -> Bool {
+        guard let snapshot,
+              let last = lastPublishedSnapshot,
+              last.songID == snapshot.songID else {
+            return false
+        }
+        let projected = last.isPlaying && last.isAdvancing
+            ? last.playbackPosition
+                + max(0, Date.now.timeIntervalSince(last.capturedAt))
+            : last.playbackPosition
+        return abs(snapshot.playbackPosition - projected) > 0.5
+    }
+
     private func publish(
         _ publication: LyricsLiveActivityPublication,
         snapshot: LyricsLiveActivitySnapshot?
@@ -300,13 +335,16 @@ final class LyricsLiveActivityController {
            new.isEqualIgnoringScrollDistance(published),
            abs(new.compactScrollDistancePoints
                - published.compactScrollDistancePoints)
-               < Self.scrollPublishThresholdPoints {
+               < Self.scrollPublishThresholdPoints,
+           !anchorDrifted(to: snapshot) {
             return
         }
-        guard publication != publishedPublication else {
+        guard publication != publishedPublication
+            || anchorDrifted(to: snapshot) else {
             return
         }
         publishedPublication = publication
+        lastPublishedSnapshot = snapshot
         synchronize(with: snapshot)
     }
 
