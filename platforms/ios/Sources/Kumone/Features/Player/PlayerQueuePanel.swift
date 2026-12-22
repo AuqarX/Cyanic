@@ -10,7 +10,7 @@ struct CompactQueueContent: View {
     private var favorites = FavoritesStore.shared
     private var cloudFavorites = CloudFavoriteStore.shared
     private var player: PlayerService { PlayerService.shared }
-    // fix230：待播行尾随手柄拖动排序状态（与面板
+    // fix230/232：全行尾随手柄拖动排序状态（与面板
     // 队列共用 QueueDragState，两处口径一致）。
     @State private var dragState = QueueDragState()
     @Environment(\.openPlayerDestinationAction) private var openDestinationAction
@@ -88,12 +88,12 @@ struct CompactQueueContent: View {
                         ForEach(entries) { entry in
                             queueRow(entry: entry, count: entries.count)
                         }
-                        // fix230：拖动排序走待播行尾随手柄
+                        // fix230：拖动排序走行尾随手柄
                         // （QueueDragHandleSlot），行身长按
                         // 菜单截走长按使 onMove 长按拖动
                         // 永不触发；onMove 保留给
-                        // VoiceOver 移动动作。已播段与
-                        // 当前行无手柄不可拖。
+                        // VoiceOver 移动动作。fix232：已播
+                        // 段与当前行同样有手柄可拖。
                         .onMove { player.moveQueueEntries(fromOffsets: $0, toOffset: $1) }
                     }
                     .listStyle(.plain)
@@ -149,9 +149,10 @@ struct CompactQueueContent: View {
     }
 
     /// 队列单行（#125 全量队列）：当前行固定 id 供打开时
-    /// 一次性定位；已播行可点跳、无移除钮；待播行可拖
-    /// 排序与左滑移除。行构建独立成函数，避免 List 内容
-    /// 闭包内条件分支与修饰符链叠加加重类型推断负担。
+    /// 一次性定位；全行可拖排序（fix232），已播行无移除
+    /// 钮、待播行可左滑移除。行构建独立成函数，避免
+    /// List 内容闭包内条件分支与修饰符链叠加加重类型
+    /// 推断负担。
     @ViewBuilder
     private func queueRow(entry: QueueEntry, count: Int) -> some View {
         // F4-18：红心口径与 TrackRow 一致（本地收藏
@@ -171,7 +172,7 @@ struct CompactQueueContent: View {
                 QueueDragHandleSlot(
                     position: entry.position,
                     entryCount: count,
-                    isMovable: false,
+                    isMovable: true,
                     tint: .white.opacity(0.46),
                     dragState: dragState)
             }
@@ -179,9 +180,12 @@ struct CompactQueueContent: View {
             // F4-18：当前行不再多加纵向 padding，
             // 与普通行同高，切歌不行高跳动。
             .modifier(QueueRowChrome())
-            // F4-05：当前行不可拖起（与已播行同口径，
-            // moveQueueEntries 守卫只作兜底）。
-            .moveDisabled(true)
+            // fix232：当前行可拖（只改队列位置、播放
+            // 不中断），拖动视觉层与普通行同口径。
+            .modifier(QueueDragRowChrome(
+                position: entry.position,
+                dragState: dragState,
+                highlight: Color.white.opacity(0.12)))
         } else {
             HStack(spacing: 0) {
                 CompactQueueRow(
@@ -195,7 +199,7 @@ struct CompactQueueContent: View {
                 QueueDragHandleSlot(
                     position: entry.position,
                     entryCount: count,
-                    isMovable: entry.position > player.currentIndex,
+                    isMovable: true,
                     tint: .white.opacity(0.46),
                     dragState: dragState)
             }
@@ -210,11 +214,8 @@ struct CompactQueueContent: View {
             // 触发面分开不互抢。原口径指望 List
             // .onMove 长按拖动，但 contextMenu 截走
             // 长按、拖动永不触发（与资料库 A14 同
-            // 结论）。已播行无手柄不可拖起，待播行
-            // 拖手柄；落点守卫在 moveQueueEntries
-            // （只许落到当前行之后），moveDisabled
-            // 供 VoiceOver onMove 同口径。
-            .moveDisabled(entry.position <= player.currentIndex)
+            // 结论）。fix232：全行手柄可拖、落点不
+            // 限段，VoiceOver onMove 同口径。
             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                 if entry.position > player.currentIndex {
                     Button(role: .destructive) {

@@ -94,6 +94,46 @@ enum PlaybackQueuePlan {
         return (newOrder, newBlock)
     }
 
+    // MARK: - 全量队列拖动重排（fix232）
+
+    /// 全量列表拖动重排：已播行、当前行与待播行
+    /// 均可拖起、落点不限段。当前曲下标跟随其
+    /// 出现位置移动（播放不中断、下一首按新位置
+    /// 之后取）；已播行拖入待播段即重新排入待播，
+    /// 待播行拖入已播段即移出待播。Play Next 块
+    /// 只保留重排后仍在当前曲之后的成员、顺序随
+    /// 新生效序（拖入已播段的块成员离开块，拖入
+    /// 待播段的普通行不入块）。fromOffsets/toOffset
+    /// 为全量生效序下标（List onMove 口径）。
+    static func moveEntries(
+        order: [Int],
+        block: [Int],
+        currentIndex: Int,
+        fromOffsets: IndexSet,
+        toOffset: Int
+    ) -> (order: [Int], block: [Int], currentIndex: Int)? {
+        guard order.indices.contains(currentIndex),
+              !fromOffsets.isEmpty,
+              fromOffsets.allSatisfy({ order.indices.contains($0) }),
+              toOffset >= 0, toOffset <= order.count else { return nil }
+        let currentQueueIndex = order[currentIndex]
+        var order = order
+        let moving = fromOffsets.sorted().map { order[$0] }
+        for index in fromOffsets.sorted(by: >) {
+            order.remove(at: index)
+        }
+        let removed = fromOffsets.filter { $0 < toOffset }.count
+        let target = min(max(toOffset - removed, 0), order.count)
+        order.insert(contentsOf: moving, at: target)
+        guard let newCurrentIndex = order.firstIndex(of: currentQueueIndex)
+        else { return nil }
+        let blockSet = Set(block)
+        let newBlock = order.enumerated()
+            .filter { $0.offset > newCurrentIndex && blockSet.contains($0.element) }
+            .map(\.element)
+        return (order, newBlock, newCurrentIndex)
+    }
+
     // MARK: - 跳播
 
     /// 点播生效序 position 处的规划：点中块内条目
@@ -261,6 +301,33 @@ enum PlaybackQueuePlan {
         let draggedBlock = moveUpcoming(order: [0, 5, 3, 4, 1], block: [5, 3, 4],
                                         currentIndex: 0, fromOffsets: IndexSet(integer: 2), toOffset: 0)
         check(draggedBlock?.order == [0, 4, 5, 3, 1] && draggedBlock?.block == [4, 5, 3])
+
+        // fix232 全量拖动：已播行拖到下一首位重新
+        // 排入待播、当前行拖动下标跟随、待播块行
+        // 拖入已播段离块、越界守卫。
+        let playedToNext = moveEntries(order: [0, 1, 2, 3], block: [],
+                                       currentIndex: 2,
+                                       fromOffsets: IndexSet(integer: 0),
+                                       toOffset: 3)
+        check(playedToNext?.order == [1, 2, 0, 3]
+              && playedToNext?.currentIndex == 1)
+        let currentDragged = moveEntries(order: [0, 1, 2, 3], block: [],
+                                         currentIndex: 1,
+                                         fromOffsets: IndexSet(integer: 1),
+                                         toOffset: 4)
+        check(currentDragged?.order == [0, 2, 3, 1]
+              && currentDragged?.currentIndex == 3)
+        let upcomingToPlayed = moveEntries(order: [0, 5, 3, 4, 1],
+                                           block: [5, 3, 4],
+                                           currentIndex: 0,
+                                           fromOffsets: IndexSet(integer: 1),
+                                           toOffset: 0)
+        check(upcomingToPlayed?.order == [5, 0, 3, 4, 1]
+              && upcomingToPlayed?.currentIndex == 1
+              && upcomingToPlayed?.block == [3, 4])
+        check(moveEntries(order: [0, 1], block: [], currentIndex: 5,
+                          fromOffsets: IndexSet(integer: 0),
+                          toOffset: 1) == nil)
 
         // 跳播：块内原地、块外移块、目标缺失。
         let jumpIn = jumpPlan(order: [0, 5, 3, 4, 1], block: [5, 3, 4], position: 2)

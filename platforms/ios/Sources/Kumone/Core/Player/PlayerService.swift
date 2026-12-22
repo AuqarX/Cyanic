@@ -887,15 +887,27 @@ final class PlayerService {
         }
     }
 
-    /// 队列 UI 全量列表的拖动重排：只允许在当前曲之后的
-    /// 待播段内移动（已播段与当前行不可拖），偏移为全量
-    /// 列表下标，内部换算回待播段后走 moveUpcoming。
+    /// 队列 UI 全量列表的拖动重排（fix232 全行可拖）：
+    /// 已播行、当前行与待播行均可拖起、落点不限段。
+    /// 已播行拖入待播段重新排入待播、待播行拖入已播
+    /// 段移出待播；拖当前行只改其队列位置、播放不
+    /// 中断（currentIndex 跟随出现位置、下一首按新
+    /// 位置之后取）。顺序规划走纯函数层，预取/分析
+    /// 作废与 LX 预解析刷新走既有手动重排路径。
     func moveQueueEntries(fromOffsets: IndexSet, toOffset: Int) {
-        guard currentIndex >= 0 else { return }
-        guard fromOffsets.allSatisfy({ $0 > currentIndex }),
-              toOffset > currentIndex else { return }
-        let segmentOffsets = IndexSet(fromOffsets.map { $0 - (currentIndex + 1) })
-        moveUpcoming(fromOffsets: segmentOffsets, toOffset: toOffset - (currentIndex + 1))
+        guard let planned = PlaybackQueuePlan.moveEntries(
+            order: effectiveOrder, block: playNextIndices,
+            currentIndex: currentIndex,
+            fromOffsets: fromOffsets, toOffset: toOffset) else { return }
+        statePersistDirty = true
+        effectiveOrder = planned.order
+        playNextIndices = planned.block
+        currentIndex = planned.currentIndex
+        pendingCycleOrder = nil
+        noteManualQueueReorder()
+#if os(iOS)
+        refreshLXPreResolves()
+#endif
     }
 
     var upcomingTracks: [Track] {

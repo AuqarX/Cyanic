@@ -153,8 +153,8 @@ struct QueuePanel: View {
     private var favorites = FavoritesStore.shared
     private var cloudFavorites = CloudFavoriteStore.shared
     private var player: PlayerService { PlayerService.shared }
-    // fix230：待播行尾随手柄拖动排序状态（与播放页
-    // 队列共用 QueueDragState，两处口径一致）。
+    // fix230/232：全行尾随手柄拖动排序状态（与播放
+    // 页队列共用 QueueDragState，两处口径一致）。
     @State private var dragState = QueueDragState()
 
     var body: some View {
@@ -167,16 +167,16 @@ struct QueuePanel: View {
             if player.currentTrack != nil {
                 // 完整队列（#125 不限量）：已播段在当前行
                 // 上方可向上翻看；打开时一次性定位当前行。
-                // fix230 拖动排序：待播行尾随手柄拖动
+                // fix230 拖动排序：行尾随手柄拖动
                 // （Apple Music 同款），行身长按菜单与
                 // 左滑移除不受影响——长按静止出菜单、
                 // 拖手柄排序，两方触发面分开。原口径靠
                 // List .onMove 长按拖动，但行上
                 // contextMenu 截走长按、拖动永不触发；
                 // onMove 保留给 VoiceOver 移动动作。
-                // 已播行与当前行无手柄不可拖起，落点
-                // 守卫在 moveQueueEntries（只许落当前
-                // 行之后）。拖动中锁定列表滚动。
+                // fix232：已播行与当前行同样有手柄可
+                // 拖、落点不限段（语义见 moveQueueEntries）。
+                // 拖动中锁定列表滚动。
                 ScrollViewReader { proxy in
                     List {
                         ForEach(entries) { entry in
@@ -188,8 +188,6 @@ struct QueuePanel: View {
                                     leading: Theme.Spacing.lg,
                                     bottom: Theme.Spacing.micro,
                                     trailing: Theme.Spacing.lg))
-                                .moveDisabled(
-                                    entry.position <= player.currentIndex)
                         }
                         .onMove { player.moveQueueEntries(fromOffsets: $0, toOffset: $1) }
                     }
@@ -253,7 +251,7 @@ struct QueuePanel: View {
             QueueDragHandleSlot(
                 position: entry.position,
                 entryCount: count,
-                isMovable: entry.position > player.currentIndex,
+                isMovable: true,
                 tint: .secondary,
                 dragState: dragState)
         }
@@ -442,13 +440,14 @@ final class QueueDragState {
     }
 }
 
-/// 待播行尾随拖动手柄槽：可拖行显示手柄、其余行
-/// 留同宽空槽保行内容对齐。拖动即时重排生效序
-/// 待播段（moveQueueEntries 守卫 + AutoMix 预取
-/// 作废走既有 noteManualQueueReorder 路径）；当前
-/// 曲与已播行不可拖起、落点不进已播段。随机模式
-/// 下改的是随机生效序，下一首按拖后顺序；关随机
-/// 回原序时手动序不保留（toggleShuffle 既有口径）。
+/// 行尾随拖动手柄槽（fix232 全行）：每行都显示
+/// 手柄可拖起。拖动即时重排全量生效序
+/// （moveQueueEntries + AutoMix 预取作废走既有
+/// noteManualQueueReorder 路径）；已播行拖入待播
+/// 段重新排入待播、待播行拖入已播段移出待播、
+/// 拖当前行只改位置不中断播放。随机模式下改的
+/// 是随机生效序，下一首按拖后顺序；关随机回原
+/// 序时手动序不保留（toggleShuffle 既有口径）。
 struct QueueDragHandleSlot: View {
     let position: Int
     let entryCount: Int
@@ -476,7 +475,6 @@ struct QueueDragHandleSlot: View {
             .onChanged { value in
                 let player = PlayerService.shared
                 if dragState.draggingPosition == nil {
-                    guard position > player.currentIndex else { return }
                     dragState.begin(position: position)
 #if os(iOS)
                     Haptics.tick()
@@ -488,9 +486,7 @@ struct QueueDragHandleSlot: View {
                       dragState.rowHeight > 0 else { return }
                 let steps = Int((value.translation.height
                     / dragState.rowHeight).rounded())
-                let desired = min(
-                    max(start + steps, player.currentIndex + 1),
-                    entryCount - 1)
+                let desired = min(max(start + steps, 0), entryCount - 1)
                 guard desired != dragging else { return }
                 withAnimation(Theme.Animation.springSnappy) {
                     player.moveQueueEntries(
