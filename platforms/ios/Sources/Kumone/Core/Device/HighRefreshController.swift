@@ -70,11 +70,10 @@ final class HighRefreshController: NSObject {
         let proxy = DisplayLinkProxy()
         proxy.controller = self
         let newLink = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
-        // Heat fix H02: a serious thermal state caps
-        // the forced rate at 60 Hz instead of holding
-        // 120 Hz against a hot device (the thermal
-        // observer above re-applies on every change).
-        if ProcessInfo.processInfo.thermalState == .serious {
+        // Heat fix H02+: fair/serious thermal state or app power-saving
+        // caps the forced rate at 60 Hz instead of holding 120 Hz.
+        let thermal = ProcessInfo.processInfo.thermalState
+        if thermal == .serious || thermal == .fair || PowerConstraintPolicy.appPowerSavingEnabled {
             newLink.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         } else {
             newLink.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)

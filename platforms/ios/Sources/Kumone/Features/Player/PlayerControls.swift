@@ -1164,13 +1164,10 @@ private struct ScrubberTrackView: View {
 
     var body: some View {
         // fix227-C ⑦ 外推驱动：播放中逐帧读外推值，
-        // 暂停/拖动时停表（拖动跟手走 dragProgress，
-        // 暂停读数冻结在锚点）。fix241 封顶 30Hz：
-        // 轨道宽约 360pt、3 分钟歌每帧位移不足
-        // 0.02pt，30Hz 与原生 120Hz 观感零差，却
-        // 不再把 ProMotion 钉在高位（0.85 系数与
-        // 歌词/背景时间线同口径防跳拍）。
-        TimelineView(.animation(minimumInterval: 0.85 / 30.0, paused: !clock.isPlaying || isDragging)) { context in
+        // 暂停/拖动时停表；受限态（温控/低电量/省电）
+        // 降至 12Hz。
+        let interval = PowerConstraintPolicy.isConstrainedNow ? (0.85 / 12.0) : (0.85 / 30.0)
+        TimelineView(.animation(minimumInterval: interval, paused: !clock.isPlaying || isDragging)) { context in
         GeometryReader { geo in
             let trackFraction = fraction(at: context.date)
             let width = geo.size.width

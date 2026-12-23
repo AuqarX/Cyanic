@@ -342,17 +342,25 @@ final class ListeningStatsStore {
     }
 
     @ObservationIgnored private var lastEventsPersistAt: TimeInterval = 0
+    @ObservationIgnored private let persistQueue = DispatchQueue(
+        label: "com.cyanic.listening-stats.persist", qos: .utility)
 
-    /// 事件落盘节流：全量编码至多每 10 秒一次，
-    /// 切歌的 flush+append 双写合并为一次；暂停与
-    /// 进后台的 flush 仍会把窗口内事件带出（最坏
-    /// 丢失最近 10 秒内的事件增量）。
+    /// 事件落盘节流：主线程只做 O(1) 写时复制快照，
+    /// JSON 编码与 UserDefaults 写盘移至后台 utility 队列；
+    /// 后台连续播放时延长至 180 秒一写（暂停/切歌/前后台
+    /// 切换仍立即 force 落盘，不丢增量）。
     private func persistEvents(force: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard force || now - lastEventsPersistAt >= 10 else { return }
+        let minInterval: TimeInterval =
+            UIApplication.shared.applicationState == .background ? 180 : 10
+        guard force || now - lastEventsPersistAt >= minInterval else { return }
         lastEventsPersistAt = now
-        if let data = try? JSONEncoder().encode(events) {
-            defaults.set(data, forKey: eventsKey)
+        let snapshot = events
+        let key = eventsKey
+        persistQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: key)
+            }
         }
     }
 
