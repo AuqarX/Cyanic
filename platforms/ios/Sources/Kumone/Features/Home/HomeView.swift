@@ -2969,12 +2969,11 @@ struct HomeView: View {
     /// 上次功能卡封面加载的输入签名：切 tab 回来输入没变时
     /// 不再重复拉 FM/红心封面请求。
     @State private var lastCoverSignature = ""
-    /// 关注歌手板块是否已落定且为空（perf fix 2.14
-    /// 子视图拆分）：板块的官方拉取、合并派生与占位
-    /// 判定全部收进 HomeFollowedArtistsSection 子视
-    /// 图，本页只读这一位聚合状态供底部空态判定，
-    /// 关注数据的变化不再整页重算。
-    @State private var followedEmptyAndSettled = false
+    /// 「重温曾经你最爱听的歌」板块是否已落定且为空（perf fix 2.14
+    /// 子视图拆分）：官方听歌排行拉取、过滤与占位判定全部收进
+    /// HomeRevisitFavoritesSection 子视图，本页只读这一位聚合状态
+    /// 供底部空态判定，不再整页重算。
+    @State private var revisitEmptyAndSettled = false
     /// 推荐歌单横滑排派生缓存（LX 去重结果）。
     @State private var lxShelfPlaylists: [LXPlaylistSummary] = []
     /// 上次心动种子：心动播放中再点心动卡换种子时避开同一颗。
@@ -3276,18 +3275,17 @@ struct HomeView: View {
                 .padding(.top, Theme.Spacing.xxl)
         }
 
-        // 关注歌手板块（perf fix 2.14 子视图拆分）：
-        // 官方关注 ∪ 本地关注的派生与占位判定在子视图
-        // 内完成，占位/收起口径与原内联实现一致。
-        HomeFollowedArtistsSection(
-            emptyAndSettled: $followedEmptyAndSettled,
+        // 重温曾经你最爱听的歌板块（perf fix 2.14 子视图拆分）：
+        // 网易云 / QQ 官方听歌排行数据流拉取与占位判定在子视图内完成。
+        HomeRevisitFavoritesSection(
+            emptyAndSettled: $revisitEmptyAndSettled,
             platform: model.activePlatform,
             homeLoaded: model.state == .loaded)
 
         // 整页空态只在全页落定后出现（fix170）：冷启动
         // bootstrap 与首轮加载窗口内只显示占位，不闪
         // 「暂无推荐内容」。
-        if likedSimilarDisplayTracks.isEmpty, !hasRecommendPlaylists, followedEmptyAndSettled,
+        if likedSimilarDisplayTracks.isEmpty, !hasRecommendPlaylists, revisitEmptyAndSettled,
            personalDisplayPlaylists.isEmpty,
            !likedSectionPending, !playlistsSectionPending, !personalSectionPending,
            !model.likedSimilarFailed,
@@ -3473,8 +3471,8 @@ struct HomeView: View {
         }
     }
 
-    private var followedSectionPlaceholder: some View {
-        HomeFollowedArtistsSection.placeholder(platform: model.activePlatform)
+    private var revisitSectionPlaceholder: some View {
+        HomeRevisitFavoritesSection.placeholder(platform: model.activePlatform)
     }
 
     private var likedSimilarDisplayTracks: [Track] {
@@ -4479,7 +4477,7 @@ struct HomeView: View {
             playlistsSectionPlaceholder
                 .padding(.top, Theme.Spacing.xxl)
 
-            followedSectionPlaceholder
+            revisitSectionPlaceholder
                 .padding(.top, Theme.Spacing.xxl)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -4487,29 +4485,25 @@ struct HomeView: View {
     }
 }
 
-/// 关注歌手板块子视图（perf fix 2.14 整页重绘收窄
-/// 示范）：官方关注拉取、合并派生、占位判定与横滑
-/// 排全部收在本子视图内。父页只经 emptyAndSettled
-/// 一位绑定读「已落定且为空」供底部空态判定；收藏
-/// 变化、官方落地、最近播放变化只失效本子视图，
-/// 不再整页重算。占位/收起/数据口径与原内联实现
-/// 逐项一致。
-private struct HomeFollowedArtistsSection: View {
+/// 「重温曾经你最爱听的歌」板块子视图（perf fix 2.14 整页重绘收窄）：
+/// 拉取网易云音乐 / QQ 音乐官方听歌排行数据流（总榜/历史优先），
+/// 分页横滑展示与占位判定全部收在本子视图内。父页只经 emptyAndSettled
+/// 一位绑定读「已落定且为空」供底部空态判定，不再整页重算。
+private struct HomeRevisitFavoritesSection: View {
     @Binding var emptyAndSettled: Bool
     let platform: LXCatalogPlatform
-    /// 首页加载是否完成：完成时补拉官方关注（原父页
-    /// 在 loadCurrentHome 收尾触发的同一次拉取）。
     let homeLoaded: Bool
 
-    private var favorites = FavoritesStore.shared
     private var player: PlayerService { PlayerService.shared }
+    private var notInterested = NotInterestedStore.shared
+    @Environment(AccountStore.self) private var account
 
-    @State private var officialFollowedArtists: [OfficialCollectionsService.ArtistItem] = []
-    /// 首轮派生是否完成（#123）：完成前以等高占位顶
-    /// 位，完成且无关注时板块收起。
-    @State private var followedSettled = false
-    /// 合并派生结果缓存：输入变化时重算，body 不现算。
-    @State private var followedEntries: [FollowedArtistEntry] = []
+    @State private var rawRecords: [PlayRecordItem] = []
+    @State private var playCountsByKey: [String: Int] = [:]
+    @State private var settled = false
+    @State private var currentPage: Int? = 0
+    @State private var pages: [[Track]] = []
+    @State private var renderedKeys: [String] = []
 
     init(emptyAndSettled: Binding<Bool>, platform: LXCatalogPlatform, homeLoaded: Bool) {
         self._emptyAndSettled = emptyAndSettled
@@ -4517,134 +4511,253 @@ private struct HomeFollowedArtistsSection: View {
         self.homeLoaded = homeLoaded
     }
 
+    private var displayTracks: [Track] {
+        let normalized = rawRecords.map { $0.song.normalizedForLXPlayback() }
+        let filtered = notInterested.filterTracks(normalized)
+        return Array(HomeTrackDedupe.unique(filtered).prefix(24))
+    }
+
+    private var displayPages: [[Track]] {
+        pages.isEmpty ? Self.chunked(displayTracks) : pages
+    }
+
+    private static func chunked(_ tracks: [Track]) -> [[Track]] {
+        stride(from: 0, to: tracks.count, by: 3).map { start in
+            Array(tracks[start..<min(start + 3, tracks.count)])
+        }
+    }
+
     var body: some View {
         Group {
-            if !followedEntries.isEmpty {
+            if !displayTracks.isEmpty {
                 section
                     .padding(.top, Theme.Spacing.xxl)
-            } else if !followedSettled {
+            } else if !settled {
                 Self.placeholder(platform: platform)
                     .padding(.top, Theme.Spacing.xxl)
             }
         }
-        .onAppear {
-            // 首帧即派生（本地收藏同步可算），板块首帧
-            // 有数据；官方关注由下方 .task 在每次出现时
-            // 补拉（从「我的」页登录回来同样覆盖）。
-            refreshFollowedEntries()
+        .task(id: "\(platform.rawValue)|\(homeLoaded)|\(OfficialCollectionsService.isLoggedIn(platform))|\(account.profile?.userId ?? 0)|\(LXCatalogPlatform.wy.isPluginAvailable)|\(LXCatalogPlatform.tx.isPluginAvailable)") {
+            await loadRevisitFavorites()
         }
-        .task(id: "\(platform.rawValue)|\(homeLoaded)") {
-            await loadOfficialFollowedArtists()
+        .task(id: displayTracks.map(\.playbackKey)) {
+            reconcilePages()
         }
-        .onChange(of: favorites.items) { _, _ in refreshFollowedEntries() }
-        .onChange(of: officialFollowedArtists) { _, _ in refreshFollowedEntries() }
-        .onChange(of: player.recentArtistNames) { _, _ in refreshFollowedEntries() }
         .onChange(of: platform) { _, _ in
-            // 切平台后回到 pending：官方关注落地前以等
-            // 高占位顶位，不先收起后插入跳动。旧平台
-            // 官方关注先清掉（fix173 全扫）：派生合并
-            // 按新平台键重算时不得把旧平台官方歌手
-            // 挂到新平台标识下。
-            followedSettled = false
-            officialFollowedArtists = []
-            refreshFollowedEntries()
+            settled = false
+            rawRecords = []
+            playCountsByKey = [:]
+            pages = []
+            renderedKeys = []
+            currentPage = 0
         }
-        .onChange(of: followedEntries.isEmpty && followedSettled) { _, value in
+        .onChange(of: displayTracks.isEmpty && settled) { _, value in
             emptyAndSettled = value
         }
     }
 
     private var section: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            HomeSectionHeader(title: "关注的歌手", platforms: [platform]) {
-                NavigationLink(value: Destination.followedArtistsAll(platform)) {
-                    Text("查看全部")
-                        .font(AppFont.font(size: 13, weight: .medium))
+            HomeSectionHeader(title: "重温曾经你最爱听的歌", platforms: [platform]) {
+                NavigationLink(value: Destination.listeningRank(platform)) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(Color.secondary.opacity(0.12), in: Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(Text(verbatim: "查看全部听歌排行"))
             }
-            HorizontalShelfRow(rowHeight: 122) {
-                ForEach(Array(followedEntries.enumerated()), id: \.element.id) { index, entry in
-                    NavigationLink(value: entry.destination) {
-                        ArtistCircleCell(
-                            name: entry.name,
-                            avatarURL: entry.avatarURL?.resizedImageURL(256),
-                            subtitle: entry.subtitle,
-                            zoomSourceID: entry.destination.zoomSourceID,
-                            avatarSize: 84
-                        )
-                        .equatable()
+            pager
+            if displayPages.count > 1 {
+                HStack(spacing: Theme.Spacing.sm) {
+                    ForEach(displayPages.indices, id: \.self) { index in
+                        Circle()
+                            .fill(index == (currentPage ?? 0) ? Color.primary : Color.secondary.opacity(0.35))
+                            .frame(width: 6, height: 6)
                     }
-                    .buttonStyle(.plain)
-                    .artistContextMenu(followedArtistMenuModel(entry))
-                    .onAppear { prefetchFollowedAvatars(from: index) }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, Theme.Spacing.micro)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var pager: some View {
+        GeometryReader { geo in
+            let pageWidth = max(geo.size.width - Theme.Layout.contentInset * 2 - 28, 220)
+            if #available(iOS 17.0, macOS 14.0, *) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    pageStack(pageWidth: pageWidth)
+                        .scrollTargetLayout()
+                }
+                .scrollTargetBehavior(.viewAligned)
+                .scrollPosition(id: $currentPage)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    pageStack(pageWidth: pageWidth)
                 }
             }
+        }
+        .frame(height: 196)
+    }
+
+    private func pageStack(pageWidth: CGFloat) -> some View {
+        let queue = displayTracks
+        let currentKey = player.currentTrack?.playbackKey
+        let isPlaying = player.isPlaying
+        return LazyHStack(alignment: .top, spacing: Theme.Spacing.xl) {
+            ForEach(Array(displayPages.enumerated()), id: \.offset) { index, pageTracks in
+                VStack(spacing: Theme.Spacing.none) {
+                    ForEach(pageTracks, id: \.playbackKey) { track in
+                        LikedSimilarTrackRow(
+                            track: track,
+                            reason: subtitle(for: track),
+                            isCurrent: track.playbackKey == currentKey,
+                            isPlayingCurrent: track.playbackKey == currentKey && isPlaying
+                        ) {
+                            PlayerService.shared.play(
+                                tracks: queue, source: .none,
+                                startAt: track, context: nil)
+                        }
+                        .equatable()
+                    }
+                }
+                .frame(width: pageWidth)
+                .id(index)
+            }
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.vertical, Theme.Spacing.micro)
+    }
+
+    private func subtitle(for track: Track) -> String? {
+        guard let count = playCountsByKey[track.playbackKey], count > 0 else {
+            return nil
+        }
+        let artist = track.artistNames
+        return artist.isEmpty ? "听过 \(count) 次" : "\(artist) · 听过 \(count) 次"
+    }
+
+    private func reconcilePages() {
+        let newKeys = displayTracks.map(\.playbackKey)
+        let newPages = Self.chunked(displayTracks)
+        let oldKeys = renderedKeys
+        let page = currentPage ?? 0
+        let anchorKey = pages.indices.contains(page) ? pages[page].first?.playbackKey : nil
+        pages = newPages
+        renderedKeys = newKeys
+        guard !oldKeys.isEmpty, !newPages.isEmpty else {
+            currentPage = 0
+            return
+        }
+        if let anchorKey, let anchorIndex = newKeys.firstIndex(of: anchorKey) {
+            currentPage = anchorIndex / 3
+            return
+        }
+        let overlap = Set(oldKeys).intersection(Set(newKeys)).count
+        if overlap * 2 >= oldKeys.count {
+            currentPage = min(page, newPages.count - 1)
+        } else {
+            currentPage = 0
         }
     }
 
     static func placeholder(platform: LXCatalogPlatform) -> some View {
         SkeletonTimelineScope {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            HomeSectionHeader(title: "关注的歌手", platforms: [platform])
-            HStack(spacing: Theme.Spacing.xl) {
-                ForEach(0..<4, id: \.self) { _ in
-                    VStack(spacing: Theme.Spacing.sm) {
-                        SkeletonView(cornerRadius: 42)
-                            .frame(width: 84, height: 84)
-                        SkeletonView(cornerRadius: Theme.Radius.badge)
-                            .frame(width: 56, height: 12)
-                    }
-                }
+            HomeSectionHeader(title: "重温曾经你最爱听的歌", platforms: [platform])
+            SkeletonView(cornerRadius: Theme.Radius.standard)
+                .frame(height: 196)
+                .padding(.horizontal, Theme.Layout.contentInset)
+            Color.clear.frame(height: 8)
+        }
+        }
+    }
+
+    private func loadRevisitFavorites() async {
+        let targetPlatform = platform
+        guard OfficialCollectionsService.hasOfficialAccount(targetPlatform),
+              OfficialCollectionsService.isLoggedIn(targetPlatform) else {
+            if !rawRecords.isEmpty {
+                rawRecords = []
+                playCountsByKey = [:]
             }
-            .frame(height: 122, alignment: .top)
-            .clipped()
-            .padding(.horizontal, Theme.Layout.contentInset)
-            .padding(.vertical, Theme.Spacing.xs)
-        }
-        }
-    }
-
-    /// 关注歌手头像窗口预取（#137）：当前格之后 16 个
-    /// 头像提前进缓存，横滑到下一屏不闪块。
-    private func prefetchFollowedAvatars(from index: Int) {
-        let window = followedEntries.dropFirst(index + 1).prefix(16)
-        let urls = window.compactMap { $0.avatarURL?.resizedImageURL(256) }
-        ImageCache.prefetch(urls: urls, maxPixelSize: 256)
-    }
-
-    /// 关注歌手长按菜单（歌手菜单统一轮）：内容与歌手
-    /// 详情 ••• 一致，关注状态现读本地优先快照。
-    private func followedArtistMenuModel(_ entry: FollowedArtistEntry) -> ArtistMenuModel {
-        FollowedArtistEntry.menuModel(entry: entry, platform: platform) {
-            await loadOfficialFollowedArtists()
-        }
-    }
-
-    private func loadOfficialFollowedArtists() async {
-        let platform = platform
-        guard OfficialCollectionsService.hasOfficialAccount(platform),
-              OfficialCollectionsService.isLoggedIn(platform) else {
-            if !officialFollowedArtists.isEmpty { officialFollowedArtists = [] }
-            followedSettled = true
+            settled = true
             return
         }
-        let loaded = try? await OfficialCollectionsService.loadCollections(platform: platform)
-        guard self.platform == platform else { return }
-        officialFollowedArtists = loaded?.artists ?? []
-        followedSettled = true
+
+        let loaded: [PlayRecordItem]
+        switch targetPlatform {
+        case .wy:
+            let uid = account.profile?.userId ?? 0
+            let allTime = (try? await LXCatalogService.playRanking(
+                platform: .wy, uid: uid, week: false)) ?? []
+            if !allTime.isEmpty {
+                loaded = allTime
+            } else {
+                loaded = (try? await LXCatalogService.playRanking(
+                    platform: .wy, uid: uid, week: true)) ?? []
+            }
+        case .tx:
+            loaded = await loadQQOfficialRevisitRecords()
+        case .kg, .kw, .aggregate:
+            loaded = []
+        }
+
+        guard !Task.isCancelled, self.platform == targetPlatform else { return }
+        var counts: [String: Int] = [:]
+        for item in loaded {
+            let key = item.song.normalizedForLXPlayback().playbackKey
+            if counts[key] == nil, item.playCount > 0 {
+                counts[key] = item.playCount
+            }
+        }
+        rawRecords = loaded
+        playCountsByKey = counts
+        settled = true
     }
 
-    /// 关注歌手合并口径与资料库歌手段一致（官方在前、
-    /// 本地在后、待删意图不显示、按平台|id 去重），只
-    /// 取当前平台；排序按最近播放的歌手顺序。
-    private func refreshFollowedEntries() {
-        followedEntries = FollowedArtistEntry.merged(
-            platform: platform,
-            official: officialFollowedArtists,
-            favoriteItems: favorites.items,
-            recentNames: player.recentArtistNames)
+    private func loadQQOfficialRevisitRecords() async -> [PlayRecordItem] {
+        let periods = LXCatalogService.rankingPeriods(platform: .tx)
+        if let preferred = periods.first(where: { period in
+            let t = period.title
+            return t.contains("总") || t.contains("全")
+                || t.contains("历史") || t.contains("累计") || t.contains("年")
+        }) ?? periods.last {
+            if let records = try? await LXCatalogService.listeningRank(
+                platform: .tx, period: preferred.value),
+               !records.isEmpty {
+                return records
+            }
+        }
+        // 兜底直拉 QQ 官方 ListenReportSvr.GetRank（年/总 -> 月 -> 周）。
+        for rankType in [4, 3, 2] {
+            if Task.isCancelled { return [] }
+            guard let data = try? await QQDurationReporter.shared.hostMusicuData(
+                module: "music.individuation.ListenReportSvr",
+                method: "GetRank",
+                param: ["type": rankType, "uin": "", "version": "v2", "token": ""]
+            ) else { continue }
+            guard let rows = data["rank"] as? [[String: Any]], !rows.isEmpty else { continue }
+            let parsed: [PlayRecordItem] = rows.compactMap { row in
+                let rawTrack = (row["track"] as? [String: Any]) ?? row
+                guard let track = QQGuessStreamClient.track(
+                    fromQQSongObject: QQGuessStreamClient.unwrap(rawTrack)) else {
+                    return nil
+                }
+                let count = (row["listenCnt"] as? Int)
+                    ?? (row["listenCnt"] as? NSNumber)?.intValue
+                    ?? 0
+                return PlayRecordItem(playCount: count, score: 0, song: track)
+            }
+            if !parsed.isEmpty {
+                return parsed
+            }
+        }
+        return []
     }
 }
 

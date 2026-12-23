@@ -53,7 +53,7 @@ enum QQGuessStreamClient {
     /// The plugin's unwrapQQSong: a row carrying
     /// songmid/mid/songname is the song itself; otherwise
     /// drill through the known wrapper keys.
-    private static func unwrap(_ object: [String: Any]) -> [String: Any] {
+    static func unwrap(_ object: [String: Any]) -> [String: Any] {
         if object["songmid"] != nil || object["mid"] != nil
             || object["songname"] != nil {
             return object
@@ -70,7 +70,7 @@ enum QQGuessStreamClient {
         return object
     }
 
-    private static func track(fromQQSongObject item: [String: Any]) -> Track? {
+    static func track(fromQQSongObject item: [String: Any]) -> Track? {
         let mid = stringValue(item["songmid"]) ?? stringValue(item["mid"]) ?? ""
         let numericID = intValue(item["songid"]) ?? intValue(item["id"]) ?? 0
         guard !mid.isEmpty || numericID > 0 else { return nil }
