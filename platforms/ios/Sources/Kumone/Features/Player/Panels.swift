@@ -156,6 +156,7 @@ struct QueuePanel: View {
     // fix230/232：全行尾随手柄拖动排序状态（与播放
     // 页队列共用 QueueDragState，两处口径一致）。
     @State private var dragState = QueueDragState()
+    @State private var locateRequest = 0
 
     var body: some View {
         // 队列条目单次求值（#139 批 4）：queueEntries 为
@@ -206,6 +207,11 @@ struct QueuePanel: View {
                         try? await Task.sleep(for: .milliseconds(350))
                         guard !Task.isCancelled else { return }
                         proxy.scrollTo("queue-panel-current", anchor: .center)
+                    }
+                    .onChange(of: locateRequest) { _, _ in
+                        withAnimation(Theme.Animation.springGentle) {
+                            proxy.scrollTo("queue-panel-current", anchor: .center)
+                        }
                     }
                 }
             } else {
@@ -269,13 +275,18 @@ struct QueuePanel: View {
     }
 
     private func header(count: Int) -> some View {
-        HStack {
+        HStack(spacing: 8) {
             Text("播放队列")
                 .font(AppFont.font(.headline))
+            Spacer()
+            if count > 0 && player.currentTrack != nil {
+                QueueLocateCurrentButton {
+                    locateRequest += 1
+                }
+            }
             Text("\(count) 首")
                 .font(AppFont.font(size: 11))
                 .foregroundStyle(.tertiary)
-            Spacer()
             Button {
                 player.activePanel = nil
             } label: {

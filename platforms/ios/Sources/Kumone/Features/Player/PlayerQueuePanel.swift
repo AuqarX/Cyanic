@@ -13,6 +13,7 @@ struct CompactQueueContent: View {
     // fix230/232：全行尾随手柄拖动排序状态（与面板
     // 队列共用 QueueDragState，两处口径一致）。
     @State private var dragState = QueueDragState()
+    @State private var locateRequest = 0
     @Environment(\.openPlayerDestinationAction) private var openDestinationAction
 
 
@@ -59,11 +60,17 @@ struct CompactQueueContent: View {
                 }
             }
 
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .center, spacing: 10) {
                 Text("继续播放")
                     .font(AppFont.font(.title3, weight: .bold))
                     .foregroundStyle(.white)
                 Spacer()
+                if !entries.isEmpty && player.currentTrack != nil {
+                    QueueLocateCurrentButton {
+                        Haptics.selectionHaptic()
+                        locateRequest += 1
+                    }
+                }
                 Text("\(entries.count) 首")
                     .font(AppFont.font(.caption).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.46))
@@ -131,6 +138,11 @@ struct CompactQueueContent: View {
                         try? await Task.sleep(for: .milliseconds(350))
                         guard !Task.isCancelled else { return }
                         proxy.scrollTo("queue-current", anchor: .center)
+                    }
+                    .onChange(of: locateRequest) { _, _ in
+                        withAnimation(Theme.Animation.springGentle) {
+                            proxy.scrollTo("queue-current", anchor: .center)
+                        }
                     }
                 }
             }
@@ -441,5 +453,80 @@ private struct CompactQueueRow: View, Equatable {
     }
 }
 
-
 #endif
+
+/// 自绘瞄准准星图标（外圈 + 四向准星线 + 中心实心点），用于播放队列「定位当前」按钮。
+struct QueueLocateTargetGlyph: View {
+    var size: CGFloat = 12
+    var color: Color
+
+    var body: some View {
+        Canvas { context, canvasSize in
+            let w = canvasSize.width
+            let h = canvasSize.height
+            let center = CGPoint(x: w * 0.5, y: h * 0.5)
+            let ringRadius = min(w, h) * 0.34
+            let strokeStyle = StrokeStyle(lineWidth: 1.25, lineCap: .round)
+
+            var ring = Path()
+            ring.addEllipse(in: CGRect(
+                x: center.x - ringRadius,
+                y: center.y - ringRadius,
+                width: ringRadius * 2,
+                height: ringRadius * 2
+            ))
+            context.stroke(ring, with: .color(color), style: strokeStyle)
+
+            let innerTick = ringRadius - min(w, h) * 0.08
+            let outerTick = ringRadius + min(w, h) * 0.14
+            var ticks = Path()
+            // Top
+            ticks.move(to: CGPoint(x: center.x, y: center.y - outerTick))
+            ticks.addLine(to: CGPoint(x: center.x, y: center.y - innerTick))
+            // Bottom
+            ticks.move(to: CGPoint(x: center.x, y: center.y + innerTick))
+            ticks.addLine(to: CGPoint(x: center.x, y: center.y + outerTick))
+            // Left
+            ticks.move(to: CGPoint(x: center.x - outerTick, y: center.y))
+            ticks.addLine(to: CGPoint(x: center.x - innerTick, y: center.y))
+            // Right
+            ticks.move(to: CGPoint(x: center.x + innerTick, y: center.y))
+            ticks.addLine(to: CGPoint(x: center.x + outerTick, y: center.y))
+            context.stroke(ticks, with: .color(color), style: strokeStyle)
+
+            let dotRadius = min(w, h) * 0.115
+            var dot = Path()
+            dot.addEllipse(in: CGRect(
+                x: center.x - dotRadius,
+                y: center.y - dotRadius,
+                width: dotRadius * 2,
+                height: dotRadius * 2
+            ))
+            context.fill(dot, with: .color(color))
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+/// 播放队列「定位当前」按钮：红字 + 自绘瞄准图标。
+struct QueueLocateCurrentButton: View {
+    private static let locateRed = Color(red: 1.0, green: 0.27, blue: 0.34)
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                QueueLocateTargetGlyph(size: 12, color: Self.locateRed)
+                Text("定位当前")
+                    .font(AppFont.font(.caption, weight: .semibold))
+                    .foregroundStyle(Self.locateRed)
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("定位当前播放歌曲")
+    }
+}
+
