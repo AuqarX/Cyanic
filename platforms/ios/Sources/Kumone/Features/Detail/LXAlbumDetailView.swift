@@ -148,6 +148,7 @@ struct LXAlbumDetailView: View {
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .publishDetailBackdrop(isLight: immersiveIsLight)
+        .detailScrollAuraHost()
         .artistNavigationChromeHidden()
         .task(id: "\(source.rawValue)-\(albumID ?? "")-\(albumName)-\(artistName)") {
             await model.load(source: source, albumID: albumID,

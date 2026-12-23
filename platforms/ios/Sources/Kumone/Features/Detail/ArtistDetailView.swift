@@ -227,6 +227,7 @@ struct ArtistDetailView: View {
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .publishDetailBackdrop(isLight: immersiveIsLight)
+        .detailScrollAuraHost()
         .artistNavigationChromeHidden()
         .task(id: "\(artistID)-\(LXCatalogPlatform.wy.isPluginAvailable)") {
             await load()
