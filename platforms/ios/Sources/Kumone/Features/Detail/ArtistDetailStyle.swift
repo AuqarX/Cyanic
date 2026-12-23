@@ -900,15 +900,17 @@ struct ArtistHeroView: View {
             .detailOverscrollZoom()
     }
 
-    /// 照片底部融合 mask：下部 alpha 渐变融进沉浸
-    /// 背景（同图强模糊底），照片与背景连成一片。
+    /// 照片底部融合 mask：多段缓出渐隐融进沉浸背景，
+    /// 消除底边横向分界线。
     private var photoMask: some View {
         LinearGradient(
             stops: [
                 .init(color: .black, location: 0),
-                .init(color: .black, location: 0.62),
-                .init(color: .black.opacity(0.35), location: 0.85),
-                .init(color: .clear, location: 1)
+                .init(color: .black, location: 0.48),
+                .init(color: .black.opacity(0.68), location: 0.66),
+                .init(color: .black.opacity(0.28), location: 0.82),
+                .init(color: .black.opacity(0.07), location: 0.92),
+                .init(color: .clear, location: 0.985)
             ],
             startPoint: .top,
             endPoint: .bottom
