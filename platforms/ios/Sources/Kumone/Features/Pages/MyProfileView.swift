@@ -12,6 +12,7 @@ import UIKit
 struct MyProfileView: View {
     @Environment(AccountStore.self) private var account
     @Environment(SettingsManager.self) private var settings
+    @Environment(AppSettings.self) private var appSettings
     @Environment(QQMusicSessionStore.self) private var qqMusic
     @State private var showSettings = false
     @State private var settingsTargetPage: SettingsView.SettingsPage?
@@ -585,7 +586,7 @@ struct MyProfileView: View {
         .clipShape(Circle())
         .overlay(
             Circle().strokeBorder(
-                isFront ? .primary.opacity(0.28) : .primary.opacity(0.10),
+                Color.primary.opacity(isFront ? 0.28 : 0.10),
                 lineWidth: isFront ? 1.5 : 1
             )
         )
@@ -1081,7 +1082,7 @@ struct MyProfileView: View {
 
     private var quickControlsGrid: some View {
         let tier = PowerConstraintPolicy.tierNow
-        let powerSavingOn = settings.powerSavingRenderEnabled
+        let powerSavingOn = appSettings.powerSavingRenderEnabled
         let tierText: String = {
             if powerSavingOn { return "省电已开 · 降频降载" }
             switch tier {
@@ -1107,7 +1108,7 @@ struct MyProfileView: View {
             // 1. 省电与温控（替换 EQ）：点击一键切省电，右上小钮直达电池用量
             Button {
                 Haptics.selectionHaptic()
-                settings.powerSavingRenderEnabled.toggle()
+                appSettings.powerSavingRenderEnabled.toggle()
             } label: {
                 controlTile(
                     icon: powerSavingOn || tier >= .fair ? "bolt.shield.fill" : "bolt.fill",

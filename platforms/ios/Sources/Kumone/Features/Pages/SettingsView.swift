@@ -48,12 +48,13 @@ struct MergedSettingsPage<First: View, Second: View>: View {
 /// FullScreenPopGestureInstaller 驱动系统 pop（只挂根页面一份，
 /// 不与系统边缘手势双重触发）。入口在「我的」页齿轮与 iPad 侧栏。
 struct SettingsSheetView: View {
+    var initialPage: SettingsView.SettingsPage? = nil
     // 只转发三个控制器引用（恒定），不观察 PlayerService 全量发布。
     private var player: PlayerService { PlayerService.shared }
 
     var body: some View {
         NavigationStack {
-            SettingsView()
+            SettingsView(initialPage: initialPage)
                 .appDestinations()
                 .background(FullScreenPopGestureInstaller())
         }
