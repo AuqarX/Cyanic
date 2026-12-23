@@ -912,8 +912,16 @@ final class HomeViewModel {
         guard let snapshot else { return false }
         if deferredSettledRequest == request { return false }
         if request.mode == .netease || request.platform == .wy {
-            if request.loggedIn, snapshot.likedSimilarTracks.isEmpty { return true }
+            if request.loggedIn,
+               snapshot.likedSimilarTracks.isEmpty || (snapshot.dailyFirstCover ?? "").isEmpty {
+                return true
+            }
         } else {
+            if request.platform == .tx,
+               QQMusicSessionStore.shared.isLoggedIn,
+               (snapshot.dailyFirstCover ?? "").isEmpty {
+                return true
+            }
             let hasSeeds = FavoritesStore.shared.tracks.contains {
                 ($0.source ?? "") == request.platform.rawValue
             }
@@ -1740,11 +1748,11 @@ final class HomeViewModel {
                                      variety: Bool, generation: Int) async {
         dailyRetryTask?.cancel()
         dailyRetryTask = nil
-        if dailyPlatform != platform {
+        if let previous = dailyPlatform, previous != platform {
             dailyTracks = []
             dailyFirstCover = nil
-            dailyPlatform = platform
         }
+        dailyPlatform = platform
         guard loggedIn else {
             removePending(.daily, generation: generation)
             return
@@ -1802,6 +1810,11 @@ final class HomeViewModel {
         guard generation == loadGeneration else { return }
         let delays: [Duration] = [.seconds(2), .seconds(5), .seconds(12)]
         guard attempt <= delays.count else {
+            if (dailyFirstCover ?? "").isEmpty, platform == .wy {
+                dailyFirstCover = recommendTracks.first?.album.picUrl
+                    ?? recommendPlaylists.first?.coverURL
+                    ?? lxRecommendPlaylists.first?.coverURL
+            }
             DiagnosticLogStore.shared.append(
                 level: .info, category: "推荐加载",
                 message: "每日推荐重试耗尽·保留现有封面",
