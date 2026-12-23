@@ -131,17 +131,22 @@ struct CompactQueueContent: View {
                     // 用户开始滚动后不再打扰（重试窗仅
                     // 打开后约 0.5 秒）。
                     .task {
-                        proxy.scrollTo("queue-current", anchor: .center)
+                        let target = player.currentIndex
+                        proxy.scrollTo(target, anchor: .center)
                         try? await Task.sleep(for: .milliseconds(150))
                         guard !Task.isCancelled else { return }
-                        proxy.scrollTo("queue-current", anchor: .center)
+                        proxy.scrollTo(target, anchor: .center)
                         try? await Task.sleep(for: .milliseconds(350))
                         guard !Task.isCancelled else { return }
-                        proxy.scrollTo("queue-current", anchor: .center)
+                        proxy.scrollTo(target, anchor: .center)
                     }
                     .onChange(of: locateRequest) { _, _ in
-                        withAnimation(Theme.Animation.springGentle) {
-                            proxy.scrollTo("queue-current", anchor: .center)
+                        let target = player.currentIndex
+                        proxy.scrollTo(target, anchor: .center)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                            withAnimation(Theme.Animation.springGentle) {
+                                proxy.scrollTo(target, anchor: .center)
+                            }
                         }
                     }
                 }
@@ -188,7 +193,6 @@ struct CompactQueueContent: View {
                     tint: .white.opacity(0.46),
                     dragState: dragState)
             }
-            .id("queue-current")
             // F4-18：当前行不再多加纵向 padding，
             // 与普通行同高，切歌不行高跳动。
             // fix232：当前行可拖（只改队列位置、播放
@@ -223,7 +227,6 @@ struct CompactQueueContent: View {
                     tint: .white.opacity(0.46),
                     dragState: dragState)
             }
-            .id(entry.position)
             .modifier(QueueDragRowChrome(
                 position: entry.position,
                 dragState: dragState,
@@ -522,10 +525,11 @@ struct QueueLocateCurrentButton: View {
                     .font(AppFont.font(.caption, weight: .semibold))
                     .foregroundStyle(Self.locateRed)
             }
-            .padding(.vertical, 2)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 4)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
         .accessibilityLabel("定位当前播放歌曲")
     }
 }

@@ -200,17 +200,22 @@ struct QueuePanel: View {
                     // 大队列目标未物化时首帧后两次重试
                     // （约 0.5 秒窗），任务随面板消失取消。
                     .task {
-                        proxy.scrollTo("queue-panel-current", anchor: .center)
+                        let target = player.currentIndex
+                        proxy.scrollTo(target, anchor: .center)
                         try? await Task.sleep(for: .milliseconds(150))
                         guard !Task.isCancelled else { return }
-                        proxy.scrollTo("queue-panel-current", anchor: .center)
+                        proxy.scrollTo(target, anchor: .center)
                         try? await Task.sleep(for: .milliseconds(350))
                         guard !Task.isCancelled else { return }
-                        proxy.scrollTo("queue-panel-current", anchor: .center)
+                        proxy.scrollTo(target, anchor: .center)
                     }
                     .onChange(of: locateRequest) { _, _ in
-                        withAnimation(Theme.Animation.springGentle) {
-                            proxy.scrollTo("queue-panel-current", anchor: .center)
+                        let target = player.currentIndex
+                        proxy.scrollTo(target, anchor: .center)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                            withAnimation(Theme.Animation.springGentle) {
+                                proxy.scrollTo(target, anchor: .center)
+                            }
                         }
                     }
                 }
@@ -266,7 +271,6 @@ struct QueuePanel: View {
                 tint: .secondary,
                 dragState: dragState)
         }
-        .id(isCurrent ? "queue-panel-current" : "queue-panel-\(entry.position)")
         .modifier(QueueDragRowChrome(
             position: entry.position,
             dragState: dragState,
