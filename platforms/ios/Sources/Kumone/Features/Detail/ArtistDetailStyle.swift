@@ -737,9 +737,9 @@ private struct DetailScrollBlurAura: View {
                 .drawingGroup()
                 .scaleEffect(12 * 1.3)
                 .saturation(1.22)
-                .overlay(isLight ? Color.white.opacity(0.22) : Color.black.opacity(0.20))
             }
             .frame(width: size.width, height: size.height)
+            .overlay(isLight ? Color.white.opacity(0.22) : Color.black.opacity(0.20))
             .scaleEffect(pullScale, anchor: .top)
             .clipped()
             .offset(y: driftY)
