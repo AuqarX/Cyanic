@@ -319,7 +319,7 @@ struct MeloXPlayerBackgroundView: View, Equatable {
         if PowerConstraintPolicy.isConstrained(
             lowPower: isLowPowerModeEnabled,
             thermalState: thermalState,
-            appPowerSaving: settings.powerSavingRenderEnabled
+            appPowerSaving: settings.powerSavingRenderEnabled || settings.globalPowerSavingEnabled
         ) {
             configuration.preferredFramesPerSecond = min(
                 configuration.preferredFramesPerSecond,

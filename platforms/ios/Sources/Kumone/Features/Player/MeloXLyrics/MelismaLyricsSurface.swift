@@ -315,16 +315,13 @@ struct MelismaSurfaceUpdater {
     /// timelines; the fix225 static-frame hold overlays
     /// on top of this cap. The default lyric rate
     /// is 120 (fix254 restored the ProMotion
-    /// default), so the surface defaults to the
-    /// native-rate 0; only an explicit lower user
-    /// setting or the constraint cap lowers it.
+    /// Excluded from power-saving / thermal frame rate caps
+    /// so lyric line scrolling always runs at `effectiveRate`
+    /// (0 = native ProMotion at 120).
     private static func energyCappedFPSCap(
         effectiveRate: LyricsRefreshRate
     ) -> Int {
-        if ProcessInfo.processInfo.thermalState == .critical {
-            return 15
-        }
-        return effectiveRate == .fps120 ? 0 : effectiveRate.rawValue
+        effectiveRate == .fps120 ? 0 : effectiveRate.rawValue
     }
 
     /// 长间奏判定（fix223 F5）：无逐字推进的长

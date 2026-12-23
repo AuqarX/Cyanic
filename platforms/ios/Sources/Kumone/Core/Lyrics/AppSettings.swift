@@ -265,6 +265,8 @@ final class AppSettings {
             "cyanic.playerBackgroundMotionIntensity"
         static let playerBackgroundRenderQuality =
             "cyanic.playerBackgroundRenderQuality"
+        static let globalPowerSavingEnabled =
+            "cyanic.globalPowerSavingEnabled"
         static let powerSavingRenderEnabled =
             "cyanic.powerSavingRenderEnabled"
         static let playerBackgroundSaturation =
@@ -1040,9 +1042,21 @@ final class AppSettings {
     /// 电量、热状态 serious 同列受限判定
     /// （`PowerConstraintPolicy` 单一来源）——渲
     /// 染面降档（背景 12fps、歌词 30fps、像素
-    /// 预算封顶）且非必要分析/预取延迟。默认关，
-    /// 正常态渲染与改前一致。存储键与策略直读
-    /// 的 UserDefaults 键同名（didSet 落盘）。
+    /// 全局省电（「我的」页「省电与温控」开关）：控制
+    /// Cyanic 全局受限分档（分析/预取延迟、进度条/高刷
+    /// 降档、LA/JS/网络节流及播放页渲染）。默认关。
+    var globalPowerSavingEnabled: Bool {
+        didSet {
+            defaults.set(
+                globalPowerSavingEnabled,
+                forKey: Key.globalPowerSavingEnabled
+            )
+        }
+    }
+
+    /// 播放页省电渲染（设置页「省电渲染」开关）：仅控
+    /// 制播放页背景帧率与像素预算封顶，不影响全局其它
+    /// 模块。默认关。
     var powerSavingRenderEnabled: Bool {
         didSet {
             defaults.set(
@@ -1612,6 +1626,9 @@ final class AppSettings {
                 forKey: Key.playerBackgroundRenderQuality
             ) ?? ""
         ) ?? Self.defaultPlayerBackgroundRenderQuality
+        globalPowerSavingEnabled = defaults.object(
+            forKey: Key.globalPowerSavingEnabled
+        ) as? Bool ?? false
         powerSavingRenderEnabled = defaults.object(
             forKey: Key.powerSavingRenderEnabled
         ) as? Bool ?? false
@@ -1790,6 +1807,7 @@ final class AppSettings {
             Self.defaultPlayerBackgroundStyle
         playerBackgroundRenderQuality =
             Self.defaultPlayerBackgroundRenderQuality
+        globalPowerSavingEnabled = false
         powerSavingRenderEnabled = false
         playerBackgroundMotionIntensity =
             Self.defaultPlayerBackgroundMotionIntensity

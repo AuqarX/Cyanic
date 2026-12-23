@@ -189,7 +189,7 @@ struct NowPlayingAppleMusicBackground: View {
         PowerConstraintPolicy.isConstrained(
             lowPower: isLowPowerModeEnabled,
             thermalState: thermalState,
-            appPowerSaving: settings.powerSavingRenderEnabled
+            appPowerSaving: settings.powerSavingRenderEnabled || settings.globalPowerSavingEnabled
         )
     }
 

@@ -1082,9 +1082,9 @@ struct MyProfileView: View {
 
     private var quickControlsGrid: some View {
         let tier = PowerConstraintPolicy.tierNow
-        let powerSavingOn = appSettings.powerSavingRenderEnabled
+        let powerSavingOn = appSettings.globalPowerSavingEnabled
         let tierText: String = {
-            if powerSavingOn { return "省电已开 · 降频降载" }
+            if powerSavingOn { return "全局省电已开 · 降频降载" }
             switch tier {
             case .normal: return "正常 · 全速"
             case .fair: return "微热 · 自动降载"
@@ -1108,7 +1108,7 @@ struct MyProfileView: View {
             // 1. 省电与温控（替换 EQ）：点击一键切省电，右上小钮直达电池用量
             Button {
                 Haptics.selectionHaptic()
-                appSettings.powerSavingRenderEnabled.toggle()
+                appSettings.globalPowerSavingEnabled.toggle()
             } label: {
                 controlTile(
                     icon: powerSavingOn || tier >= .fair ? "bolt.shield.fill" : "bolt.fill",

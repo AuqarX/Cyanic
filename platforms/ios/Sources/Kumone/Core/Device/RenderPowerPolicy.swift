@@ -7,14 +7,12 @@ import Foundation
 /// 面口径漂移（91vrvd `DisplayRefreshPolicy`
 /// 的 `isConstrained` 同口径）。
 ///
-/// 应用内开关的存储键与 `AppSettings` 共用：设置
-/// 面经 `AppSettings.powerSavingRenderEnabled`
-/// 读写（didSet 落盘同键），非 MainActor 的调用
-/// 方（预取器、PlayerService 门控）经本策略直读
-/// UserDefaults，任一隔离域都读到同一真值。
+/// 应用内全局省电开关的存储键与 `AppSettings.globalPowerSavingEnabled`
+/// 共用（我的页「省电与温控」）；设置页的「省电渲染」
+/// (`AppSettings.powerSavingRenderEnabled`) 仅控制播放页渲染。
 enum PowerConstraintPolicy {
     static let appPowerSavingDefaultsKey =
-        "cyanic.powerSavingRenderEnabled"
+        "cyanic.globalPowerSavingEnabled"
 
     static func isConstrained(
         lowPower: Bool,
