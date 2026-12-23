@@ -369,6 +369,7 @@ struct LXPlaylistDetailView: View {
         .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
         .environment(\.detailInk, effectiveIsLight ? .black : .white)
         .publishDetailBackdrop(isLight: effectiveIsLight)
+        .detailScrollAuraHost()
         .artistNavigationChromeHidden()
         .onChange(of: searchExpanded) { _, expanded in
             // 搜索展开即保障曲目补齐（build131）。

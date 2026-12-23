@@ -651,7 +651,6 @@ public struct IOSMainWindow: View {
                             in: playerTransitionNamespace
                         )
                     )
-                    .statusBarHidden(true)
             }
     }
 

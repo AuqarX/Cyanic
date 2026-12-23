@@ -73,6 +73,7 @@ extension View {
 
 private struct DetailFullBleedScrollModifier: ViewModifier {
     @Binding var topInset: CGFloat
+    @Environment(\.detailScrollAuraState) private var scrollAura
 
     func body(content: Content) -> some View {
         content
@@ -83,6 +84,7 @@ private struct DetailFullBleedScrollModifier: ViewModifier {
             // 位置起手纵滑都有跟手反馈，不再像滑不动。
             .scrollBounceBehavior(.always)
             .detailTopInsetReporter(topInset: $topInset)
+            .detailScrollOffsetReporter(scrollAura: scrollAura)
             #if os(iOS)
             // 滚动区帧忽略底部容器安全区后，内容底部 inset
             // 一并丢失，末尾分区会被底栏+迷你栏压住（#123
@@ -90,6 +92,54 @@ private struct DetailFullBleedScrollModifier: ViewModifier {
             // 边距补回底栏与 accessory 的占位。
             .contentMargins(.bottom, 120, for: .scrollContent)
             #endif
+    }
+}
+
+@MainActor
+@Observable
+final class DetailScrollAuraState {
+    var offsetY: CGFloat = 0
+}
+
+private struct DetailScrollAuraStateKey: EnvironmentKey {
+    static let defaultValue: DetailScrollAuraState? = nil
+}
+
+extension EnvironmentValues {
+    var detailScrollAuraState: DetailScrollAuraState? {
+        get { self[DetailScrollAuraStateKey.self] }
+        set { self[DetailScrollAuraStateKey.self] = newValue }
+    }
+}
+
+private struct DetailScrollAuraHostModifier: ViewModifier {
+    @State private var scrollAura = DetailScrollAuraState()
+
+    func body(content: Content) -> some View {
+        content.environment(\.detailScrollAuraState, scrollAura)
+    }
+}
+
+extension View {
+    func detailScrollAuraHost() -> some View {
+        modifier(DetailScrollAuraHostModifier())
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func detailScrollOffsetReporter(scrollAura: DetailScrollAuraState?) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *), let scrollAura {
+            onScrollGeometryChange(for: CGFloat.self, of: { geometry in
+                geometry.contentOffset.y + geometry.contentInsets.top
+            }) { _, offset in
+                if abs(scrollAura.offsetY - offset) > 0.5 {
+                    scrollAura.offsetY = offset
+                }
+            }
+        } else {
+            self
+        }
     }
 }
 
@@ -565,6 +615,12 @@ struct ArtistFusedBackground: View {
                         .scaleEffect(12 * 1.3)
                         .brightness(forcesDarkBackdrop ? -0.12 : (forcesLightBackdrop ? 0.12 : 0))
                         .saturation(forcesDarkBackdrop || forcesLightBackdrop ? 1.05 : 1.15)
+                } else if let imageURL, isQQSolidStyle {
+                    DetailScrollBlurAura(
+                        imageURL: imageURL,
+                        isLight: effectiveIsLight,
+                        size: geometry.size
+                    )
                 }
 
                 // QQ 纯色底不叠压罩：取色渐变本身已按
@@ -642,6 +698,68 @@ struct ArtistFusedBackground: View {
     }
 }
 
+/// 详情页随滚动联动的顶部模糊光晕（Apple Music 式）：
+/// - 静止/微滑时在顶部保留封面强模糊光晕并向下渐融进取色底；
+/// - 下拉时同步弹性放大，不露白边；
+/// - 上滑进入列表区（100–360pt）后平滑淡出，只留干净底色。
+/// 仅本子视图读取 DetailScrollAuraState，详情页 body 与曲目列表不随滚动重算。
+private struct DetailScrollBlurAura: View {
+    let imageURL: URL
+    let isLight: Bool
+    let size: CGSize
+
+    @Environment(\.detailScrollAuraState) private var scrollAura
+
+    var body: some View {
+        let offsetY = scrollAura?.offsetY ?? 0
+        let fade = 1 - min(max((offsetY - 100) / 260, 0), 1)
+        if fade > 0.002 {
+            let pullScale: CGFloat = offsetY < 0 ? 1 + min(-offsetY / 360, 0.25) : 1
+            let driftY: CGFloat = offsetY > 0 ? -min(offsetY * 0.18, 56) : 0
+
+            ZStack {
+                CachedAsyncImage(
+                    url: imageURL.absoluteString.resizedImageURL(1024) ?? imageURL,
+                    animated: false,
+                    maxPixelSize: 256
+                ) {
+                    if let seed = ImageCache.shared.cachedImageVariant(for: imageURL) {
+                        Image(platformImage: seed)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    } else {
+                        Color.clear
+                    }
+                }
+                .frame(width: max(size.width / 12, 1), height: max(size.height / 12, 1))
+                .clipped()
+                .blur(radius: 15)
+                .drawingGroup()
+                .scaleEffect(12 * 1.3)
+                .saturation(1.22)
+            }
+            .frame(width: size.width, height: size.height)
+            .overlay(isLight ? Color.white.opacity(0.22) : Color.black.opacity(0.20))
+            .scaleEffect(pullScale, anchor: .top)
+            .clipped()
+            .offset(y: driftY)
+            .mask {
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black.opacity(0.78), location: 0.28),
+                        .init(color: .black.opacity(0.22), location: 0.56),
+                        .init(color: .clear, location: 0.76)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .opacity(fade)
+        }
+    }
+}
+
 // MARK: - Hero
 
 /// 下拉封面放大回弹（fix263，QQ 式）：Hero 顶边被
@@ -649,19 +767,21 @@ struct ArtistFusedBackground: View {
 /// 随滚动回弹自然恢复；正常滚动不放大。只读全局
 /// 帧位置，不参与布局，不拦截手势。
 struct DetailOverscrollZoomModifier: ViewModifier {
-    @State private var overscroll: CGFloat = 0
+    @Environment(\.detailScrollAuraState) private var scrollAura
+    @State private var height: CGFloat = 400
 
     func body(content: Content) -> some View {
+        let pull = min(max(-(scrollAura?.offsetY ?? 0), 0), 220)
+        let scale = 1 + pull / max(height, 1)
         content
-            .scaleEffect(1 + min(max(overscroll, 0), 120) / 600, anchor: .top)
+            .scaleEffect(scale, anchor: .top)
+            .offset(y: -pull)
             .background {
                 GeometryReader { geometry in
                     Color.clear
-                        .onChange(of: geometry.frame(in: .global).minY) { _, newValue in
-                            overscroll = newValue
-                        }
-                        .onAppear {
-                            overscroll = geometry.frame(in: .global).minY
+                        .onAppear { height = geometry.size.height }
+                        .onChange(of: geometry.size.height) { _, newValue in
+                            height = newValue
                         }
                 }
             }
@@ -781,15 +901,17 @@ struct ArtistHeroView: View {
             .detailOverscrollZoom()
     }
 
-    /// 照片底部融合 mask：下部 alpha 渐变融进沉浸
-    /// 背景（同图强模糊底），照片与背景连成一片。
+    /// 照片底部融合 mask：多段缓出渐隐融进沉浸背景，
+    /// 消除底边横向分界线。
     private var photoMask: some View {
         LinearGradient(
             stops: [
                 .init(color: .black, location: 0),
-                .init(color: .black, location: 0.62),
-                .init(color: .black.opacity(0.35), location: 0.85),
-                .init(color: .clear, location: 1)
+                .init(color: .black, location: 0.48),
+                .init(color: .black.opacity(0.68), location: 0.66),
+                .init(color: .black.opacity(0.28), location: 0.82),
+                .init(color: .black.opacity(0.07), location: 0.92),
+                .init(color: .clear, location: 0.985)
             ],
             startPoint: .top,
             endPoint: .bottom

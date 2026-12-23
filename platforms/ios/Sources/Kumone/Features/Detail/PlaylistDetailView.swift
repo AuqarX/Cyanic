@@ -445,6 +445,7 @@ struct PlaylistDetailView: View {
         .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
         .environment(\.detailInk, effectiveIsLight ? .black : .white)
         .publishDetailBackdrop(isLight: effectiveIsLight)
+        .detailScrollAuraHost()
         .artistNavigationChromeHidden()
         .task(id: "\(playlistID)-\(LXCatalogPlatform.wy.isPluginAvailable)") {
             await model.load()

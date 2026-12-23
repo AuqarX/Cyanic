@@ -297,6 +297,10 @@ private struct MiniPlayerBarContent: View, Equatable {
         .offset(x: dragOffset)
         .frame(maxWidth: .infinity)
         .contentShape(.rect)
+        .matchedTransitionSource(
+            id: artworkTransitionID,
+            in: artworkTransitionNamespace
+        )
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
@@ -363,10 +367,6 @@ private struct MiniPlayerBarContent: View, Equatable {
             .aspectRatio(1, contentMode: .fit)
             .frame(width: artworkSize, height: artworkSize)
             .clipShape(.rect(cornerRadius: Theme.Radius.small))
-            .matchedTransitionSource(
-                id: artworkTransitionID,
-                in: artworkTransitionNamespace
-            )
             .accessibilityHidden(true)
     }
 

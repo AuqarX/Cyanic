@@ -106,13 +106,10 @@ struct NowPlayingWidgetState: Codable, Sendable {
     /// 与 HomeWidgetStatePublisher.heartbeatInterval 同口径，
     /// 两侧须同步修改。fix234：30→15，配合新鲜度窗收紧，
     /// 划掉后台后冻结时限由约 75 秒降到约 40 秒。
-    static let heartbeatInterval: TimeInterval = 10
+    static let heartbeatInterval: TimeInterval = 30
     /// 新鲜度窗（秒）：播放中状态的 updatedEpoch 距今达到
-    /// 此值即判过期（约 4 个心跳周期，容两次漏拍）。
-    /// fix234：75→40。旧窗下划掉后台后进度最长假跑
-    /// 75 秒、叠加截止重读竞态可达约 105 秒（用户
-    /// 2026-12-22 09:30 实测仍在跑）。
-    static let freshnessWindow: TimeInterval = 40
+    /// 此值即判过期（约 3 个心跳周期）。
+    static let freshnessWindow: TimeInterval = 90
     /// 曲终宽限（秒）：投影曲终后 app 应已发布下一首或
     /// 暂停态，宽限内不判过期。
     static let endGrace: TimeInterval = 15
