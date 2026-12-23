@@ -104,7 +104,7 @@ final class HomeWidgetStatePublisher {
     // 两侧须同步修改。
     // fix234：30→15，与扩展侧新鲜度窗 40 秒配套，
     // 划掉后台后冻结时限约 40 秒（旧口径约 75–105 秒）。
-    private static let heartbeatInterval: TimeInterval = 10
+    private static let heartbeatInterval: TimeInterval = 30
     private var heartbeatTask: Task<Void, Never>?
     // fix244：心跳写失败重试防重入 + 安全 reload
     // 拍计数（见 heartbeatTick 尾）。
@@ -200,7 +200,7 @@ final class HomeWidgetStatePublisher {
                 // 最坏拍距 11 秒，窗内至少落 3 拍。
                 try? await Task.sleep(
                     for: .seconds(Self.heartbeatInterval),
-                    tolerance: .seconds(1))
+                    tolerance: .seconds(5))
                 guard let self, !Task.isCancelled else { return }
                 await self.heartbeatTick()
             }

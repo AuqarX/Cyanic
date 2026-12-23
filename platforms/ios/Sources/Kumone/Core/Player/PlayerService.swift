@@ -3182,7 +3182,10 @@ final class PlayerService {
         // current line's compact text overflows and is still
         // travelling; the controller additionally drops pushes whose
         // scroll distance barely moved.
+        let inBackground = UIApplication.shared.applicationState == .background
         let heartbeatDue = isPlaying
+            && !inBackground
+            && !PowerConstraintPolicy.isConstrainedNow
             && lyricsLiveActivityController.needsCompactScrollHeartbeat
             && Date().timeIntervalSince(lastLiveActivityPushAt)
                 >= Self.liveActivityHeartbeatInterval
