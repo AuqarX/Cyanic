@@ -172,9 +172,6 @@ struct SettingsView: View {
     private var settingsHome: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Spacing.huge) {
-                if isAccountRowVisible {
-                    accountRow
-                }
                 if trimmedQuery.isEmpty {
                     ForEach(Self.sections) { section in
                         settingsSection(section.title) {

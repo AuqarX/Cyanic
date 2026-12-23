@@ -71,9 +71,14 @@ struct AccountSyncView: View {
                 // 的更新检查保留（网易云经 refreshLibrary
                 // 的镜像同步、QQ 经歌单货架打开时的
                 // refreshMirrored），本页不再有选择入口。
-                if account.isLoggedIn {
+                if account.isLoggedIn || qqMusic.isLoggedIn {
                     listeningSyncHeading
-                    syncCard
+                    if account.isLoggedIn {
+                        syncCard
+                    }
+                    if qqMusic.isLoggedIn {
+                        qqSyncCard
+                    }
                 }
 
                 PlayerClearanceSpacer()
@@ -84,7 +89,7 @@ struct AccountSyncView: View {
         .background { accountPageFill.ignoresSafeArea() }
         .navigationTitle("账号同步")
         .toolbar {
-            if account.isLoggedIn {
+            if account.isLoggedIn || qqMusic.isLoggedIn {
                 #if os(iOS)
                 ToolbarItem(placement: .navigationBarTrailing) { refreshToolbarButton }
                 #else
@@ -92,8 +97,8 @@ struct AccountSyncView: View {
                 #endif
             }
         }
-        .task(id: account.isLoggedIn) {
-            if account.isLoggedIn { await refresh() }
+        .task(id: "\(account.isLoggedIn)-\(qqMusic.isLoggedIn)") {
+            if account.isLoggedIn || qqMusic.isLoggedIn { await refresh() }
         }
         // 登录成功反馈只在本页发起过登录时庆祝：冷启动
         // bootstrap 补齐登录态的翻转不误报。
@@ -337,6 +342,12 @@ struct AccountSyncView: View {
 
     private var syncCard: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
+            HStack(spacing: Theme.Spacing.sm) {
+                PlatformGlyph(platform: .wy, size: 14)
+                    .foregroundStyle(.primary)
+                Text("网易云音乐")
+                    .font(AppFont.font(.subheadline, weight: .semibold))
+            }
             HStack(spacing: Theme.Spacing.lg) {
                 syncMetric(title: "本机已提交", value: syncStore.formattedDuration)
                 syncMetric(title: "歌曲数", value: "\(syncStore.syncedTrackCount)")
@@ -371,6 +382,62 @@ struct AccountSyncView: View {
         .background(accountCardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
     }
 
+    private var qqSyncCard: some View {
+        let snap = QQDurationReporter.shared.currentSyncSnapshot()
+        let todayText = Self.formatSyncDuration(snap.todaySeconds)
+        let officialTotalText = qqMusic.officialTotalSeconds.map(Self.formatSyncDuration) ?? "—"
+        let statusText = qqMusic.isLoggedIn ? "已连接" : "未登录"
+
+        return VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
+            HStack(spacing: Theme.Spacing.sm) {
+                PlatformGlyph(platform: .tx, size: 14)
+                    .foregroundStyle(.primary)
+                Text("QQ 音乐")
+                    .font(AppFont.font(.subheadline, weight: .semibold))
+            }
+            HStack(spacing: Theme.Spacing.lg) {
+                syncMetric(title: "今日已上报", value: todayText)
+                syncMetric(title: "云端累计", value: officialTotalText)
+                syncMetric(title: "状态", value: statusText)
+            }
+            if let weekSec = qqMusic.officialReportWeekSeconds {
+                let weekText = Self.formatSyncDuration(weekSec)
+                let countSuffix = qqMusic.officialReportWeekCount.map { "（\($0) 首）" } ?? ""
+                Text("QQ 音乐本周云端听歌：\(weekText)\(countSuffix)")
+                    .font(AppFont.font(.caption))
+                    .foregroundStyle(.secondary)
+            }
+            Text("播放 QQ 音乐曲目达到有效时长后，Cyanic 会通过官方时长接口自动上报实际收听秒数，云端累计以 QQ 音乐官方返回为准。")
+                .font(AppFont.font(.caption))
+                .foregroundStyle(.secondary)
+
+            if let date = snap.lastSyncedAt {
+                Text("最近上报 " + sharedRelativeDateFormatter.localizedString(for: date, relativeTo: .now))
+                    .font(AppFont.font(.caption2))
+                    .foregroundStyle(.tertiary)
+            } else {
+                Text("播放达到有效时长后会自动上报")
+                    .font(AppFont.font(.caption2))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(Theme.Spacing.page)
+        .background(accountCardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
+    }
+
+    private static func formatSyncDuration(_ seconds: Int) -> String {
+        guard seconds > 0 else { return "0 分钟" }
+        let minutes = seconds / 60
+        if minutes >= 60 {
+            let hours = Double(seconds) / 3600.0
+            return String(format: "%.1f 小时", hours)
+        }
+        if minutes >= 1 {
+            return "\(minutes) 分钟"
+        }
+        return "\(seconds) 秒"
+    }
+
     private func syncMetric(title: String, value: String) -> some View {
         return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             Text(value)
@@ -385,14 +452,19 @@ struct AccountSyncView: View {
     }
 
     private func refresh() async {
-        guard account.isLoggedIn else { return }
         isRefreshing = true
         defer { isRefreshing = false }
 
-        // Refresh the account first so the sync metrics use the
-        // current profile after login or account switching.
-        await account.bootstrap()
-        guard account.isLoggedIn, let uid = account.profile?.userId else { return }
-        await syncStore.refreshRemoteRecords(uid: uid)
+        if account.isLoggedIn {
+            // Refresh the account first so the sync metrics use the
+            // current profile after login or account switching.
+            await account.bootstrap()
+            if account.isLoggedIn, let uid = account.profile?.userId {
+                await syncStore.refreshRemoteRecords(uid: uid)
+            }
+        }
+        if qqMusic.isLoggedIn {
+            await qqMusic.refreshProfile()
+        }
     }
 }

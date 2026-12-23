@@ -2496,6 +2496,29 @@ final class QQDurationReporter {
         let current = dailyReportedSeconds()
         defaults.set(Self.dailyDateKey(), forKey: "qq.reportDailyDate")
         defaults.set(current + seconds, forKey: "qq.reportDailySeconds")
+        let total = defaults.integer(forKey: "qq.reportTotalSeconds")
+        defaults.set(total + seconds, forKey: "qq.reportTotalSeconds")
+        let tracks = defaults.integer(forKey: "qq.reportTrackCount")
+        defaults.set(tracks + 1, forKey: "qq.reportTrackCount")
+        defaults.set(Date().timeIntervalSince1970, forKey: "qq.reportLastSyncedAt")
+    }
+
+    struct SyncSnapshot: Sendable {
+        let todaySeconds: Int
+        let totalSeconds: Int
+        let trackCount: Int
+        let lastSyncedAt: Date?
+    }
+
+    func currentSyncSnapshot() -> SyncSnapshot {
+        let defaults = UserDefaults.standard
+        let lastTS = defaults.double(forKey: "qq.reportLastSyncedAt")
+        return SyncSnapshot(
+            todaySeconds: dailyReportedSeconds(),
+            totalSeconds: defaults.integer(forKey: "qq.reportTotalSeconds"),
+            trackCount: defaults.integer(forKey: "qq.reportTrackCount"),
+            lastSyncedAt: lastTS > 0 ? Date(timeIntervalSince1970: lastTS) : nil
+        )
     }
 
     private static func dailyDateKey() -> String {

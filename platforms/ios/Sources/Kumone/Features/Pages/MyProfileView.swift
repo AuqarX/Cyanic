@@ -14,6 +14,7 @@ struct MyProfileView: View {
     @Environment(SettingsManager.self) private var settings
     @Environment(QQMusicSessionStore.self) private var qqMusic
     @State private var showSettings = false
+    @State private var settingsTargetPage: SettingsView.SettingsPage?
     /// 插件登录路由目标（PluginLoginRouting，阶段4
     /// 插件单路）：插件活跃时登录触发置此值弹插件
     /// 登录页；无插件时经 openLogin 落账号页未启用
@@ -112,12 +113,7 @@ struct MyProfileView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.Spacing.page) {
-                // 平台切换后强制重建整段主页，避免 SwiftUI
-                // 复用上一平台的歌单/头像状态，出现「已经是
-                // 新平台但还显示旧歌单」。横滑区自带左右留白，
-                // 故整栈不加水平 padding，各分区自行内缩。
                 platformHome
-                    .id(activeProfilePlatform.rawValue)
                 PlayerClearanceSpacer()
             }
             .padding(.top, Theme.Spacing.lg)
@@ -176,6 +172,10 @@ struct MyProfileView: View {
             // sheet 不继承沉浸翻转色：设置是外观控制面，
             // 保持 App 原始深浅（与深浅按钮隔离同法）。
             SettingsSheetView()
+                .environment(\.colorScheme, colorScheme)
+        }
+        .sheet(item: $settingsTargetPage) { page in
+            SettingsSheetView(initialPage: page)
                 .environment(\.colorScheme, colorScheme)
         }
         .sheet(item: $pluginLoginTarget) { target in
@@ -327,18 +327,16 @@ struct MyProfileView: View {
             return
         }
         if let index = loggedInPlatforms.firstIndex(of: activeProfilePlatform) {
-            selectProfilePlatform(loggedInPlatforms[(index + 1) % loggedInPlatforms.count])
+            withAnimation(.spring(response: 0.48, dampingFraction: 0.78)) {
+                selectProfilePlatform(loggedInPlatforms[(index + 1) % loggedInPlatforms.count])
+            }
         } else {
-            selectProfilePlatform(first)
+            withAnimation(.spring(response: 0.48, dampingFraction: 0.78)) {
+                selectProfilePlatform(first)
+            }
         }
     }
 
-    /// A 个人主页式结构（#123 定版，#124 平台切换改回
-    /// 头像右下玻璃圆钮）：沉浸账号卡 → 四入口 → 听歌
-    /// 报告卡 → 我的歌单横滑 →
-    /// 收藏歌手横滑。资料库保留全量管理（排序/筛选/新建/
-    /// 导入），本页歌单/歌手为快捷入口，「查看全部」回
-    /// 资料库对应段或专属歌手列表页。
     @ViewBuilder
     private var platformHome: some View {
         switch activeProfilePlatform {
@@ -356,8 +354,7 @@ struct MyProfileView: View {
         }
         quickEntries
         reportCard
-        playlistsRail
-        artistsRail
+        quickControlsGrid
     }
 
     private var neteaseProfile: some View {
@@ -464,32 +461,8 @@ struct MyProfileView: View {
         login: @escaping () -> Void
     ) -> some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.page) {
-            HStack(alignment: .center, spacing: Theme.Spacing.xxl) {
-                Group {
-                    if loggedIn, let avatar {
-                        CachedAsyncImage(url: avatar.resizedImageURL(384)) {
-                            PlatformMarkPlaceholder(platform: platform, size: 72)
-                        }
-                    } else if platform == .wy {
-                        Image(systemName: "person.crop.circle.fill")
-                            .resizable().scaledToFit().foregroundStyle(.secondary)
-                    } else {
-                        PlatformMarkPlaceholder(platform: platform, size: 72)
-                    }
-                }
-                .frame(width: 72, height: 72)
-                .clipShape(Circle())
-                .overlay(Circle().strokeBorder(.primary.opacity(0.14), lineWidth: 1))
-                .contentShape(Circle())
-                .onTapGesture { avatarAction() }
-                .accessibilityLabel("切换音乐平台，当前\(title)")
-                .overlay(alignment: .bottomTrailing) {
-                    // 圆钮命中框 44pt、视觉圆居中：offset
-                    // 11.5 使视觉圆心与 27pt 框时一致（贴
-                    // 头像右下边缘）。
-                    platformBall(current: platform)
-                        .offset(x: 11.5, y: 11.5)
-                }
+            HStack(alignment: .center, spacing: Theme.Spacing.lg) {
+                dualPlatformAvatar(activePlatform: platform, avatarAction: avatarAction)
 
                 VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                     HStack(spacing: Theme.Spacing.sm) {
@@ -505,10 +478,6 @@ struct MyProfileView: View {
                                 .background(Theme.accent.opacity(0.14), in: Capsule())
                         }
                     }
-                    Text("\(title) · \(loggedIn ? "已登录" : "未登录")")
-                        .font(AppFont.font(size: 12.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
                     if loggedIn, let membershipBadge {
                         ProfileCardMembershipBadge(badge: membershipBadge)
                     } else if let membershipText {
@@ -525,7 +494,9 @@ struct MyProfileView: View {
                     }
                 }
                 Spacer(minLength: Theme.Spacing.none)
-                if !loggedIn {
+                if loggedIn {
+                    activePlatformBadge(platform: platform, title: title)
+                } else {
                     Button(action: login) {
                         Label("登录", systemImage: "person.badge.plus")
                             .font(AppFont.font(size: 12.5, weight: .semibold))
@@ -549,18 +520,83 @@ struct MyProfileView: View {
         // 卡面背景只作玻璃面（fix213）：空白区无入口
         // 控件，点按不进任何页面。
         .background { profileCardGlass }
-        .overlay(alignment: .topTrailing) {
-            // 右上角灰色小字提示（fix184）：头像点按
-            // 切换平台的入口说明，纯文本不参与命中。
-            Text("点击头像切换平台")
-                .font(AppFont.font(size: 11))
-                .foregroundStyle(.secondary)
-                .padding(.top, Theme.Spacing.sm)
-                .padding(.trailing, Theme.Spacing.page)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        }
         .padding(.horizontal, Theme.Spacing.page)
+    }
+
+    /// 双平台交叉叠放头像：当前平台压在前方高亮，另一平台
+    /// 压暗退居后方；点按时两枚头像呈轨道旋转交互交换上下层。
+    @ViewBuilder
+    private func dualPlatformAvatar(
+        activePlatform: LXCatalogPlatform,
+        avatarAction: @escaping () -> Void
+    ) -> some View {
+        let wyActive = activePlatform != .tx
+        ZStack {
+            avatarCircle(
+                platform: .wy,
+                avatarURL: account.isLoggedIn ? account.profile?.avatarUrl : nil,
+                loggedIn: account.isLoggedIn,
+                isFront: wyActive
+            )
+            .offset(x: wyActive ? -7 : 11, y: 0)
+            .scaleEffect(wyActive ? 1.0 : 0.80)
+            .rotationEffect(.degrees(wyActive ? 0 : 14))
+            .opacity(wyActive ? 1.0 : 0.60)
+            .brightness(wyActive ? 0 : -0.18)
+            .zIndex(wyActive ? 2 : 1)
+
+            avatarCircle(
+                platform: .tx,
+                avatarURL: qqMusic.isLoggedIn ? qqMusic.avatarURL : nil,
+                loggedIn: qqMusic.isLoggedIn,
+                isFront: !wyActive
+            )
+            .offset(x: !wyActive ? -7 : 11, y: 0)
+            .scaleEffect(!wyActive ? 1.0 : 0.80)
+            .rotationEffect(.degrees(!wyActive ? 0 : -14))
+            .opacity(!wyActive ? 1.0 : 0.60)
+            .brightness(!wyActive ? 0 : -0.18)
+            .zIndex(!wyActive ? 2 : 1)
+        }
+        .frame(width: 78, height: 60)
+        .contentShape(Rectangle())
+        .onTapGesture { avatarAction() }
+        .animation(.spring(response: 0.48, dampingFraction: 0.78), value: activePlatform)
+        .accessibilityLabel("切换音乐平台，当前\(activePlatform.displayName)")
+    }
+
+    @ViewBuilder
+    private func avatarCircle(
+        platform: LXCatalogPlatform,
+        avatarURL: String?,
+        loggedIn: Bool,
+        isFront: Bool
+    ) -> some View {
+        Group {
+            if loggedIn, let avatarURL {
+                CachedAsyncImage(url: avatarURL.resizedImageURL(384)) {
+                    PlatformMarkPlaceholder(platform: platform, size: 62)
+                }
+            } else {
+                PlatformMarkPlaceholder(platform: platform, size: 62)
+            }
+        }
+        .frame(width: 58, height: 58)
+        .clipShape(Circle())
+        .overlay(
+            Circle().strokeBorder(
+                isFront ? .primary.opacity(0.28) : .primary.opacity(0.10),
+                lineWidth: isFront ? 1.5 : 1
+            )
+        )
+        .shadow(color: .black.opacity(isFront ? 0.22 : 0.08), radius: isFront ? 8 : 3, y: 2)
+    }
+
+    /// 账号卡右侧当前活跃平台图标：只显示平台图标标识（无胶囊无文字）。
+    private func activePlatformBadge(platform: LXCatalogPlatform, title: String) -> some View {
+        PlatformGlyph(platform: platform, size: 20)
+            .foregroundStyle(.primary.opacity(0.85))
+            .accessibilityLabel(title)
     }
 
     /// 四格单元格（fix213）：纯展示，无链接无按钮，
@@ -768,21 +804,47 @@ struct MyProfileView: View {
     /// 侧栏收藏入口同机制）。
     private var quickEntries: some View {
         HStack(spacing: Theme.Spacing.none) {
-            entryLink("红心歌曲", icon: "heart.fill", tint: .red, destination: .likedSongs)
-            Spacer(minLength: Theme.Spacing.none)
             entryLink("最近播放", icon: "clock.fill", tint: .primary, destination: .recents)
             Spacer(minLength: Theme.Spacing.none)
             entryLink("听歌排行", icon: "chart.bar.fill", tint: .primary,
                       destination: .listeningRank(activeProfilePlatform))
             Spacer(minLength: Theme.Spacing.none)
-            Button {
-                openLibrary(segment: .downloads)
-            } label: {
-                entryLabel("下载管理", icon: "arrow.down.circle.fill", tint: .primary)
-            }
-            .buttonStyle(.plain)
+            sleepTimerEntry
+            Spacer(minLength: Theme.Spacing.none)
+            entryLink("账号同步", icon: "arrow.triangle.2.circlepath", tint: .primary,
+                      destination: .accountSync)
         }
         .padding(.horizontal, Theme.Spacing.section)
+    }
+
+    private var sleepTimerEntry: some View {
+        let timer = player.sleepTimer
+        return Menu {
+            ForEach([15, 30, 45, 60, 90], id: \.self) { minutes in
+                Button("\(minutes) 分钟") {
+                    timer.schedule(afterMinutes: minutes)
+                }
+                .disabled(!player.hasCurrentTrack)
+            }
+            Button {
+                timer.scheduleAtEndOfCurrentTrack()
+            } label: {
+                Label("当前歌曲结束时停止", systemImage: "music.note")
+            }
+            .disabled(!player.hasCurrentTrack)
+            if timer.state.isActive {
+                Divider()
+                Button("取消睡眠定时", role: .destructive) {
+                    timer.cancel()
+                }
+            }
+        } label: {
+            entryLabel(
+                timer.state.isActive ? "定时中" : "睡眠定时",
+                icon: timer.state.isActive ? "timer.circle.fill" : "moon.zzz.fill",
+                tint: timer.state.isActive ? Theme.accent : .primary
+            )
+        }
     }
 
     private func entryLink(_ title: String, icon: String, tint: Color,
@@ -854,26 +916,303 @@ struct MyProfileView: View {
 
     @ViewBuilder
     private var reportCardBody: some View {
-        HStack(alignment: .center, spacing: Theme.Spacing.page) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                Text(reportDurationText)
-                    .font(AppFont.font(size: 30, weight: .bold, design: .rounded))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                Text("本周听歌（本机记录）")
-                    .font(AppFont.font(size: 11))
-                    .foregroundStyle(.secondary)
-                if reportWeekSeconds <= 0 {
-                    Text("本周还没有听歌记录，听几首歌后这里会生成你的报告")
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            HStack(alignment: .center, spacing: Theme.Spacing.page) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                    Text(reportDurationText)
+                        .font(AppFont.font(size: 30, weight: .bold, design: .rounded))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    Text("本周听歌（本机记录）")
                         .font(AppFont.font(size: 11))
                         .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if reportWeekSeconds <= 0 {
+                        Text("本周还没有听歌记录，听几首歌后这里会生成你的报告")
+                            .font(AppFont.font(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                weeklyBarChart
+            }
+
+            let topTracks = weeklyTopTracks
+            Divider().opacity(0.3)
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                HStack(alignment: .center) {
+                    Text("Top 3 本周单曲")
+                        .font(AppFont.font(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: Theme.Spacing.sm)
+                    compactEarphoneArea
+                }
+                if !topTracks.isEmpty {
+                    ForEach(Array(topTracks.enumerated()), id: \.offset) { _, item in
+                        HStack(spacing: Theme.Spacing.sm) {
+                            CachedAsyncImage(url: item.track.album.picUrl?.resizedImageURL(128)) {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(.primary.opacity(0.08))
+                            }
+                            .frame(width: 26, height: 26)
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            Text(item.track.name)
+                                .font(AppFont.font(size: 12.5, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text("— \(item.track.artistNames)")
+                                .font(AppFont.font(size: 12))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                } else {
+                    Text("本周还没有单曲播放记录")
+                        .font(AppFont.font(size: 11))
+                        .foregroundStyle(.tertiary)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            earphoneImageArea
         }
+    }
+
+    /// 本周 7 天柱状缩略图（周日到周六）。
+    private var weeklyBarChart: some View {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let weekday = cal.component(.weekday, from: today)
+        let sunday = cal.date(byAdding: .day, value: -(weekday - 1), to: today) ?? today
+        let daySeconds: [Double] = (0..<7).map { offset in
+            guard let start = cal.date(byAdding: .day, value: offset, to: sunday),
+                  let end = cal.date(byAdding: .day, value: 1, to: start) else { return 0 }
+            return listeningStats.seconds(from: start, to: end)
+        }
+        let maxSec = max(daySeconds.max() ?? 0, 1)
+
+        return HStack(alignment: .bottom, spacing: 6) {
+            ForEach(0..<7, id: \.self) { index in
+                let ratio = daySeconds[index] / maxSec
+                let barHeight = max(6, CGFloat(ratio) * 44)
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.30, green: 0.90, blue: 0.80),
+                                Color(red: 0.48, green: 0.44, blue: 0.96),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(width: 7, height: barHeight)
+                    .opacity(daySeconds[index] > 0 ? 1.0 : 0.25)
+            }
+        }
+        .frame(height: 48, alignment: .bottom)
+        .accessibilityHidden(true)
+    }
+
+    /// 缩小版自定义耳机图：放在「Top 3 本周单曲」同行右侧。
+    @ViewBuilder
+    private var compactEarphoneArea: some View {
+        if let image = earphoneStore.image {
+            Menu {
+                Button {
+                    showEarphonePicker = true
+                } label: {
+                    Label("更换图片", systemImage: "photo")
+                }
+                Button(role: .destructive) {
+                    earphoneStore.clear()
+                } label: {
+                    Label("删除图片", systemImage: "trash")
+                }
+            } label: {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 44, height: 30)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        } else {
+            Button {
+                showEarphonePicker = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "headphones")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("耳机图")
+                        .font(AppFont.font(size: 11, weight: .medium))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, Theme.Spacing.sm)
+                .padding(.vertical, 4)
+                .background(.primary.opacity(0.06), in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var weeklyTopTracks: [(track: Track, seconds: Double)] {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let weekday = cal.component(.weekday, from: today)
+        let sunday = cal.date(byAdding: .day, value: -(weekday - 1), to: today) ?? today
+        let end = cal.date(byAdding: .day, value: 7, to: sunday) ?? today
+        let weekEvents = listeningStats.events(from: sunday, to: end)
+        var buckets: [String: (track: Track, seconds: Double)] = [:]
+        for ev in weekEvents {
+            let key = ev.track.playbackKey
+            if let existing = buckets[key] {
+                buckets[key] = (existing.track, existing.seconds + ev.seconds)
+            } else {
+                buckets[key] = (ev.track, ev.seconds)
+            }
+        }
+        return buckets.values
+            .sorted { $0.seconds > $1.seconds }
+            .prefix(3)
+            .map { $0 }
+    }
+
+    // MARK: - 2x2 快捷控制
+
+    private var quickControlsGrid: some View {
+        let tier = PowerConstraintPolicy.tierNow
+        let powerSavingOn = settings.powerSavingRenderEnabled
+        let tierText: String = {
+            if powerSavingOn { return "省电已开 · 降频降载" }
+            switch tier {
+            case .normal: return "正常 · 全速"
+            case .fair: return "微热 · 自动降载"
+            case .constrained: return "受限 · 省电护航"
+            case .critical: return "过热 · 强力保护"
+            }
+        }()
+        let activePluginCount = pluginManager.plugins.count
+        let pendingPluginCount = pluginManager.pluginsAwaitingApproval.count
+        let pluginSummary = pendingPluginCount > 0
+            ? "\(pendingPluginCount) 个待确认"
+            : "\(activePluginCount) 个已安装"
+
+        return LazyVGrid(
+            columns: [
+                GridItem(.flexible(), spacing: Theme.Spacing.md),
+                GridItem(.flexible(), spacing: Theme.Spacing.md),
+            ],
+            spacing: Theme.Spacing.md
+        ) {
+            // 1. 省电与温控（替换 EQ）：点击一键切省电，右上小钮直达电池用量
+            Button {
+                Haptics.selectionHaptic()
+                settings.powerSavingRenderEnabled.toggle()
+            } label: {
+                controlTile(
+                    icon: powerSavingOn || tier >= .fair ? "bolt.shield.fill" : "bolt.fill",
+                    iconTint: powerSavingOn ? .green : (tier >= .fair ? .orange : .primary),
+                    title: "省电与温控",
+                    subtitle: tierText,
+                    isActive: powerSavingOn,
+                    trailingAction: {
+                        settingsTargetPage = .batteryUsage
+                    }
+                )
+            }
+            .buttonStyle(.plain)
+
+            // 2. AutoMix
+            Button {
+                Haptics.selectionHaptic()
+                let next = !player.autoMixEnabled
+                AutoMix017Preferences.shared.isEnabled = next
+                player.setAutoMixEnabled(next)
+            } label: {
+                controlTile(
+                    icon: "point.topleft.down.to.point.bottomright.curvepath",
+                    iconTint: player.autoMixEnabled ? Theme.accent : .primary,
+                    title: "AutoMix",
+                    subtitle: player.autoMixEnabled ? "智能混音中" : "已关闭",
+                    isActive: player.autoMixEnabled
+                )
+            }
+            .buttonStyle(.plain)
+
+            // 3. 插件与音源
+            Button {
+                settingsTargetPage = .plugins
+            } label: {
+                controlTile(
+                    icon: "checkmark.seal.fill",
+                    iconTint: pendingPluginCount > 0 ? .orange : .green,
+                    title: "插件与音源",
+                    subtitle: pluginSummary,
+                    isActive: false
+                )
+            }
+            .buttonStyle(.plain)
+
+            // 4. 缓存管理
+            Button {
+                settingsTargetPage = .storage
+            } label: {
+                controlTile(
+                    icon: "internaldrive.fill",
+                    iconTint: .primary,
+                    title: "缓存管理",
+                    subtitle: "清理与备份",
+                    isActive: false
+                )
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, Theme.Spacing.page)
+    }
+
+    private func controlTile(
+        icon: String,
+        iconTint: Color,
+        title: String,
+        subtitle: String,
+        isActive: Bool,
+        trailingAction: (() -> Void)? = nil
+    ) -> some View {
+        HStack(spacing: Theme.Spacing.md) {
+            Image(systemName: icon)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(iconTint)
+                .frame(width: 30, height: 30)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(AppFont.font(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(AppFont.font(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if let trailingAction {
+                Button(action: trailingAction) {
+                    Image(systemName: "chart.line.uptrend.xyaxis")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(6)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("查看电池用量报告")
+            }
+        }
+        .padding(.horizontal, Theme.Spacing.lg)
+        .padding(.vertical, Theme.Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background { profileCardGlass }
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+                .strokeBorder(isActive ? Theme.accent.opacity(0.45) : .clear, lineWidth: 1)
+        )
     }
 
     /// 本周本机听歌秒数（周日起的日历周，与报告页
