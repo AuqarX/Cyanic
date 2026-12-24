@@ -80,7 +80,7 @@ enum QQListeningHeatClient {
     @MainActor
     static func chart(
         force: Bool = false,
-        progress: @MainActor @Sendable (Int, Int) -> Void = { _, _ in }
+        progress: @escaping @MainActor @Sendable (Int, Int) -> Void = { _, _ in }
     ) async throws -> ChartResult {
         if !force, let cached, let cachedAt,
            Date().timeIntervalSince(cachedAt) < cacheLifetime {
@@ -94,7 +94,7 @@ enum QQListeningHeatClient {
 
     @MainActor
     private static func fetch(
-        progress: @MainActor @Sendable (Int, Int) -> Void
+        progress: @escaping @MainActor @Sendable (Int, Int) -> Void
     ) async throws -> ChartResult {
         let pool = try await candidatePool()
         guard !pool.songs.isEmpty else {
@@ -181,7 +181,7 @@ enum QQListeningHeatClient {
     @MainActor
     private static func listeningCounts(
         songIDs: [Int],
-        progress: @MainActor @Sendable (Int, Int) -> Void
+        progress: @escaping @MainActor @Sendable (Int, Int) -> Void
     ) async -> [Int?] {
         let chunks: [[Int]] = stride(from: 0, to: songIDs.count, by: countBatchSize)
             .map { Array(songIDs.dropFirst($0).prefix(countBatchSize)) }
