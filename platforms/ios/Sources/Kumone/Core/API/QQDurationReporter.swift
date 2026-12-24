@@ -2064,9 +2064,9 @@ final class QQDurationReporter {
         }
         let pref = (mediaMid?.isEmpty == false) ? mediaMid! : songMid
         var filenames: [String] = []
-        for prefix in ["M500", "M800"] {
-            for name in ["\(prefix)\(songMid)\(pref).mp3", "\(prefix)\(pref).mp3",
-                         "\(prefix)\(songMid)\(songMid).mp3", "\(prefix)\(songMid).mp3"]
+        for (prefix, ext) in [("M500", "mp3"), ("M800", "mp3"), ("C400", "m4a"), ("RS02", "mp3")] {
+            for name in ["\(prefix)\(songMid)\(pref).\(ext)", "\(prefix)\(pref).\(ext)",
+                         "\(prefix)\(songMid)\(songMid).\(ext)", "\(prefix)\(songMid).\(ext)"]
             where !filenames.contains(name) {
                 filenames.append(name)
             }
