@@ -7966,24 +7966,44 @@ final class PlayerService {
         qqServedOfficialQQ = false
         qqStreamIsTrial = false
         qqReportedSeconds = 0
+        qqContextMatchTask?.cancel()
+        qqContextMatchTask = nil
     }
 
-    /// 起播捕获 QQ 上报上下文（fix170）：只对 QQ 平台
-    /// 曲目；实际播放流为 QQ 官方流时提取其 vkey 绑
-    /// 定上报，LX/缓存流留空由上报器补取一次真实
-    /// vkey。捕获失败（无 songmid）不建上下文，上报
-    /// 静默跳过、播放不受影响。
-    /// 身份解析（fix173）：songmid 依次取 sourceMetadata
-    /// songmid/qqMid/mid 与 plugin_data.qqMid；数字 ID
-    /// 取 songId/qqSongId/plugin_data.qqSongId/全数字
-    /// songmid；mediaMid 取 strMediaMid/media_mid 与
-    /// plugin_data.qqMediaMid。只有数字 ID 时以其字符串
-    /// 作 songMid 交上报器反查；QQ 曲目身份全缺时打
-    /// 一次具名日志（按曲目去重防刷屏）。
+    /// 起播捕获 QQ 上报上下文（fix170）：QQ 平台曲目
+    /// 直接解析其 songmid；非 QQ 平台且已登录 QQ 时，
+    /// 异步通过 `LXCatalogService.matchingTrack` 严格匹配
+    /// 同录音版本 QQ 曲目，实现跨平台双端同步上报。
     private func captureQQListeningContext(track: Track) {
         let platform = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
-        guard ["tx", "qq", "qqmusic", "qq-music"].contains(platform) else { return }
-        let metadata = track.sourceMetadata
+        if ["tx", "qq", "qqmusic", "qq-music"].contains(platform) {
+            applyQQListeningContext(from: track, originalTrack: track, isCrossPlatformMatch: false)
+            return
+        }
+        guard QQMusicSessionStore.shared.isLoggedIn else { return }
+        qqContextMatchTask?.cancel()
+        let playbackKey = track.playbackKey
+        qqContextMatchTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: TrackChangeSlice.scrobbleStart)
+            guard !Task.isCancelled, let self,
+                  self.currentTrack?.playbackKey == playbackKey,
+                  self.qqListeningSong == nil else { return }
+            guard let matched = await LXCatalogService.matchingTrack(track, on: "tx") else {
+                return
+            }
+            guard !Task.isCancelled,
+                  self.currentTrack?.playbackKey == playbackKey,
+                  self.qqListeningSong == nil else { return }
+            self.applyQQListeningContext(from: matched, originalTrack: track, isCrossPlatformMatch: true)
+        }
+    }
+
+    private func applyQQListeningContext(
+        from qqTrack: Track,
+        originalTrack: Track,
+        isCrossPlatformMatch: Bool
+    ) {
+        let metadata = qqTrack.sourceMetadata
         let pluginData = Self.qqPluginData(from: metadata["plugin_data"])
         func metaValue(_ keys: [String]) -> String? {
             for key in keys {
@@ -8005,21 +8025,23 @@ final class PlayerService {
             songMid = String(numericID)
         }
         guard !songMid.isEmpty else {
-            if qqIdentityMissLoggedKey != track.playbackKey {
-                qqIdentityMissLoggedKey = track.playbackKey
+            if !isCrossPlatformMatch, qqIdentityMissLoggedKey != originalTrack.playbackKey {
+                qqIdentityMissLoggedKey = originalTrack.playbackKey
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "QQ 时长上报",
                     message: "QQ 曲目身份缺失",
-                    detail: "歌曲《\(track.name)》无 songmid/数字 ID 上下文，本曲不上报（metadata 键：\(metadata.keys.sorted().prefix(16).joined(separator: ","))）",
+                    detail: "歌曲《\(originalTrack.name)》无 songmid/数字 ID 上下文，本曲不上报（metadata 键：\(metadata.keys.sorted().prefix(16).joined(separator: ","))）",
                     runCategory: .playback)
             }
             return
         }
         let mediaMid = metaValue(["strMediaMid", "media_mid", "mediaMid"])
             ?? pluginData["qqMediaMid"]
-        let durationMS = track.durationMS > 0
-            ? track.durationMS
-            : Int((track.duration * 1_000).rounded())
+        let durationMS = qqTrack.durationMS > 0
+            ? qqTrack.durationMS
+            : (originalTrack.durationMS > 0
+                ? originalTrack.durationMS
+                : Int((originalTrack.duration * 1_000).rounded()))
         // 仅曲目变化时重置已报账本（fix170 复核 S2）：
         // 网易云未登录时 beginListeningStart 每次翻转
         // 重进捕获，同曲只刷新流字段，不清账防双计。
@@ -8027,24 +8049,30 @@ final class PlayerService {
             qqReportedSeconds = 0
         }
         qqListeningSong = QQReportSong(
-            songMid: songMid, numericID: numericID, title: track.name,
-            artistNames: track.artists.map(\.name), durationMS: durationMS,
+            songMid: songMid, numericID: numericID, title: qqTrack.name,
+            artistNames: qqTrack.artists.map(\.name), durationMS: durationMS,
             mediaMid: mediaMid)
 #if os(iOS)
-        qqServedOfficialQQ = servingSourceID == .qq
-        qqStreamIsTrial = currentResolvedSource?.isTrial ?? false
-        // 实际流 vkey（fix173）：官方 QQ 流直接取；
-        // custom 流若落 QQ CDN 且 URL 带 vkey 参数，
-        // 该 vkey 即本曲真实 vkey，一并绑定（非 QQ
-        // CDN 的 vkey 参数不取，防误绑他源 token）。
-        if let url = currentResolvedURL,
-           let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-           let vkey = components.queryItems?.first(where: { $0.name == "vkey" })?.value,
-           !vkey.isEmpty,
-           qqServedOfficialQQ || Self.isQQCDNURL(url) {
-            qqStreamVKey = vkey
-        } else {
+        if isCrossPlatformMatch {
+            qqServedOfficialQQ = false
+            qqStreamIsTrial = false
             qqStreamVKey = nil
+        } else {
+            qqServedOfficialQQ = servingSourceID == .qq
+            qqStreamIsTrial = currentResolvedSource?.isTrial ?? false
+            // 实际流 vkey（fix173）：官方 QQ 流直接取；
+            // custom 流若落 QQ CDN 且 URL 带 vkey 参数，
+            // 该 vkey 即本曲真实 vkey，一并绑定（非 QQ
+            // CDN 的 vkey 参数不取，防误绑他源 token）。
+            if let url = currentResolvedURL,
+               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               let vkey = components.queryItems?.first(where: { $0.name == "vkey" })?.value,
+               !vkey.isEmpty,
+               qqServedOfficialQQ || Self.isQQCDNURL(url) {
+                qqStreamVKey = vkey
+            } else {
+                qqStreamVKey = nil
+            }
         }
 #else
         qqServedOfficialQQ = false
@@ -8054,6 +8082,7 @@ final class PlayerService {
     }
 
     private var qqIdentityMissLoggedKey: String?
+    @ObservationIgnored private var qqContextMatchTask: Task<Void, Never>?
 
     private static func qqPluginData(from encoded: String?) -> [String: String] {
         guard let encoded,
