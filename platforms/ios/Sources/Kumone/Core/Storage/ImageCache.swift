@@ -1325,6 +1325,7 @@ struct CachedAsyncImage<Placeholder: View>: View {
     /// 显示尺寸对应的解码像素档；nil 时从 URL 尺寸参数
     /// 推导（见 ImageCache.bucket）。
     var maxPixelSize: Int? = nil
+    var contentMode: ContentMode = .fill
     @ViewBuilder var placeholder: () -> Placeholder
 
     @State private var image: PlatformImage?
@@ -1344,10 +1345,12 @@ struct CachedAsyncImage<Placeholder: View>: View {
     @State private var reloadNonce = 0
 
     init(url: URL?, animated: Bool = true, maxPixelSize: Int? = nil,
+         contentMode: ContentMode = .fill,
          @ViewBuilder placeholder: @escaping () -> Placeholder) {
         self.url = url
         self.animated = animated
         self.maxPixelSize = maxPixelSize
+        self.contentMode = contentMode
         self.placeholder = placeholder
         // Seed from the in-memory cache so a re-created view (for example the
         // iOS 26 tab accessory after a tab switch) shows artwork immediately.
@@ -1368,7 +1371,7 @@ struct CachedAsyncImage<Placeholder: View>: View {
             if let image {
                 Image(platformImage: image)
                     .resizable()
-                    .aspectRatio(contentMode: .fill)
+                    .aspectRatio(contentMode: contentMode)
                     .transition(animated && revealAnimated
                                 ? .opacity.animation(Theme.Animation.standard) : .identity)
             } else {

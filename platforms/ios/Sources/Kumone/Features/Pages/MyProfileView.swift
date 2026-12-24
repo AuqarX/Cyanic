@@ -475,12 +475,12 @@ struct MyProfileView: View {
                         if loggedIn {
                             let resolvedLevelLabel = levelLabel ?? (level > 0 ? "Lv.\(level)" : nil)
                             if let levelIconURL, let url = URL(string: levelIconURL) {
-                                CachedAsyncImage(url: url, animated: false, maxPixelSize: 192) {
+                                CachedAsyncImage(url: url, animated: false, maxPixelSize: 192, contentMode: .fit) {
                                     if let resolvedLevelLabel {
                                         levelCapsule(resolvedLevelLabel)
                                     }
                                 }
-                                .frame(height: 20)
+                                .frame(height: 18)
                                 .accessibilityLabel(resolvedLevelLabel ?? "等级")
                             } else if let resolvedLevelLabel {
                                 levelCapsule(resolvedLevelLabel)

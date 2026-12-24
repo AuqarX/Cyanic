@@ -376,7 +376,7 @@ struct ProfileCardMembershipBadge: View {
             // The account's own official badge image
             // (fix173): exact tier + level artwork from
             // the platform's membership response.
-            CachedAsyncImage(url: url, animated: false, maxPixelSize: 192) {
+            CachedAsyncImage(url: url, animated: false, maxPixelSize: 192, contentMode: .fit) {
                 badgeFallback
             }
             .frame(height: 20)
