@@ -380,6 +380,32 @@ final class QQMusicSessionStore {
         return cookie
     }
 
+    /// Forced-renewal cookie (fix266): after the server
+    /// answers an expired-session code, the plugin's
+    /// due-window renewal is not enough — force one
+    /// real renewal through `auth@1.refreshSession`
+    /// (see `ScriptPlatform.forceRenewSession`) and
+    /// return the resulting cookie. `renewed` is false
+    /// when the plugin has no refresh capability or
+    /// the renewal did not land fresh credentials;
+    /// callers must not treat the returned cookie as
+    /// healed in that case.
+    func forceFreshCookie() async -> (cookie: String?, renewed: Bool) {
+        await awaitRestore()
+        guard let plugin = pluginPlatform, plugin.hasSession else {
+            return (storedCookie, false)
+        }
+        let renewed = await plugin.forceRenewSession()
+        guard let cookie = pluginSessionCookie(plugin) else {
+            return (storedCookie, renewed)
+        }
+        if storedCookie != cookie {
+            storedCookie = cookie
+            sessionRevision &+= 1
+        }
+        return (cookie, renewed)
+    }
+
     /// Single-flight: the launch restore, the session-refresh
     /// coordinator and the profile page can all ask at once;
     /// they share one profile request instead of racing three.

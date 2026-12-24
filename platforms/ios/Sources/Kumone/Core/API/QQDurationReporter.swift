@@ -218,15 +218,6 @@ final class QQDurationReporter {
     private static let retryBackoffCap: TimeInterval = 30 * 60
     private static let flushRoundLimit = 3
 
-    /// Last known today-seconds (fix223 B4
-    /// baseline/readback merge): the readback's
-    /// fresh reads seed the next segment's
-    /// baseline, so the steady state skips the
-    /// separate pre-send baseline fetch. Keyed
-    /// by the Shanghai report day; a stale or
-    /// previous-day value never serves.
-    private var cachedTodaySeconds: (value: Int, dayKey: String, fetchedAt: Date)?
-
     private func loadPendingIfNeeded() {
         guard !pendingLoaded else { return }
         pendingLoaded = true
@@ -395,7 +386,7 @@ final class QQDurationReporter {
         }
         let seconds = min(segment.seconds, allowance, Self.dailyLimitSeconds)
 
-        guard let cred = await credentials() else {
+        guard var cred = await credentials() else {
             return .preSendFailed("QQ 凭证不可用")
         }
         // Device identity first (fix173): GetSession and
@@ -403,6 +394,29 @@ final class QQDurationReporter {
         // QIMEI; without it the statistics gateway sees
         // an unregistered device profile.
         await ensureDeviceBootstrap()
+        // fix266 pre-send session probe: one fresh
+        // today-seconds read (it doubles as the
+        // readback baseline, replacing the cached
+        // baseline fetch — one request per segment).
+        // An expired session that forced renewal
+        // cannot heal queues the segment instead of
+        // sending a report the server accepts with
+        // code=0 and never credits (2026-12-24 21:01
+        // onward). Other unreadable answers proceed
+        // as before: a broken read leg must not mute
+        // reporting.
+        let probe = await readTodaySecondsDetailed(cred: cred)
+        if probe.expiredUnrecovered {
+            log(.warning, "QQ 上报待补",
+                "歌曲《\(segment.song.title)》\(seconds) 秒：会话过期且自动刷新失败，入待补报队列不照发")
+            return .preSendFailed("QQ 会话过期且自动刷新失败")
+        }
+        let probeBaselineToday = probe.value
+        // The probe may have forced a renewal; re-read
+        // so session / identity / vkey / report all
+        // carry the fresh credential, not the rejected
+        // one the probe started with.
+        if let fresh = await credentials() { cred = fresh }
         let session: (uid: String, sid: String)
         do {
             session = try await ensureSession(cred: cred)
@@ -436,14 +450,7 @@ final class QQDurationReporter {
             return .skipped("无真实 vkey")
         }
 
-        // fix223 B4: baseline from the readback-
-        // seeded cache when fresh (same report
-        // day, under 30 minutes old); todayLT is
-        // monotonic within the day, so a cached
-        // post-send value is a valid pre-send
-        // baseline for the next segment and the
-        // increment test keeps its meaning.
-        let baselineToday = await baselineTodaySeconds(cred: cred)
+        let baselineToday = probeBaselineToday
         let outcome = await sendDurationReport(
             cred: cred, session: session, songMid: identity.songMid,
             numericID: identity.numericID, seconds: seconds,
@@ -751,7 +758,7 @@ final class QQDurationReporter {
         cred: QQCredentials, songMid: String, numericID: Int, title: String
     ) async {
         do {
-            let data = try await musicu(
+            let data = try await musicuRefreshing(
                 module: "music.musicasset.PlayRecentlyWrite",
                 method: "ReportPlayRecentlyInfo",
                 param: ["data": [[
@@ -778,7 +785,7 @@ final class QQDurationReporter {
     private func confirmRecentPlay(
         cred: QQCredentials, songMid: String, numericID: Int, title: String
     ) async {
-        guard let data = try? await musicu(
+        guard let data = try? await musicuRefreshing(
             module: "music.musicasset.PlayRecentlyRead",
             method: "GetPlayRecentlyInfo",
             param: ["type": 2], cred: cred) else { return }
@@ -797,26 +804,37 @@ final class QQDurationReporter {
             guard let self else { return }
             // fix223 B4: two rounds at +5 s / +40 s
             // checkpoints (sleeps 5 + 35), aligned
-            // with the NCBL readback; every fresh
-            // read also reseeds the baseline cache.
+            // with the NCBL readback.
+            var sawUnreadable = false
+            var lastToday: Int?
             for delay in [5, 35] {
                 try? await Task.sleep(for: .seconds(delay))
+                let today = await self.readTodaySeconds(cred: cred)
+                if today == nil { sawUnreadable = true }
+                lastToday = today ?? lastToday
                 guard let baselineToday else {
-                    if let today = await self.readTodaySeconds(cred: cred) {
+                    if let today {
                         self.log(.info, "QQ 上报已接收，回读未确认",
                             "歌曲《\(title)》上报 \(reportedSeconds) 秒；无上报前基线，今日有效时长现 \(today) 秒，待官方 App 对数")
+                    } else {
+                        self.log(.warning, "QQ 上报已接收，回读读不到",
+                            "歌曲《\(title)》上报 \(reportedSeconds) 秒；无上报前基线且回读无数据（会话过期或网络），入账与否未知")
                     }
                     return
                 }
-                if let today = await self.readTodaySeconds(cred: cred),
-                   today > baselineToday {
+                if let today, today > baselineToday {
                     self.log(.info, "QQ 上报已入账确认",
                         "歌曲《\(title)》上报 \(reportedSeconds) 秒；今日有效时长 \(baselineToday) → \(today) 秒（+\(today - baselineToday)）")
                     return
                 }
             }
-            self.log(.info, "QQ 上报已接收，回读未确认",
-                "歌曲《\(title)》上报 \(reportedSeconds) 秒；今日有效时长未见增量，待官方 App 对数")
+            if lastToday == nil || sawUnreadable && lastToday == baselineToday {
+                self.log(.warning, "QQ 上报已接收，回读读不到",
+                    "歌曲《\(title)》上报 \(reportedSeconds) 秒；回读无数据（会话过期或网络），入账与否未知，待官方 App 对数")
+            } else {
+                self.log(.info, "QQ 上报已接收，回读未确认",
+                    "歌曲《\(title)》上报 \(reportedSeconds) 秒；今日有效时长读到 \(lastToday ?? -1) 秒未见增量，待官方 App 对数")
+            }
         }
     }
 
@@ -840,7 +858,7 @@ final class QQDurationReporter {
         } catch let error as QQReportError {
             guard let code = error.code,
                   Self.expiredSessionCodes.contains(code),
-                  let refreshed = await credentials() else {
+                  let refreshed = await credentials(forceRefresh: true) else {
                 throw QQHostMusicuError(code: error.code, detail: error.detail)
             }
             do {
@@ -884,7 +902,7 @@ final class QQDurationReporter {
             $0.map(Self.expiredSessionCodes.contains) ?? false
         }
         guard sessionExpired, first.results.allSatisfy({ $0 == nil }),
-              let refreshed = await credentials()
+              let refreshed = await credentials(forceRefresh: true)
         else { return first.results }
         return try await musicuBatch(requests, cred: refreshed).results
     }
@@ -1302,7 +1320,7 @@ final class QQDurationReporter {
             return (data, false)
         } catch let error as QQReportError {
             if let code = error.code, Self.expiredSessionCodes.contains(code),
-               let refreshed = await credentials() {
+               let refreshed = await credentials(forceRefresh: true) {
                 logRead("\(method) 会话过期重试", "code=\(code) 已刷新凭证重试一次")
                 do {
                     let data = try await musicu(
@@ -1349,32 +1367,32 @@ final class QQDurationReporter {
     }
 
     private func readTodaySeconds(cred: QQCredentials) async -> Int? {
-        await ensureDeviceBootstrap()
-        guard let data = try? await musicu(
-            module: "music.soundPower.SoundPowerSvr",
-            method: "QueryLevelDetailPage",
-            param: [:], cred: cred) else { return nil }
-        let value = Self.intValue(data["todayLT"])
-        if let value {
-            cachedTodaySeconds = (value, Self.dailyDateKey(), Date())
-        }
-        return value
+        await readTodaySecondsDetailed(cred: cred).value
     }
 
-    /// Pre-send baseline (fix223 B4): the cached
-    /// today-seconds when it is from this report
-    /// day and under 30 minutes old, else a fresh
-    /// read (which reseeds the cache). Saves one
-    /// SoundPower request per segment in the
-    /// steady state; the readback rounds still
-    /// read fresh values for the increment test.
-    private func baselineTodaySeconds(cred: QQCredentials) async -> Int? {
-        if let cached = cachedTodaySeconds,
-           cached.dayKey == Self.dailyDateKey(),
-           Date().timeIntervalSince(cached.fetchedAt) < 30 * 60 {
-            return cached.value
+    /// Today-seconds read that separates the three
+    /// outcomes the old nil conflated (fix266):
+    /// a value, an expired session that forced
+    /// renewal could not heal (`expiredUnrecovered`,
+    /// the segment must queue, not send), and any
+    /// other unreadable answer (network / shape —
+    /// sending proceeds as before).
+    private func readTodaySecondsDetailed(
+        cred: QQCredentials
+    ) async -> (value: Int?, expiredUnrecovered: Bool) {
+        await ensureDeviceBootstrap()
+        do {
+            let data = try await musicuRefreshing(
+                module: "music.soundPower.SoundPowerSvr",
+                method: "QueryLevelDetailPage",
+                param: [:], cred: cred)
+            return (Self.intValue(data["todayLT"]), false)
+        } catch let error as QQReportError {
+            let expired = error.code.map(Self.expiredSessionCodes.contains) ?? false
+            return (nil, expired)
+        } catch {
+            return (nil, false)
         }
-        return await readTodaySeconds(cred: cred)
     }
 
     /// Lifetime listening seconds from the official
@@ -2381,6 +2399,31 @@ final class QQDurationReporter {
         return data
     }
 
+    /// musicu with one expired-session recovery
+    /// (fix266): an expired code forces a real plugin
+    /// renewal and retries once with the fresh
+    /// credential; when renewal does not land, the
+    /// original expired error is rethrown so callers
+    /// can queue / name the failure instead of
+    /// mistaking it for success.
+    private func musicuRefreshing(
+        module: String, method: String, param: [String: Any], cred: QQCredentials
+    ) async throws -> [String: Any] {
+        do {
+            return try await musicu(module: module, method: method, param: param, cred: cred)
+        } catch let error as QQReportError {
+            guard let code = error.code,
+                  Self.expiredSessionCodes.contains(code),
+                  let refreshed = await credentials(forceRefresh: true) else {
+                throw error
+            }
+            log(.info, "QQ 会话过期已刷新重试",
+                "\(method) code=\(code)，强制刷新后重试一次")
+            return try await musicu(
+                module: module, method: method, param: param, cred: refreshed)
+        }
+    }
+
     private func postMusicu(payload: [String: Any], cred: QQCredentials?) async throws -> [String: Any] {
         guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else {
             throw QQReportError(detail: "musicu 地址不可用")
@@ -2450,12 +2493,31 @@ final class QQDurationReporter {
     /// it existed; the renewal itself is the same one
     /// `credentials()` performs on every read.
     private func refreshCredentialsForReport() async {
-        _ = await QQMusicSessionStore.shared.freshCookie()
+        _ = await QQMusicSessionStore.shared.forceFreshCookie()
     }
 
-    private func credentials() async -> QQCredentials? {
-        guard let cookie = await QQMusicSessionStore.shared.freshCookie(),
-              !cookie.isEmpty else { return nil }
+    /// Credential read; `forceRefresh` first forces one
+    /// real plugin renewal (fix266) — used after an
+    /// expired-session code, where re-reading the same
+    /// cookie only retries with the rejected authst.
+    /// Returns nil when a forced renewal did not land
+    /// fresh credentials, so callers queue instead of
+    /// sending into a dead session.
+    private func credentials(forceRefresh: Bool = false) async -> QQCredentials? {
+        let cookie: String?
+        if forceRefresh {
+            let forced = await QQMusicSessionStore.shared.forceFreshCookie()
+            guard forced.renewed else {
+                log(.warning, "QQ 会话强制刷新失败",
+                    "插件 refreshSession 未换新凭证（无刷新能力或刷新被拒），本段不照发")
+                return nil
+            }
+            log(.info, "QQ 会话已强制刷新", "过期码后插件已换新凭证")
+            cookie = forced.cookie
+        } else {
+            cookie = await QQMusicSessionStore.shared.freshCookie()
+        }
+        guard let cookie, !cookie.isEmpty else { return nil }
         var fields: [String: String] = [:]
         for pair in cookie.split(separator: ";") {
             let parts = pair.split(separator: "=", maxSplits: 1).map(String.init)

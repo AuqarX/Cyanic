@@ -1697,6 +1697,44 @@ final class ScriptPlatform: PluginPlatform {
         _ = await renewSessionIfNeeded()
     }
 
+    /// Forced renewal (fix266): the server can expire a
+    /// session before the plugin's own expiry clock says
+    /// it is due (2026-12-24 21:01 QQ: every host call
+    /// answered code=1000 while `refreshSession` kept
+    /// returning the same credentials, because the
+    /// plugin only renews inside its renewal-lead
+    /// window — and never when the stored credentials
+    /// lack `musickeyCreateTime` / `keyExpiresIn`).
+    /// `auth@1.refreshSession` has no force flag, so the
+    /// snapshot handed to it carries backdated expiry
+    /// fields, which makes the plugin's own due-check
+    /// fire its real renewal (`renewCredential`) now.
+    /// The renewed credentials replace the snapshot
+    /// wholesale, fake fields included; when renewal
+    /// fails the plugin keeps the backdated fields, so
+    /// the next check retries instead of waiting out a
+    /// clock the server no longer honours. Returns
+    /// whether fresh credentials landed. A plugin
+    /// without `refreshSession` returns false — the
+    /// caller names that gap, never substitutes.
+    @discardableResult
+    func forceRenewSession() async -> Bool {
+        guard hasSession, has("auth@1", "refreshSession") else { return false }
+        var snapshot = credentials
+        let now = Int(Date().timeIntervalSince1970)
+        snapshot["musickeyCreateTime"] = String(now - 3600)
+        snapshot["keyExpiresIn"] = "3600"
+        guard let value = try? await call(
+            "auth@1", "refreshSession", .from(snapshot)) else {
+            return false
+        }
+        let renewed = Self.credentials(value["credentials"])
+        guard !renewed.isEmpty, renewed != credentials else { return false }
+        credentials = renewed
+        pushSession("restoreSession", .from(renewed))
+        return true
+    }
+
     func maintainSession(
         onRenewed: @escaping @MainActor ([String: String]) -> Void
     ) -> Task<Void, Never>? {
