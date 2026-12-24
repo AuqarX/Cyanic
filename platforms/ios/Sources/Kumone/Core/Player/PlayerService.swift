@@ -6908,7 +6908,10 @@ final class PlayerService {
         let upcoming = peekUpcomingTracks(limit: limit)
             .map { $0.normalizedForLXPlayback() }
         let quality = SettingsManager.shared.effectiveAudioQuality
-        if let next = upcoming.first, orderGateAllows(next) {
+        let meteredTightened = CodaChainSourceResolver.shared.meteredNow
+            && PowerConstraintPolicy.isConstrainedNow
+            && remainingSeconds > 18
+        if !meteredTightened, let next = upcoming.first, orderGateAllows(next) {
             LXHostCoordinator.shared.schedulePreResolve(
                 next: next, quality: quality,
                 remaining: remainingSeconds, deckBAllowance: 12)

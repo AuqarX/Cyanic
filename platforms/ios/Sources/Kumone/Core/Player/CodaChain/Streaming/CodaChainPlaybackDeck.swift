@@ -8,6 +8,7 @@
 // Adapted from MeloX a41ea0e1 and 8dc11423 (GPL-3.0-only). See ThirdPartyNotices/MeloX.md.
 @preconcurrency import AVFoundation
 import AudioToolbox
+import CoreMedia
 
 enum CodaChainPlaybackState: Equatable { case idle, loading, paused, playing }
 
@@ -47,6 +48,12 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
     private(set) var error: Error?
     private(set) var channelCount: AVAudioChannelCount = 2
     private var player: CodaChainAudioPlayer?
+    private var avPlayer: AVPlayer?
+    private var avItemStatusObserver: NSKeyValueObservation?
+    private var avTimeControlObserver: NSKeyValueObservation?
+    private var avEndObserver: NSObjectProtocol?
+    private var avFailObserver: NSObjectProtocol?
+    private var avLoadContinuation: CheckedContinuation<Bool, Never>?
     private var loadContinuation: CheckedContinuation<Bool, Never>?
     /// The item still waiting for its first audio, while a start deadline runs.
     private var startingID: UUID?
@@ -99,11 +106,20 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
     var sourceURL: URL? { source }
     var isReady: Bool { playbackState == .playing || playbackState == .paused }
     var currentPlaybackTime: TimeInterval? {
+        if let avPlayer {
+            guard !isSeeking, initialSeek == nil, loadContinuation == nil else { return nil }
+            let sec = CMTimeGetSeconds(avPlayer.currentTime())
+            return finishedPosition ?? (sec.isFinite ? max(sec, 0) : 0)
+        }
         guard let player, !isSeeking, initialSeek == nil, loadContinuation == nil else { return nil }
         return finishedPosition ?? max(player.progress, 0)
     }
     func playbackDuration(referenceDuration: TimeInterval) -> TimeInterval? {
-        Self.validatedDuration(player?.exactDuration, referenceDuration: referenceDuration)
+        if let avItem = avPlayer?.currentItem {
+            let sec = CMTimeGetSeconds(avItem.duration)
+            return Self.validatedDuration(sec.isFinite && sec > 0 ? sec : nil, referenceDuration: referenceDuration)
+        }
+        return Self.validatedDuration(player?.exactDuration, referenceDuration: referenceDuration)
     }
 
     /// Some external streams contain bogus packet/frame counts. Even a parser's
@@ -135,10 +151,12 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
                 // non-playing state still goes through play()
                 // exactly as before (start, resume, load-then-
                 // play intents unchanged).
-                let alreadyPlaying = playbackState == .playing && player?.state == .playing
+                let alreadyPlaying = playbackState == .playing
+                    && (player?.state == .playing || avPlayer?.timeControlStatus == .playing)
                 if playbackRate != newValue {
                     playbackRate = newValue
                     player?.rate = newValue
+                    if avPlayer != nil, alreadyPlaying { avPlayer?.rate = newValue }
                 } else if !alreadyPlaying {
                     player?.rate = newValue
                 }
@@ -163,9 +181,13 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
     /// up to unity (times the limiter ceiling trim), the AutoMix
     /// EQ's global gain carries any excess above unity.
     private func applyGainToPlayer() {
-        guard let player else { return }
         let trim: Float = limiterSettings.enabled
             ? Float(pow(10.0, limiterSettings.ceilingDBFS / 20.0)) : 1
+        if let avPlayer {
+            avPlayer.volume = min(deckGain, 1) * trim
+            return
+        }
+        guard let player else { return }
         player.volume = min(deckGain, 1) * trim
         autoMixEqualizer.setGlobalGain(deckGain > 1 ? Float(20 * log10(Double(deckGain))) : 0)
     }
@@ -207,6 +229,34 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
         initialSeek = startAt > 0 ? startAt : nil
         isSeeking = startAt > 0
         transition(to: .loading)
+
+        // 实验分支硬件硬解直通：全局省电开启且未开启 AutoMix、无加密解密器、
+        // 无自定义请求头时，优先尝试系统 AVPlayer 硬件解码；失败则无缝回退到 CodaChainAudioPlayer。
+        let canTryHardwareAVPlayer = PowerConstraintPolicy.appPowerSavingEnabled
+            && !AutoMix017Preferences.shared.isEnabled
+            && settings.decryptorProvider == nil
+            && (headers.isEmpty || source.isFileURL)
+        if canTryHardwareAVPlayer {
+            let hwStarted = await tryLoadHardwareAVPlayer(
+                source: source, id: id, startAt: startAt, autoplay: autoplay)
+            if hwStarted {
+                #if os(iOS)
+                cdnTwinSource = nil
+                NeteaseCDNHost.markReachable(source)
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "硬件硬解",
+                    message: "AVPlayer 硬解直通生效",
+                    detail: "非 AutoMix + 全局省电路径，跳过 AVAudioEngine 软解",
+                    runCategory: .energy)
+                #endif
+                return true
+            }
+            // 若未成功（或被取消/超时），清理硬件播放器；若未被外部取消且非超时错误，回退到软解链
+            cleanupHardwareAVPlayer()
+            guard itemID == id, error == nil, !Task.isCancelled else { return false }
+            transition(to: .loading)
+        }
+
         let format = await CodaChainPlaybackFormat.load(
             from: source, headers: headers,
             maximumSampleRate: settings.maximumOutputSampleRate,
@@ -276,6 +326,17 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
     func play() {
         wantsPlayback = true
         endedFlag = false
+        if let avPlayer {
+            if playbackState == .playing, avPlayer.timeControlStatus == .playing {
+                EnergyDiagnostics.shared.noteRedundantDeckPlay()
+                return
+            }
+            avPlayer.play()
+            if playbackRate != 1 { avPlayer.rate = playbackRate }
+            applyGainToPlayer()
+            transition(to: .playing)
+            return
+        }
         // 已在播放时 play() 是冗余调用（fix173 能耗）：
         // AutoMix 包络 20ms 一拍写两台 deck 的 rate，
         // rate setter 每次都走 play()，原实现每拍都
@@ -304,6 +365,9 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
     func setPlaybackRate(_ rate: Float) {
         playbackRate = rate
         player?.rate = rate
+        if let avPlayer, playbackState == .playing {
+            avPlayer.rate = rate
+        }
     }
 
     /// Mounts a frame filter (observation tap on the mixer
@@ -375,6 +439,13 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
 
     func pause() {
         wantsPlayback = false
+        if let avPlayer {
+            if !isSeeking, loadContinuation == nil {
+                avPlayer.pause()
+                if hasCurrentItem { transition(to: .paused) }
+            }
+            return
+        }
         // A muted initial load or seek keeps decoding until it can settle at the requested sample.
         if !isSeeking, loadContinuation == nil {
             player?.pause()
@@ -383,6 +454,25 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
     }
 
     func seek(to seconds: TimeInterval) {
+        if let avPlayer {
+            isSeeking = true
+            loadSettled = false
+            endedFlag = false
+            finishedPosition = nil
+            transition(to: .loading)
+            let targetTime = CMTime(seconds: max(seconds, 0), preferredTimescale: 1000)
+            avPlayer.seek(to: targetTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.avPlayer === avPlayer else { return }
+                    self.isSeeking = false
+                    self.loadSettled = true
+                    self.transition(to: self.wantsPlayback ? .playing : .paused)
+                    if !self.wantsPlayback { avPlayer.pause() }
+                    self.onSeekCompleted?()
+                }
+            }
+            return
+        }
         guard let player else { initialSeek = max(seconds, 0); return }
         isSeeking = true
         loadSettled = false
@@ -409,6 +499,7 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
         limiterNode = nil
         finishedPosition = nil
         currentEntryID = nil
+        cleanupHardwareAVPlayer()
         player?.delegate = nil
         player?.stop()
         player = nil
@@ -422,6 +513,144 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
         loadContinuation?.resume(returning: false)
         loadContinuation = nil
         transition(to: .idle)
+    }
+
+    // MARK: - Hardware AVPlayer Offload (Experimental)
+
+    private func cleanupHardwareAVPlayer() {
+        avItemStatusObserver?.invalidate()
+        avItemStatusObserver = nil
+        avTimeControlObserver?.invalidate()
+        avTimeControlObserver = nil
+        if let avEndObserver {
+            NotificationCenter.default.removeObserver(avEndObserver)
+            self.avEndObserver = nil
+        }
+        if let avFailObserver {
+            NotificationCenter.default.removeObserver(avFailObserver)
+            self.avFailObserver = nil
+        }
+        avLoadContinuation?.resume(returning: false)
+        avLoadContinuation = nil
+        avPlayer?.pause()
+        avPlayer?.replaceCurrentItem(with: nil)
+        avPlayer = nil
+    }
+
+    private func tryLoadHardwareAVPlayer(
+        source: URL,
+        id: UUID,
+        startAt: TimeInterval,
+        autoplay: Bool
+    ) async -> Bool {
+        let item = AVPlayerItem(url: source)
+        let hwPlayer = AVPlayer(playerItem: item)
+        hwPlayer.automaticallyWaitsToMinimizeStalling = true
+        hwPlayer.volume = 0
+        self.avPlayer = hwPlayer
+
+        avEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.avPlayer === hwPlayer, self.itemID == id else { return }
+                let sec = CMTimeGetSeconds(hwPlayer.currentTime())
+                self.finishedPosition = sec.isFinite ? sec : nil
+                self.isSeeking = false
+                self.wantsPlayback = false
+                self.endedFlag = true
+                self.transition(to: .paused)
+                self.onEnded?()
+            }
+        }
+
+        avFailObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item, queue: .main
+        ) { [weak self] note in
+            let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+                ?? URLError(.cannotDecodeContentData)
+            Task { @MainActor [weak self] in
+                guard let self, self.avPlayer === hwPlayer, self.itemID == id else { return }
+                self.failStart(err, stopsPlayer: false)
+            }
+        }
+
+        let ready = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            self.avLoadContinuation = continuation
+            avItemStatusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
+                let status = observedItem.status
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    guard self.avPlayer === hwPlayer, self.itemID == id else {
+                        self.avLoadContinuation?.resume(returning: false)
+                        self.avLoadContinuation = nil
+                        return
+                    }
+                    switch status {
+                    case .readyToPlay:
+                        self.avLoadContinuation?.resume(returning: true)
+                        self.avLoadContinuation = nil
+                    case .failed:
+                        self.avLoadContinuation?.resume(returning: false)
+                        self.avLoadContinuation = nil
+                    case .unknown:
+                        break
+                    @unknown default:
+                        break
+                    }
+                }
+            }
+        }
+
+        guard ready, avPlayer === hwPlayer, itemID == id, error == nil, !Task.isCancelled else {
+            return false
+        }
+
+        if startAt > 0 {
+            let targetTime = CMTime(seconds: startAt, preferredTimescale: 1000)
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                hwPlayer.seek(to: targetTime, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                    cont.resume()
+                }
+            }
+            guard avPlayer === hwPlayer, itemID == id, error == nil, !Task.isCancelled else {
+                return false
+            }
+        }
+
+        initialSeek = nil
+        isSeeking = false
+        startingID = nil
+        loadSettled = true
+        applyGainToPlayer()
+        if wantsPlayback {
+            hwPlayer.play()
+            if playbackRate != 1 { hwPlayer.rate = playbackRate }
+            transition(to: .playing)
+        } else {
+            hwPlayer.pause()
+            transition(to: .paused)
+        }
+
+        avTimeControlObserver = hwPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            let status = player.timeControlStatus
+            Task { @MainActor [weak self] in
+                guard let self, self.avPlayer === hwPlayer, self.itemID == id, !self.isSeeking else { return }
+                switch status {
+                case .waitingToPlayAtSpecifiedRate:
+                    if self.wantsPlayback { self.transition(to: .loading) }
+                case .playing:
+                    if self.wantsPlayback { self.transition(to: .playing) }
+                case .paused:
+                    if !self.wantsPlayback { self.transition(to: .paused) }
+                @unknown default:
+                    break
+                }
+            }
+        }
+        return true
     }
 
     private func transition(to newState: CodaChainPlaybackState) {
