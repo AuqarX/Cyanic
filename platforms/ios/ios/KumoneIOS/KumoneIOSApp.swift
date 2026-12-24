@@ -10,6 +10,7 @@ struct MoumusicIOSApp: App {
     var body: some Scene {
         WindowGroup {
             IOSMainWindow()
+                .scrollIndicators(.hidden)
                 .onOpenURL { url in
                     // 桌面小组件本体点按深链（fix187）：直达播放页。
                     guard url.scheme == "cyanic", url.host == "nowplaying" else { return }
@@ -33,6 +34,8 @@ final class MoumusicAppDelegate: NSObject, UIApplicationDelegate {
         // 单例 init 段入账（didFinishLaunching 系统保证
         // 主线程调用，assumeIsolated 安全）。
         MainActor.assumeIsolated { StartupTiming.anchorProcessStart() }
+        UIScrollView.appearance().showsVerticalScrollIndicator = false
+        UIScrollView.appearance().showsHorizontalScrollIndicator = false
         CrashCatcher.install()
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: Self.providerRefreshIdentifier,

@@ -143,6 +143,7 @@ public struct IOSMainWindow: View {
 
     public var body: some View {
         presentationRoot
+            .scrollIndicators(.hidden)
             .environment(player)
             .environment(AccountStore.shared)
             .environment(SettingsManager.shared)
@@ -261,6 +262,7 @@ public struct IOSMainWindow: View {
             }
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsSheetView()
+                    .scrollIndicators(.hidden)
             }
             .sheet(isPresented: $showPluginManagerSheet) {
                 NavigationStack {
@@ -277,6 +279,7 @@ public struct IOSMainWindow: View {
                             }
                         }
                 }
+                .scrollIndicators(.hidden)
                 .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
                 .presentationDetents([.large])
                 .presentationCornerRadius(32)
@@ -523,6 +526,7 @@ public struct IOSMainWindow: View {
         .animation(padLayoutAnimation, value: padSidebarCollapsed)
         .fullScreenCover(isPresented: $showSearch) {
             searchPresentation(inline: false)
+                .scrollIndicators(.hidden)
         }
     }
 
@@ -643,6 +647,7 @@ public struct IOSMainWindow: View {
         appContent
             .fullScreenCover(isPresented: showNowPlayingBinding) {
                 nowPlayingPresentation()
+                    .scrollIndicators(.hidden)
                     .presentationBackground(.clear)
                     .presentationContentInteraction(.resizes)
                     .navigationTransition(
