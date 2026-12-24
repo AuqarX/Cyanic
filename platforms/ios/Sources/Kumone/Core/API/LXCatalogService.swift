@@ -4580,67 +4580,61 @@ extension LXCatalogService {
     }
 
     static func qqSingerMix() async -> QQSingerMix? {
-        let playlists: [OfficialCollectionsService.PlaylistItem]
+        if let playlists = try? await OfficialCollectionsService.accountPlaylists(platform: .tx),
+           let item = playlists.first(where: { candidate in
+               candidate.name.contains("歌手漫游")
+                   || (candidate.name.contains("歌手")
+                       && candidate.name.localizedCaseInsensitiveContains("mix"))
+           }) {
+            var tracks: [Track] = []
+            if let detail = try? await playlistDetail(source: .tx, id: item.id) {
+                tracks = detail.tracks
+            }
+            if tracks.isEmpty,
+               let hostMix = await qqSingerMixHostDirect(playlistID: item.id) {
+                return hostMix
+            }
+            if !tracks.isEmpty {
+                logSection(.tx, page: "推荐页", section: "歌手漫游官方Mix",
+                           endpoint: "账号歌单发现 + 歌单详情（id=\(item.id)）",
+                           count: tracks.count)
+                return QQSingerMix(
+                    playlistID: item.id, name: item.name,
+                    coverURL: item.coverURL.flatMap { URL(string: $0) }
+                        ?? tracks.first?.album.picUrl?.resizedImageURL(1024),
+                    tracks: tracks)
+            }
+        }
+        if Task.isCancelled { return nil }
+        return await qqSingerMixHostDirect(playlistID: "211192")
+    }
+
+    /// 宿主直连 CgiGetDiss 取官方 Mix 歌单与曲目（fix265）：
+    /// 本人登录态下以 dirid/disstid 取 songlist 与 dirinfo，
+    /// 不依赖插件自建歌单列表；曲目经 QQGuessStreamClient
+    /// 同一映射成形。
+    private static func qqSingerMixHostDirect(playlistID: String) async -> QQSingerMix? {
+        guard let numericID = Int(playlistID), numericID > 0 else { return nil }
+        let data: [String: Any]
         do {
-            playlists = try await OfficialCollectionsService.accountPlaylists(platform: .tx)
+            data = try await QQDurationReporter.shared.hostMusicuData(
+                module: "music.srfDissInfo.DissInfo",
+                method: "CgiGetDiss",
+                param: ["disstid": numericID, "dirid": numericID,
+                        "song_begin": 0, "song_num": 100,
+                        "onlysonglist": 0, "userinfo": 1, "tag": 1])
         } catch is CancellationError {
             return nil
         } catch {
+            let codeText = (error as? QQHostMusicuError)?.code
+                .map { " code=\($0)" } ?? ""
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "歌手漫游",
-                message: "官方 Mix 发现失败（账号歌单列表）",
-                detail: error.localizedDescription, runCategory: .network)
-            return nil
-        }
-        guard let item = playlists.first(where: { candidate in
-            candidate.name.contains("歌手漫游")
-                || (candidate.name.contains("歌手")
-                    && candidate.name.localizedCaseInsensitiveContains("mix"))
-        }) else {
-            DiagnosticLogStore.shared.append(
-                level: .warning, category: "歌手漫游",
-                message: "官方 Mix 未在账号歌单中发现",
-                detail: "账号自建歌单 \(playlists.count) 张，无歌手漫游/Mix 命名",
+                message: "官方 Mix 宿主直连失败（dirid=\(playlistID)）",
+                detail: "\(error.localizedDescription)\(codeText)",
                 runCategory: .network)
             return nil
         }
-        var tracks: [Track] = []
-        if let detail = try? await playlistDetail(source: .tx, id: item.id) {
-            tracks = detail.tracks
-        }
-        if tracks.isEmpty {
-            tracks = await qqSingerMixHostTracks(playlistID: item.id)
-        }
-        guard !tracks.isEmpty else {
-            DiagnosticLogStore.shared.append(
-                level: .warning, category: "歌手漫游",
-                message: "官方 Mix 取曲为空",
-                detail: "歌单 \(item.name) id=\(item.id)，插件详情与宿主 CgiGetDiss 均无曲",
-                runCategory: .network)
-            return nil
-        }
-        logSection(.tx, page: "推荐页", section: "歌手漫游官方Mix",
-                   endpoint: "账号歌单发现 + 歌单详情（id=\(item.id)）",
-                   count: tracks.count)
-        return QQSingerMix(
-            playlistID: item.id, name: item.name,
-            coverURL: item.coverURL.flatMap { URL(string: $0) }
-                ?? tracks.first?.album.picUrl?.resizedImageURL(1024),
-            tracks: tracks)
-    }
-
-    /// 宿主直连 CgiGetDiss 补取官方 Mix 曲目（fix265）：
-    /// 本人登录态下以 dirid/disstid 取 songlist，曲目
-    /// 经 QQGuessStreamClient 同一映射成形。
-    private static func qqSingerMixHostTracks(playlistID: String) async -> [Track] {
-        guard let numericID = Int(playlistID), numericID > 0 else { return [] }
-        guard let data = try? await QQDurationReporter.shared.hostMusicuData(
-            module: "music.srfDissInfo.DissInfo",
-            method: "CgiGetDiss",
-            param: ["disstid": numericID, "dirid": numericID,
-                    "song_begin": 0, "song_num": 100,
-                    "onlysonglist": 0, "userinfo": 1, "tag": 1])
-        else { return [] }
         let rows = (data["songlist"] as? [Any])
             ?? (data["songInfoList"] as? [Any]) ?? []
         var seen = Set<String>()
@@ -4653,7 +4647,30 @@ extension LXCatalogService {
             else { continue }
             tracks.append(track)
         }
-        return tracks
+        guard !tracks.isEmpty else {
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "歌手漫游",
+                message: "官方 Mix 取曲为空",
+                detail: "宿主 CgiGetDiss（dirid=\(playlistID)）返回 songlist 为空",
+                runCategory: .network)
+            return nil
+        }
+        let dirinfo = data["dirinfo"] as? [String: Any]
+        let rawTitle = (dirinfo?["title"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (rawTitle?.isEmpty == false) ? rawTitle! : "歌手漫游"
+        let picString = ((dirinfo?["picurl"] as? String) ?? (dirinfo?["pic_url"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let coverURL = picString.flatMap { $0.isEmpty ? nil : URL(string: $0) }
+            ?? tracks.first?.album.picUrl?.resizedImageURL(1024)
+        logSection(.tx, page: "推荐页", section: "歌手漫游官方Mix",
+                   endpoint: "宿主直连 CgiGetDiss（dirid=\(playlistID)）",
+                   count: tracks.count)
+        return QQSingerMix(
+            playlistID: playlistID,
+            name: title,
+            coverURL: coverURL,
+            tracks: tracks)
     }
 
     /// 电台歌曲：id=99 走宿主直连猜你喜欢流（新会话
