@@ -149,6 +149,9 @@ enum Destination: Hashable {
     /// QQ 在听热度榜（fix265 宿主自组榜）：推荐页第二页
     /// 「在听」卡点进详情页，不再点卡起播热歌榜。
     case qqListeningHeat
+    /// QQ 歌手漫游官方 Mix 详情页（fix265）：卡身点进
+    /// 列表，卡上播放键直接起播不进详情。
+    case qqSingerMix
     case listeningReport
     case homePlaylistsAll
     case likedSimilarAll
@@ -192,6 +195,8 @@ enum Destination: Hashable {
             return "listeningReport"
         case .qqListeningHeat:
             return "qqListeningHeat"
+        case .qqSingerMix:
+            return "qqSingerMix"
         case .accountSync, .toplists, .collections, .cloud,
              .search, .localPlaylists, .pluginManager,
              .accountPlaylists,
@@ -212,7 +217,7 @@ enum Destination: Hashable {
         switch self {
         case .playlist, .toplist, .lxPlaylist, .album, .lxAlbum,
              .artist, .lxArtist, .daily, .recents, .localPlaylist,
-             .likedSongs, .accountPlaylist, .qqListeningHeat, .artistAllSongs,
+             .likedSongs, .accountPlaylist, .qqListeningHeat, .qqSingerMix, .artistAllSongs,
              .artistAlbums, .lxArtistAllSongs, .lxArtistAlbums:
             return true
         case .accountSync, .toplists, .collections, .cloud, .search,
@@ -402,6 +407,9 @@ struct AppDestinationsView<Content: View>: View {
             #endif
         case .qqListeningHeat:
             QQListeningHeatView()
+                .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)
+        case .qqSingerMix:
+            QQSingerMixView()
                 .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)
         case .homePlaylistsAll:
             HomePlaylistsAllView()

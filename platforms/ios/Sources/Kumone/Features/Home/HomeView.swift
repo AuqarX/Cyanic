@@ -3983,11 +3983,12 @@ struct HomeView: View {
         return "\(track.name)-\(track.artists.first?.name ?? "")"
     }
 
+    /// 歌手漫游卡（fix265）：卡身点进官方 Mix 详情页，
+    /// 卡上播放键直接起播不进详情（每日卡同形态：
+    /// NavigationLink 卡身 + 独立播放键叠层）。
     private func starMixCardView(height: CGFloat) -> some View {
-        Button {
-            playStarMix()
-        } label: {
-            ZStack(alignment: .bottomTrailing) {
+        ZStack(alignment: .bottomTrailing) {
+            NavigationLink(value: Destination.qqSingerMix) {
                 pageTwoCardChrome(
                     platform: .tx,
                     topLines: [("Star Mix", 23), ("歌手漫游", 14.5)],
@@ -4011,6 +4012,14 @@ struct HomeView: View {
                     }
                     .frame(width: size.width, height: size.height)
                 }
+                .libraryZoomSource(Destination.qqSingerMix.zoomSourceID)
+            }
+            .buttonStyle(.interactiveCard)
+            .disabled(starMixCard == nil)
+
+            Button {
+                playStarMix()
+            } label: {
                 Circle()
                     .fill(.white)
                     .frame(width: 44, height: 44)
@@ -4020,12 +4029,15 @@ struct HomeView: View {
                             .font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(.black)
                     )
-                    .padding(.trailing, Theme.Spacing.xl)
-                    .padding(.bottom, Theme.Spacing.xl)
+                    .contentShape(Circle())
             }
+            .buttonStyle(.plain)
+            .disabled(starMixCard == nil)
+            .accessibilityLabel(Text(verbatim: starMixIsCurrentQueue && player.isPlaying
+                                     ? "暂停歌手漫游" : "播放歌手漫游"))
+            .padding(.trailing, Theme.Spacing.xl)
+            .padding(.bottom, Theme.Spacing.xl)
         }
-        .buttonStyle(.interactiveCard)
-        .disabled(starMixCard == nil)
         .frame(maxWidth: .infinity)
         .frame(height: height)
     }
