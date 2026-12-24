@@ -634,6 +634,9 @@ final class BatteryUsageStore: @unchecked Sendable {
         // 通知注册统一在主 actor 完成（零轮询）。
         Task { @MainActor [weak self] in
             self?.beginBatteryMonitoring()
+            if UIApplication.shared.applicationState == .background {
+                self?.handleBackground()
+            }
         }
         #endif
         sampleMemory()

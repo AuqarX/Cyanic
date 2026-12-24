@@ -3,6 +3,9 @@ import AVFoundation
 import Foundation
 import MediaToolbox
 import Synchronization
+#if os(iOS)
+import UIKit
+#endif
 
 /// Real-time band levels pulled out of the playing audio.
 ///
@@ -67,6 +70,9 @@ final class AudioSpectrum {
     private let backdropAnalyzer: PlaybackAudioSpectrumAnalyzer
 
     private init() {
+        #if os(iOS)
+        appInForeground = UIApplication.shared.applicationState != .background
+        #endif
         backdropAnalyzer = PlaybackAudioSpectrumAnalyzer(
             sharedSpectrum: sharedSpectrum)
         store = SpectrumStore(

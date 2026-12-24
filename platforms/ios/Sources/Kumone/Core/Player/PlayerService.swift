@@ -3799,6 +3799,21 @@ final class PlayerService {
             }
         }
 
+        // 小组件/意图等纯后台冷启动路径不会触发 didEnterBackgroundNotification，
+        // 激活当下若已处于后台，立即补齐整套后台治理，避免按前台满血功耗运行。
+        if UIApplication.shared.applicationState == .background {
+            AudioSpectrum.shared.setAppInForeground(false)
+            autoMixEngine.setBackgroundBeatAligned(true)
+            applyIOBufferDuration(background: true)
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "后台治理",
+                message: "后台冷启动：已直接切入后台工作集",
+                detail: "频谱 FFT 停+引擎 tap 卸、AutoMix 时钟对齐 5s 网格、IO buffer 0.15s",
+                runCategory: .background)
+        } else {
+            applyIOBufferDuration(background: false)
+        }
+
         // Resume after interruptions (phone calls, WeChat voice messages, …).
         NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
@@ -3997,10 +4012,10 @@ final class PlayerService {
     /// backstop covers a graph that hiccups on the switch.
     private func applyIOBufferDuration(background: Bool) {
         #if os(iOS)
-        // Foreground 20 ms: music playback cannot hear the
-        // extra 10 ms versus the old 10 ms buffer, and the
-        // render thread wakes half as often.
-        let target: TimeInterval = background ? 0.15 : 0.02
+        // 后台固定 0.15s；前台开启全局省电时也适当放宽到 0.05s（普通前台 0.02s）
+        let target: TimeInterval = background
+            ? 0.15
+            : (PowerConstraintPolicy.isConstrainedNow ? 0.05 : 0.02)
         guard target != lastAppliedIOBufferDuration else { return }
         lastAppliedIOBufferDuration = target
         try? AVAudioSession.sharedInstance().setPreferredIOBufferDuration(target)
