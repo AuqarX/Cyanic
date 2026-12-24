@@ -3635,6 +3635,11 @@ struct HomeView: View {
     private struct StarMixCardData {
         var radio: LXCatalogService.LXRadioSummary
         var tracks: [Track]
+        /// 官方 Mix 歌单 id（fix265）：非空时卡面曲目为
+        /// 官方 AI Mix 有限歌单，起播走歌单上下文、不走
+        /// 猜你喜欢电台续拉；为空时为猜你喜欢流回退。
+        var mixPlaylistID: String? = nil
+        var mixName: String? = nil
     }
 
     private struct ListeningCardData {
@@ -3717,22 +3722,36 @@ struct HomeView: View {
         case .tx:
             similarArtistCard = nil
             starMixSettled = false
-            // Star Mix 宿主直连猜你喜欢流（fix172）：
-            // 固定电台 id=99 首拉一批，卡面封面取首曲
-            // 专辑图；无货/未登录时卡隐藏，不回退插件
-            // 电台列表。「在听」卡由 listeningChartKey
+            // 歌手漫游优先官方 AI Mix（fix265）：账号
+            // 名下官方 Mix 歌单发现+取曲，卡面/起播形态
+            // 不变；发现或取曲失败回退猜你喜欢流 id=99
+            // （fix172），失败原因已记名日志，不冒充
+            // 官方 Mix。「在听」卡由 listeningChartKey
             // 任务单独加载（fix173），榜单未落地时不
             // 取消本路请求。
-            let guessTracks = (try? await LXCatalogService.qqGuessTracks(first: true)) ?? []
-            guard !Task.isCancelled else { return }
-            if let first = guessTracks.first {
+            if let mix = await LXCatalogService.qqSingerMix(),
+               let first = mix.tracks.first {
+                guard !Task.isCancelled else { return }
                 starMixCard = StarMixCardData(
                     radio: LXCatalogService.LXRadioSummary(
-                        id: "99", title: "猜你喜欢",
-                        coverURL: first.album.picUrl?.resizedImageURL(1024)),
-                    tracks: guessTracks)
+                        id: "mix:\(mix.playlistID)", title: mix.name,
+                        coverURL: mix.coverURL
+                            ?? first.album.picUrl?.resizedImageURL(1024)),
+                    tracks: mix.tracks,
+                    mixPlaylistID: mix.playlistID,
+                    mixName: mix.name)
             } else {
-                starMixCard = nil
+                let guessTracks = (try? await LXCatalogService.qqGuessTracks(first: true)) ?? []
+                guard !Task.isCancelled else { return }
+                if let first = guessTracks.first {
+                    starMixCard = StarMixCardData(
+                        radio: LXCatalogService.LXRadioSummary(
+                            id: "99", title: "猜你喜欢",
+                            coverURL: first.album.picUrl?.resizedImageURL(1024)),
+                        tracks: guessTracks)
+                } else {
+                    starMixCard = nil
+                }
             }
             starMixSettled = true
         default:
@@ -3944,9 +3963,20 @@ struct HomeView: View {
         .frame(height: height)
     }
 
+    /// 卡面曲目是否正在播：猜你喜欢流认电台 id，
+    /// 官方 Mix 认当前曲在卡面队列内（fix265）。
+    private var starMixIsCurrentQueue: Bool {
+        guard let card = starMixCard else { return false }
+        if card.mixPlaylistID != nil {
+            guard let current = player.currentTrack else { return false }
+            return card.tracks.contains { $0.playbackKey == current.playbackKey }
+        }
+        return player.starMixRadioID == card.radio.id
+    }
+
     private var starMixCurrentLine: String {
         guard let card = starMixCard else { return "" }
-        if player.starMixRadioID == card.radio.id, let track = player.currentTrack {
+        if starMixIsCurrentQueue, let track = player.currentTrack {
             return "\(track.name)-\(track.artists.first?.name ?? "")"
         }
         guard let track = card.tracks.first else { return card.radio.title }
@@ -3985,7 +4015,7 @@ struct HomeView: View {
                     .fill(.white)
                     .frame(width: 44, height: 44)
                     .overlay(
-                        Image(systemName: player.starMixRadioID == starMixCard?.radio.id
+                        Image(systemName: starMixIsCurrentQueue
                               && player.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(.black)
@@ -4000,10 +4030,11 @@ struct HomeView: View {
         .frame(height: height)
     }
 
+    /// 「在听」卡（fix265）：点进在听热度榜详情页
+    /// （宿主自组榜，日榜/总榜胶囊分区），不再点卡
+    /// 直接起播 QQ 热歌榜；卡面封面仍取热歌榜前列。
     private func listeningCardView(height: CGFloat) -> some View {
-        Button {
-            playListening()
-        } label: {
+        NavigationLink(value: Destination.qqListeningHeat) {
             pageTwoCardChrome(
                 platform: .tx,
                 topLines: [("Listening", 23), ("在听", 14.5)],
@@ -4030,6 +4061,7 @@ struct HomeView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .offset(y: -size.height * 0.04)
             }
+            .libraryZoomSource(Destination.qqListeningHeat.zoomSourceID)
         }
         .buttonStyle(.interactiveCard)
         .disabled(listeningCard == nil)
@@ -4065,19 +4097,20 @@ struct HomeView: View {
 
     private func playStarMix() {
         guard let card = starMixCard else { return }
-        if player.starMixRadioID == card.radio.id {
+        if starMixIsCurrentQueue {
             player.togglePlayPause()
             return
         }
-        player.play(tracks: card.tracks, source: .none,
-                    context: .qqStarMix(radioID: card.radio.id, name: "歌手漫游"))
-    }
-
-    private func playListening() {
-        guard let card = listeningCard else { return }
-        player.play(tracks: card.tracks, source: .none,
-                    context: .lxPlaylist(platform: .tx, id: card.chartID,
-                                         name: card.chartName))
+        if let mixPlaylistID = card.mixPlaylistID {
+            // 官方 Mix 为有限歌单（fix265）：歌单上下文
+            // 起播，不挂电台续拉，避免队尾混入猜你喜欢流。
+            player.play(tracks: card.tracks, source: .none,
+                        context: .lxPlaylist(platform: .tx, id: mixPlaylistID,
+                                             name: card.mixName ?? "歌手漫游"))
+        } else {
+            player.play(tracks: card.tracks, source: .none,
+                        context: .qqStarMix(radioID: card.radio.id, name: "歌手漫游"))
+        }
     }
 
     /// 每日卡左上第二行日期（fix170）：沿现有卡片

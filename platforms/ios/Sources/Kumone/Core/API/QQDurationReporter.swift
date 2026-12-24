@@ -852,6 +852,87 @@ final class QQDurationReporter {
         }
     }
 
+    /// One sub-request of a batched musicu POST (fix265
+    /// 在听热度榜： candidate-pool chart details and
+    /// per-song listening counts ride one POST as
+    /// req_0...req_N instead of N round trips).
+    struct HostMusicuRequest {
+        let module: String
+        let method: String
+        let param: [String: Any]
+    }
+
+    /// Batched host-direct musicu call: one POST carrying
+    /// every request as req_0...req_N, results aligned
+    /// with `requests`. A sub-request the server rejects
+    /// (non-zero code/subcode, missing data) yields nil
+    /// for that slot only — batch callers rank what
+    /// answered and report the rest as failed instead of
+    /// losing the whole batch. Transport failure and a
+    /// missing credential throw, and an expired session
+    /// refreshes once and retries, mirroring
+    /// `hostMusicuData`.
+    func hostMusicuBatch(
+        _ requests: [HostMusicuRequest]
+    ) async throws -> [[String: Any]?] {
+        guard !requests.isEmpty else { return [] }
+        guard let cred = await credentials() else {
+            throw QQHostMusicuError(code: nil, detail: "QQ 登录凭证不可用")
+        }
+        let first = try await musicuBatch(requests, cred: cred)
+        let sessionExpired = first.codes.contains {
+            $0.map(Self.expiredSessionCodes.contains) ?? false
+        }
+        guard sessionExpired, first.results.allSatisfy({ $0 == nil }),
+              let refreshed = await credentials()
+        else { return first.results }
+        return try await musicuBatch(requests, cred: refreshed).results
+    }
+
+    private func musicuBatch(
+        _ requests: [HostMusicuRequest], cred: QQCredentials
+    ) async throws -> (results: [[String: Any]?], codes: [Int?]) {
+        var comm = deviceComm()
+        comm["qq"] = cred.musicID
+        comm["authst"] = cred.authst
+        comm["tmeLoginType"] = cred.loginType
+        var payload: [String: Any] = ["comm": comm]
+        for (index, request) in requests.enumerated() {
+            payload["req_\(index)"] = [
+                "module": request.module,
+                "method": request.method,
+                "param": request.param,
+            ]
+        }
+        let root: [String: Any]
+        do {
+            root = try await postMusicu(payload: payload, cred: cred)
+        } catch let error as QQReportError {
+            throw QQHostMusicuError(code: error.code, detail: error.detail)
+        }
+        if let code = Self.intValue(root["code"]), code != 0 {
+            throw QQHostMusicuError(code: code, detail: "批量请求顶层 code=\(code)")
+        }
+        var results: [[String: Any]?] = []
+        var codes: [Int?] = []
+        for index in requests.indices {
+            guard let block = root["req_\(index)"] as? [String: Any] else {
+                results.append(nil)
+                codes.append(nil)
+                continue
+            }
+            let code = Self.intValue(block["code"])
+            let subcode = Self.intValue(block["subcode"])
+            codes.append(code)
+            if (code ?? 0) != 0 || (subcode ?? 0) != 0 {
+                results.append(nil)
+            } else {
+                results.append(block["data"] as? [String: Any])
+            }
+        }
+        return (results, codes)
+    }
+
     /// Session-expired wire codes (plugin EXPIRED_CODES).
     private static let expiredSessionCodes: Set<Int> = [1000, 4000, 104400, 104401]
 

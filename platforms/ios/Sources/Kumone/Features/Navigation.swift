@@ -146,6 +146,9 @@ enum Destination: Hashable {
     case accountPlaylists
     case platformPlaylistsAll(LXCatalogPlatform)
     case listeningRank(LXCatalogPlatform)
+    /// QQ 在听热度榜（fix265 宿主自组榜）：推荐页第二页
+    /// 「在听」卡点进详情页，不再点卡起播热歌榜。
+    case qqListeningHeat
     case listeningReport
     case homePlaylistsAll
     case likedSimilarAll
@@ -187,6 +190,8 @@ enum Destination: Hashable {
             return "listeningRank|\(platform.rawValue)"
         case .listeningReport:
             return "listeningReport"
+        case .qqListeningHeat:
+            return "qqListeningHeat"
         case .accountSync, .toplists, .collections, .cloud,
              .search, .localPlaylists, .pluginManager,
              .accountPlaylists,
@@ -207,7 +212,7 @@ enum Destination: Hashable {
         switch self {
         case .playlist, .toplist, .lxPlaylist, .album, .lxAlbum,
              .artist, .lxArtist, .daily, .recents, .localPlaylist,
-             .likedSongs, .accountPlaylist, .artistAllSongs,
+             .likedSongs, .accountPlaylist, .qqListeningHeat, .artistAllSongs,
              .artistAlbums, .lxArtistAllSongs, .lxArtistAlbums:
             return true
         case .accountSync, .toplists, .collections, .cloud, .search,
@@ -395,6 +400,9 @@ struct AppDestinationsView<Content: View>: View {
             #else
             EmptyView()
             #endif
+        case .qqListeningHeat:
+            QQListeningHeatView()
+                .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)
         case .homePlaylistsAll:
             HomePlaylistsAllView()
         case .likedSimilarAll:
