@@ -47,6 +47,8 @@ struct QQOfficialCounts: Sendable {
     /// level 0 is the real S0 tier, so the title — not a
     /// `> 0` test — decides whether a level renders.
     var levelName: String?
+    /// Official SoundPower badge icon URL from `powerInfo.icon`.
+    var levelIconURL: String?
     var follows: Int?
     var fans: Int?
     /// QQ's official listening metric is duration, not a
@@ -1149,11 +1151,16 @@ final class QQDurationReporter {
             if let power {
                 counts.level = Self.intValue(power["level"])
                 counts.levelName = Self.stringValue(power["name"])
+                counts.levelIconURL = Self.stringValue(power["icon"])
+                    ?? Self.stringValue(power["iconUrl"])
+                    ?? Self.stringValue(power["icon_url"])
+                    ?? Self.stringValue(power["levelIcon"])
+                    ?? Self.stringValue(power["level_icon"])
                 counts.powerValue = Self.intValue(power["value"])
                     ?? Self.intValue(power["currentValue"])
             }
             logRead("QueryLevelDetailPage 字段命中",
-                    "todayLT=\(counts.todaySeconds.map(String.init) ?? "无") level=\(counts.level.map(String.init) ?? "无") 称号=\(counts.levelName ?? "无") power键=\(power.map { Self.keyNames($0) } ?? "无powerInfo") 键=\(Self.keyNames(levelPage))")
+                    "todayLT=\(counts.todaySeconds.map(String.init) ?? "无") level=\(counts.level.map(String.init) ?? "无") 称号=\(counts.levelName ?? "无") icon=\(counts.levelIconURL != nil) power键=\(power.map { Self.keyNames($0) } ?? "无powerInfo") 键=\(Self.keyNames(levelPage))")
         }
         let rule = await readCall(
             module: "music.soundPower.SoundPowerSvr",

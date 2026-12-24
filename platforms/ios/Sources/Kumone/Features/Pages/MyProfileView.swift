@@ -454,6 +454,8 @@ struct MyProfileView: View {
         title: String,
         loggedIn: Bool,
         level: Int,
+        levelLabel: String? = nil,
+        levelIconURL: String? = nil,
         membershipBadge: OfficialMembershipBadge?,
         membershipText: String?,
         signature: String? = nil,
@@ -470,13 +472,19 @@ struct MyProfileView: View {
                         Text(loggedIn ? (name ?? title) : "未登录\(title)")
                             .font(AppFont.font(size: 19, weight: .bold))
                             .lineLimit(1)
-                        if loggedIn, level > 0 {
-                            Text("Lv.\(level)")
-                                .font(AppFont.font(size: 11, weight: .bold))
-                                .foregroundStyle(Theme.accent)
-                                .padding(.horizontal, Theme.Spacing.sm)
-                                .padding(.vertical, Theme.Spacing.micro)
-                                .background(Theme.accent.opacity(0.14), in: Capsule())
+                        if loggedIn {
+                            let resolvedLevelLabel = levelLabel ?? (level > 0 ? "Lv.\(level)" : nil)
+                            if let levelIconURL, let url = URL(string: levelIconURL) {
+                                CachedAsyncImage(url: url, animated: false, maxPixelSize: 192) {
+                                    if let resolvedLevelLabel {
+                                        levelCapsule(resolvedLevelLabel)
+                                    }
+                                }
+                                .frame(height: 20)
+                                .accessibilityLabel(resolvedLevelLabel ?? "等级")
+                            } else if let resolvedLevelLabel {
+                                levelCapsule(resolvedLevelLabel)
+                            }
                         }
                     }
                     if loggedIn, let membershipBadge {
@@ -634,7 +642,27 @@ struct MyProfileView: View {
         groupedCountFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
     }
 
+    private func levelCapsule(_ text: String) -> some View {
+        Text(text)
+            .font(AppFont.font(size: 11, weight: .bold))
+            .foregroundStyle(Theme.accent)
+            .padding(.horizontal, Theme.Spacing.sm)
+            .padding(.vertical, Theme.Spacing.micro)
+            .background(Theme.accent.opacity(0.14), in: Capsule())
+    }
+
     // MARK: Per-platform headers
+
+    private var qqLevelLabel: String? {
+        if let lvl = qqMusic.officialLevel {
+            if let name = qqMusic.officialLevelName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !name.isEmpty {
+                return name
+            }
+            return "S\(lvl)"
+        }
+        return qqMusic.level > 0 ? "Lv.\(qqMusic.level)" : nil
+    }
 
     private var qqProfile: some View {
         accountCard(
@@ -643,7 +671,9 @@ struct MyProfileView: View {
             platform: .tx,
             title: "QQ 音乐",
             loggedIn: qqMusic.isLoggedIn,
-            level: qqMusic.level,
+            level: qqMusic.officialLevel ?? qqMusic.level,
+            levelLabel: qqLevelLabel,
+            levelIconURL: qqMusic.officialLevelIconURL,
             // QQ 会员徽标同理按插件会员名分级（fix170）：
             // 无会员信息不显示，不编等级。
             // fix267: a proven-dead refresh credential

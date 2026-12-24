@@ -59,6 +59,7 @@ final class QQMusicSessionStore {
     /// (S0) renders instead of reading as missing.
     private(set) var officialLevel: Int?
     private(set) var officialLevelName: String?
+    private(set) var officialLevelIconURL: String?
     /// Weekly rank/report summaries (fix176) for the
     /// account-page rows; nil renders "—".
     private(set) var officialRankTopTitle: String?
@@ -489,6 +490,7 @@ final class QQMusicSessionStore {
         officialTotalIsTodayFloor = false
         officialLevel = nil
         officialLevelName = nil
+        officialLevelIconURL = nil
         officialRankTopTitle = nil
         officialRankTopCount = nil
         officialReportWeekSeconds = nil
@@ -552,6 +554,7 @@ final class QQMusicSessionStore {
             officialTotalIsTodayFloor = official?.totalIsTodayFloor ?? false
             officialLevel = official?.level
             officialLevelName = official?.levelName
+            officialLevelIconURL = official?.levelIconURL
             officialRankTopTitle = official?.rankTopTitle
             officialRankTopCount = official?.rankTopCount
             officialReportWeekSeconds = official?.reportWeekSeconds
@@ -580,6 +583,7 @@ final class QQMusicSessionStore {
             officialTotalIsTodayFloor = false
             officialLevel = nil
             officialLevelName = nil
+            officialLevelIconURL = nil
             officialRankTopTitle = nil
             officialRankTopCount = nil
             officialReportWeekSeconds = nil
