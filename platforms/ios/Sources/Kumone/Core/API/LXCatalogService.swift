@@ -501,10 +501,104 @@ enum LXCatalogService {
             }
         }
 
-        guard let candidates = try? await search(keyword, platform: platform, page: 1, limit: 12),
-              !candidates.isEmpty else { return nil }
+        if let candidates = try? await search(keyword, platform: platform, page: 1, limit: 12),
+           !candidates.isEmpty {
+            return NeteaseTrackMatcher.bestCandidate(for: sourceTrack, in: candidates)
+        }
 
-        return NeteaseTrackMatcher.bestCandidate(for: sourceTrack, in: candidates)
+        if platform == .tx {
+            let officialCandidates = await searchQQOfficial(keyword, limit: 12)
+            if !officialCandidates.isEmpty {
+                return NeteaseTrackMatcher.bestCandidate(for: sourceTrack, in: officialCandidates)
+            }
+        }
+
+        return nil
+    }
+
+    /// Official QQ Music search fallback (no QQ plugin required)
+    /// used for cross-platform matching when no QQ search plugin
+    /// is installed or enabled.
+    private static func searchQQOfficial(_ keyword: String, limit: Int) async -> [Track] {
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else { return [] }
+        let payload: [String: Any] = [
+            "comm": ["ct": 19, "cv": 1859, "uin": "0", "format": "json"],
+            "req_1": [
+                "module": "music.search.SearchCgiService",
+                "method": "DoSearchForQQMusicDesktop",
+                "param": [
+                    "query": keyword,
+                    "num_per_page": limit,
+                    "page_num": 1,
+                    "search_type": 0,
+                    "grp": 1,
+                ],
+            ],
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return [] }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        request.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let req = root["req_1"] as? [String: Any],
+              let reqData = req["data"] as? [String: Any],
+              let reqBody = reqData["body"] as? [String: Any],
+              let song = reqBody["song"] as? [String: Any],
+              let list = song["list"] as? [[String: Any]] else {
+            return []
+        }
+        return list.compactMap { item -> Track? in
+            let mid = (item["mid"] as? String ?? item["songmid"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !mid.isEmpty else { return nil }
+            let name = (item["name"] as? String ?? item["songname"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return nil }
+            let numericID = (item["id"] as? Int) ?? (item["songid"] as? Int)
+            let singerRows = (item["singer"] as? [[String: Any]]) ?? []
+            let artists: [ArtistRef] = singerRows.compactMap { s in
+                guard let artistName = s["name"] as? String, !artistName.isEmpty else { return nil }
+                let artistMid = s["mid"] as? String
+                let artistID = (s["id"] as? Int) ?? artistMid.map(PluginModelBridge.intID) ?? 0
+                return ArtistRef(id: artistID, name: artistName, picUrl: nil, providerID: artistMid)
+            }
+            let albumDict = item["album"] as? [String: Any]
+            let albumName = (albumDict?["name"] as? String) ?? (item["albumname"] as? String) ?? ""
+            let albumMid = (albumDict?["mid"] as? String) ?? (item["albummid"] as? String) ?? ""
+            let albumID = (albumDict?["id"] as? Int) ?? (albumMid.isEmpty ? 0 : PluginModelBridge.intID(albumMid))
+            let picURL = albumMid.isEmpty ? nil : "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(albumMid).jpg"
+            let interval = (item["interval"] as? Int) ?? 0
+            let fileDict = item["file"] as? [String: Any]
+            let mediaMid = (fileDict?["media_mid"] as? String)
+                ?? (item["strMediaMid"] as? String)
+                ?? (item["media_mid"] as? String)
+            var metadata: [String: String] = [
+                "songmid": mid,
+                "source": "tx",
+            ]
+            if let numericID, numericID > 0 {
+                metadata["qqSongId"] = String(numericID)
+            }
+            if let mediaMid, !mediaMid.isEmpty {
+                metadata["strMediaMid"] = mediaMid
+            }
+            let track = Track(
+                id: numericID ?? PluginModelBridge.intID(mid),
+                name: name,
+                artists: artists,
+                album: AlbumRef(id: albumID, name: albumName, picUrl: picURL),
+                durationMS: interval * 1_000,
+                alias: [], transNames: [], fee: 0, mvID: 0, trackNo: 0,
+                disc: nil, noCopyright: false, isCloud: false,
+                embeddedPrivilege: nil, audioAvailability: .unknown)
+            return track.withSource("tx", metadata: metadata)
+        }
     }
 
     /// PluginManager.searchSongs row → Track, mirroring

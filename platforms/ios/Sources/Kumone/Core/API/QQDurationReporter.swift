@@ -2072,6 +2072,12 @@ final class QQDurationReporter {
             }
         }
         let guid = deviceGUID()
+        let vkeyParam: [String: Any] = [
+            "filename": filenames, "guid": guid,
+            "songmid": filenames.map { _ in songMid },
+            "songtype": filenames.map { _ in 0 },
+            "uin": cred.musicID, "loginflag": 1, "platform": "20",
+        ]
         let payload: [String: Any] = [
             "comm": [
                 "uin": Int(cred.musicID) ?? 0, "format": "json",
@@ -2084,14 +2090,42 @@ final class QQDurationReporter {
             ],
             "req_0": [
                 "module": "vkey.GetVkeyServer", "method": "CgiGetVkey",
-                "param": [
-                    "filename": filenames, "guid": guid,
-                    "songmid": filenames.map { _ in songMid },
-                    "songtype": filenames.map { _ in 0 },
-                    "uin": cred.musicID, "loginflag": 1, "platform": "20",
-                ],
+                "param": vkeyParam,
             ],
         ]
+        func extractVKey(from infos: [[String: Any]]) -> (vkey: String, index: Int)? {
+            for (index, info) in infos.enumerated() {
+                if let vkey = info["vkey"] as? String, !vkey.isEmpty {
+                    return (vkey, index)
+                }
+                if let purl = info["purl"] as? String, !purl.isEmpty,
+                   let components = URLComponents(string: purl),
+                   let vkey = components.queryItems?.first(where: { $0.name == "vkey" })?.value,
+                   !vkey.isEmpty {
+                    return (vkey, index)
+                }
+            }
+            return nil
+        }
+        func fetchViaAndroidMusicu() async -> (vkey: String?, detail: String?) {
+            do {
+                let data = try await musicu(
+                    module: "vkey.GetVkeyServer", method: "CgiGetVkey",
+                    param: vkeyParam, cred: cred)
+                guard let infos = data["midurlinfo"] as? [[String: Any]] else {
+                    return (nil, "Android 兜底缺少 midurlinfo")
+                }
+                if let hit = extractVKey(from: infos) {
+                    return (hit.vkey, "命中文件名序号=\(hit.index)")
+                }
+                let results = infos.map { Self.intValue($0["result"]).map(String.init) ?? "无" }
+                    .joined(separator: ",")
+                let echoed = Self.stringValue(data["uin"])
+                return (nil, "Android 兜底 results=[\(results)] uin=\(echoed ?? "无")")
+            } catch {
+                return (nil, "Android 兜底失败（\(describe(error))）")
+            }
+        }
         func fail(_ reason: String, transport: Bool) -> String? {
             vkeyFailureCooldownUntil[cacheKey] =
                 Date().addingTimeInterval(transport ? 300 : 3_600)
@@ -2142,38 +2176,48 @@ final class QQDurationReporter {
         let block = root["req_0"] as? [String: Any]
         let reqCode = block.flatMap { Self.intValue($0["code"]) } ?? -1
         if topCode != 0 || reqCode != 0 {
+            let fallback = await fetchViaAndroidMusicu()
+            if let vkey = fallback.vkey {
+                vkeyCache[cacheKey] = (vkey, Date())
+                log(.info, "QQ vkey 补取成功",
+                    "songmid=\(songMid) 通道=Android-musicu \(fallback.detail ?? "") mediaMid=\(mediaMid != nil ? "有" : "无")")
+                return vkey
+            }
             let expired = Self.expiredSessionCodes.contains(topCode)
                 || Self.expiredSessionCodes.contains(reqCode)
-            return fail("topCode=\(topCode) reqCode=\(reqCode)\(expired ? "（会话过期码）" : "")",
+            return fail("topCode=\(topCode) reqCode=\(reqCode)\(expired ? "（会话过期码）" : "")；\(fallback.detail ?? "")",
                         transport: false)
         }
         guard let reqData = block?["data"] as? [String: Any],
               let infos = reqData["midurlinfo"] as? [[String: Any]] else {
-            return fail("响应缺少 midurlinfo 键=\(block.map { Self.keyNames($0) } ?? "无 req_0")",
+            let fallback = await fetchViaAndroidMusicu()
+            if let vkey = fallback.vkey {
+                vkeyCache[cacheKey] = (vkey, Date())
+                log(.info, "QQ vkey 补取成功",
+                    "songmid=\(songMid) 通道=Android-musicu \(fallback.detail ?? "") mediaMid=\(mediaMid != nil ? "有" : "无")")
+                return vkey
+            }
+            return fail("响应缺少 midurlinfo 键=\(block.map { Self.keyNames($0) } ?? "无 req_0")；\(fallback.detail ?? "")",
                         transport: false)
         }
-        for (index, info) in infos.enumerated() {
-            if let vkey = info["vkey"] as? String, !vkey.isEmpty {
-                vkeyCache[cacheKey] = (vkey, Date())
-                log(.info, "QQ vkey 补取成功",
-                    "songmid=\(songMid) 命中文件名序号=\(index) mediaMid=\(mediaMid != nil ? "有" : "无")")
-                return vkey
-            }
-            if let purl = info["purl"] as? String, !purl.isEmpty,
-               let components = URLComponents(string: purl),
-               let vkey = components.queryItems?.first(where: { $0.name == "vkey" })?.value,
-               !vkey.isEmpty {
-                vkeyCache[cacheKey] = (vkey, Date())
-                log(.info, "QQ vkey 补取成功",
-                    "songmid=\(songMid) 命中文件名序号=\(index) mediaMid=\(mediaMid != nil ? "有" : "无")")
-                return vkey
-            }
+        if let hit = extractVKey(from: infos) {
+            vkeyCache[cacheKey] = (hit.vkey, Date())
+            log(.info, "QQ vkey 补取成功",
+                "songmid=\(songMid) 命中文件名序号=\(hit.index) mediaMid=\(mediaMid != nil ? "有" : "无")")
+            return hit.vkey
+        }
+        let fallback = await fetchViaAndroidMusicu()
+        if let vkey = fallback.vkey {
+            vkeyCache[cacheKey] = (vkey, Date())
+            log(.info, "QQ vkey 补取成功",
+                "songmid=\(songMid) 通道=Android-musicu \(fallback.detail ?? "") mediaMid=\(mediaMid != nil ? "有" : "无")")
+            return vkey
         }
         let results = infos.map { Self.intValue($0["result"]).map(String.init) ?? "无" }
             .joined(separator: ",")
         let echoed = Self.stringValue(reqData["uin"])
         let echoText = echoed == nil ? "无回显" : (echoed == "0" || echoed!.isEmpty ? "回显0（登录未被识别）" : "有回显")
-        return fail("midurlinfo 无可用 vkey results=[\(results)] uin=\(echoText)",
+        return fail("midurlinfo 无可用 vkey results=[\(results)] uin=\(echoText)；\(fallback.detail ?? "")",
                     transport: false)
     }
 
