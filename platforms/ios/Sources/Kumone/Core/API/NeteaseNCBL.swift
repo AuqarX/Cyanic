@@ -117,6 +117,25 @@ enum NeteaseNCBLReporter {
         playedSeconds: Int?,
         interrupted: Bool
     ) async -> NeteaseNCBLOutcome {
+        // fix267: NCBL reads the cookie jar directly,
+        // bypassing the plugin session path — the same
+        // silent-expiry shape QQ had. Run the plugin's
+        // proactive renewal check first (cheap when not
+        // due) and write a renewed credential back to
+        // the jar before reading it, so a session the
+        // server is about to expire is renewed before
+        // the report, not discovered after. No plugin /
+        // no session: jar behaviour is unchanged.
+        if let plugin = PluginManager.shared.platform(for: .netease),
+           plugin.hasSession {
+            await plugin.prepareSession()
+            let snapshot = plugin.sessionCredentialsSnapshot
+            if snapshot["MUSIC_U"]?.isEmpty == false {
+                await PluginAccountBridge.shared.writeBack(
+                    credentials: snapshot, nickname: nil,
+                    for: .netease)
+            }
+        }
         guard let pairs = NeteaseCookieJar.shared.desktopCookiePairs() else {
             log(level: .warning, message: "NCBL 上报跳过：未登录",
                 detail: "action=\(action) trackID=\(song.trackID)")

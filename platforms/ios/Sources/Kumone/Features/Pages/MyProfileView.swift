@@ -646,11 +646,19 @@ struct MyProfileView: View {
             level: qqMusic.level,
             // QQ 会员徽标同理按插件会员名分级（fix170）：
             // 无会员信息不显示，不编等级。
-            membershipBadge: OfficialMembershipBadge.qq(
-                name: qqMusic.vipLabel,
-                isMember: qqMusic.isVIP == true,
-                level: qqMusic.level > 0 ? qqMusic.level : nil),
-            membershipText: qqMusic.isLoggedIn
+            // fix267: a proven-dead refresh credential
+            // replaces the badge line with an explicit
+            // re-login notice (transient renewal
+            // failures never reach this state).
+            membershipBadge: qqMusic.sessionNeedsRelogin
+                ? nil
+                : OfficialMembershipBadge.qq(
+                    name: qqMusic.vipLabel,
+                    isMember: qqMusic.isVIP == true,
+                    level: qqMusic.level > 0 ? qqMusic.level : nil),
+            membershipText: qqMusic.sessionNeedsRelogin
+                ? "QQ 登录已失效，请重新登录"
+                : qqMusic.isLoggedIn
                 ? (qqMusic.isVIP == false ? "非会员" : nil)
                 : (PluginLoginRouting.isPluginManaged(.tx)
                     ? "登录后同步这个平台的歌单"

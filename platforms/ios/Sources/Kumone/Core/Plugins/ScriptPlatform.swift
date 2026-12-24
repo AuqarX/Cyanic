@@ -1693,8 +1693,129 @@ final class ScriptPlatform: PluginPlatform {
         pushSession("logout")
     }
 
+    /// fix267: current session credentials for host
+    /// write-back after a renewal this platform
+    /// performed outside the bridge maintenance loop
+    /// (which persists through its own callback).
+    var sessionCredentialsSnapshot: [String: String] { credentials }
+
     func prepareSession() async {
-        _ = await renewSessionIfNeeded()
+        // fix267 proactive renewal: do not wait for the
+        // server to answer an expired code. When the
+        // credential's own expiry fields say renewal is
+        // near (or are missing and the last successful
+        // renewal is stale), force one now. prepareSession
+        // runs on cold-start restore, scene-active
+        // coordinator passes and every freshCookie read
+        // (including each QQ report probe), so this is
+        // the single choke point; the staleness check
+        // itself is local and cheap.
+        let outcome = await proactivelyRenewSessionIfStale()
+        if outcome == .notDue {
+            _ = await renewSessionIfNeeded()
+        }
+    }
+
+    /// fix267: classified renewal outcome. Only
+    /// `authDead` may surface a re-login prompt;
+    /// transient failures back off and retry, and
+    /// `unchanged` (plugin answered but handed back
+    /// the same credentials) is ambiguous on its own —
+    /// after a server expired-code it means the
+    /// refresh credential is dead, proactively it can
+    /// just mean the plugin saw nothing to renew.
+    enum SessionRenewalOutcome: Equatable {
+        case renewed
+        case notDue
+        case unsupported
+        case unchanged
+        case transientFailure(String)
+        case authDead(String)
+    }
+
+    private var lastRenewedDefaultsKey: String {
+        "plugin.session.lastRenewed.\(source.id)"
+    }
+
+    private var lastRenewalAttemptDefaultsKey: String {
+        "plugin.session.lastRenewalAttempt.\(source.id)"
+    }
+
+    private func recordRenewalSuccess() {
+        UserDefaults.standard.set(
+            Date().timeIntervalSince1970, forKey: lastRenewedDefaultsKey)
+    }
+
+    /// Credential expiry from its own fields when the
+    /// plugin carries them (`musickeyCreateTime` +
+    /// `keyExpiresIn`, seconds; a millisecond create
+    /// time is normalised). Nil when absent/unparsable
+    /// — the caller falls back to the locally recorded
+    /// last-successful-renewal time.
+    private var credentialExpiryDate: Date? {
+        guard let createdRaw = credentials["musickeyCreateTime"]
+                ?? credentials["psrf_musickey_createtime"],
+              let created = Double(createdRaw), created > 0,
+              let expiresRaw = credentials["keyExpiresIn"],
+              let expires = Double(expiresRaw), expires > 0
+        else { return nil }
+        let createdSeconds = created > 10_000_000_000 ? created / 1000 : created
+        return Date(timeIntervalSince1970: createdSeconds + expires)
+    }
+
+    /// fix267 proactive forced renewal. Due when the
+    /// credential expires within 6 hours (the plugin's
+    /// own lead window), or expiry fields are missing
+    /// and the last successful renewal is over 12 hours
+    /// old / never recorded. A failed attempt backs
+    /// off for an hour so a dead network does not turn
+    /// every cookie read into a renewal storm; the
+    /// expired-code path (`forceRenewSession`) ignores
+    /// the backoff.
+    @discardableResult
+    func proactivelyRenewSessionIfStale() async -> SessionRenewalOutcome {
+        guard hasSession, has("auth@1", "refreshSession") else {
+            return .unsupported
+        }
+        let now = Date()
+        let due: Bool
+        if let expiry = credentialExpiryDate {
+            due = expiry.timeIntervalSince(now) < 6 * 3600
+        } else {
+            let last = UserDefaults.standard.double(
+                forKey: lastRenewedDefaultsKey)
+            due = last == 0
+                || now.timeIntervalSince1970 - last >= 12 * 3600
+        }
+        guard due else { return .notDue }
+        let lastAttempt = UserDefaults.standard.double(
+            forKey: lastRenewalAttemptDefaultsKey)
+        if lastAttempt > 0,
+           now.timeIntervalSince1970 - lastAttempt < 3600 {
+            return .notDue
+        }
+        return await forceRenewSessionOutcome()
+    }
+
+    private static func classifyRenewalError(
+        _ error: Error
+    ) -> SessionRenewalOutcome {
+        if let platformError = error as? PluginPlatformError,
+           platformError == .authRequired {
+            return .authDead("插件要求重新登录")
+        }
+        if let pluginError = error as? PluginError {
+            let code = pluginError.code.lowercased()
+            let deadCodes = ["auth-required", "expired",
+                             "invalid-token", "unauthorized",
+                             "token-expired", "session-expired"]
+            if deadCodes.contains(code) {
+                return .authDead(pluginError.message)
+            }
+            return .transientFailure(
+                "\(pluginError.code)：\(pluginError.message)")
+        }
+        return .transientFailure(error.localizedDescription)
     }
 
     /// Forced renewal (fix266): the server can expire a
@@ -1719,20 +1840,40 @@ final class ScriptPlatform: PluginPlatform {
     /// caller names that gap, never substitutes.
     @discardableResult
     func forceRenewSession() async -> Bool {
-        guard hasSession, has("auth@1", "refreshSession") else { return false }
+        await forceRenewSessionOutcome() == .renewed
+    }
+
+    /// fix267 classified forced renewal (see
+    /// `forceRenewSession` for why the snapshot is
+    /// backdated). Records attempt/success times for
+    /// the proactive staleness check.
+    @discardableResult
+    func forceRenewSessionOutcome() async -> SessionRenewalOutcome {
+        guard hasSession, has("auth@1", "refreshSession") else {
+            return .unsupported
+        }
+        UserDefaults.standard.set(
+            Date().timeIntervalSince1970,
+            forKey: lastRenewalAttemptDefaultsKey)
         var snapshot = credentials
         let now = Int(Date().timeIntervalSince1970)
         snapshot["musickeyCreateTime"] = String(now - 3600)
         snapshot["keyExpiresIn"] = "3600"
-        guard let value = try? await call(
-            "auth@1", "refreshSession", .from(snapshot)) else {
-            return false
+        let value: JSONValue
+        do {
+            value = try await call(
+                "auth@1", "refreshSession", .from(snapshot))
+        } catch {
+            return Self.classifyRenewalError(error)
         }
         let renewed = Self.credentials(value["credentials"])
-        guard !renewed.isEmpty, renewed != credentials else { return false }
+        guard !renewed.isEmpty, renewed != credentials else {
+            return .unchanged
+        }
         credentials = renewed
         pushSession("restoreSession", .from(renewed))
-        return true
+        recordRenewalSuccess()
+        return .renewed
     }
 
     func maintainSession(
@@ -1742,6 +1883,12 @@ final class ScriptPlatform: PluginPlatform {
         return Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, self.hasSession else { return }
+                // fix267: the loop also runs the proactive
+                // staleness check, so a long background
+                // playback session renews before the
+                // server expires it, not after.
+                let proactive = await self.proactivelyRenewSessionIfStale()
+                if proactive == .renewed { onRenewed(self.credentials) }
                 let result = await self.renewSessionIfNeeded()
                 if result.renewed { onRenewed(self.credentials) }
                 guard let delay = result.nextCheckSeconds, delay > 0 else { return }
@@ -1776,6 +1923,7 @@ final class ScriptPlatform: PluginPlatform {
         guard !renewed.isEmpty, renewed != snapshot else { return (false, nextDelay) }
         credentials = renewed
         pushSession("restoreSession", .from(renewed))
+        recordRenewalSuccess()
         return (true, nextDelay)
     }
 

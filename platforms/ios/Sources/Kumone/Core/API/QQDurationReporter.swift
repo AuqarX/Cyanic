@@ -131,6 +131,13 @@ final class QQDurationReporter {
 
     private var pendingSegments: [QQReportSegment] = []
     private var pendingLoaded = false
+    /// fix267: set when a forced renewal lands during
+    /// the current segment; the segment tail then
+    /// flushes the pending queue ignoring backoff, so
+    /// segments queued while the session was dead
+    /// report as soon as renewal succeeds instead of
+    /// waiting out their retry window.
+    private var renewalLandedInCurrentSegment = false
 
     /// Persisted pending segment (fix222 item 16).
     /// `attempted` marks a segment whose send may have
@@ -282,6 +289,7 @@ final class QQDurationReporter {
 
     private func performReportSegment(_ segment: QQReportSegment) async {
         loadPendingIfNeeded()
+        renewalLandedInCurrentSegment = false
         await flushPendingSegments(deadline: nil)
         // fix222 item 16: persist as attempted before
         // the send, so a crash mid-send drops the
@@ -300,6 +308,16 @@ final class QQDurationReporter {
         } else {
             persistPending()
         }
+        // fix267: renewal landed mid-segment — queued
+        // unattempted segments (never sent, so the
+        // non-idempotent channel is safe) flush now,
+        // ignoring backoff. Attempted markers are
+        // still never resent.
+        if renewalLandedInCurrentSegment {
+            renewalLandedInCurrentSegment = false
+            await flushPendingSegments(
+                deadline: nil, ignoreBackoff: true)
+        }
     }
 
     /// Attempts due pending segments (fix223 B3):
@@ -314,11 +332,15 @@ final class QQDurationReporter {
     /// unchanged: the marker persists before the
     /// send, and only a pre-send failure requeues
     /// (with the next backoff step).
-    private func flushPendingSegments(deadline: Date?) async {
+    private func flushPendingSegments(
+        deadline: Date?, ignoreBackoff: Bool = false
+    ) async {
         loadPendingIfNeeded()
         let now = Date()
         let due = persistedPending.filter {
-            !$0.attempted && ($0.nextAttemptAt ?? .distantPast) <= now
+            !$0.attempted
+                && (ignoreBackoff
+                    || ($0.nextAttemptAt ?? .distantPast) <= now)
         }
         let round = Array(due.prefix(Self.flushRoundLimit))
         let backoffSkipped = persistedPending.filter { !$0.attempted }.count - due.count
@@ -2513,6 +2535,7 @@ final class QQDurationReporter {
                 return nil
             }
             log(.info, "QQ 会话已强制刷新", "过期码后插件已换新凭证")
+            renewalLandedInCurrentSegment = true
             cookie = forced.cookie
         } else {
             cookie = await QQMusicSessionStore.shared.freshCookie()

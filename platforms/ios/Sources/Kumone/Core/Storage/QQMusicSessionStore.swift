@@ -72,6 +72,15 @@ final class QQMusicSessionStore {
     /// member or the tier lookup has not answered yet.
     private(set) var vipLabel: String?
     private(set) var profileError: String?
+    /// fix267: true only when forced renewal proved
+    /// the refresh credential itself is dead (plugin
+    /// auth-required / expired-token, or unchanged
+    /// credentials after a server expired-code).
+    /// Transient renewal failures never set this —
+    /// they back off and retry silently. The account
+    /// card surfaces it; a successful renewal or a
+    /// fresh login clears it.
+    private(set) var sessionNeedsRelogin = false
     private(set) var sessionRevision = 0
 
     var cookie: String? { storedCookie }
@@ -328,6 +337,9 @@ final class QQMusicSessionStore {
     /// this only mirrors it for synchronous `cookie` readers
     /// and seeds the display fields from the plugin session.
     func adoptPersistedCookie(_ cookie: String) {
+        // fix267: a freshly adopted credential clears
+        // any proven-dead-session notice.
+        sessionNeedsRelogin = false
         storedCookie = cookie
         if let profile = pluginPlatform?.sessionProfile, !profile.nickname.isEmpty {
             profileName = profile.nickname
@@ -395,7 +407,35 @@ final class QQMusicSessionStore {
         guard let plugin = pluginPlatform, plugin.hasSession else {
             return (storedCookie, false)
         }
-        let renewed = await plugin.forceRenewSession()
+        // fix267 classified outcome: this entry point is
+        // only reached after a server expired-code (or
+        // an equivalent host rejection), so unchanged
+        // credentials here mean the refresh credential
+        // is dead, not merely not-due.
+        let outcome = await plugin.forceRenewSessionOutcome()
+        let renewed = outcome == .renewed
+        switch outcome {
+        case .renewed:
+            sessionNeedsRelogin = false
+            // Persist the renewed credential to the
+            // keychain now; the maintenance loop only
+            // writes back renewals it initiates itself.
+            await PluginAccountBridge.shared.writeBack(
+                credentials: plugin.sessionCredentialsSnapshot,
+                nickname: nil, for: .qq)
+        case .authDead(let reason):
+            markSessionNeedsRelogin(reason: reason)
+        case .unchanged:
+            markSessionNeedsRelogin(
+                reason: "服务端已判会话过期，强制续期未换新凭证")
+        case .transientFailure(let reason):
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "QQ 音乐登录",
+                message: "QQ 会话续期暂时失败，将退避重试",
+                detail: reason, runCategory: .network)
+        case .notDue, .unsupported:
+            break
+        }
         guard let cookie = pluginSessionCookie(plugin) else {
             return (storedCookie, renewed)
         }
@@ -605,8 +645,22 @@ final class QQMusicSessionStore {
         storedCookie = nil
         clearProfileFields()
         profileError = nil
+        sessionNeedsRelogin = false
         isLoggedIn = false
         sessionRevision &+= 1
+    }
+
+    /// fix267: name a dead refresh credential in the
+    /// log and on the account card. Called only on
+    /// proof of death, never on transient failure.
+    private func markSessionNeedsRelogin(reason: String) {
+        guard !sessionNeedsRelogin else { return }
+        sessionNeedsRelogin = true
+        profileError = "QQ 登录已失效，请重新登录"
+        DiagnosticLogStore.shared.append(
+            level: .warning, category: "QQ 音乐登录",
+            message: "QQ 会话刷新凭证已失效，需重新登录",
+            detail: reason, runCategory: .network)
     }
 
     private func applyCounts(level: Int, fans: Int?, follows: Int?, listenSongs: Int?) {
