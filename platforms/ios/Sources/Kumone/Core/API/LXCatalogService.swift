@@ -4566,12 +4566,9 @@ extension LXCatalogService {
     /// 分享链接为 playlist.html?id=211192（dirid，
     /// hosteuin 脱敏），即账号名下官方 AI 歌单（50 首
     /// 每日更新）。匿名直调 CgiGetDiss 回 80120（需
-    /// 本人登录态），故在 App 内以本人账号发现：账号
-    /// 自建歌单列表（插件 library）里按名找歌手漫游
-    /// Mix，再经歌单详情取曲；插件详情无曲时宿主直连
-    /// CgiGetDiss 以本人凭证补取。找不到/取不到回 nil
-    /// 并记名日志，调用方回退猜你喜欢流并在汇报明示，
-    /// 不拿别的歌单冒充官方 Mix。
+    /// 本人登录态），故直接走宿主直连 CgiGetDiss（dirid=211192）
+    /// 以本人凭证拉取，不依赖任何插件登录态或自建歌单列表。
+    /// 取不到回 nil 并记名日志，不拿别的歌单冒充官方 Mix。
     struct QQSingerMix {
         let playlistID: String
         let name: String
@@ -4580,31 +4577,6 @@ extension LXCatalogService {
     }
 
     static func qqSingerMix() async -> QQSingerMix? {
-        if let playlists = try? await OfficialCollectionsService.accountPlaylists(platform: .tx),
-           let item = playlists.first(where: { candidate in
-               candidate.name.contains("歌手漫游")
-                   || (candidate.name.contains("歌手")
-                       && candidate.name.localizedCaseInsensitiveContains("mix"))
-           }) {
-            var tracks: [Track] = []
-            if let detail = try? await playlistDetail(source: .tx, id: item.id) {
-                tracks = detail.tracks
-            }
-            if tracks.isEmpty,
-               let hostMix = await qqSingerMixHostDirect(playlistID: item.id) {
-                return hostMix
-            }
-            if !tracks.isEmpty {
-                logSection(.tx, page: "推荐页", section: "歌手漫游官方Mix",
-                           endpoint: "账号歌单发现 + 歌单详情（id=\(item.id)）",
-                           count: tracks.count)
-                return QQSingerMix(
-                    playlistID: item.id, name: item.name,
-                    coverURL: item.coverURL.flatMap { URL(string: $0) }
-                        ?? tracks.first?.album.picUrl?.resizedImageURL(1024),
-                    tracks: tracks)
-            }
-        }
         if Task.isCancelled { return nil }
         return await qqSingerMixHostDirect(playlistID: "211192")
     }
