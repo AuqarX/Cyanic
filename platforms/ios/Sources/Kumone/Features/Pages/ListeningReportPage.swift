@@ -1080,6 +1080,7 @@ struct ListeningReportPage: View {
                 ReportPlatformBar(shares: effectiveSnapshot.platformShares)
                 VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                     ForEach(effectiveSnapshot.platformShares) { share in
+                        let periodMin = Int((share.seconds / 60).rounded())
                         HStack(spacing: Theme.Spacing.md) {
                             Circle()
                                 .fill(share.bucket.color)
@@ -1087,8 +1088,28 @@ struct ListeningReportPage: View {
                             Text(share.bucket.label)
                                 .font(AppFont.font(.subheadline))
                             Spacer(minLength: Theme.Spacing.md)
-                            Text("\(share.percent)%")
+                            Text("\(ReportFormat.duration(minutes: periodMin)) · \(share.percent)%")
                                 .font(AppFont.font(.subheadline, weight: .semibold, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Divider()
+                    .opacity(0.35)
+                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                    ForEach([ReportPlatformBucket.netease, .qq], id: \.rawValue) { bucket in
+                        let todayMin = Int(((effectiveToday.todayPlatformSeconds[bucket] ?? 0) / 60).rounded())
+                        let weekMin = Int(((effectiveToday.weekPlatformSeconds[bucket] ?? 0) / 60).rounded())
+                        HStack(spacing: Theme.Spacing.md) {
+                            Circle()
+                                .fill(bucket.color)
+                                .frame(width: 9, height: 9)
+                            Text(bucket.label)
+                                .font(AppFont.font(.subheadline))
+                            Spacer(minLength: Theme.Spacing.md)
+                            Text("今日 \(ReportFormat.duration(minutes: todayMin)) · 本周 \(ReportFormat.duration(minutes: weekMin))")
+                                .font(AppFont.font(.footnote, weight: .semibold, design: .rounded))
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
                         }
@@ -1658,16 +1679,30 @@ private struct ReportTodaySnapshot {
     var arcs: [Arc]
     var nowFraction: Double
     var compareText: String?
+    var todayPlatformSeconds: [ReportPlatformBucket: Double]
+    var weekPlatformSeconds: [ReportPlatformBucket: Double]
 
     @MainActor
     static func make(stats: ListeningStatsStore, now: Date) -> ReportTodaySnapshot {
         let cal = Calendar.current
         let dayStart = cal.startOfDay(for: now)
         let dayEnd = cal.date(byAdding: .day, value: 1, to: dayStart) ?? now
+        let weekBounds = ReportPeriodKind.week.bounds(offset: 0, now: now)
         let totalMinutes = Int(stats.minutes(on: now).rounded())
 
         var spans: [(start: Double, end: Double)] = []
+        var todayPlatformSeconds: [ReportPlatformBucket: Double] = [:]
+        var weekPlatformSeconds: [ReportPlatformBucket: Double] = [:]
         for event in stats.events {
+            if event.seconds > 0 {
+                let bucket = ReportPlatformBucket.bucket(for: event.platformKey)
+                if event.startedAt >= dayStart && event.startedAt < dayEnd {
+                    todayPlatformSeconds[bucket, default: 0] += event.seconds
+                }
+                if event.startedAt >= weekBounds.start && event.startedAt < weekBounds.end {
+                    weekPlatformSeconds[bucket, default: 0] += event.seconds
+                }
+            }
             let eventEnd = event.startedAt.addingTimeInterval(max(0, event.seconds))
             guard eventEnd > dayStart, event.startedAt < dayEnd, event.seconds > 0 else { continue }
             let start = max(event.startedAt, dayStart).timeIntervalSince(dayStart) / 86400
@@ -1710,14 +1745,16 @@ private struct ReportTodaySnapshot {
         return ReportTodaySnapshot(totalMinutes: totalMinutes,
                                    arcs: arcs,
                                    nowFraction: nowFraction,
-                                   compareText: compareText)
+                                   compareText: compareText,
+                                   todayPlatformSeconds: todayPlatformSeconds,
+                                   weekPlatformSeconds: weekPlatformSeconds)
     }
 }
 
 /// 报告文案格式化（时长/日期），全页共用一口径。
 private enum ReportFormat {
     static func duration(minutes: Int) -> String {
-        if minutes >= 60 { return "\(minutes / 60)小时\(minutes % 60)分" }
+        if minutes >= 60 { return "\(minutes / 60)小时\(minutes % 60)分钟" }
         return "\(minutes)分钟"
     }
 
