@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// 每日推荐详情页：与歌单详情页同一沉浸形态（全幅封面融合
 /// 背景、Hero、玻璃操作行、歌曲列表），区别只有三处：
@@ -583,7 +586,18 @@ struct DailyActionRow: View {
         }
         .frame(maxWidth: 430)
         .padding(.horizontal, Theme.Spacing.section)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, alignment: isPadRegular ? .leading : .center)
+        .padding(.leading, isPadRegular ? 280 : 0)
+    }
+
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    private var isPadRegular: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular
+        #else
+        return false
+        #endif
     }
 
     @available(iOS 26.0, macOS 26.0, *)

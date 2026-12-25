@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 import Observation
 
 /// QQ「在听热度榜」详情页（fix265）：宿主自组榜。
@@ -205,7 +208,7 @@ struct QQListeningHeatView: View {
             .frame(height: 44)
             .padding(.horizontal, Theme.Spacing.page)
             .padding(.top, statusTop)
-            .opacity(eased)
+            .opacity(UIDevice.current.userInterfaceIdiom == .pad ? 0 : eased)
             .allowsHitTesting(false)
             .accessibilityHidden(progress < 0.5)
             .accessibilityAddTraits(.isHeader)

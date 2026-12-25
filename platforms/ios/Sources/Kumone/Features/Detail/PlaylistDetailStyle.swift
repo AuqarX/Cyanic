@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 // MARK: - Playlist / album / toplist detail shared style
 //
@@ -7,6 +10,27 @@ import SwiftUI
 // 背景与顶栏直接复用歌手页已定型的 ArtistFusedBackground / ArtistTopBar，
 // 保证全 App 详情页一致。所有图片都钉确切宽高参与布局，
 // 绝不让图片固有尺寸撑宽画布（歌手页错位事故的教训）。
+
+/// iPad regular 详情页判定（2026-12-25 定版）：iPad 且
+/// 页宽 ≥760 才走 Apple Music 式左封面右标题形态；
+/// 分屏窄窗（compact 或页宽 <760）回退现有形态，
+/// iPhone 恒不进入。
+enum DetailPadLayout {
+    static func isRegular(pageWidth: CGFloat) -> Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad && pageWidth >= 760
+        #else
+        return false
+        #endif
+    }
+    static func coverSide(pageWidth: CGFloat) -> CGFloat {
+        min(pageWidth / 4, 280)
+    }
+    /// 右栏（标题/播放行/简介）左缘：封面 + 间距 + 页边距。
+    static func rightColumnLeading(pageWidth: CGFloat) -> CGFloat {
+        coverSide(pageWidth: pageWidth) + 56
+    }
+}
 
 /// 全幅封面 Hero：封面 edge-to-edge 铺满顶部区域（无边距、无圆角、
 /// 无投影），下半部渐变无缝融进页面沉浸背景，封面与背景是同一块
@@ -41,6 +65,52 @@ struct ImmersiveCoverHero: View {
     private var scrim: Color { colorScheme == .light ? .white : .black }
 
     var body: some View {
+        if DetailPadLayout.isRegular(pageWidth: pageWidth) {
+            padBody
+        } else {
+            compactBody
+        }
+    }
+
+    /// iPad regular：左封面方块（约屏宽 1/4、圆角），
+    /// 右标题/创建者/元数据左对齐；顶行让开悬浮栏行。
+    private var padBody: some View {
+        HStack(alignment: .top, spacing: 24) {
+            CachedAsyncImage(url: coverURL, animated: false) {
+                Color.clear
+            }
+            .frame(width: DetailPadLayout.coverSide(pageWidth: pageWidth),
+                   height: DetailPadLayout.coverSide(pageWidth: pageWidth))
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .shadow(color: .black.opacity(0.25), radius: 16, y: 8)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title)
+                    .font(AppFont.font(size: 30, weight: .bold))
+                    .lineLimit(3)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let creatorName, !creatorName.isEmpty {
+                    creatorRow(creatorName)
+                }
+                if let metadataLine, !metadataLine.isEmpty {
+                    Text(metadataLine)
+                        .font(AppFont.font(size: 13))
+                        .foregroundColor(ink.opacity(0.66))
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 32)
+        .padding(.top, 92)
+        .frame(width: pageWidth)
+        .foregroundStyle(ink)
+    }
+
+    private var compactBody: some View {
         VStack(spacing: Theme.Spacing.none) {
             cover
 
@@ -299,8 +369,26 @@ struct DetailActionRow: View {
         }
         .frame(maxWidth: 430)
         .padding(.horizontal, Theme.Spacing.section)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, alignment: padAlignment)
+        .padding(.leading, padLeadingInset)
     }
+
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    private var isPadRegular: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular
+        #else
+        return false
+        #endif
+    }
+
+    private var padAlignment: Alignment { isPadRegular ? .leading : .center }
+
+    /// regular 时播放行对齐右栏左缘（封面约屏宽 1/4
+    /// 上限 280 + 间距）；以 1024 页宽为基准估算，
+    /// 窄 regular 时封面更小、行略右移，不溢出。
+    private var padLeadingInset: CGFloat { isPadRegular ? 280 : 0 }
 
     @available(iOS 26.0, macOS 26.0, *)
     private var nativeRow: some View {
@@ -427,6 +515,15 @@ struct DetailActionRow: View {
 /// 可展开简介：默认两行，点开看全文，再点收起。
 struct DetailExpandableDescription: View {
     @Environment(\.detailInk) private var ink
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    private var isPadRegular: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular
+        #else
+        return false
+        #endif
+    }
 
     let text: String
     @State private var expanded = false
@@ -443,12 +540,14 @@ struct DetailExpandableDescription: View {
                     .foregroundColor(ink.opacity(0.7))
                     .lineSpacing(3)
                     .lineLimit(expanded ? nil : 2)
-                    .multilineTextAlignment(.center)
+                    .multilineTextAlignment(isPadRegular ? .leading : .center)
                 Image(systemName: expanded ? "chevron.up" : "chevron.down")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(ink.opacity(0.45))
             }
-            .padding(.horizontal, 28)
+            .padding(.leading, isPadRegular ? 336 : 28)
+            .padding(.trailing, 28)
+            .frame(maxWidth: .infinity, alignment: isPadRegular ? .leading : .center)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

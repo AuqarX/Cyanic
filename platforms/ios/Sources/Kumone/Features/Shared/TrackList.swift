@@ -185,6 +185,11 @@ struct TrackRow: View, Equatable {
     @State private var showDownloadOptions = false
     #endif
     private var isPlayable: Bool { playability == .playable }
+
+    private var durationText: String {
+        let totalSeconds = max(track.durationMS / 1000, 0)
+        return String(format: "%d:%02d", totalSeconds / 60, totalSeconds % 60)
+    }
     private var showsArtwork: Bool { style != .albumTrack }
     private var showsVIPBadge: Bool {
         track.isVIP
@@ -384,12 +389,20 @@ struct TrackRow: View, Equatable {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if style == .full && !isCompact {
-                Text(track.album.name)
-                    .font(AppFont.font(size: 12))
-                    .foregroundStyle(.secondary)
+            if !isCompact && (style == .full || style == .playlist || style == .artist || style == .albumTrack) {
+                // iPad regular 宽屏列：专辑名列（歌手行副标题
+                // 已是专辑名时不重复）。
+                if style != .artist {
+                    Text(track.album.name)
+                        .font(AppFont.font(size: 12))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: 220, alignment: .leading)
+                }
+                Text(durationText)
+                    .font(AppFont.font(size: 12).monospacedDigit())
+                    .foregroundStyle(.tertiary)
                     .lineLimit(1)
-                    .frame(maxWidth: 220, alignment: .leading)
             }
 
             if let reason = playability.reason {

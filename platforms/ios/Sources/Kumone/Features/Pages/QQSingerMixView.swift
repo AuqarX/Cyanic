@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 import Observation
 
 /// QQ 官方「歌手漫游」AI Mix 详情页（fix265）：推荐页
@@ -160,7 +163,7 @@ struct QQSingerMixView: View {
             .frame(height: 44)
             .padding(.horizontal, Theme.Spacing.page)
             .padding(.top, statusTop)
-            .opacity(eased)
+            .opacity(UIDevice.current.userInterfaceIdiom == .pad ? 0 : eased)
             .allowsHitTesting(false)
             .accessibilityHidden(progress < 0.5)
             .accessibilityAddTraits(.isHeader)

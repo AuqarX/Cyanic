@@ -1,6 +1,9 @@
 import CoreImage
 import Observation
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 // MARK: - Artist page glass surface
 //
@@ -247,7 +250,15 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
     /// 缺失时以页面安全区顶减导航栏高 44 兜底（隐藏
     /// 导航栏的详情页安全区顶含导航栏贡献）。
     private var targetTop: CGFloat {
-        (statusBarInset ?? max(safeAreaTop - 44, 0)) + 6
+        #if os(iOS)
+        // iPad：安全区顶含顶部悬浮栏高度，照用会把
+        // 返回/右上三键压到悬浮栏下一行（2026-12-25
+        // 真机图）；锚状态栏行（24+6），与悬浮栏同行。
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            return 30
+        }
+        #endif
+        return (statusBarInset ?? max(safeAreaTop - 44, 0)) + 6
     }
 
     func body(content: Content) -> some View {
@@ -833,6 +844,55 @@ struct ArtistHeroView: View {
     private var photoHeight: CGFloat { isCompact ? 580 : 560 }
 
     var body: some View {
+        if isCompact {
+            compactBody
+        } else {
+            padBody
+        }
+    }
+
+    /// iPad regular：左方形写真、右大名/副信息/圆钮行
+    /// 左对齐，背景仍取色融合（页面层不动）。
+    private var padBody: some View {
+        HStack(alignment: .top, spacing: 24) {
+            CachedAsyncImage(url: imageURL, animated: false) {
+                Color.clear
+            }
+            .frame(width: DetailPadLayout.coverSide(pageWidth: width),
+                   height: DetailPadLayout.coverSide(pageWidth: width))
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .shadow(color: .black.opacity(0.25), radius: 16, y: 8)
+
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                Text(name)
+                    .font(AppFont.font(size: 36, weight: .black))
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.6)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(AppFont.font(size: 14, weight: .medium))
+                        .foregroundColor(ink.opacity(0.78))
+                        .lineLimit(1)
+                }
+                if let detailLine, !detailLine.isEmpty {
+                    Text(detailLine)
+                        .font(AppFont.font(size: 12))
+                        .foregroundColor(ink.opacity(0.64))
+                }
+                heroButtonRow
+                    .padding(.top, Theme.Spacing.lg)
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 32)
+        .padding(.top, 92)
+        .frame(width: width)
+        .foregroundStyle(ink)
+    }
+
+    private var compactBody: some View {
         ZStack(alignment: .bottom) {
             photo
             // 大名、副信息与三圆钮在正常位置随内容
@@ -1365,6 +1425,15 @@ struct ArtistTopBar: View {
 
     private var spring: Animation { Theme.Animation.springGentle }
 
+    /// iPad 下滑不出现顶部小标题（2026-12-25 定版）。
+    private var isPadIdiom: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad
+        #else
+        return false
+        #endif
+    }
+
     var body: some View {
         // 渐隐背景挂 .background（不参与布局尺寸）：旧实现
         // 把 pageWidth 宽的背景作 ZStack 子视图，会把整栏
@@ -1450,7 +1519,7 @@ struct ArtistTopBar: View {
             .lineSpacing(1)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, Theme.Spacing.md)
-            .opacity(searchExpanded ? 0 : eased)
+            .opacity(searchExpanded || isPadIdiom ? 0 : eased)
             .allowsHitTesting(false)
             .accessibilityHidden(collapseProgress < 0.5)
     }
