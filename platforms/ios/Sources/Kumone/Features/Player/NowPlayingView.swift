@@ -131,6 +131,10 @@ struct NowPlayingView: View {
     /// 一致显示歌词列，功能行歌词键可收起让封面
     /// 居中；队列打开时右列换队列层。
     @State var landscapeShowsLyrics = true
+    /// iPad 双栏歌词列显隐：功能键在歌词区右下（Apple
+    /// Music iPad 同款），关歌词时左栏整组滑到屏幕
+    /// 中央、歌词区淡出，开歌词滑回左栏。
+    @State var padShowsLyrics = true
     /// 底部控件簇自动收起：播放中无操作约 4 秒后渐隐收起，
     /// 歌词区扩展占满；任意点按/拖动恢复。暂停、弹窗、菜单、
     /// 拖动进度期间不收起。仅 iOS 非嵌入（iPad 双栏常驻）时生效
@@ -265,7 +269,10 @@ struct NowPlayingView: View {
                     && hasLyricsColumn
                     && !showQueueOnMobile
                     && !showCommentsOnMobile)
-                || (stageWideLyricsLayout && hasLyricsColumn))
+                || (stageWideLyricsLayout && padShowsLyrics
+                    && hasLyricsColumn
+                    && !showQueueOnMobile
+                    && !showCommentsOnMobile))
     }
     #endif
 
@@ -891,12 +898,21 @@ struct NowPlayingView: View {
     private func padSplitLayout(size: CGSize, full: Bool) -> some View {
         let horizontalPadding = full ? max(28, size.width * 0.045) : 20
         let columnSpacing: CGFloat = full ? 40 : 22
-        let leftColumnWidth = min(420, max(280, size.width * 0.42))
-        let artworkLimit = min(leftColumnWidth, size.height * (full ? 0.44 : 0.40))
-        let artworkSize = max(180, min(400, artworkLimit))
+        // 全屏左栏贴 Apple Music iPad 量测：1194pt 宽时
+        // 左栏约 452，播放态封面贴满左栏宽（图4），
+        // 暂停态缩到约 0.73 倍居中于左栏（图1）。
+        let leftColumnWidth = full
+            ? min(452, max(320, size.width * 0.385))
+            : min(420, max(280, size.width * 0.42))
+        let artworkLimit = min(leftColumnWidth, size.height * (full ? 0.54 : 0.40))
+        let artworkSize = max(180, min(452, artworkLimit))
+        // 右列在场：歌词开、或队列/评论打开（队列/评论
+        // 占右列，歌词开关只管歌词列本身）。
+        let showsRightColumn = padShowsLyrics
+            || showQueueOnMobile || showCommentsOnMobile
 
         return HStack(alignment: .center, spacing: columnSpacing) {
-            VStack(spacing: Theme.Spacing.xl) {
+            VStack(spacing: Theme.Spacing.lg) {
                 padSplitArtwork(size: artworkSize)
 
                 CompactTrackHeader(
@@ -910,63 +926,92 @@ struct NowPlayingView: View {
                 )
 
                 autoHideControls {
-                    VStack(spacing: Theme.Spacing.xl) {
-                        if !showCommentsOnMobile {
-                            NowPlayingScrubber(
-                                onShowQuality: { openQualityPicker() },
-                                onInteraction: { noteControlsInteraction() },
-                                onMenuOpenChange: { open in
-                                    moreMenuOpen = open
-                                    if !open { lastControlsInteraction = Date() }
-                                }
-                            )
-                            CompactTransportControls(onInteraction: { noteControlsInteraction() })
-                            CompactVolumeControl(onInteraction: { noteControlsInteraction() })
-                        }
-                        CompactSecondaryControls(
-                            showsLyrics: !showQueueOnMobile && !showCommentsOnMobile,
-                            showsQueue: showQueueOnMobile,
-                            showsComments: showCommentsOnMobile,
-                            onToggleLyrics: {
-                                noteControlsInteraction()
-                                withAnimation(AppAnimation.standard) {
-                                    showQueueOnMobile = false
-                                    showCommentsOnMobile = false
-                                }
-                            },
-                            onToggleQueue: {
-                                noteControlsInteraction()
-                                withAnimation(AppAnimation.standard) {
-                                    showCommentsOnMobile = false
-                                    showQueueOnMobile.toggle()
-                                }
-                            },
-                            onComments: {
-                                noteControlsInteraction()
-                                withAnimation(AppAnimation.standard) {
-                                    showQueueOnMobile = false
-                                    showCommentsOnMobile.toggle()
-                                }
-                            },
-                            onInteraction: { noteControlsInteraction() }
+                    // 控件紧凑排布（Apple Music iPad 同款）：
+                    // 评论态左半区同样保留进度条、音质胶囊、
+                    // 播放控件、音量条与 AirPlay，不再藏起。
+                    VStack(spacing: Theme.Spacing.sm) {
+                        NowPlayingScrubber(
+                            onShowQuality: { openQualityPicker() },
+                            onInteraction: { noteControlsInteraction() },
+                            onMenuOpenChange: { open in
+                                moreMenuOpen = open
+                                if !open { lastControlsInteraction = Date() }
+                            }
                         )
+                        CompactTransportControls(
+                            onInteraction: { noteControlsInteraction() },
+                            keySpacing: 36
+                        )
+                        CompactVolumeControl(onInteraction: { noteControlsInteraction() })
                     }
                 }
             }
-            .frame(maxWidth: leftColumnWidth)
+            .frame(width: leftColumnWidth)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
 
-            padSplitLyrics
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if showsRightColumn {
+                padSplitLyrics
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.opacity)
+            }
         }
         .padding(.horizontal, horizontalPadding)
         .padding(.top, chromeTopPadding + 12)
         .padding(.bottom, full ? 28 : 16)
+        // 歌词/评论/悬浮/队列四键放歌词区右下（Apple
+        // Music iPad 同款）；关歌词后仍钉右下角可重开，
+        // 评论态上移避开底部回复框。控件自动收起时
+        // 同步渐隐。
+        .overlay(alignment: .bottomTrailing) {
+            if !controlsHidden {
+                CompactSecondaryControls(
+                    showsLyrics: padShowsLyrics
+                        && !showQueueOnMobile && !showCommentsOnMobile,
+                    showsQueue: showQueueOnMobile,
+                    showsComments: showCommentsOnMobile,
+                    onToggleLyrics: {
+                        noteControlsInteraction()
+                        withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
+                            if showQueueOnMobile || showCommentsOnMobile {
+                                showQueueOnMobile = false
+                                showCommentsOnMobile = false
+                                padShowsLyrics = true
+                            } else {
+                                padShowsLyrics.toggle()
+                            }
+                        }
+                    },
+                    onToggleQueue: {
+                        noteControlsInteraction()
+                        withAnimation(AppAnimation.standard) {
+                            showCommentsOnMobile = false
+                            showQueueOnMobile.toggle()
+                        }
+                    },
+                    onComments: {
+                        noteControlsInteraction()
+                        withAnimation(AppAnimation.standard) {
+                            showQueueOnMobile = false
+                            showCommentsOnMobile.toggle()
+                        }
+                    },
+                    onInteraction: { noteControlsInteraction() }
+                )
+                .frame(width: 232)
+                .padding(.trailing, full ? 36 : 16)
+                .padding(.bottom, showCommentsOnMobile ? 96 : 24)
+                .transition(.opacity)
+            }
+        }
+        .animation(
+            .spring(response: 0.45, dampingFraction: 0.86),
+            value: showsRightColumn
+        )
     }
 
     @ViewBuilder
     private func padSplitArtwork(size: CGFloat) -> some View {
-        artworkView(size: size)
+        artworkView(size: size, pausedScale: 0.73)
             .contentShape(Rectangle())
             .onTapGesture {
                 if controlsHidden {
@@ -1041,7 +1086,7 @@ struct NowPlayingView: View {
         #endif
     }
 
-    func artworkView(size: CGFloat) -> some View {
+    func artworkView(size: CGFloat, pausedScale: CGFloat = 0.78) -> some View {
         Group {
             if let artworkImage {
                 Image(platformImage: artworkImage)
@@ -1062,7 +1107,7 @@ struct NowPlayingView: View {
         .shadow(color: .black.opacity(0.35), radius: 28, y: 12)
         // 与沉浸封面同口径：播放全尺寸、暂停约 0.78 倍
         // （暂停缩小关闭时保持全尺寸，#131）。
-        .scaleEffect(player.isPlaying || !appSettings.shrinksPausedArtwork ? 1 : 0.78)
+        .scaleEffect(player.isPlaying || !appSettings.shrinksPausedArtwork ? 1 : pausedScale)
         .animation(AppAnimation.bouncy, value: player.isPlaying)
         .animation(AppAnimation.bouncy, value: appSettings.shrinksPausedArtwork)
     }

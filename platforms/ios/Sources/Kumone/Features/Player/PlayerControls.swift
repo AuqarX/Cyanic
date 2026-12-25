@@ -562,9 +562,12 @@ struct CompactTransportControls: View {
     /// 整页 simultaneous TapGesture 已移除，见
     /// MelismaTransportControls 注释）。
     var onInteraction: (() -> Void)? = nil
+    /// 三键间距：iPhone 恒 48；iPad 双栏传更紧凑值。
+    var keySpacing: CGFloat = 48
 
-    init(onInteraction: (() -> Void)? = nil) {
+    init(onInteraction: (() -> Void)? = nil, keySpacing: CGFloat = 48) {
         self.onInteraction = onInteraction
+        self.keySpacing = keySpacing
     }
 
     var body: some View {
@@ -572,7 +575,7 @@ struct CompactTransportControls: View {
         // 三键换形变/接力控件，几何与下方经典版逐项一致；
         // 关闭回退经典字形。
         if settings.melismaControlsEnabled {
-            MelismaTransportControls(onInteraction: onInteraction)
+            MelismaTransportControls(onInteraction: onInteraction, keySpacing: keySpacing)
         } else {
             classicTransportControls
         }
@@ -581,7 +584,7 @@ struct CompactTransportControls: View {
     private var classicTransportControls: some View {
         // 官方同款：三键居中成簇（间距 48），上一首/下
         // 一首字形 34、播放字形 54。
-        HStack(spacing: 48) {
+        HStack(spacing: keySpacing) {
             Button {
                 onInteraction?()
                 if player.isFMMode {

@@ -110,13 +110,16 @@ struct MelismaTransportControls: View {
     /// cancel 掉 Melisma 按钮 UIView 的 touches，
     /// touchesEnded 永不送达、动作不提交。
     var onInteraction: (() -> Void)? = nil
+    /// 三键间距，与经典版同口径（iPad 双栏更紧凑）。
+    var keySpacing: CGFloat = 48
 
-    init(onInteraction: (() -> Void)? = nil) {
+    init(onInteraction: (() -> Void)? = nil, keySpacing: CGFloat = 48) {
         self.onInteraction = onInteraction
+        self.keySpacing = keySpacing
     }
 
     var body: some View {
-        HStack(spacing: 48) {
+        HStack(spacing: keySpacing) {
             if player.isFMMode {
                 Button {
                     onInteraction?()
