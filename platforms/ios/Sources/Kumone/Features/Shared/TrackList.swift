@@ -400,7 +400,14 @@ struct TrackRow: View, Equatable {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            .frame(maxWidth: isPadRegular ? 400 : .infinity, alignment: .leading)
+            // 搜索行标题弹性占满（iPad 竖屏量测）：限宽
+            // 400 时整行按内容宽居中、左右大留白；占满
+            // 后封面贴左页边距、••• 贴右，与搜索条同宽。
+            // 综合页与单曲页同走此行，一并生效。
+            .frame(
+                maxWidth: isPadRegular && style != .search ? 400 : .infinity,
+                alignment: .leading
+            )
 
             if !isCompact && (style == .full || style == .playlist || style == .artist || style == .albumTrack) {
                 // iPad regular 宽屏列：专辑名列（歌手行副标题
@@ -472,7 +479,12 @@ struct TrackRow: View, Equatable {
                 }
             }
         }
-        .padding(.horizontal, isPadRegular ? 32 : Theme.Spacing.lg)
+        // 搜索行内距 10 + 容器 14 = 页边距 24，与
+        // 搜索条左缘对齐；详情行保持 32。
+        .padding(
+            .horizontal,
+            isPadRegular ? (style == .search ? 10 : 32) : Theme.Spacing.lg
+        )
         .padding(.vertical, isCompact ? 6 : 5)
         // Fixed row height keeps lazy-stack height estimation exact,
         // preventing scroll-offset jumps in long lists (#3).
