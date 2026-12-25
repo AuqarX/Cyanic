@@ -241,13 +241,25 @@ struct AccountPlaylistTracksView: View {
                                 coverURL: heroCoverURL,
                                 pageWidth: geometry.size.width,
                                 title: title,
-                                metadataLine: metadataLine
+                                metadataLine: metadataLine,
+                                padActionRow: DetailActionRow(
+                                    isPlayEnabled: !tracks.isEmpty,
+                                    isFavorite: false,
+                                    favoriteSystemImage: "arrow.down.circle",
+                                    favoriteFilledSystemImage: "arrow.down.circle",
+                                    favoriteLabel: "批量下载",
+                                    onShuffle: { playAll(shuffled: true) },
+                                    onPlay: { playAll(shuffled: false) },
+                                    onToggleFavorite: { batchDownload() },
+                                    padInline: true
+                                )
                             )
                             if isLikedList && heroCoverURL == nil {
                                 LikedHeartHeroMark(pageWidth: geometry.size.width)
                             }
                         }
 
+                        if !DetailPadLayout.isRegular(pageWidth: geometry.size.width) {
                         DetailActionRow(
                             isPlayEnabled: !tracks.isEmpty,
                             isFavorite: false,
@@ -258,6 +270,7 @@ struct AccountPlaylistTracksView: View {
                             onPlay: { playAll(shuffled: false) },
                             onToggleFavorite: { batchDownload() }
                         )
+                        }
 
                         tracksSection
 

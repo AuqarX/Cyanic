@@ -231,6 +231,17 @@ struct TrackRow: View, Equatable {
         #endif
     }
 
+    /// iPad regular 行几何按 Apple Music 真机图
+    /// （2026-12-25）：封面在前、序号其次、专辑列
+    /// 始于约屏宽一半、行高 60。
+    private var isPadRegular: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular
+        #else
+        return false
+        #endif
+    }
+
     var body: some View {
         swipeWrappedRow
             .sheet(isPresented: $showCredits) {
@@ -310,7 +321,12 @@ struct TrackRow: View, Equatable {
     }
 
     private var rowContent: some View {
-        HStack(spacing: Theme.Spacing.xl) {
+        HStack(spacing: isPadRegular ? 14 : Theme.Spacing.xl) {
+            if isPadRegular && showsArtwork && style != .search {
+                artwork
+                    .libraryZoomSource(zoomSourceID)
+            }
+
             if style == .artist {
                 // 歌手排行行（build126）：左侧名次序号与发现
                 // 页榜单同口径（SF 粗体窄体），正在播放时
@@ -326,7 +342,7 @@ struct TrackRow: View, Equatable {
                             .minimumScaleFactor(0.65)
                     }
                 }
-                .frame(width: 36)
+                .frame(width: isPadRegular ? 28 : 36)
             } else if !hidesLeadingIndex {
                 leadingIndicator
             } else if style != .search {
@@ -343,7 +359,7 @@ struct TrackRow: View, Equatable {
                 .frame(width: 36)
             }
 
-            if showsArtwork {
+            if showsArtwork && !(isPadRegular && style != .search) {
                 artwork
                     .libraryZoomSource(zoomSourceID)
             }
@@ -353,7 +369,8 @@ struct TrackRow: View, Equatable {
                     Text(track.name)
                         .font(style == .search
                               ? AppFont.font(size: 16, weight: .medium)
-                              : (isCompact ? AppFont.font(.callout, weight: .medium) : AppFont.font(size: 13, weight: .medium)))
+                              : (isPadRegular ? AppFont.font(size: 15, weight: .medium)
+                                 : (isCompact ? AppFont.font(.callout, weight: .medium) : AppFont.font(size: 13, weight: .medium))))
                         .foregroundStyle(isCurrent ? Theme.accent : .primary)
                         .lineLimit(1)
                     if let subtitle = track.subtitle, !isCompact {
@@ -383,24 +400,28 @@ struct TrackRow: View, Equatable {
                     }
                 }
                 Text(style == .artist && !track.album.name.isEmpty ? track.album.name : track.artistNames)
-                    .font(isCompact ? AppFont.font(.footnote) : AppFont.font(size: 11.5))
+                    .font(isPadRegular ? AppFont.font(size: 13)
+                          : (isCompact ? AppFont.font(.footnote) : AppFont.font(size: 11.5)))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: isPadRegular ? 400 : .infinity, alignment: .leading)
 
             if !isCompact && (style == .full || style == .playlist || style == .artist || style == .albumTrack) {
                 // iPad regular 宽屏列：专辑名列（歌手行副标题
                 // 已是专辑名时不重复）。
                 if style != .artist {
                     Text(track.album.name)
-                        .font(AppFont.font(size: 12))
+                        .font(AppFont.font(size: isPadRegular ? 13.5 : 12))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .frame(maxWidth: 220, alignment: .leading)
+                        .frame(maxWidth: isPadRegular ? 460 : 220, alignment: .leading)
+                }
+                if isPadRegular {
+                    Spacer(minLength: 12)
                 }
                 Text(durationText)
-                    .font(AppFont.font(size: 12).monospacedDigit())
+                    .font(AppFont.font(size: isPadRegular ? 13.5 : 12).monospacedDigit())
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
@@ -439,7 +460,7 @@ struct TrackRow: View, Equatable {
                 }
             }
         }
-        .padding(.horizontal, Theme.Spacing.lg)
+        .padding(.horizontal, isPadRegular ? 32 : Theme.Spacing.lg)
         .padding(.vertical, isCompact ? 6 : 5)
         // Fixed row height keeps lazy-stack height estimation exact,
         // preventing scroll-offset jumps in long lists (#3).
@@ -537,6 +558,9 @@ struct TrackRow: View, Equatable {
     }
 
     private var rowHeight: CGFloat {
+        if isPadRegular && (style == .artist || style == .playlist) {
+            return 60
+        }
         if style == .artist || style == .playlist || style == .search {
             return 64
         }
@@ -569,7 +593,7 @@ struct TrackRow: View, Equatable {
                     .minimumScaleFactor(0.65)
             }
         }
-        .frame(width: 36)
+        .frame(width: isPadRegular ? 28 : 36)
     }
 
     /// 单曲统一菜单（#120 长按菜单统一轮）：长按与 •••

@@ -475,7 +475,17 @@ struct PlaylistDetailView: View {
                 coverURL: detail.coverImgUrl?.resizedImageURL(1024),
                 pageWidth: pageWidth,
                 title: detail.name,
-                metadataLine: metadataLine(detail)
+                metadataLine: metadataLine(detail),
+                padDescription: detail.description,
+                padActionRow: DetailActionRow(
+                    isPlayEnabled: !playable.isEmpty,
+                    isFavorite: isFavorite,
+                    favoriteLabel: "收藏歌单",
+                    onShuffle: { playAll(shuffled: true) },
+                    onPlay: { playAll(shuffled: false) },
+                    onToggleFavorite: { toggleFavorite(detail) },
+                    padInline: true
+                )
             )
         } else {
             ZStack(alignment: .top) {
@@ -486,7 +496,17 @@ struct PlaylistDetailView: View {
                     creatorName: isLikedPlaylist ? nil : detail.creator?.nickname,
                     creatorAvatarURL: isLikedPlaylist ? nil : detail.creator?.avatarUrl?.resizedImageURL(96),
                     creatorDestination: nil,
-                    metadataLine: metadataLine(detail)
+                    metadataLine: metadataLine(detail),
+                    padDescription: detail.description,
+                    padActionRow: DetailActionRow(
+                        isPlayEnabled: !playable.isEmpty,
+                        isFavorite: isFavorite,
+                        favoriteLabel: "收藏歌单",
+                        onShuffle: { playAll(shuffled: true) },
+                        onPlay: { playAll(shuffled: false) },
+                        onToggleFavorite: { toggleFavorite(detail) },
+                        padInline: true
+                    )
                 )
                 if isLikedPlaylist && likedCoverURL == nil {
                     LikedHeartHeroMark(pageWidth: pageWidth)
@@ -494,18 +514,22 @@ struct PlaylistDetailView: View {
             }
         }
 
-        DetailActionRow(
-            isPlayEnabled: !playable.isEmpty,
-            isFavorite: isFavorite,
-            favoriteLabel: "收藏歌单",
-            onShuffle: { playAll(shuffled: true) },
-            onPlay: { playAll(shuffled: false) },
-            onToggleFavorite: { toggleFavorite(detail) }
-        )
+        // iPad regular：简介与播放行已收进 Hero 右栏
+        // （Apple Music 同构），此处不再重复渲染。
+        if !DetailPadLayout.isRegular(pageWidth: pageWidth) {
+            DetailActionRow(
+                isPlayEnabled: !playable.isEmpty,
+                isFavorite: isFavorite,
+                favoriteLabel: "收藏歌单",
+                onShuffle: { playAll(shuffled: true) },
+                onPlay: { playAll(shuffled: false) },
+                onToggleFavorite: { toggleFavorite(detail) }
+            )
 
-        if let description = detail.description, !description.isEmpty {
-            DetailExpandableDescription(text: description)
-                .frame(maxWidth: .infinity)
+            if let description = detail.description, !description.isEmpty {
+                DetailExpandableDescription(text: description)
+                    .frame(maxWidth: .infinity)
+            }
         }
 
         tracksSection(detail)

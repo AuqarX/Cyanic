@@ -134,23 +134,37 @@ struct AlbumDetailView: View {
             creatorName: album.artist?.name,
             creatorDestination: album.artist.map { Destination.artist($0.id, seedName: $0.name, seedAvatarURL: $0.picUrl?.resizedImageURL(512)) },
             creatorZoomID: album.artist.map { Destination.artist($0.id, seedName: nil, seedAvatarURL: nil).zoomSourceID } ?? nil,
-            metadataLine: metadataLine(album)
+            metadataLine: metadataLine(album),
+            padDescription: album.description,
+            padActionRow: DetailActionRow(
+                isPlayEnabled: !tracks.isEmpty,
+                isFavorite: isFavorite,
+                favoriteSystemImage: "bookmark",
+                favoriteFilledSystemImage: "bookmark.fill",
+                favoriteLabel: "收藏专辑",
+                onShuffle: { playAll(album, shuffled: true) },
+                onPlay: { playAll(album, shuffled: false) },
+                onToggleFavorite: { toggleFavorite(album) },
+                padInline: true
+            )
         )
 
-        DetailActionRow(
-            isPlayEnabled: !tracks.isEmpty,
-            isFavorite: isFavorite,
-            favoriteSystemImage: "bookmark",
-            favoriteFilledSystemImage: "bookmark.fill",
-            favoriteLabel: "收藏专辑",
-            onShuffle: { playAll(album, shuffled: true) },
-            onPlay: { playAll(album, shuffled: false) },
-            onToggleFavorite: { toggleFavorite(album) }
-        )
+        if !DetailPadLayout.isRegular(pageWidth: pageWidth) {
+            DetailActionRow(
+                isPlayEnabled: !tracks.isEmpty,
+                isFavorite: isFavorite,
+                favoriteSystemImage: "bookmark",
+                favoriteFilledSystemImage: "bookmark.fill",
+                favoriteLabel: "收藏专辑",
+                onShuffle: { playAll(album, shuffled: true) },
+                onPlay: { playAll(album, shuffled: false) },
+                onToggleFavorite: { toggleFavorite(album) }
+            )
 
-        if let description = album.description, !description.isEmpty {
-            DetailExpandableDescription(text: description)
-                .frame(maxWidth: .infinity)
+            if let description = album.description, !description.isEmpty {
+                DetailExpandableDescription(text: description)
+                    .frame(maxWidth: .infinity)
+            }
         }
 
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {

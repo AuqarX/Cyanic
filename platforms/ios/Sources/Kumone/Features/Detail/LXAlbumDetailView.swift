@@ -183,9 +183,21 @@ struct LXAlbumDetailView: View {
             creatorZoomID: artistName.isEmpty ? nil
                 : Destination.lxArtist(source: source, name: artistName,
                                        avatarURL: nil, artistID: nil).zoomSourceID,
-            metadataLine: metadataLine
+            metadataLine: metadataLine,
+            padActionRow: DetailActionRow(
+                isPlayEnabled: !model.tracks.isEmpty,
+                isFavorite: isFavorite,
+                favoriteSystemImage: "bookmark",
+                favoriteFilledSystemImage: "bookmark.fill",
+                favoriteLabel: "收藏专辑",
+                onShuffle: { playAll(shuffled: true) },
+                onPlay: { playAll(shuffled: false) },
+                onToggleFavorite: { toggleFavorite() },
+                padInline: true
+            )
         )
 
+        if !DetailPadLayout.isRegular(pageWidth: pageWidth) {
         DetailActionRow(
             isPlayEnabled: !model.tracks.isEmpty,
             isFavorite: isFavorite,
@@ -196,6 +208,7 @@ struct LXAlbumDetailView: View {
             onPlay: { playAll(shuffled: false) },
             onToggleFavorite: { toggleFavorite() }
         )
+        }
 
         if model.isLoading && !model.hasLoaded {
             DetailLoadingState(text: "正在载入专辑")

@@ -23,12 +23,26 @@ enum DetailPadLayout {
         return false
         #endif
     }
+    /// 页边距与栏间距（2026-12-25 真机图量测：Apple Music
+    /// 封面左缘约屏宽 3%、封面宽约 28%、右栏始于约 34%）。
+    static let pageMargin: CGFloat = 40
+    static let columnGap: CGFloat = 36
+
     static func coverSide(pageWidth: CGFloat) -> CGFloat {
-        min(pageWidth / 4, 280)
+        min(pageWidth * 0.28, 340)
     }
-    /// 右栏（标题/播放行/简介）左缘：封面 + 间距 + 页边距。
+    /// 右栏（标题/简介/播放行）左缘：页边距 + 封面 + 栏间距。
     static func rightColumnLeading(pageWidth: CGFloat) -> CGFloat {
-        coverSide(pageWidth: pageWidth) + 56
+        pageMargin + coverSide(pageWidth: pageWidth) + columnGap
+    }
+    /// 无页宽上下文的组件（播放行/简介独立出现时）以
+    /// 屏幕宽估算右栏左缘，横屏全屏时与页宽一致。
+    static var estimatedRightColumnLeading: CGFloat {
+        #if os(iOS)
+        return rightColumnLeading(pageWidth: UIScreen.main.bounds.width)
+        #else
+        return 412
+        #endif
     }
 }
 
@@ -55,6 +69,11 @@ struct ImmersiveCoverHero: View {
     /// 头像形变展开）；nil 时不登记。
     var creatorZoomID: String? = nil
     var metadataLine: String?
+    /// iPad regular 时收进右栏的简介与播放行（Apple Music
+    /// 同构：简介在播放行上方、播放行贴封面底边左对齐）；
+    /// compact 时忽略，仍由页面在 Hero 下方渲染。
+    var padDescription: String? = nil
+    var padActionRow: DetailActionRow? = nil
 
     /// 封面方形区高度：方形封面按屏宽铺满，宽屏时
     /// 封顶，保证下方的标题区不被推出首屏太多。
@@ -72,10 +91,12 @@ struct ImmersiveCoverHero: View {
         }
     }
 
-    /// iPad regular：左封面方块（约屏宽 1/4、圆角），
-    /// 右标题/创建者/元数据左对齐；顶行让开悬浮栏行。
+    /// iPad regular：左封面方块（约屏宽 28%、圆角），
+    /// 右栏标题/创建者/元数据/简介/播放行左对齐，播放行
+    /// 底边与封面底边齐平（2026-12-25 Apple Music 真机
+    /// 图量测：标题下沉约 54、播放行高 46）。
     private var padBody: some View {
-        HStack(alignment: .top, spacing: 24) {
+        HStack(alignment: .top, spacing: DetailPadLayout.columnGap) {
             CachedAsyncImage(url: coverURL, animated: false) {
                 Color.clear
             }
@@ -85,10 +106,10 @@ struct ImmersiveCoverHero: View {
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .shadow(color: .black.opacity(0.25), radius: 16, y: 8)
 
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text(title)
-                    .font(AppFont.font(size: 30, weight: .bold))
-                    .lineLimit(3)
+                    .font(AppFont.font(size: 25, weight: .bold))
+                    .lineLimit(2)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
                 if let creatorName, !creatorName.isEmpty {
@@ -96,16 +117,26 @@ struct ImmersiveCoverHero: View {
                 }
                 if let metadataLine, !metadataLine.isEmpty {
                     Text(metadataLine)
-                        .font(AppFont.font(size: 13))
+                        .font(AppFont.font(size: 13.5))
                         .foregroundColor(ink.opacity(0.66))
-                        .lineLimit(2)
+                        .lineLimit(1)
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: 12)
+                if let padDescription, !padDescription.isEmpty {
+                    DetailExpandableDescription(text: padDescription, padInline: true)
+                }
+                if let padActionRow {
+                    padActionRow
+                        .padding(.top, 10)
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 54)
+            .frame(maxWidth: .infinity,
+                   minHeight: DetailPadLayout.coverSide(pageWidth: pageWidth),
+                   alignment: .topLeading)
         }
-        .padding(.horizontal, 32)
-        .padding(.top, 92)
+        .padding(.horizontal, DetailPadLayout.pageMargin)
+        .padding(.top, 96)
         .frame(width: pageWidth)
         .foregroundStyle(ink)
     }
@@ -224,7 +255,7 @@ struct ImmersiveCoverHero: View {
                     .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.6))
             }
             Text(name)
-                .font(AppFont.font(size: 13.5, weight: .medium))
+                .font(AppFont.font(size: DetailPadLayout.isRegular(pageWidth: pageWidth) ? 16 : 13.5, weight: .medium))
                 .foregroundColor(ink.opacity(0.85))
                 .lineLimit(1)
         }
@@ -249,6 +280,8 @@ struct DetailCoverHero: View {
     var creatorDestination: Destination? = nil
     var creatorZoomID: String? = nil
     var metadataLine: String?
+    var padDescription: String? = nil
+    var padActionRow: DetailActionRow? = nil
 
     var body: some View {
         ImmersiveCoverHero(
@@ -259,7 +292,9 @@ struct DetailCoverHero: View {
             creatorAvatarURL: creatorAvatarURL,
             creatorDestination: creatorDestination,
             creatorZoomID: creatorZoomID,
-            metadataLine: metadataLine
+            metadataLine: metadataLine,
+            padDescription: padDescription,
+            padActionRow: padActionRow
         )
     }
 }
@@ -271,13 +306,17 @@ struct ToplistHeroView: View {
     let pageWidth: CGFloat
     let title: String
     var metadataLine: String?
+    var padDescription: String? = nil
+    var padActionRow: DetailActionRow? = nil
 
     var body: some View {
         ImmersiveCoverHero(
             coverURL: coverURL,
             pageWidth: pageWidth,
             title: title,
-            metadataLine: metadataLine
+            metadataLine: metadataLine,
+            padDescription: padDescription,
+            padActionRow: padActionRow
         )
     }
 }
@@ -356,8 +395,20 @@ struct DetailActionRow: View {
     let onShuffle: () -> Void
     let onPlay: () -> Void
     let onToggleFavorite: () -> Void
+    /// 已收进 Hero 右栏时为 true：不再加右栏左缘内缩。
+    var padInline: Bool = false
 
     var body: some View {
+        if isPadRegular {
+            padRow
+                .padding(.leading, padInline ? 0 : DetailPadLayout.estimatedRightColumnLeading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            compactRow
+        }
+    }
+
+    private var compactRow: some View {
         Group {
             if #available(iOS 26.0, macOS 26.0, *) {
                 GlassEffectContainer(spacing: Theme.Spacing.page) {
@@ -369,8 +420,72 @@ struct DetailActionRow: View {
         }
         .frame(maxWidth: 430)
         .padding(.horizontal, Theme.Spacing.section)
-        .frame(maxWidth: .infinity, alignment: padAlignment)
-        .padding(.leading, padLeadingInset)
+        .frame(maxWidth: .infinity, alignment: .center)
+    }
+
+    /// iPad regular 播放行（2026-12-25 Apple Music 真机图
+    /// 量测）：左对齐右栏，圆钮 46、播放胶囊 176×46、
+    /// 间距 12。自绘定尺寸，不用原生玻璃按钮样式——
+    /// 其内边距会把 48 框撑成约 80（真机图巨大圆钮根源）。
+    private var padRow: some View {
+        HStack(spacing: 12) {
+            Button(action: onShuffle) {
+                Image(systemName: "shuffle")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(ink)
+                    .frame(width: 46, height: 46)
+                    .artistGlass(interactive: true, in: Circle())
+                    .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.pressable)
+            .disabled(!isPlayEnabled)
+            .opacity(isPlayEnabled ? 1 : 0.45)
+            .accessibilityLabel("随机播放")
+
+            Button(action: onPlay) {
+                HStack(spacing: Theme.Spacing.md) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 15, weight: .bold))
+                    Text("播放")
+                        .font(AppFont.font(size: 15, weight: .bold))
+                }
+                .foregroundColor(onInk)
+                .frame(width: 176, height: 46)
+                .background(ink, in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.pressable)
+            .disabled(!isPlayEnabled)
+            .opacity(isPlayEnabled ? 1 : 0.45)
+            .accessibilityLabel("播放全部")
+
+            if let shareContent {
+                OfficialShareLink(content: shareContent) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(ink)
+                        .frame(width: 46, height: 46)
+                        .artistGlass(interactive: true, in: Circle())
+                        .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(shareLabel)
+            } else {
+                Button(action: onToggleFavorite) {
+                    Image(systemName: isFavorite ? favoriteFilledSystemImage : favoriteSystemImage)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(ink)
+                        .frame(width: 46, height: 46)
+                        .artistGlass(interactive: true, in: Circle())
+                        .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.pressable)
+                .accessibilityLabel(isFavorite ? "取消\(favoriteLabel)" : favoriteLabel)
+            }
+        }
     }
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -382,13 +497,6 @@ struct DetailActionRow: View {
         return false
         #endif
     }
-
-    private var padAlignment: Alignment { isPadRegular ? .leading : .center }
-
-    /// regular 时播放行对齐右栏左缘（封面约屏宽 1/4
-    /// 上限 280 + 间距）；以 1024 页宽为基准估算，
-    /// 窄 regular 时封面更小、行略右移，不溢出。
-    private var padLeadingInset: CGFloat { isPadRegular ? 280 : 0 }
 
     @available(iOS 26.0, macOS 26.0, *)
     private var nativeRow: some View {
@@ -526,6 +634,8 @@ struct DetailExpandableDescription: View {
     }
 
     let text: String
+    /// 已收进 Hero 右栏时为 true：不加右栏左缘内缩。
+    var padInline: Bool = false
     @State private var expanded = false
 
     var body: some View {
@@ -534,9 +644,9 @@ struct DetailExpandableDescription: View {
                 expanded.toggle()
             }
         } label: {
-            VStack(spacing: 5) {
+            VStack(alignment: isPadRegular ? .leading : .center, spacing: 5) {
                 Text(text.replacingOccurrences(of: "\n", with: expanded ? "\n" : " "))
-                    .font(AppFont.font(size: 12.5))
+                    .font(AppFont.font(size: isPadRegular ? 13.5 : 12.5))
                     .foregroundColor(ink.opacity(0.7))
                     .lineSpacing(3)
                     .lineLimit(expanded ? nil : 2)
@@ -545,8 +655,8 @@ struct DetailExpandableDescription: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(ink.opacity(0.45))
             }
-            .padding(.leading, isPadRegular ? 336 : 28)
-            .padding(.trailing, 28)
+            .padding(.leading, padInline ? 0 : (isPadRegular ? DetailPadLayout.estimatedRightColumnLeading : 28))
+            .padding(.trailing, padInline ? 0 : (isPadRegular ? DetailPadLayout.pageMargin : 28))
             .frame(maxWidth: .infinity, alignment: isPadRegular ? .leading : .center)
             .contentShape(Rectangle())
         }
@@ -558,10 +668,29 @@ struct DetailExpandableDescription: View {
 /// 详情页歌曲区标题行：「歌曲」+ 数量。
 struct DetailTracksHeader: View {
     @Environment(\.detailInk) private var ink
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     let count: Int
 
+    /// iPad regular 按 Apple Music 形态不设列表标题行
+    /// （2026-12-25 真机图：头部下方直接进歌曲行）。
+    private var isPadRegular: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular
+        #else
+        return false
+        #endif
+    }
+
     var body: some View {
+        if isPadRegular {
+            EmptyView()
+        } else {
+            headerRow
+        }
+    }
+
+    private var headerRow: some View {
         HStack(spacing: Theme.Spacing.md) {
             Text("歌曲")
                 .font(AppFont.font(size: 20, weight: .bold))

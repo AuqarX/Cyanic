@@ -575,19 +575,71 @@ struct DailyActionRow: View {
     let onDownload: () -> Void
 
     var body: some View {
-        Group {
-            if #available(iOS 26.0, macOS 26.0, *) {
-                GlassEffectContainer(spacing: Theme.Spacing.page) {
-                    nativeRow
+        if isPadRegular {
+            // iPad regular 与详情播放行同尺寸（圆钮 46、
+            // 胶囊 176×46、左对齐右栏），自绘定尺寸免
+            // 原生玻璃按钮内边距撑大。
+            padRow
+                .padding(.leading, DetailPadLayout.estimatedRightColumnLeading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            Group {
+                if #available(iOS 26.0, macOS 26.0, *) {
+                    GlassEffectContainer(spacing: Theme.Spacing.page) {
+                        nativeRow
+                    }
+                } else {
+                    legacyRow
                 }
-            } else {
-                legacyRow
             }
+            .frame(maxWidth: 430)
+            .padding(.horizontal, Theme.Spacing.section)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
-        .frame(maxWidth: 430)
-        .padding(.horizontal, Theme.Spacing.section)
-        .frame(maxWidth: .infinity, alignment: isPadRegular ? .leading : .center)
-        .padding(.leading, isPadRegular ? 280 : 0)
+    }
+
+    private var padRow: some View {
+        HStack(spacing: 12) {
+            Button(action: onToggleMode) {
+                Image(systemName: isShuffleMode ? "shuffle" : "repeat")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(isShuffleMode ? onInk : ink)
+                    .frame(width: 46, height: 46)
+                    .background(isShuffleMode ? ink : Color.clear, in: Circle())
+                    .artistGlass(interactive: true, in: Circle())
+                    .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel(isShuffleMode ? "随机播放，点击切换为循环播放" : "循环播放，点击切换为随机播放")
+
+            Button(action: onPlay) {
+                HStack(spacing: Theme.Spacing.md) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 15, weight: .bold))
+                    Text("播放")
+                        .font(AppFont.font(size: 15, weight: .bold))
+                }
+                .foregroundColor(onInk)
+                .frame(width: 176, height: 46)
+                .background(ink, in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel("播放全部")
+
+            #if os(iOS)
+            Button(action: onDownload) {
+                downloadGlyph
+                    .frame(width: 46, height: 46)
+                    .artistGlass(interactive: true, in: Circle())
+                    .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel(Text(verbatim: downloadAccessibilityLabel))
+            #endif
+        }
     }
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass

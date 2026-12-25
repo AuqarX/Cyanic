@@ -854,7 +854,7 @@ struct ArtistHeroView: View {
     /// iPad regular：左方形写真、右大名/副信息/圆钮行
     /// 左对齐，背景仍取色融合（页面层不动）。
     private var padBody: some View {
-        HStack(alignment: .top, spacing: 24) {
+        HStack(alignment: .top, spacing: DetailPadLayout.columnGap) {
             CachedAsyncImage(url: imageURL, animated: false) {
                 Color.clear
             }
@@ -866,7 +866,7 @@ struct ArtistHeroView: View {
 
             VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                 Text(name)
-                    .font(AppFont.font(size: 36, weight: .black))
+                    .font(AppFont.font(size: 30, weight: .black))
                     .lineLimit(2)
                     .minimumScaleFactor(0.6)
                 if let subtitle, !subtitle.isEmpty {
@@ -884,10 +884,13 @@ struct ArtistHeroView: View {
                     .padding(.top, Theme.Spacing.lg)
                 Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 54)
+            .frame(maxWidth: .infinity,
+                   minHeight: DetailPadLayout.coverSide(pageWidth: width),
+                   alignment: .topLeading)
         }
-        .padding(.horizontal, 32)
-        .padding(.top, 92)
+        .padding(.horizontal, DetailPadLayout.pageMargin)
+        .padding(.top, 96)
         .frame(width: width)
         .foregroundStyle(ink)
     }

@@ -295,6 +295,7 @@ struct LikedSongsView: View {
                     LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
                         hero(pageWidth: geometry.size.width)
 
+                        if !DetailPadLayout.isRegular(pageWidth: geometry.size.width) {
                         DetailActionRow(
                             isPlayEnabled: !tracks.isEmpty,
                             isFavorite: false,
@@ -305,6 +306,7 @@ struct LikedSongsView: View {
                             onPlay: { playAll(shuffled: false) },
                             onToggleFavorite: { thirdButtonAction() }
                         )
+                        }
 
                         if availableSources.count > 1 {
                             platformChips
@@ -401,7 +403,18 @@ struct LikedSongsView: View {
                 title: "我喜欢的音乐",
                 metadataLine: current == .local
                     ? "\(tracks.count) 首 · 仅保存在本机"
-                    : "\(tracks.count) 首 · \(current.rawValue)账号同步"
+                    : "\(tracks.count) 首 · \(current.rawValue)账号同步",
+                padActionRow: DetailActionRow(
+                    isPlayEnabled: !tracks.isEmpty,
+                    isFavorite: false,
+                    favoriteSystemImage: thirdButtonIcon,
+                    favoriteFilledSystemImage: thirdButtonIcon,
+                    favoriteLabel: thirdButtonLabel,
+                    onShuffle: { playAll(shuffled: true) },
+                    onPlay: { playAll(shuffled: false) },
+                    onToggleFavorite: { thirdButtonAction() },
+                    padInline: true
+                )
             )
             if heroCoverURL == nil {
                 Image(systemName: "heart.fill")
@@ -886,13 +899,30 @@ struct LocalPlaylistDetailView: View {
                 coverURL: heroCoverURL(playlist),
                 pageWidth: pageWidth,
                 title: playlist.name,
-                metadataLine: metadataLine(playlist)
+                metadataLine: metadataLine(playlist),
+                padActionRow: DetailActionRow(
+                    isPlayEnabled: !playlist.tracks.isEmpty,
+                    isFavorite: false,
+                    favoriteSystemImage: "square.and.arrow.up",
+                    favoriteFilledSystemImage: "square.and.arrow.up",
+                    favoriteLabel: "导出歌单",
+                    shareContent: OfficialShareContent(
+                        url: nil, title: playlist.name, coverURL: nil,
+                        fallbackText: store.exportText(playlist)
+                    ),
+                    shareLabel: "导出歌单",
+                    onShuffle: { player.play(tracks: playlist.tracks, source: .none, startAtIndex: nil, shuffleOrder: true) },
+                    onPlay: { player.play(tracks: playlist.tracks, source: .none) },
+                    onToggleFavorite: {},
+                    padInline: true
+                )
             )
             if isMirroredLikedPlaylist && heroCoverURL(playlist) == nil {
                 LikedHeartHeroMark(pageWidth: pageWidth)
             }
         }
 
+        if !DetailPadLayout.isRegular(pageWidth: pageWidth) {
         DetailActionRow(
             isPlayEnabled: !playlist.tracks.isEmpty,
             isFavorite: false,
@@ -908,6 +938,7 @@ struct LocalPlaylistDetailView: View {
             onPlay: { player.play(tracks: playlist.tracks, source: .none) },
             onToggleFavorite: {}
         )
+        }
 
         tracksSection(playlist)
     }

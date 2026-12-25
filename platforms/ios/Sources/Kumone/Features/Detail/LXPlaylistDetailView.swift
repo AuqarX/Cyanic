@@ -414,25 +414,37 @@ struct LXPlaylistDetailView: View {
                 pageWidth: pageWidth,
                 title: detail.name,
                 creatorName: detail.author,
-                metadataLine: metadataLine(detail)
+                metadataLine: metadataLine(detail),
+                padDescription: detail.description,
+                padActionRow: DetailActionRow(
+                    isPlayEnabled: !detail.tracks.isEmpty,
+                    isFavorite: isFavorite,
+                    favoriteLabel: "收藏歌单",
+                    onShuffle: { playAll(detail, shuffled: true) },
+                    onPlay: { playAll(detail, shuffled: false) },
+                    onToggleFavorite: { toggleFavorite(detail) },
+                    padInline: true
+                )
             )
             if isLikedPlaylist && likedCoverURL == nil {
                 LikedHeartHeroMark(pageWidth: pageWidth)
             }
         }
 
-        DetailActionRow(
-            isPlayEnabled: !detail.tracks.isEmpty,
-            isFavorite: isFavorite,
-            favoriteLabel: "收藏歌单",
-            onShuffle: { playAll(detail, shuffled: true) },
-            onPlay: { playAll(detail, shuffled: false) },
-            onToggleFavorite: { toggleFavorite(detail) }
-        )
+        if !DetailPadLayout.isRegular(pageWidth: pageWidth) {
+            DetailActionRow(
+                isPlayEnabled: !detail.tracks.isEmpty,
+                isFavorite: isFavorite,
+                favoriteLabel: "收藏歌单",
+                onShuffle: { playAll(detail, shuffled: true) },
+                onPlay: { playAll(detail, shuffled: false) },
+                onToggleFavorite: { toggleFavorite(detail) }
+            )
 
-        if let description = detail.description, !description.isEmpty {
-            DetailExpandableDescription(text: description)
-                .frame(maxWidth: .infinity)
+            if let description = detail.description, !description.isEmpty {
+                DetailExpandableDescription(text: description)
+                    .frame(maxWidth: .infinity)
+            }
         }
 
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
