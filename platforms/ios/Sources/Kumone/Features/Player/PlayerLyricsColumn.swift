@@ -305,9 +305,11 @@ extension NowPlayingView {
 
     /// iPad 竖屏单栏版式（照 Apple Music iPad 竖屏
     /// 量测，基准 834×1194pt）：左右边距为屏宽
-    /// 9.6%（约 80pt），封面页封面全幅方图通顶、
-    /// 歌名歌手左下、星星与 ••• 右，进度/控件/音量
-    /// 之下底部居中评论·AirPlay·队列三键；歌词页
+    /// 9.6%（约 80pt），封面页播放态大方封面近满宽、
+    /// 暂停态缩至0.733倍居中（图1/图2），歌名歌手
+    /// 左下、星星与 ••• 右，进度/控件/音量（AirPlay
+    /// 在音量行右端）之下底部居中歌词·评论·队列
+    /// 三键；歌词页
     /// 小封面（74pt）+歌名歌手左上、星星与 •••
     /// 右上，大歌词占中，翻译键随歌词列左下；
     /// 评论/队列与 iPhone 同为单栏（头部在上、
@@ -327,17 +329,20 @@ extension NowPlayingView {
         let clusterHeight: CGFloat = showCommentsOnMobile ? 52 : 274
 
         return ZStack(alignment: .top) {
-            // 展开封面锚点：全幅方图，顶边伸进状态栏
-            // 区通顶（锚点高含 topSafeInset 并上移同量，
-            // 底边落在屏宽处）。封面本体由下方
+            // 展开封面锚点（图1量测）：大方封面近满宽
+            // （宽=内容宽，约屏宽81%，左右小边距），
+            // 顶距约屏高7.6%（本层原点在安全区下，
+            // 扣 topSafeInset）。暂停态由形变层绕锚点
+            // 中心缩至0.733倍居中下移（图2），歌名与
+            // 控件两态同位。封面本体由下方
             // overlayPreferenceValue 的形变层绘制。
             Color.clear
-                .frame(width: size.width, height: size.width + topSafeInset)
+                .frame(width: contentWidth, height: contentWidth)
                 .anchorPreference(
                     key: ImmersiveArtworkFramePreferenceKey.self,
                     value: .bounds
                 ) { [.expanded: $0] }
-                .offset(y: -topSafeInset)
+                .offset(y: max(0, size.height * 0.076 - topSafeInset))
                 .accessibilityHidden(true)
 
             VStack(spacing: Theme.Spacing.none) {
@@ -352,6 +357,7 @@ extension NowPlayingView {
                                 noteControlsInteraction()
                             } else {
                                 showAppleMusicLyrics()
+                                padShowsLyrics = true
                             }
                         }
                         .accessibilityLabel("显示歌词")
@@ -391,6 +397,7 @@ extension NowPlayingView {
                                 noteControlsInteraction()
                             } else {
                                 showAppleMusicArtwork()
+                                padShowsLyrics = false
                             }
                         },
                         compactArtworkDimension: smallArtwork,
@@ -448,9 +455,7 @@ extension NowPlayingView {
                         ? size.width / 2
                         : compactFrame.midX
 
-                    immersiveArtworkSurface(
-                        isExpanded: showsExpandedArtwork, fullBleed: true
-                    )
+                    immersiveArtworkSurface(isExpanded: showsExpandedArtwork)
                     .frame(width: targetFrame.width, height: targetFrame.height)
                     .position(x: targetCenterX, y: targetFrame.midY)
                     .accessibilityIdentifier("immersiveArtwork")
@@ -458,34 +463,10 @@ extension NowPlayingView {
             }
             .allowsHitTesting(false)
         }
-        // 封面底边渐隐罩：方图底边与模糊背景之间压
-        // 一段暗渐变消接缝，歌名行落在渐变下沿
-        // （量测封面底 834、歌名顶约 855）。只在
-        // 封面页在场，随形变同事务淡入淡出。
-        .overlay(alignment: .top) {
-            LinearGradient(
-                stops: [
-                    Gradient.Stop(color: .clear, location: 0),
-                    Gradient.Stop(color: .black.opacity(0.45), location: 0.78),
-                    Gradient.Stop(color: .black.opacity(0.28), location: 0.92),
-                    Gradient.Stop(color: .clear, location: 1),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .frame(height: size.width * 0.42)
-            .offset(y: size.width * 0.62)
-            .opacity(showsExpandedArtwork ? 1 : 0)
-            .animation(
-                ImmersiveArtworkTransition.animation,
-                value: showsExpandedArtwork
-            )
-            .allowsHitTesting(false)
-        }
     }
 
-    /// iPad 竖屏底部控件簇：进度、传输、音量（无
-    /// AirPlay，移至底部三键中间）、评论·AirPlay·
+    /// iPad 竖屏底部控件簇：进度、传输、音量
+    /// （AirPlay 在音量条行右端）、歌词·评论·
     /// 队列三键。评论态与 iPhone 同口径只剩三键。
     private func padPortraitControls(size: CGSize) -> some View {
         VStack(spacing: 8) {
@@ -506,7 +487,7 @@ extension NowPlayingView {
                 .transition(.opacity)
                 CompactVolumeControl(
                     onInteraction: { noteControlsInteraction() },
-                    showsRoutePicker: false
+                    showsRoutePicker: true
                 )
                 .transition(.opacity)
             }
@@ -516,14 +497,52 @@ extension NowPlayingView {
         .accessibilityIdentifier("immersiveControls")
     }
 
-    /// 底部三键（量测三键圆心距 120pt、居中成簇）：
-    /// 评论、AirPlay、队列。激活态白圆深字形，与
-    /// 队列键既有口径一致；队列模式徽标照挂右上。
+    /// 底部三键（圆心距 120pt、居中成簇，位置在
+    /// 封面/歌词/评论/队列各态恒定）：歌词、评论、
+    /// 队列。歌词键与横屏 padShowsLyrics 同状态
+    /// （点进歌词页、再点回封面页）。激活态白圆
+    /// 深字形，与队列键既有口径一致；队列模式
+    /// 徽标照挂右上。AirPlay 已移音量条行右端。
     private func padPortraitBottomRow(size: CGSize) -> some View {
         HStack(spacing: size.width >= 600 ? 76 : 40) {
             Button {
                 noteControlsInteraction()
+                toggleAppleMusicLyrics()
+                padShowsLyrics = showLyricsOnMobile
+            } label: {
+                Image(
+                    systemName: showLyricsOnMobile && !showQueueOnMobile
+                        && !showCommentsOnMobile
+                        ? "quote.bubble.fill" : "quote.bubble"
+                )
+                .font(.system(size: 22, weight: .medium))
+                .foregroundStyle(
+                    showLyricsOnMobile && !showQueueOnMobile
+                        && !showCommentsOnMobile
+                        ? Color.black.opacity(0.85)
+                        : .white.opacity(0.65)
+                )
+                .frame(width: 36, height: 36)
+                .background(
+                    showLyricsOnMobile && !showQueueOnMobile
+                        && !showCommentsOnMobile
+                        ? Color.white : Color.clear,
+                    in: Circle()
+                )
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel(showLyricsOnMobile ? "显示封面" : "显示歌词")
+            .accessibilityAddTraits(
+                showLyricsOnMobile && !showQueueOnMobile
+                    && !showCommentsOnMobile ? .isSelected : []
+            )
+
+            Button {
+                noteControlsInteraction()
                 toggleAppleMusicComments()
+                padShowsLyrics = showLyricsOnMobile
             } label: {
                 Image(systemName: "text.bubble")
                     .font(.system(size: 22, weight: .medium))
@@ -544,14 +563,10 @@ extension NowPlayingView {
             .accessibilityLabel(showCommentsOnMobile ? "关闭评论" : "评论")
             .accessibilityAddTraits(showCommentsOnMobile ? .isSelected : [])
 
-            RoutePickerButton(
-                diameter: 44, glyphSize: 22,
-                onInteraction: { noteControlsInteraction() }
-            )
-
             Button {
                 noteControlsInteraction()
                 toggleAppleMusicQueue()
+                padShowsLyrics = showLyricsOnMobile
             } label: {
                 Image(systemName: "list.bullet")
                     .font(.system(size: 22, weight: .medium))

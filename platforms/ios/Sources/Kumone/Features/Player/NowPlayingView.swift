@@ -381,6 +381,15 @@ struct NowPlayingView: View {
             _, value in
             stageWideLyricsLayout = value
         }
+        // 横竖旋转歌词状态同源：横屏 padShowsLyrics
+        // 为开时转竖屏直接落歌词页，关时落封面页
+        // （评论/队列在场不抢）。初次呈现不触发，
+        // 仍按 syncModePresentation 回封面页。
+        .onChange(of: isPadPortrait(size: size)) { _, portrait in
+            if portrait, !showQueueOnMobile, !showCommentsOnMobile {
+                showLyricsOnMobile = padShowsLyrics
+            }
+        }
         .onPreferenceChange(StageLyricsFrameKey.self) { value in
             if value != stageLyricsFrameValue {
                 stageLyricsFrameValue = value
