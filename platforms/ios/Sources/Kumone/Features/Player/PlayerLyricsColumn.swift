@@ -303,7 +303,297 @@ extension NowPlayingView {
         .accessibilityIdentifier("immersiveControls")
     }
 
-    private func immersiveArtworkSurface(isExpanded: Bool) -> some View {
+    /// iPad 竖屏单栏版式（照 Apple Music iPad 竖屏
+    /// 量测，基准 834×1194pt）：左右边距为屏宽
+    /// 9.6%（约 80pt），封面页封面全幅方图通顶、
+    /// 歌名歌手左下、星星与 ••• 右，进度/控件/音量
+    /// 之下底部居中评论·AirPlay·队列三键；歌词页
+    /// 小封面（74pt）+歌名歌手左上、星星与 •••
+    /// 右上，大歌词占中，翻译键随歌词列左下；
+    /// 评论/队列与 iPhone 同为单栏（头部在上、
+    /// 内容占中、控件簇在下）。点封面进歌词、点
+    /// 小封面回封面，与紧凑版式同口径。横屏双栏
+    /// 与 iPhone 不走此版式（见 isPadPortrait）。
+    func padPortraitLayout(size: CGSize, topSafeInset: CGFloat) -> some View {
+        let margin = size.width >= 600 ? size.width * 0.096 : 24
+        let contentWidth = max(size.width - margin * 2, 0)
+        let smallArtwork = max(56, min(74, size.width * 0.089))
+        let showsExpandedArtwork = !showLyricsOnMobile
+            && !showQueueOnMobile && !showCommentsOnMobile
+        // 控件簇固定高：进度 82+间距 8+传输 72+间距
+        // 8+音量 44+间距 8+三键 44+底距 8=274；评论
+        // 态只剩三键 52。固定高使控件自动收起时头部
+        // 位置不动、歌词区不跳。
+        let clusterHeight: CGFloat = showCommentsOnMobile ? 52 : 274
+
+        return ZStack(alignment: .top) {
+            // 展开封面锚点：全幅方图，顶边伸进状态栏
+            // 区通顶（锚点高含 topSafeInset 并上移同量，
+            // 底边落在屏宽处）。封面本体由下方
+            // overlayPreferenceValue 的形变层绘制。
+            Color.clear
+                .frame(width: size.width, height: size.width + topSafeInset)
+                .anchorPreference(
+                    key: ImmersiveArtworkFramePreferenceKey.self,
+                    value: .bounds
+                ) { [.expanded: $0] }
+                .offset(y: -topSafeInset)
+                .accessibilityHidden(true)
+
+            VStack(spacing: Theme.Spacing.none) {
+                if showsExpandedArtwork {
+                    // 封面以上整片点按进歌词（控件收起时
+                    // 只恢复控件，与紧凑版式同口径）。
+                    Color.clear
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            if controlsHidden {
+                                noteControlsInteraction()
+                            } else {
+                                showAppleMusicLyrics()
+                            }
+                        }
+                        .accessibilityLabel("显示歌词")
+                        .accessibilityAddTraits(.isButton)
+
+                    CompactTrackHeader(
+                        showsExpandedArtwork: true,
+                        menuOpen: $moreMenuOpen,
+                        sheetOpen: $headerSheetOpen,
+                        controlsHidden: controlsHidden,
+                        onControlsInteraction: { noteControlsInteraction() },
+                        morphNamespace: headerMorphNamespace,
+                        marqueeFrozen: marqueeMorphFrozen,
+                        compactArtworkDimension: smallArtwork,
+                        titleFontSize: 24,
+                        artistFontSize: 20
+                    )
+                    .contentShape(Rectangle())
+                } else {
+                    // 头部顶边距屏顶约 92pt（量测小封面
+                    // 顶 95）；本层坐标原点已在安全区下，
+                    // 扣掉 topSafeInset。
+                    Color.clear
+                        .frame(height: max(24, 92 - topSafeInset))
+                        .allowsHitTesting(false)
+
+                    CompactTrackHeader(
+                        showsExpandedArtwork: false,
+                        menuOpen: $moreMenuOpen,
+                        sheetOpen: $headerSheetOpen,
+                        controlsHidden: controlsHidden,
+                        onControlsInteraction: { noteControlsInteraction() },
+                        morphNamespace: headerMorphNamespace,
+                        marqueeFrozen: marqueeMorphFrozen,
+                        onArtworkTap: {
+                            if controlsHidden {
+                                noteControlsInteraction()
+                            } else {
+                                showAppleMusicArtwork()
+                            }
+                        },
+                        compactArtworkDimension: smallArtwork,
+                        titleFontSize: 20,
+                        artistFontSize: 16
+                    )
+                    .contentShape(Rectangle())
+
+                    Group {
+                        if showCommentsOnMobile, let track = player.currentTrack {
+                            SongCommentsView(track: track)
+                                .transition(.opacity)
+                        } else if showQueueOnMobile {
+                            CompactQueueContent()
+                                .simultaneousGesture(
+                                    TapGesture().onEnded {
+                                        noteControlsInteraction()
+                                    }
+                                )
+                                .transition(.opacity)
+                        } else {
+                            IOSImmersiveLyricsColumn(
+                                isInterfaceHidden: controlsHidden,
+                                stageActive: melismaStageActive,
+                                onInterfaceInteraction: {
+                                    noteControlsInteraction()
+                                }
+                            )
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.top, 12)
+                }
+
+                ZStack(alignment: .bottom) {
+                    Color.clear.frame(height: clusterHeight)
+                    autoHideControls {
+                        padPortraitControls(size: size)
+                    }
+                }
+            }
+            .frame(width: contentWidth)
+            .frame(maxHeight: .infinity)
+        }
+        .frame(width: size.width, height: size.height)
+        .overlayPreferenceValue(ImmersiveArtworkFramePreferenceKey.self) { frames in
+            GeometryReader { proxy in
+                if let compactAnchor = frames[.compact],
+                   let expandedAnchor = frames[.expanded] {
+                    let compactFrame = proxy[compactAnchor]
+                    let expandedFrame = proxy[expandedAnchor]
+                    let targetFrame = showsExpandedArtwork
+                        ? expandedFrame : compactFrame
+                    let targetCenterX = showsExpandedArtwork
+                        ? size.width / 2
+                        : compactFrame.midX
+
+                    immersiveArtworkSurface(
+                        isExpanded: showsExpandedArtwork, fullBleed: true
+                    )
+                    .frame(width: targetFrame.width, height: targetFrame.height)
+                    .position(x: targetCenterX, y: targetFrame.midY)
+                    .accessibilityIdentifier("immersiveArtwork")
+                }
+            }
+            .allowsHitTesting(false)
+        }
+        // 封面底边渐隐罩：方图底边与模糊背景之间压
+        // 一段暗渐变消接缝，歌名行落在渐变下沿
+        // （量测封面底 834、歌名顶约 855）。只在
+        // 封面页在场，随形变同事务淡入淡出。
+        .overlay(alignment: .top) {
+            LinearGradient(
+                stops: [
+                    Gradient.Stop(color: .clear, location: 0),
+                    Gradient.Stop(color: .black.opacity(0.45), location: 0.78),
+                    Gradient.Stop(color: .black.opacity(0.28), location: 0.92),
+                    Gradient.Stop(color: .clear, location: 1),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: size.width * 0.42)
+            .offset(y: size.width * 0.62)
+            .opacity(showsExpandedArtwork ? 1 : 0)
+            .animation(
+                ImmersiveArtworkTransition.animation,
+                value: showsExpandedArtwork
+            )
+            .allowsHitTesting(false)
+        }
+    }
+
+    /// iPad 竖屏底部控件簇：进度、传输、音量（无
+    /// AirPlay，移至底部三键中间）、评论·AirPlay·
+    /// 队列三键。评论态与 iPhone 同口径只剩三键。
+    private func padPortraitControls(size: CGSize) -> some View {
+        VStack(spacing: 8) {
+            if !showCommentsOnMobile {
+                NowPlayingScrubber(
+                    onShowQuality: { openQualityPicker() },
+                    onInteraction: { noteControlsInteraction() },
+                    onMenuOpenChange: { open in
+                        moreMenuOpen = open
+                        if !open { lastControlsInteraction = Date() }
+                    }
+                )
+                .transition(.opacity)
+                CompactTransportControls(
+                    onInteraction: { noteControlsInteraction() },
+                    keySpacing: size.width >= 600 ? 48 : 24
+                )
+                .transition(.opacity)
+                CompactVolumeControl(
+                    onInteraction: { noteControlsInteraction() },
+                    showsRoutePicker: false
+                )
+                .transition(.opacity)
+            }
+            padPortraitBottomRow(size: size)
+        }
+        .padding(.bottom, 8)
+        .accessibilityIdentifier("immersiveControls")
+    }
+
+    /// 底部三键（量测三键圆心距 120pt、居中成簇）：
+    /// 评论、AirPlay、队列。激活态白圆深字形，与
+    /// 队列键既有口径一致；队列模式徽标照挂右上。
+    private func padPortraitBottomRow(size: CGSize) -> some View {
+        HStack(spacing: size.width >= 600 ? 76 : 40) {
+            Button {
+                noteControlsInteraction()
+                toggleAppleMusicComments()
+            } label: {
+                Image(systemName: "text.bubble")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(
+                        showCommentsOnMobile
+                            ? Color.black.opacity(0.85)
+                            : .white.opacity(0.65)
+                    )
+                    .frame(width: 36, height: 36)
+                    .background(
+                        showCommentsOnMobile ? Color.white : Color.clear,
+                        in: Circle()
+                    )
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel(showCommentsOnMobile ? "关闭评论" : "评论")
+            .accessibilityAddTraits(showCommentsOnMobile ? .isSelected : [])
+
+            RoutePickerButton(
+                diameter: 44, glyphSize: 22,
+                onInteraction: { noteControlsInteraction() }
+            )
+
+            Button {
+                noteControlsInteraction()
+                toggleAppleMusicQueue()
+            } label: {
+                Image(systemName: "list.bullet")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(
+                        showQueueOnMobile
+                            ? Color.black.opacity(0.85)
+                            : .white.opacity(0.65)
+                    )
+                    .frame(width: 36, height: 36)
+                    .background(
+                        showQueueOnMobile ? Color.white : Color.clear,
+                        in: Circle()
+                    )
+                    .overlay(alignment: .topTrailing) {
+                        if let badgeSymbol = QueueModeBadge.symbol(
+                            shuffleEnabled: player.shuffleEnabled,
+                            repeatMode: player.repeatMode,
+                            autoPlayEnabled: player.autoPlayEnabled
+                        ) {
+                            QueueModeBadge(
+                                symbol: badgeSymbol,
+                                showsQueue: showQueueOnMobile
+                            )
+                            .offset(x: 13, y: -9)
+                        }
+                    }
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel(showQueueOnMobile ? "关闭播放队列" : "显示播放队列")
+            .accessibilityAddTraits(showQueueOnMobile ? .isSelected : [])
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    /// `fullBleed` 为 iPad 竖屏封面页：展开态封面全幅
+    /// 通顶（直角、无阴影、暂停不缩小），收起态小封面
+    /// 与紧凑版式同口径。
+    private func immersiveArtworkSurface(
+        isExpanded: Bool, fullBleed: Bool = false
+    ) -> some View {
         Group {
             if let artworkImage {
                 Image(platformImage: artworkImage)
@@ -321,21 +611,25 @@ extension NowPlayingView {
         }
         .clipShape(
             RoundedRectangle(
-                cornerRadius: isExpanded ? Theme.Radius.large : Theme.Radius.standard,
+                cornerRadius: fullBleed && isExpanded
+                    ? 0
+                    : (isExpanded ? Theme.Radius.large : Theme.Radius.standard),
                 style: .continuous
             )
         )
         .shadow(
-            color: .black.opacity(shadowOpacity(isExpanded: isExpanded)),
-            radius: shadowRadius(isExpanded: isExpanded),
-            y: shadowOffsetY(isExpanded: isExpanded)
+            color: .black.opacity(
+                fullBleed && isExpanded ? 0 : shadowOpacity(isExpanded: isExpanded)
+            ),
+            radius: fullBleed && isExpanded ? 0 : shadowRadius(isExpanded: isExpanded),
+            y: fullBleed && isExpanded ? 0 : shadowOffsetY(isExpanded: isExpanded)
         )
         // 官方量测：暂停/播放宽比 0.733，绕封面中心缩放
         // （布局帧不变，歌名与控件两态同位）；弹簧
         // response 0.45 / damping 0.78，放大带一次过冲。
         // 尺寸状态与队列形变（帧插值）正交叠乘，形变中
         // 点播放/暂停只改缩放目标、不跳变。
-        .scaleEffect(isExpanded && !player.isPlaying && appSettings.shrinksPausedArtwork ? 0.733 : 1)
+        .scaleEffect(!fullBleed && isExpanded && !player.isPlaying && appSettings.shrinksPausedArtwork ? 0.733 : 1)
         .animation(Theme.Animation.springGentle, value: player.isPlaying)
         .animation(Theme.Animation.springGentle, value: appSettings.shrinksPausedArtwork)
         .animation(ImmersiveArtworkTransition.animation, value: isExpanded)
@@ -646,6 +940,12 @@ struct CompactTrackHeader: View {
     /// 歌词/队列态点小封面返回大封面页（官方同款）；大封面
     /// 态小封面槽被歌名行盖住，不传即不响应。
     var onArtworkTap: (() -> Void)? = nil
+    /// 紧凑态小封面边长（iPad 竖屏量测 74，默认 62）。
+    var compactArtworkDimension: CGFloat =
+        ImmersiveArtworkTransition.compactArtworkDimension
+    /// 歌名/歌手字号覆盖（iPad 竖屏放大，默认按展开态）。
+    var titleFontSize: CGFloat? = nil
+    var artistFontSize: CGFloat? = nil
 
     var body: some View {
         // 文本列宽精确计算：内容宽 −（星星框 44 + 间距 13 +
@@ -659,17 +959,18 @@ struct CompactTrackHeader: View {
                 geo.size.width - 106
                     - (showsExpandedArtwork
                         ? 0
-                        : ImmersiveArtworkTransition.compactArtworkDimension
+                        : compactArtworkDimension
                             + ImmersiveArtworkTransition.compactHeaderSpacing),
                 60
             )
+            let artistSize = artistFontSize ?? (showsExpandedArtwork ? 17 : 15)
             HStack(spacing: Theme.Spacing.none) {
                 Color.clear
                     .frame(
                         width: showsExpandedArtwork
                             ? 0
-                            : ImmersiveArtworkTransition.compactArtworkDimension,
-                        height: ImmersiveArtworkTransition.compactArtworkDimension
+                            : compactArtworkDimension,
+                        height: compactArtworkDimension
                     )
                     .anchorPreference(
                         key: ImmersiveArtworkFramePreferenceKey.self,
@@ -691,15 +992,15 @@ struct CompactTrackHeader: View {
                     PlayerTitleRow(
                         name: player.currentTrack?.name ?? "",
                         vipLevel: player.currentTrack?.vipLevel ?? 0,
-                        titleSize: showsExpandedArtwork ? 20 : 18,
+                        titleSize: titleFontSize ?? (showsExpandedArtwork ? 20 : 18),
                         centered: false,
                         resetToken: player.currentTrack?.playbackKey,
                         marqueeFrozen: marqueeFrozen
                     )
                     PlayerArtistLink(
-                        font: AppFont.font(size: showsExpandedArtwork ? 17 : 15),
+                        font: AppFont.font(size: artistSize),
                         opacity: 0.6,
-                        uiFont: AppFont.uiFont(size: showsExpandedArtwork ? 17 : 15),
+                        uiFont: AppFont.uiFont(size: artistSize),
                         marqueeFrozen: marqueeFrozen
                     )
                 }
@@ -788,7 +1089,7 @@ struct CompactTrackHeader: View {
             }
             .animation(ImmersiveArtworkTransition.animation, value: showsExpandedArtwork)
         }
-        .frame(height: ImmersiveArtworkTransition.compactArtworkDimension)
+        .frame(height: compactArtworkDimension)
         .modifier(HeaderMorphModifier(namespace: morphNamespace))
         .accessibilityElement(children: .contain)
         .contentShape(Rectangle())

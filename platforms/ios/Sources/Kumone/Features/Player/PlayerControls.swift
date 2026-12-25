@@ -629,9 +629,13 @@ struct CompactTransportControls: View {
 struct CompactVolumeControl: View {
     /// 音量拖动也算用户交互：回调播放页重置控件收起计时。
     var onInteraction: (() -> Void)? = nil
+    /// AirPlay 是否挂音量行右端：iPad 竖屏版式把
+    /// AirPlay 移到底部三键中间，此处关掉。
+    var showsRoutePicker = true
 
-    init(onInteraction: (() -> Void)? = nil) {
+    init(onInteraction: (() -> Void)? = nil, showsRoutePicker: Bool = true) {
         self.onInteraction = onInteraction
+        self.showsRoutePicker = showsRoutePicker
     }
 
 #if os(iOS)
@@ -643,10 +647,12 @@ struct CompactVolumeControl: View {
                 .frame(height: 40)
             Image(systemName: "speaker.wave.3.fill")
                 .font(.system(size: 15))
-            // 官方同款：AirPlay 在音量行右端。
-            RoutePickerButton(
-                diameter: 44, glyphSize: 20, onInteraction: onInteraction
-            )
+            if showsRoutePicker {
+                // 官方同款：AirPlay 在音量行右端。
+                RoutePickerButton(
+                    diameter: 44, glyphSize: 20, onInteraction: onInteraction
+                )
+            }
         }
         // 行高钉死 44（与 AirPlay 圆钮直径一致，即改前
         // HStack 的实际高度，静止位置不变）：音量行高度
@@ -985,7 +991,7 @@ struct CompactSecondaryControls: View {
 /// 图标右上角。字形优先级：随机 > 循环（单曲 repeat.1）
 /// > 自动续播；全关无徽标；自动过渡不进徽标。队列打开
 /// 态按钮本体为白圆时加一圈浅描边区分徽标边缘。
-private struct QueueModeBadge: View {
+struct QueueModeBadge: View {
     let symbol: String
     var showsQueue: Bool = false
 

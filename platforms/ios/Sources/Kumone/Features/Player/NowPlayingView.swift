@@ -278,10 +278,14 @@ struct NowPlayingView: View {
 
     /// 布局分支（拆出 body 防类型检查超时，行为不变）。
     @ViewBuilder
-    private func layoutContent(size: CGSize, isCompact: Bool, phoneLandscape: Bool) -> some View {
+    private func layoutContent(
+        size: CGSize, isCompact: Bool, phoneLandscape: Bool, topSafeInset: CGFloat
+    ) -> some View {
         #if os(iOS)
         if phoneLandscape {
             phoneLandscapeLayout(size: size)
+        } else if isPadPortrait(size: size) {
+            padPortraitLayout(size: size, topSafeInset: topSafeInset)
         } else if embedded && !fillsWindow {
             padPaneLayout(size: size)
         } else if isCompact {
@@ -338,12 +342,14 @@ struct NowPlayingView: View {
 
     /// GeometryReader 内容（拆出 body 防类型检查超时，行为不变）。
     @ViewBuilder
-    private func playerContent(size: CGSize) -> some View {
+    private func playerContent(size: CGSize, topSafeInset: CGFloat) -> some View {
         let isCompact = size.width < 720
         let phoneLandscape = isPhoneLandscape(size: size)
         // 宽屏双栏版式（fix174 舞台判定）：与
-        // layoutContent 的 wide 分支同条件。
+        // layoutContent 的 wide 分支同条件。iPad 竖屏
+        // 单栏不算双栏，舞台走竖屏歌词态判定。
         let wideLyricsLayout = !phoneLandscape
+            && !isPadPortrait(size: size)
             && !isCompact
             && !(embedded && !fillsWindow)
         ZStack {
@@ -357,7 +363,10 @@ struct NowPlayingView: View {
             // 沉浸背景恒不透明（#104）：呈现第一帧即
             // 完整封面色，zoom 形变中底下页面不透
             // 出；嵌入常驻同口径。
-            layoutContent(size: size, isCompact: isCompact, phoneLandscape: phoneLandscape)
+            layoutContent(
+                size: size, isCompact: isCompact,
+                phoneLandscape: phoneLandscape, topSafeInset: topSafeInset
+            )
         }
         // Pin to the screen width so an intrinsically-wide child can never
         // stretch the ZStack and push the corner overlays off-screen.
@@ -402,7 +411,7 @@ struct NowPlayingView: View {
 
     var body: some View {
         GeometryReader { geo in
-            playerContent(size: geo.size)
+            playerContent(size: geo.size, topSafeInset: geo.safeAreaInsets.top)
         }
         #if os(macOS)
         // The window toolbar is hidden while this page is up, but SwiftUI keeps
@@ -1075,6 +1084,18 @@ struct NowPlayingView: View {
 
     private func sourceName(_ source: String?) -> String {
         LXCatalogPlatform.displayName(for: source)
+    }
+
+    /// iPad 竖屏判定：设备为 pad 且高大于宽（全屏
+    /// 834×1194 与双栏右栏竖向窗格同口径）。横屏
+    /// （宽大于高）仍走双栏，iPhone 永不命中。
+    private func isPadPortrait(size: CGSize) -> Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad
+            && size.height > size.width
+        #else
+        return false
+        #endif
     }
 
     private func isPhoneLandscape(size: CGSize) -> Bool {

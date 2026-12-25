@@ -8,13 +8,14 @@ import UIKit
 /// 环内放 Cyanic 图标 +「Cyanic」文字，环的描边弧线表示当前歌曲
 /// 播放进度（已播段蓝色、未播段浅灰，弧线自顶部正中顺时针推进）。
 /// 真机上灵动岛正好盖住环内文字、只露出岛外一圈进度线——预期
-/// 效果，文字仍绘制（截图与无岛设备可见）。纯应用内绘制，不改
+/// 效果，文字仍绘制（截图与无岛 iPhone 可见）。纯应用内绘制，不改
 /// ActivityKit / 锁屏歌词 Live Activity 逻辑。
 
 /// 环的几何：按设备安全区与屏幕像素密度推导灵动岛位置与大小。
 /// 灵动岛机型（safeAreaInsets.top 59–62）岛居中、126×37pt、顶距
 /// 约 11pt（iPhone 14 Pro–16 Pro Max 同一档位）；环比岛大一圈使
-/// 弧线完整露在岛外。无岛设备退化为安全区内居中胶囊。横屏返回
+/// 弧线完整露在岛外。无岛 iPhone 退化为安全区内居中胶囊。iPad
+/// （非 phone idiom）无灵动岛、整环不渲染返回 nil；横屏同样返回
 /// nil（岛在侧边，隐藏更稳妥）。
 struct DynamicIslandRingLayout: Equatable {
     /// 环的外尺寸（描边外缘，pt）。描边以线宽/2 内缩绘制，
@@ -30,7 +31,11 @@ struct DynamicIslandRingLayout: Equatable {
                         pixelScale: CGFloat,
                         nativeWidth: CGFloat,
                         isPhone: Bool) -> DynamicIslandRingLayout? {
-        // 横屏隐藏（含 iPad 横屏双栏）。
+        // iPad（非 phone idiom）无灵动岛，退化胶囊也不显示，
+        // 整环不渲染（调用方以 userInterfaceIdiom == .phone
+        // 传 isPhone，见 IOSMainWindow.dynamicIslandRing）。
+        guard isPhone else { return nil }
+        // 横屏隐藏（岛在侧边）。
         guard screenSize.width <= screenSize.height else { return nil }
 
         // Display Zoom 缩放：岛的物理像素尺寸恒定，放大显示
@@ -48,7 +53,7 @@ struct DynamicIslandRingLayout: Equatable {
         // 灵动岛判定：DI 机型 safeAreaInsets.top 59–62（14/15
         // 系 59、16 系 62），刘海机型 47–50，无刘海更小，
         // 54 为分界。
-        if isPhone, safeAreaTop >= 54 {
+        if safeAreaTop >= 54 {
             // 几何严格按 QQ 参考图量测（#124 复量，1320×2868
             // @3x、屏宽 440pt）：环外框 129.3×41.0pt、左
             // 155.3pt、顶 11.7pt、底 52.3pt、中心距顶
@@ -80,7 +85,7 @@ struct DynamicIslandRingLayout: Equatable {
                                            isIslandMode: true)
         }
 
-        // 无灵动岛：安全区内居中胶囊，图标+名字+进度环全
+        // 无灵动岛 iPhone：安全区内居中胶囊，图标+名字+进度环全
         // 可见；宽高比与图二一致（129:41≈3.15，宽 110
         // 对应高 110×41/129≈35）。尺寸同乘 zoomScale，
         // 放大显示下与岛模式同比例（标准显示为 1、不变）。

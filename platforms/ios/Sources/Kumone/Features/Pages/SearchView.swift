@@ -1648,6 +1648,20 @@ struct SearchView: View {
         return false
         #endif
     }
+    /// iPad 布局（与头部区修饰符同口径按 idiom 判）：
+    /// iPad 头部无标题行、无平台分段条、无 × 回落球，
+    /// 平台胶囊常驻、搜索条恒玻璃，激活态在 iPad 上
+    /// 没有任何视觉形态与退出入口，空查询内容不随
+    /// 激活态切换、恒显根页三板块（平台提示+搜索
+    /// 历史+热搜词），否则搜索后清空查询会残留在
+    /// 只剩「最近搜索」的激活空态且无处回落。
+    private var isPadLayout: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad
+        #else
+        return false
+        #endif
+    }
     /// 长按菜单触发的批量下载（取到曲目后呈现下载页）。
     @State private var downloadSheetTracks: [Track] = []
     @State private var showDownloadSheet = false
@@ -1713,8 +1727,24 @@ struct SearchView: View {
             .onSubmit(of: .search) {
                 submitSearchAfterInputMethodCommits()
             }
-            .onChange(of: searchText) { _, newValue in
+            .onChange(of: searchText) { oldValue, newValue in
                 model.setQuery(newValue)
+                // 搜索后返回根页：已提交查询被清空且键盘
+                // 已收（performSearch 后失焦、点条内 × 清词
+                // 不获焦）时回落激活态，恢复根页三板块与
+                // 未激活头部；编辑中（获焦）删空词条是改
+                // 词重搜，保留激活态与最近搜索，不回落。
+                // 此前清词只清 searchText，searchBarActivated
+                // 残留 true，空查询落进只剩「最近搜索」的
+                // 激活空态（iPad 无 × 球更是无处回落）。
+                let wasNonEmpty = !oldValue
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let isNowEmpty = newValue
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if wasNonEmpty, isNowEmpty, !searchFieldFocused,
+                   usesHeaderZone, searchBarActivated {
+                    deactivateSearchBar()
+                }
             }
             .onChange(of: searchFieldFocused) { _, focused in
                 // 页内条获焦即激活（点条/程序化聚焦同路）：
@@ -1784,7 +1814,11 @@ struct SearchView: View {
                         .padding(.bottom, -20)
                         .id(Self.resultsTopAnchor)
                     if trimmedQuery.isEmpty {
-                        if usesHeaderZone && searchBarActivated {
+                        // 激活空态只剩「最近搜索」是 iPhone
+                        // 页内条形变的一部分（配分段条与
+                        // × 回落球）；iPad 无此形态，空查询
+                        // 恒显根页三板块（见 isPadLayout）。
+                        if usesHeaderZone && searchBarActivated && !isPadLayout {
                             recentSearchContent
                         } else {
                             rootContent
@@ -3041,8 +3075,10 @@ struct SearchView: View {
         }
     }
 
-    /// × 球回落：失焦 + 反向形变回平台胶囊，查询
-    /// 词保留（结果页保持），清词走条内小钮。
+    /// × 球回落（iPad 无 × 球，条内清词钮清词后
+    /// 同走此路）：失焦 + 反向形变回平台胶囊；
+    /// 本函数不清词，× 球点按查询词保留（结果页
+    /// 保持），清词走条内小钮。
     private func deactivateSearchBar() {
         searchFieldFocused = false
         withAnimation(searchActivationAnimation) {
@@ -3365,6 +3401,16 @@ private struct SearchHeaderZoneModifier: ViewModifier {
             if !queryIsEmpty {
                 Button {
                     searchText = ""
+                    // iPad 无 × 回落球（barRow 恒平台胶囊），
+                    // 条内清词钮即总清除/返回键：清词后同
+                    // 时失焦 + 回落激活态，空查询恒显根页
+                    // 三板块（见 isPadLayout）。未获焦清词
+                    // 本已由 onChange 回落，此处补获焦编辑
+                    // 中清词（键盘不收、激活态残留）一格；
+                    // 手动删空不经此钮、仍保留编辑态改词。
+                    // iPhone 有 × 球可回落，清词钮保持只
+                    // 清词（编辑中删空看最近搜索）不变。
+                    if isPad { onDeactivate() }
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 16))
@@ -3381,7 +3427,12 @@ private struct SearchHeaderZoneModifier: ViewModifier {
         .contentShape(Capsule())
         .simultaneousGesture(
             TapGesture().onEnded {
-                if !activated { onActivate() }
+                // iPad 未激活且有词时点条内清词钮：本手势
+                // 与按钮同时识别，若在此激活会把清词的
+                // 回落顶回去（获焦 + 激活态复活）；该态
+                // 点输入框本体仍经获焦 onChange 激活。
+                // iPhone 同态点条激活行为不变。
+                if !activated && (!isPad || queryIsEmpty) { onActivate() }
             }
         )
     }
