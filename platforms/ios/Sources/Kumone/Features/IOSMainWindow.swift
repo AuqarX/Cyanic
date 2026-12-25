@@ -823,99 +823,83 @@ public struct IOSMainWindow: View {
     }
 
     @available(iOS 26.0, *)
+    @ViewBuilder
     private var iOS26TabView: some View {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            padTabView
+        } else {
+            phoneTabView
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private var phoneTabView: some View {
         TabView(selection: tabSelection) {
-            Tab("推荐", systemImage: "house", value: .home) {
-                tabStack(.home) {
-                    HomeView()
+            coreTabs
+        }
+        .tint(.blue)
+    }
+
+    @available(iOS 26.0, *)
+    private var padTabView: some View {
+        TabView(selection: tabSelection) {
+            coreTabs
+
+            TabSection("资料库") {
+                Tab("歌手", systemImage: "music.mic", value: .libraryArtists) {
+                    tabStack(.libraryArtists) {
+                        LibraryView(initialSegment: .artists)
+                    }
+                }
+                Tab("专辑", systemImage: "square.stack", value: .libraryAlbums) {
+                    tabStack(.libraryAlbums) {
+                        LibraryView(initialSegment: .albums)
+                    }
+                }
+                Tab("歌单", systemImage: "music.note.list", value: .libraryPlaylists) {
+                    tabStack(.libraryPlaylists) {
+                        LibraryView(initialSegment: .playlists)
+                    }
+                }
+                Tab("已下载", systemImage: "arrow.down.circle", value: .libraryDownloads) {
+                    tabStack(.libraryDownloads) {
+                        LibraryView(initialSegment: .downloads)
+                    }
+                }
+                Tab("最近播放", systemImage: "clock", value: .recents) {
+                    tabStack(.recents) {
+                        RecentsView()
+                    }
                 }
             }
 
-            Tab("发现", systemImage: "dot.radiowaves.left.and.right", value: .explore) {
-                tabStack(.explore) {
-                    DiscoverView()
+            TabSection("播放列表") {
+                Tab("我喜欢的音乐", systemImage: "heart.fill", value: .likedSongs) {
+                    tabStack(.likedSongs) {
+                        LikedSongsView()
+                    }
                 }
-            }
-
-            // 资料库图标与 Apple Music 同款 SF Symbol：实心
-            // 圆角方块 + 镂空八分音符 + 上方两条堆叠线，
-            // 选中蓝、未选中灰由 tab tint 决定。
-            Tab("资料库", systemImage: "music.note.square.stack.fill", value: .playlists) {
-                tabStack(.playlists) {
-                    LibraryView()
-                }
-            }
-
-            Tab("我的", systemImage: "person.crop.circle", value: .profile) {
-                tabStack(.profile) { MyProfileView() }
-            }
-
-            // 搜索球（系统搜索角色）：点开后平级进入搜索根
-            // 页，底栏液态玻璃形变为底部搜索条并按系统行为
-            // 弹键盘；搜索页返回走系统搜索取消/切 tab。
-            Tab("搜索", systemImage: "magnifyingglass", value: .search, role: .search) {
-                tabStack(.search) {
-                    SearchView(query: "", onClose: closeSearch)
-                }
-            }
-
-            if UIDevice.current.userInterfaceIdiom == .pad {
-                TabSection("资料库") {
-                    Tab("歌手", systemImage: "music.mic", value: .libraryArtists) {
-                        tabStack(.libraryArtists) {
-                            LibraryView(initialSegment: .artists)
-                        }
-                    }
-                    Tab("专辑", systemImage: "square.stack", value: .libraryAlbums) {
-                        tabStack(.libraryAlbums) {
-                            LibraryView(initialSegment: .albums)
-                        }
-                    }
-                    Tab("歌单", systemImage: "music.note.list", value: .libraryPlaylists) {
-                        tabStack(.libraryPlaylists) {
-                            LibraryView(initialSegment: .playlists)
-                        }
-                    }
-                    Tab("已下载", systemImage: "arrow.down.circle", value: .libraryDownloads) {
-                        tabStack(.libraryDownloads) {
-                            LibraryView(initialSegment: .downloads)
-                        }
-                    }
-                    Tab("最近播放", systemImage: "clock", value: .recents) {
-                        tabStack(.recents) {
-                            RecentsView()
+                ForEach(LocalPlaylistStore.shared.playlists) { playlist in
+                    Tab(playlist.name, systemImage: "music.note.list",
+                        value: .localPlaylist(playlist.id)) {
+                        tabStack(.localPlaylist(playlist.id)) {
+                            LocalPlaylistDetailView(playlistID: playlist.id)
                         }
                     }
                 }
-
-                TabSection("播放列表") {
-                    Tab("我喜欢的音乐", systemImage: "heart.fill", value: .likedSongs) {
-                        tabStack(.likedSongs) {
-                            LikedSongsView()
+                ForEach(AccountStore.shared.createdPlaylists) { playlist in
+                    Tab(playlist.name, systemImage: "music.note.list",
+                        value: .neteasePlaylist(playlist.id)) {
+                        tabStack(.neteasePlaylist(playlist.id)) {
+                            PlaylistDetailView(playlistID: playlist.id)
                         }
                     }
-                    ForEach(LocalPlaylistStore.shared.playlists) { playlist in
-                        Tab(playlist.name, systemImage: "music.note.list",
-                            value: .localPlaylist(playlist.id)) {
-                            tabStack(.localPlaylist(playlist.id)) {
-                                LocalPlaylistDetailView(playlistID: playlist.id)
-                            }
-                        }
-                    }
-                    ForEach(AccountStore.shared.createdPlaylists) { playlist in
-                        Tab(playlist.name, systemImage: "music.note.list",
-                            value: .neteasePlaylist(playlist.id)) {
-                            tabStack(.neteasePlaylist(playlist.id)) {
-                                PlaylistDetailView(playlistID: playlist.id)
-                            }
-                        }
-                    }
-                    ForEach(AccountStore.shared.subscribedPlaylists) { playlist in
-                        Tab(playlist.name, systemImage: "music.note.list",
-                            value: .neteasePlaylist(playlist.id)) {
-                            tabStack(.neteasePlaylist(playlist.id)) {
-                                PlaylistDetailView(playlistID: playlist.id)
-                            }
+                }
+                ForEach(AccountStore.shared.subscribedPlaylists) { playlist in
+                    Tab(playlist.name, systemImage: "music.note.list",
+                        value: .neteasePlaylist(playlist.id)) {
+                        tabStack(.neteasePlaylist(playlist.id)) {
+                            PlaylistDetailView(playlistID: playlist.id)
                         }
                     }
                 }
@@ -929,16 +913,44 @@ public struct IOSMainWindow: View {
                 profilePath = NavigationPath()
             }
         }
-        // 搜索球分离 opt-in（fix195）：iOS 27 把搜索角色
-        // tab 的独立圆钮改成 opt-in——179 首包换 iOS 27
-        // SDK 编译后圆钮消失、搜索退化为普通等宽 tab。
-        // .searchTabSelection 恢复右侧独立圆钮：点选即
-        // 激活搜索（底栏形变为底部搜索条+键盘），取消
-        // 搜索时系统重选上一 tab（经 tabSelection 绑定
-        // 走 requestTab，与 closeSearch 口径一致）。API
-        // 自 iOS 26 可用，部署目标 26.0 无需版本门控；
-        // searchable 仍挂搜索栈根（SearchView），本修饰
-        // 只改激活与呈现，不动四 tab 与迷你栏形态。
+    }
+
+    @available(iOS 26.0, *)
+    @TabContentBuilder<IOSTab>
+    private var coreTabs: some TabContent<IOSTab> {
+        Tab("推荐", systemImage: "house", value: .home) {
+            tabStack(.home) {
+                HomeView()
+            }
+        }
+
+        Tab("发现", systemImage: "dot.radiowaves.left.and.right", value: .explore) {
+            tabStack(.explore) {
+                DiscoverView()
+            }
+        }
+
+        // 资料库图标与 Apple Music 同款 SF Symbol：实心
+        // 圆角方块 + 镂空八分音符 + 上方两条堆叠线，
+        // 选中蓝、未选中灰由 tab tint 决定。
+        Tab("资料库", systemImage: "music.note.square.stack.fill", value: .playlists) {
+            tabStack(.playlists) {
+                LibraryView()
+            }
+        }
+
+        Tab("我的", systemImage: "person.crop.circle", value: .profile) {
+            tabStack(.profile) { MyProfileView() }
+        }
+
+        // 搜索球（系统搜索角色）：点开后平级进入搜索根
+        // 页，底栏液态玻璃形变为底部搜索条并按系统行为
+        // 弹键盘；搜索页返回走系统搜索取消/切 tab。
+        Tab("搜索", systemImage: "magnifyingglass", value: .search, role: .search) {
+            tabStack(.search) {
+                SearchView(query: "", onClose: closeSearch)
+            }
+        }
     }
 
     /// 搜索横条（独立视图）请求打开全站搜索的通知入口。
