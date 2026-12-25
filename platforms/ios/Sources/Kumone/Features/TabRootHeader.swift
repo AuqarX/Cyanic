@@ -19,6 +19,9 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
     /// 分区用）：切段同时正文跳回顶部，头部若还停在上一段
     /// 的折叠进度上，会出现大标题与小标题同框的中间态。
     var resetID: Int = 0
+    /// 无尾随控件的根页（推荐/发现/搜索）为 false：
+    /// 侧栏展开时不给正文加胶囊行留白。
+    var hasTrailing: Bool = true
     let trailing: () -> Trailing
 
     @State private var scrollOffset: CGFloat = 0
@@ -70,10 +73,12 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
     init(
         title: String,
         resetID: Int = 0,
+        hasTrailing: Bool = true,
         trailing: @escaping () -> Trailing
     ) {
         self.title = title
         self.resetID = resetID
+        self.hasTrailing = hasTrailing
         self.trailing = trailing
     }
 
@@ -84,11 +89,22 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
             // 两种环境下标题行都贴状态栏下方。
             let phantom = max(0, proxy.safeAreaInsets.top - statusTop)
             let progress = collapseProgress
+            // iPad 侧栏展开：内容区被侧栏挤到右侧（全局
+            // minX 明显大于 0），顶部无悬浮栏行，尾随
+            // 胶囊仍钉 top 30 行，正文须让出胶囊行高，
+            // 否则胶囊压住分段条/账号卡（2026-12-25
+            // 真机图）。收起侧栏 minX 回 0，胶囊与
+            // 悬浮栏同行、正文不加留白。
+            let padSidebar = isPad && hasTrailing
+                && proxy.size.width >= 760
+                && proxy.frame(in: .global).minX > 80
             ZStack(alignment: .top) {
                 content
                     .safeAreaInset(edge: .top, spacing: Theme.Spacing.none) {
                         if !isPad {
                             Color.clear.frame(height: max(0, headerHeight + contentGap - phantom))
+                        } else if padSidebar {
+                            Color.clear.frame(height: barHeight + contentGap)
                         }
                     }
                     .onScrollGeometryChange(
@@ -226,6 +242,9 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
 struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
     let title: String
     var resetID: Int = 0
+    /// 无尾随控件的根页（推荐/发现/搜索）为 false：
+    /// 侧栏展开时不给正文加胶囊行留白。
+    var hasTrailing: Bool = true
     let trailing: () -> Trailing
 
     func body(content: Content) -> some View {
@@ -251,6 +270,6 @@ extension View {
     }
 
     func tabRootHeader(title: String) -> some View {
-        modifier(TabRootHeaderModifier(title: title, trailing: { EmptyView() }))
+        modifier(TabRootHeaderModifier(title: title, hasTrailing: false, trailing: { EmptyView() }))
     }
 }

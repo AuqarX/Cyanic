@@ -414,11 +414,25 @@ struct TrackRow: View, Equatable {
                 }
                 if isPadRegular {
                     Spacer(minLength: 12)
+                    // iPad 详情行红心在时长前（2026-12-25
+                    // 定版：专辑列 … 红心 时长 •••），
+                    // 无红心行恒占同宽槽位，专辑列与
+                    // 时长列不因爱心增减错位。
+                    ZStack {
+                        if isLocallyFavorite || isCloudFavorite {
+                            Image(systemName: "heart.fill")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.red)
+                                .accessibilityLabel("已收藏")
+                        }
+                    }
+                    .frame(width: 20)
                 }
                 Text(durationText)
                     .font(AppFont.font(size: isPadRegular ? 13.5 : 12).monospacedDigit())
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
+                    .frame(width: isPadRegular ? 44 : nil, alignment: .trailing)
             }
 
             if let reason = playability.reason {
@@ -434,7 +448,10 @@ struct TrackRow: View, Equatable {
             // 听歌排行「N 次」）→ •••；红心增减只影响
             // 歌名可用宽，••• 位置恒定。
             HStack(spacing: Theme.Spacing.lg) {
-                if isLocallyFavorite || isCloudFavorite {
+                // iPad 宽屏列行红心已移时长前槽位，
+                // 右侧簇不再重复；其余形态保持原位。
+                if (isLocallyFavorite || isCloudFavorite)
+                    && !(isPadRegular && (style == .full || style == .playlist || style == .artist || style == .albumTrack)) {
                     Image(systemName: "heart.fill")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.red)

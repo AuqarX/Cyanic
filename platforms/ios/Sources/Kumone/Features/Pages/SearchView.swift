@@ -3414,7 +3414,9 @@ private struct SearchHeaderZoneModifier: ViewModifier {
             }
             .foregroundStyle(.primary)
             .padding(.horizontal, Theme.Spacing.xl)
-            .frame(height: 34)
+            // iPad 搜索源胶囊与搜索条等高（barHeight），
+            // iPhone 标题行形态保持 34。
+            .frame(height: isPad ? barHeight : 34)
             .contentShape(Capsule())
         }
         .accessibilityLabel("切换搜索平台，当前\(platform.displayName)")

@@ -304,7 +304,7 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// capsule's left edge.
     private var leadingInset: CGFloat {
         // iPad 宽栏元素往中间集中：两端内缩加大。
-        if isPadWideLayout { return 40 }
+        if isPadWideLayout { return measuredWidth < 900 ? 24 : 40 }
         if isInline { return 14 }
         return isSidebarForm ? 12 : 17
     }
@@ -328,7 +328,8 @@ private struct MiniPlayerBarContent: View, Equatable {
                     Spacer(minLength: 12)
 
                     expandButton
-                        .frame(maxWidth: 320)
+                        .frame(maxWidth: 320, alignment: .leading)
+                        .layoutPriority(1)
 
                     Spacer(minLength: 12)
 
@@ -349,8 +350,23 @@ private struct MiniPlayerBarContent: View, Equatable {
             }
         }
         .padding(.leading, leadingInset)
-        .padding(.trailing, isPadWideLayout ? 40 : (isInline ? 10 : (isSidebarForm ? 12 : 14)))
+        .padding(.trailing, isPadWideLayout ? (measuredWidth < 900 ? 24 : 40) : (isInline ? 10 : (isSidebarForm ? 12 : 14)))
         .padding(.vertical, isInline ? 4 : 6)
+        // iPad 宽栏自绘玻璃底：系统 accessory 胶囊材质
+        // 不跟随详情页明暗信号（浅色取色底上仍是深灰
+        // 栏、黑字不可读，2026-12-25 真机图），自绘
+        // ultraThinMaterial 吃 accessory 注入的
+        // colorScheme（详情明暗同源），栏底与墨色
+        // 恒同族；描边用墨色低透明收口。iPhone 形态
+        // 不进宽栏分支、保持系统胶囊原样。
+        .background {
+            if isPadWideLayout {
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                    .overlay(Capsule().strokeBorder(ink.opacity(0.14), lineWidth: 0.8))
+                    .padding(1)
+            }
+        }
         .offset(x: dragOffset)
         .frame(maxWidth: .infinity)
         .contentShape(.rect)

@@ -121,7 +121,7 @@ struct ImmersiveCoverHero: View {
                         .foregroundColor(ink.opacity(0.66))
                         .lineLimit(1)
                 }
-                Spacer(minLength: 12)
+                Spacer(minLength: 4)
                 if let padDescription, !padDescription.isEmpty {
                     DetailExpandableDescription(text: padDescription, padInline: true)
                 }
@@ -130,7 +130,10 @@ struct ImmersiveCoverHero: View {
                         .padding(.top, 10)
                 }
             }
-            .padding(.top, 54)
+            // 侧栏展开内容变窄、封面随之变小，右栏
+            // 标题下沉同步收小，简介两行 + 播放行
+            // 仍落在封面底边内，不被顶偏。
+            .padding(.top, pageWidth >= 1000 ? 54 : 16)
             .frame(maxWidth: .infinity,
                    minHeight: DetailPadLayout.coverSide(pageWidth: pageWidth),
                    alignment: .topLeading)
@@ -397,12 +400,28 @@ struct DetailActionRow: View {
     let onToggleFavorite: () -> Void
     /// 已收进 Hero 右栏时为 true：不再加右栏左缘内缩。
     var padInline: Bool = false
+    /// 实测页宽：侧栏展开时内容宽小于屏宽，右栏左缘
+    /// 按实测宽算，不再按屏宽估算（估算会把播放行
+    /// 推过右栏左缘错位）。
+    @State private var measuredWidth: CGFloat = 0
+
+    private var padLeading: CGFloat {
+        if padInline { return 0 }
+        return measuredWidth > 0
+            ? DetailPadLayout.rightColumnLeading(pageWidth: measuredWidth)
+            : DetailPadLayout.estimatedRightColumnLeading
+    }
 
     var body: some View {
         if isPadRegular {
             padRow
-                .padding(.leading, padInline ? 0 : DetailPadLayout.estimatedRightColumnLeading)
+                .padding(.leading, padLeading)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { width in
+                    measuredWidth = width
+                }
         } else {
             compactRow
         }
@@ -637,6 +656,16 @@ struct DetailExpandableDescription: View {
     /// 已收进 Hero 右栏时为 true：不加右栏左缘内缩。
     var padInline: Bool = false
     @State private var expanded = false
+    /// 实测页宽（同 DetailActionRow）：侧栏展开时
+    /// 简介左缘按内容宽对齐右栏，不按屏宽估算。
+    @State private var measuredWidth: CGFloat = 0
+
+    private var padLeading: CGFloat {
+        if padInline { return 0 }
+        return measuredWidth > 0
+            ? DetailPadLayout.rightColumnLeading(pageWidth: measuredWidth)
+            : DetailPadLayout.estimatedRightColumnLeading
+    }
 
     var body: some View {
         Button {
@@ -655,12 +684,17 @@ struct DetailExpandableDescription: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(ink.opacity(0.45))
             }
-            .padding(.leading, padInline ? 0 : (isPadRegular ? DetailPadLayout.estimatedRightColumnLeading : 28))
+            .padding(.leading, isPadRegular ? padLeading : 28)
             .padding(.trailing, padInline ? 0 : (isPadRegular ? DetailPadLayout.pageMargin : 28))
             .frame(maxWidth: .infinity, alignment: isPadRegular ? .leading : .center)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            measuredWidth = width
+        }
         .accessibilityLabel(expanded ? "收起简介" : "展开简介")
     }
 }
