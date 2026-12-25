@@ -788,13 +788,13 @@ public struct IOSMainWindow: View {
                     .tabViewBottomAccessory(
                         isEnabled: miniPlayerAccessoryEnabled
                     ) {
-                        miniPlayerBar()
+                        miniPlayerBar
                     }
             } else {
                 tabs
                     .tabViewBottomAccessory {
                         if miniPlayerAccessoryEnabled {
-                            miniPlayerBar()
+                            miniPlayerBar
                         }
                     }
             }
@@ -810,7 +810,7 @@ public struct IOSMainWindow: View {
     }
 
     @ViewBuilder
-    private func miniPlayerBar(padOverlayCapsule: Bool = false) -> some View {
+    private var miniPlayerBar: some View {
         // 墨色信号观察下沉到 accessory 子视图
         // （#138 P7）：详情/我的沉浸明暗变化只重算
         // 迷你栏，不再触发根 body 重算。
@@ -818,8 +818,7 @@ public struct IOSMainWindow: View {
             selectedTab: selectedTab,
             resolvedColorScheme: resolvedColorScheme,
             transitionNamespace: playerTransitionNamespace,
-            transitionID: playerTransitionID,
-            padOverlayCapsule: padOverlayCapsule
+            transitionID: playerTransitionID
         ) {
             player.showNowPlaying = true
         }
@@ -1111,12 +1110,15 @@ public struct IOSMainWindow: View {
             if UIDevice.current.userInterfaceIdiom == .pad,
                player.hasCurrentTrack,
                miniPlayerAccessoryEnabled {
-                // 胶囊玻璃底在 MiniPlayerAccessoryView
-                // 内施加（吃详情明暗 colorScheme），
-                // 与栏体同层只留一圈；此处再叠
-                // glassEffect 会与栏内自绘底成双圈
-                // （2026-12-25 真机图）。
-                miniPlayerBar(padOverlayCapsule: true)
+                // 系统原生液态玻璃胶囊（glassEffect）：
+                // iPad 无 tabViewBottomAccessory，底栏
+                // 迷你栏以 overlay 形态挂系统玻璃胶囊，
+                // 栏内不自绘任何底。
+                miniPlayerBar
+                    .frame(maxWidth: 660)
+                    .frame(height: 60)
+                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .shadow(color: .black.opacity(0.16), radius: 18, y: 6)
                     .padding(.horizontal, 24)
                     .padding(.bottom, 18)
             }
@@ -1667,10 +1669,6 @@ private struct MiniPlayerAccessoryView: View {
     let resolvedColorScheme: ColorScheme
     let transitionNamespace: Namespace.ID
     let transitionID: String
-    /// iPad 底部 overlay 形态：胶囊玻璃底在本视图
-    /// 内施加，吃 miniPlayerColorScheme 明暗信号；
-    /// iPhone accessory 由系统供胶囊底，不叠加。
-    let padOverlayCapsule: Bool
     let onExpand: () -> Void
 
     /// 当前可见详情页沉浸背景明暗（G6）：详情页在
@@ -1738,14 +1736,12 @@ private struct MiniPlayerAccessoryView: View {
         resolvedColorScheme: ColorScheme,
         transitionNamespace: Namespace.ID,
         transitionID: String,
-        padOverlayCapsule: Bool = false,
         onExpand: @escaping () -> Void
     ) {
         self.selectedTab = selectedTab
         self.resolvedColorScheme = resolvedColorScheme
         self.transitionNamespace = transitionNamespace
         self.transitionID = transitionID
-        self.padOverlayCapsule = padOverlayCapsule
         self.onExpand = onExpand
     }
 
@@ -1756,32 +1752,6 @@ private struct MiniPlayerAccessoryView: View {
         // TabView 的底栏蓝 tint 与系统外观；迷你栏
         // 恢复品牌强调色与 App 内外观，我的页沉浸
         // 时改随封面明暗（#125）。
-        if padOverlayCapsule {
-            // iPad overlay 胶囊底只此一层：玻璃吃
-            // miniPlayerColorScheme（详情/报告/我的
-            // 明暗同源），栏底与墨色恒同族；栏内
-            // 不再自绘第二层胶囊底（双圈根源）。
-            if #available(iOS 26.0, *) {
-                bar
-                    .frame(maxWidth: 660)
-                    .frame(height: 60)
-                    .glassEffect(.regular.interactive(), in: Capsule())
-                    .environment(\.colorScheme, miniPlayerColorScheme)
-                    .shadow(color: .black.opacity(0.16), radius: 18, y: 6)
-            } else {
-                bar
-                    .frame(maxWidth: 660)
-                    .frame(height: 60)
-                    .background(Capsule().fill(.ultraThinMaterial))
-                    .environment(\.colorScheme, miniPlayerColorScheme)
-                    .shadow(color: .black.opacity(0.16), radius: 18, y: 6)
-            }
-        } else {
-            bar
-        }
-    }
-
-    private var bar: some View {
         MiniPlayerBar(
             artworkTransitionID: transitionID,
             artworkTransitionNamespace: transitionNamespace,

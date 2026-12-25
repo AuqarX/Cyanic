@@ -352,11 +352,9 @@ private struct MiniPlayerBarContent: View, Equatable {
         .padding(.leading, leadingInset)
         .padding(.trailing, isPadWideLayout ? (measuredWidth < 900 ? 24 : 40) : (isInline ? 10 : (isSidebarForm ? 12 : 14)))
         .padding(.vertical, isInline ? 4 : 6)
-        // 胶囊底由宿主单层供给：iPhone 系统 accessory
-        // 胶囊；iPad overlay 玻璃底在
-        // MiniPlayerAccessoryView 内吃详情明暗
-        // colorScheme 施加。栏内不再自绘第二层底，
-        // 否则与宿主胶囊成双圈（2026-12-25 真机图）。
+        // 胶囊底由系统供给：iPhone 系统 accessory
+        // 胶囊；iPad overlay 系统 glassEffect 胶囊。
+        // 栏内不自绘底。
         .offset(x: dragOffset)
         .frame(maxWidth: .infinity)
         .contentShape(.rect)
