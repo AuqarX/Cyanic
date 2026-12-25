@@ -13,6 +13,7 @@ enum AppleMusicBackdropShader {
         let contrast: Float
         let effectiveSaturation: Float
         let warpMix: Float
+        let brightnessPulse: Float
     }
 
     nonisolated static func frameUniforms(
@@ -34,11 +35,24 @@ enum AppleMusicBackdropShader {
         let (cos1, sin1) = cosSin(period: 70)
         let (cos2, sin2) = cosSin(period: 90)
 
-        let blendedLowMid = Double(spectrum.low) * 0.9 + Double(spectrum.mid) * 0.1
-        let audioScale = 1.0 + blendedLowMid * blendedLowMid * 0.33
+        // spectrum.low/mid 已是基线相对鼓点脉冲（见
+        // AppleMusicBeatPulseTracker），鼓间近 0、鼓点
+        // 冲 0.6–0.95。线性映射（旧版绝对包络再平方
+        // 双重压缩增量）：缩放满幅 +38%、对比度满幅
+        // +14%，典型鼓点缩放 +24–35%、鼓间回落 +2–5%。
+        let beatPulse = min(
+            max(Double(spectrum.low) * 0.9 + Double(spectrum.mid) * 0.1, 0),
+            1
+        )
+        let audioScale = 1.0 + beatPulse * 0.38
         let inverseAudioScale = Float(1.0 / max(audioScale, 0.001))
-        let contrast = Float(1.0 + Double(spectrum.low) * 0.076)
-        let effectiveSaturation = Float(saturation + Double(spectrum.high) * 0.166)
+        let contrast = Float(1.0 + beatPulse * 0.14)
+        let effectiveSaturation = Float(
+            saturation + beatPulse * 0.10 + Double(spectrum.high) * 0.08
+        )
+        // 亮度脉冲满幅 +10%：大模糊无边缘时缩放感知弱，
+        // 亮度同相涨落补足呼吸感；封顶防频闪过强。
+        let brightnessPulse = Float(beatPulse * 0.10)
 
         let warpPeriod = 2 * .pi * 3.5
         let warpPhase = clampedTime.truncatingRemainder(dividingBy: warpPeriod) / 3.5
@@ -54,7 +68,8 @@ enum AppleMusicBackdropShader {
             inverseAudioScale: inverseAudioScale,
             contrast: contrast,
             effectiveSaturation: effectiveSaturation,
-            warpMix: warpMix
+            warpMix: warpMix,
+            brightnessPulse: brightnessPulse
         )
     }
 
@@ -94,7 +109,7 @@ enum AppleMusicBackdropShader {
                 Float(blackScrimAlpha),
                 pinchMix,
                 Float(meshIndex),
-                0
+                uniforms.brightnessPulse
             )
         )
     }

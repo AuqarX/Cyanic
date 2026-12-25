@@ -20,6 +20,89 @@ final class PlayerBackdropOcclusionState {
     var isOccluded = false
 }
 
+/// Apple Music 背景鼓点脉冲（强响应档）：共用电平源
+/// 的绝对包络常态顶在高位（鼓间已缩放 +19%、鼓
+/// 点 +28%，增量仅 4–8%），直接映射看不出呼吸。
+/// 本追踪器只在 Apple 样式映射层做基线相对化——
+/// 先逆 smootherstep 还原归一化电平，再减慢速基
+/// 线、只留鼓点增量放大；Melisma 流体共用同一电
+/// 平源但不经此层，响应强度不变。释放时间常数
+/// 0.15s 让脉冲在鼓间回落近常态（源包络释放
+/// 0.41s 桥连鼓点的问题在此层抵消）。
+/// 仅在主线程的背景 body 内调用，不跨隔离域共享。
+final class AppleMusicBeatPulseTracker {
+    private var baseline: Double?
+    private var pulse = 0.0
+    private var lastUpdate: Date?
+
+    func reset() -> Double {
+        baseline = nil
+        pulse = 0
+        lastUpdate = nil
+        return 0
+    }
+
+    func update(
+        spectrum: PlaybackAudioSpectrumSnapshot,
+        at date: Date
+    ) -> Double {
+        let envelope = Double(spectrum.low) * 0.9
+            + Double(spectrum.mid) * 0.1
+        let level = Self.inverseSmootherstep(
+            min(max(envelope, 0), 1)
+        )
+        guard let baseline else {
+            self.baseline = level
+            lastUpdate = date
+            return pulse
+        }
+        let dt = min(
+            max(date.timeIntervalSince(lastUpdate ?? date), 0),
+            0.1
+        )
+        lastUpdate = date
+        guard dt > 0 else { return pulse }
+
+        // 基线慢速跟随：上行 tau 2.5s 不追鼓点峰，
+        // 下行 tau 0.6s 跟上段落变弱。
+        let baselineTau = level > baseline ? 2.5 : 0.6
+        let baselineStep = 1 - exp(-dt / baselineTau)
+        let newBaseline = baseline
+            + (level - baseline) * baselineStep
+        self.baseline = newBaseline
+
+        // 安静段门控：包络太低时不放大噪声。
+        let gateInput = min(max((envelope - 0.15) / 0.20, 0), 1)
+        let gate = gateInput * gateInput * (3 - 2 * gateInput)
+        let excess = max(level - newBaseline, 0)
+        let target = min(excess * 12, 1) * gate
+
+        // 快攻 0.03s 咬住鼓点、释放 0.15s 鼓间回落；
+        // 脉冲封顶 1，亮度/缩放幅度在 shader 层封顶，
+        // 鼓点频率下不构成频闪（闪烁调暗开启时上层
+        // 直接停喂频谱并 reset 本追踪器）。
+        let pulseTau = target > pulse ? 0.03 : 0.15
+        pulse += (target - pulse) * (1 - exp(-dt / pulseTau))
+        return pulse
+    }
+
+    private static func inverseSmootherstep(_ y: Double) -> Double {
+        var low = 0.0
+        var high = 1.0
+        for _ in 0..<20 {
+            let mid = (low + high) / 2
+            let value = mid * mid * mid
+                * (mid * (mid * 6 - 15) + 10)
+            if value < y {
+                low = mid
+            } else {
+                high = mid
+            }
+        }
+        return (low + high) / 2
+    }
+}
+
 struct NowPlayingAppleMusicBackground: View {
     private static let standardRenderDimension: CGFloat = 480
     private static let lowPowerRenderDimension: CGFloat = 320
@@ -53,6 +136,8 @@ struct NowPlayingAppleMusicBackground: View {
     @State private var thermalState =
         ProcessInfo.processInfo.thermalState
     @State private var isObservingAudioSpectrum = false
+    @State private var beatPulseTracker =
+        AppleMusicBeatPulseTracker()
 
     init(
         artworkImage: UIImage?,
@@ -96,6 +181,21 @@ struct NowPlayingAppleMusicBackground: View {
                 ) { context in
                     let time = animationTime(at: context.date)
                     let spectrum = effectiveSpectrum
+                    // 鼓点脉冲替代绝对包络喂 shader：low/mid
+                    // 换成基线相对脉冲，high 保留供饱和度微调。
+                    // 响应关/暂停/闪烁调暗时 reset，恢复不窜峰。
+                    let beatPulse = needsAudioSpectrum
+                        ? beatPulseTracker.update(
+                            spectrum: pulsedSpectrum,
+                            at: context.date
+                        )
+                        : beatPulseTracker.reset()
+                    let pulsedSpectrum = PlaybackAudioSpectrumSnapshot(
+                        low: Float(beatPulse),
+                        mid: Float(beatPulse),
+                        high: spectrum.high,
+                        overall: spectrum.overall
+                    )
                     let currentPinchMix = resolvedPinchMix(at: context.date)
                     let shader = AppleMusicBackdropShader.combined(
                         artwork: Image(uiImage: image),

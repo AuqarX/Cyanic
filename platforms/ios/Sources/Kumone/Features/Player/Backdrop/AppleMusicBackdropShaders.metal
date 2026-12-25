@@ -481,6 +481,9 @@ half4 appleMusicBackdropCombined(
 
     float blackMix = clamp(blackScrimAlpha + scrimBonus, 0.0f, 1.0f);
     color = mix(color, half3(0.0h), half(blackMix));
+    // 鼓点亮度脉冲（styleParams.w，Swift 侧封顶 +10%）。
+    float brightnessPulse = clamp(styleParams.w, 0.0f, 0.10f);
+    color = clamp(color * half(1.0f + brightnessPulse), half3(0.0h), half3(1.0h));
     color = (color - half3(0.5h)) * half(contrast) + half3(0.5h);
 
     half luminance = dot(color, half3(0.2126h, 0.7152h, 0.0722h));
