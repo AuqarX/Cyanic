@@ -844,66 +844,8 @@ public struct IOSMainWindow: View {
     private var padTabView: some View {
         TabView(selection: tabSelection) {
             coreTabs
-
-            TabSection("资料库") {
-                Tab("歌手", systemImage: "music.mic", value: .libraryArtists) {
-                    tabStack(.libraryArtists) {
-                        LibraryView(initialSegment: .artists)
-                    }
-                }
-                Tab("专辑", systemImage: "square.stack", value: .libraryAlbums) {
-                    tabStack(.libraryAlbums) {
-                        LibraryView(initialSegment: .albums)
-                    }
-                }
-                Tab("歌单", systemImage: "music.note.list", value: .libraryPlaylists) {
-                    tabStack(.libraryPlaylists) {
-                        LibraryView(initialSegment: .playlists)
-                    }
-                }
-                Tab("已下载", systemImage: "arrow.down.circle", value: .libraryDownloads) {
-                    tabStack(.libraryDownloads) {
-                        LibraryView(initialSegment: .downloads)
-                    }
-                }
-                Tab("最近播放", systemImage: "clock", value: .recents) {
-                    tabStack(.recents) {
-                        RecentsView()
-                    }
-                }
-            }
-
-            TabSection("播放列表") {
-                Tab("我喜欢的音乐", systemImage: "heart.fill", value: .likedSongs) {
-                    tabStack(.likedSongs) {
-                        LikedSongsView()
-                    }
-                }
-                ForEach(LocalPlaylistStore.shared.playlists) { playlist in
-                    Tab(playlist.name, systemImage: "music.note.list",
-                        value: .localPlaylist(playlist.id)) {
-                        tabStack(.localPlaylist(playlist.id)) {
-                            LocalPlaylistDetailView(playlistID: playlist.id)
-                        }
-                    }
-                }
-                ForEach(AccountStore.shared.createdPlaylists) { playlist in
-                    Tab(playlist.name, systemImage: "music.note.list",
-                        value: .neteasePlaylist(playlist.id)) {
-                        tabStack(.neteasePlaylist(playlist.id)) {
-                            PlaylistDetailView(playlistID: playlist.id)
-                        }
-                    }
-                }
-                ForEach(AccountStore.shared.subscribedPlaylists) { playlist in
-                    Tab(playlist.name, systemImage: "music.note.list",
-                        value: .neteasePlaylist(playlist.id)) {
-                        tabStack(.neteasePlaylist(playlist.id)) {
-                            PlaylistDetailView(playlistID: playlist.id)
-                        }
-                    }
-                }
-            }
+            padLibrarySection
+            padPlaylistsSection
         }
         .tint(.blue)
         .tabViewStyle(.sidebarAdaptable)
@@ -911,6 +853,74 @@ public struct IOSMainWindow: View {
             PadSidebarAccountFooter {
                 requestTab(.profile)
                 profilePath = NavigationPath()
+            }
+        }
+    }
+
+    @available(iOS 26.0, *)
+    @TabContentBuilder<IOSTab>
+    private var padLibrarySection: some TabContent<IOSTab> {
+        TabSection("资料库") {
+            Tab("歌手", systemImage: "music.mic", value: IOSTab.libraryArtists) {
+                tabStack(.libraryArtists) {
+                    LibraryView(initialSegment: .artists)
+                }
+            }
+            Tab("专辑", systemImage: "square.stack", value: IOSTab.libraryAlbums) {
+                tabStack(.libraryAlbums) {
+                    LibraryView(initialSegment: .albums)
+                }
+            }
+            Tab("歌单", systemImage: "music.note.list", value: IOSTab.libraryPlaylists) {
+                tabStack(.libraryPlaylists) {
+                    LibraryView(initialSegment: .playlists)
+                }
+            }
+            Tab("已下载", systemImage: "arrow.down.circle", value: IOSTab.libraryDownloads) {
+                tabStack(.libraryDownloads) {
+                    LibraryView(initialSegment: .downloads)
+                }
+            }
+            Tab("最近播放", systemImage: "clock", value: IOSTab.recents) {
+                tabStack(.recents) {
+                    RecentsView()
+                }
+            }
+        }
+    }
+
+    @available(iOS 26.0, *)
+    @TabContentBuilder<IOSTab>
+    private var padPlaylistsSection: some TabContent<IOSTab> {
+        TabSection("播放列表") {
+            Tab("我喜欢的音乐", systemImage: "heart.fill", value: IOSTab.likedSongs) {
+                tabStack(.likedSongs) {
+                    LikedSongsView()
+                }
+            }
+            ForEach(LocalPlaylistStore.shared.playlists) { playlist in
+                Tab(playlist.name, systemImage: "music.note.list",
+                    value: IOSTab.localPlaylist(playlist.id)) {
+                    tabStack(.localPlaylist(playlist.id)) {
+                        LocalPlaylistDetailView(playlistID: playlist.id)
+                    }
+                }
+            }
+            ForEach(AccountStore.shared.createdPlaylists) { playlist in
+                Tab(playlist.name, systemImage: "music.note.list",
+                    value: IOSTab.neteasePlaylist(playlist.id)) {
+                    tabStack(.neteasePlaylist(playlist.id)) {
+                        PlaylistDetailView(playlistID: playlist.id)
+                    }
+                }
+            }
+            ForEach(AccountStore.shared.subscribedPlaylists) { playlist in
+                Tab(playlist.name, systemImage: "music.note.list",
+                    value: IOSTab.neteasePlaylist(playlist.id)) {
+                    tabStack(.neteasePlaylist(playlist.id)) {
+                        PlaylistDetailView(playlistID: playlist.id)
+                    }
+                }
             }
         }
     }
