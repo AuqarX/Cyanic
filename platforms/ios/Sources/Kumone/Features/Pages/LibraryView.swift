@@ -37,8 +37,9 @@ enum LibrarySegment: String, CaseIterable, Identifiable {
 /// 持久化。tab 根页用自绘大标题头，push 进入时用系统导航栏。
 struct LibraryView: View {
     var isTabRoot: Bool = true
+    var initialSegment: LibrarySegment = .playlists
 
-    @State private var segment: LibrarySegment = .playlists
+    @State private var segment: LibrarySegment
     @State private var store = LocalPlaylistStore.shared
     private var favorites = FavoritesStore.shared
     private var cloudFavorites = CloudFavoriteStore.shared
@@ -116,8 +117,10 @@ struct LibraryView: View {
     private static let topAnchor = "libraryTop"
     private static let accountPlatforms: [LXCatalogPlatform] = [.wy, .tx]
 
-    init(isTabRoot: Bool = true) {
+    init(isTabRoot: Bool = true, initialSegment: LibrarySegment = .playlists) {
         self.isTabRoot = isTabRoot
+        self.initialSegment = initialSegment
+        _segment = State(initialValue: initialSegment)
     }
 
     var body: some View {

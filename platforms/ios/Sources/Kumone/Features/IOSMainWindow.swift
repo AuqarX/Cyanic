@@ -99,12 +99,6 @@ public struct IOSMainWindow: View {
     @State private var snapshotOpacity: Double = 1
     @State private var tabTransitionTask: Task<Void, Never>?
     @State private var snapshotRegistry = TabSnapshotRegistry()
-    /// iPad 双栏：右侧默认常驻播放页，点左侧功能项才换成对应页面。
-    @State private var padPlayerActive = true
-    /// 左侧功能栏折叠后完全隐藏，播放页占满整窗（可随时展开）。
-    @AppStorage("moumusic.padSidebarCollapsed") private var padSidebarCollapsed = false
-    /// 「搜索」是独立小球：选中即弹出全屏搜索，再退回上一个功能页
-    @State private var showSearch = false
     @State private var lastPrimaryTab: IOSTab = .home
     @State private var homePath = NavigationPath()
     @State private var explorePath = NavigationPath()
@@ -117,6 +111,7 @@ public struct IOSMainWindow: View {
     @State private var playlistsPath = NavigationPath()
     @State private var profilePath = NavigationPath()
     @State private var settingsPath = NavigationPath()
+    @State private var sidebarPaths: [IOSTab: NavigationPath] = [:]
     /// 设置改走底部浮出 sheet（MeloX 形态），不再切到设置 tab 页。
     @State private var showSettingsSheet = false
     /// 插件管理直达 sheet（阶段4）：无插件空态的
@@ -169,13 +164,11 @@ public struct IOSMainWindow: View {
             // Login is exposed on a separate account page. It is metadata
             // synchronisation only; audio URLs still come exclusively from LX.
             .environment(\.openLogin, {
-                padPlayerActive = false
                 requestTab(.profile)
                 profilePath = NavigationPath()
                 profilePath.append(Destination.accountSync)
             })
             .environment(\.openProfile, {
-                padPlayerActive = false
                 requestTab(.profile)
                 profilePath = NavigationPath()
             })
@@ -245,7 +238,6 @@ public struct IOSMainWindow: View {
             }
             .onChange(of: player.pendingDestination) { destination in
                 guard let destination else { return }
-                padPlayerActive = false
                 push(destination)
                 player.pendingDestination = nil
             }
@@ -431,124 +423,10 @@ public struct IOSMainWindow: View {
         // 追踪锚点：读一次 showNowPlaying 登记依赖
         // （见 showNowPlayingAnchor 注释）。
         let _ = showNowPlayingAnchor
-        if UIDevice.current.userInterfaceIdiom == .phone {
-            phoneStyleRoot
-        } else {
-            padRoot
-        }
-    }
-
-    /// 手机版式的根视图：底部功能栏 + 迷你播放器 + 全屏播放页。
-    /// iPad 竖屏也用这一套，和手机保持一致。
-    @ViewBuilder
-    private var phoneStyleRoot: some View {
+        // iPhone 与 iPad 统一走系统 TabView（iPad 配合
+        // .sidebarAdaptable 呈现顶部悬浮胶囊 + 可折叠侧栏）
+        // + 全宽悬浮迷你栏 + 全屏 zoom 播放页。
         zoomNowPlayingRoot
-    }
-
-    /// iPad：竖屏同手机；横屏才切到左侧功能栏 + 常驻播放页的双栏版式。
-    @ViewBuilder
-    private var padRoot: some View {
-        GeometryReader { geo in
-            if geo.size.height > geo.size.width {
-                phoneStyleRoot
-            } else if geo.size.width < 720 {
-                // Slide Over / 窄分屏放不下两栏，退回单栏并在需要时全屏弹出播放页。
-                // 与手机同走 zoom 呈现（#111）。
-                zoomNowPlayingRoot
-            } else {
-                padSplitRoot
-            }
-        }
-    }
-
-    private var padSplitRoot: some View {
-        HStack(spacing: padSidebarCollapsed ? 0 : 14) {
-            if !padSidebarCollapsed {
-                PadSidebarView(
-                    selectedTab: $selectedTab,
-                    padPlayerActive: $padPlayerActive,
-                    padSidebarCollapsed: $padSidebarCollapsed,
-                    showSearch: $showSearch,
-                    showSettingsSheet: $showSettingsSheet,
-                    playlistsPath: $playlistsPath,
-                    profilePath: $profilePath,
-                    transitionNamespace: playerTransitionNamespace,
-                    transitionID: playerTransitionID,
-                    layoutAnimation: padLayoutAnimation,
-                    onOpenPlaylist: openPadPlaylist,
-                    onOpenFavorite: openFavoritePlaylist
-                )
-                .frame(width: 232)
-                    .transition(.move(edge: .leading).combined(with: .opacity))
-            }
-
-            padContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                // 收起功能栏后不再套圆角卡片，播放页真正铺满整窗。
-                .background(padSidebarCollapsed ? Color.clear : PadSidebarPalette.panel,
-                            in: RoundedRectangle(cornerRadius: padSidebarCollapsed ? 0 : Theme.Radius.sheet,
-                                                 style: .continuous))
-                .clipShape(RoundedRectangle(cornerRadius: padSidebarCollapsed ? 0 : Theme.Radius.sheet,
-                                            style: .continuous))
-        }
-        .padding(.horizontal, padSidebarCollapsed ? 0 : 16)
-        .padding(.vertical, padSidebarCollapsed ? 0 : 16)
-        .ignoresSafeArea(.container, edges: padSidebarCollapsed ? .all : [])
-        .background(PadSidebarPalette.window.ignoresSafeArea())
-        // iPad 双栏下也监听 openSearch / openLibrary 通知
-        // （原只挂在 tabInterface）；openSearch 会切到搜索页
-        // 并收起常驻播放页，与侧栏搜索项一致。
-        .background { openSearchRequest }
-        .background { openLibraryRequest }
-        // iPad 双栏同样吃过渡期玻璃降级（复核建议）：
-        // 程序化切页经 requestTab 时双栏玻璃面同
-        // 口径降级，不只手机 TabView。
-        .environment(\.tabTransitionActive, transitionInFlight)
-        .overlay(alignment: .topLeading) {
-            if padSidebarCollapsed {
-                PadSidebarToggleButton(collapsed: $padSidebarCollapsed,
-                                       animation: padLayoutAnimation)
-                    // 全屏时窗口忽略安全区，按钮要避开设在左上角的状态栏时间，
-                    // 并抬高层级，避免播放页的手势抢走点击。
-                    .padding(.leading, Theme.Spacing.page)
-                    .padding(.top, Theme.Spacing.wide)
-                    .zIndex(10)
-            }
-        }
-        // iPad 不盖全屏播放页：任何「打开正在播放」都回到右侧常驻播放页。
-        .onChange(of: player.showNowPlaying) { show in
-            guard show else { return }
-            padPlayerActive = true
-            player.showNowPlaying = false
-        }
-        .animation(Theme.Animation.smooth, value: padPlayerActive)
-        // 收起功能栏即进入全屏播放页，宽度与版式一起做动画。
-        .animation(padLayoutAnimation, value: padSidebarCollapsed)
-        .fullScreenCover(isPresented: $showSearch) {
-            searchPresentation(inline: false)
-                .scrollIndicators(.hidden)
-        }
-    }
-
-    @ViewBuilder
-    private var padContent: some View {
-        if padPlayerActive {
-            NowPlayingView(embedded: true,
-                           fillsWindow: padSidebarCollapsed)
-                .environment(player)
-                .environment(AccountStore.shared)
-                .environment(SettingsManager.shared)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            selectedPage
-        }
-    }
-
-    private func searchPresentation(inline: Bool) -> some View {
-        tabStack(.search) {
-            SearchView(query: "", onClose: inline ? closeSearch : nil,
-                       showsCloseButton: !inline)
-        }
     }
 
     /// 灵动岛播放进度环（#123）：几何按安全区推导（见
@@ -589,49 +467,6 @@ public struct IOSMainWindow: View {
                 .transition(.opacity)
                 .position(x: geo.size.width / 2,
                           y: layout.centerY - geo.safeAreaInsets.top)
-        }
-    }
-
-    private var padLayoutAnimation: Animation {
-        // 0.62s 的整页尺寸动画会让播放页连续几十帧重排，肉眼可见掉帧；
-        // 缩短到 0.42s 并保持同一条缓动曲线，观感仍然连贯。
-        .timingCurve(0.22, 0.8, 0.3, 1, duration: 0.42)
-    }
-
-    private func openPadPlaylist(_ item: PadPlaylistItem) {
-        padPlayerActive = false
-        selectedTab = .playlists
-        playlistsPath = NavigationPath()
-        DispatchQueue.main.async {
-            playlistsPath.append(item.destination)
-        }
-    }
-
-    private func favoritePlaylistDestination(_ item: FavoriteCollection) -> Destination? {
-        let source = item.source.lowercased()
-        if ["wy", "163", "netease", "neteasecloudmusic", "cloudmusic"].contains(source),
-           let id = Int(item.providerID) {
-            return .playlist(id)
-        }
-        switch source {
-        case "tx", "qq", "qqmusic", "qq-music": return .lxPlaylist(source: .tx, id: item.providerID)
-        case "kg", "kugou": return .lxPlaylist(source: .kg, id: item.providerID)
-        case "kw", "kuwo": return .lxPlaylist(source: .kw, id: item.providerID)
-        // Legacy dz/ytm playlist bookmarks (build132)
-        // stay listed but no longer open a detail page:
-        // their catalogue clients are gone, while the
-        // bookmarked tracks themselves still play.
-        default: return nil
-        }
-    }
-
-    private func openFavoritePlaylist(_ item: FavoriteCollection) {
-        guard let destination = favoritePlaylistDestination(item) else { return }
-        padPlayerActive = false
-        selectedTab = .playlists
-        playlistsPath = NavigationPath()
-        DispatchQueue.main.async {
-            playlistsPath.append(destination)
         }
     }
 
@@ -756,6 +591,7 @@ public struct IOSMainWindow: View {
         case .profile: return 3
         case .search: return 4
         case .settings: return 5
+        default: return 2
         }
     }
 
@@ -1022,11 +858,77 @@ public struct IOSMainWindow: View {
                     SearchView(query: "", onClose: closeSearch)
                 }
             }
+
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                TabSection("资料库") {
+                    Tab("歌手", systemImage: "music.mic", value: .libraryArtists) {
+                        tabStack(.libraryArtists) {
+                            LibraryView(initialSegment: .artists)
+                        }
+                    }
+                    Tab("专辑", systemImage: "square.stack", value: .libraryAlbums) {
+                        tabStack(.libraryAlbums) {
+                            LibraryView(initialSegment: .albums)
+                        }
+                    }
+                    Tab("歌单", systemImage: "music.note.list", value: .libraryPlaylists) {
+                        tabStack(.libraryPlaylists) {
+                            LibraryView(initialSegment: .playlists)
+                        }
+                    }
+                    Tab("已下载", systemImage: "arrow.down.circle", value: .libraryDownloads) {
+                        tabStack(.libraryDownloads) {
+                            LibraryView(initialSegment: .downloads)
+                        }
+                    }
+                    Tab("最近播放", systemImage: "clock", value: .recents) {
+                        tabStack(.recents) {
+                            RecentsView()
+                        }
+                    }
+                }
+
+                TabSection("播放列表") {
+                    Tab("我喜欢的音乐", systemImage: "heart.fill", value: .likedSongs) {
+                        tabStack(.likedSongs) {
+                            LikedSongsView()
+                        }
+                    }
+                    ForEach(LocalPlaylistStore.shared.playlists) { playlist in
+                        Tab(playlist.name, systemImage: "music.note.list",
+                            value: .localPlaylist(playlist.id)) {
+                            tabStack(.localPlaylist(playlist.id)) {
+                                LocalPlaylistDetailView(playlistID: playlist.id)
+                            }
+                        }
+                    }
+                    ForEach(AccountStore.shared.createdPlaylists) { playlist in
+                        Tab(playlist.name, systemImage: "music.note.list",
+                            value: .neteasePlaylist(playlist.id)) {
+                            tabStack(.neteasePlaylist(playlist.id)) {
+                                PlaylistDetailView(playlistID: playlist.id)
+                            }
+                        }
+                    }
+                    ForEach(AccountStore.shared.subscribedPlaylists) { playlist in
+                        Tab(playlist.name, systemImage: "music.note.list",
+                            value: .neteasePlaylist(playlist.id)) {
+                            tabStack(.neteasePlaylist(playlist.id)) {
+                                PlaylistDetailView(playlistID: playlist.id)
+                            }
+                        }
+                    }
+                }
+            }
         }
-        // 底栏选中色对齐 Apple Music 蓝；只作用于底栏，
-        // 页面内 tint 在 tabStack 里恢复 Theme.accent，
-        // 迷你播放器 accessory 在 miniPlayerBar 里同样恢复。
         .tint(.blue)
+        .tabViewStyle(.sidebarAdaptable)
+        .tabViewSidebarBottomBar {
+            PadSidebarAccountFooter {
+                requestTab(.profile)
+                profilePath = NavigationPath()
+            }
+        }
         // 搜索球分离 opt-in（fix195）：iOS 27 把搜索角色
         // tab 的独立圆钮改成 opt-in——179 首包换 iOS 27
         // SDK 编译后圆钮消失、搜索退化为普通等宽 tab。
@@ -1056,7 +958,6 @@ public struct IOSMainWindow: View {
             .frame(width: 0, height: 0)
             .onReceive(NotificationCenter.default.publisher(for: .echoOpenLibrary)) { _ in
                 requestTab(.playlists)
-                padPlayerActive = false
             }
     }
 
@@ -1064,7 +965,6 @@ public struct IOSMainWindow: View {
         if selectedTab != .search {
             lastPrimaryTab = selectedTab
         }
-        padPlayerActive = false
         // 选中搜索 tab：系统搜索球随之形变为底部搜索条。
         // 查询清空由 SearchView 监听同一通知完成。
         // 经 requestTab 走同一套切换过渡（C 版淡化
@@ -1083,49 +983,6 @@ public struct IOSMainWindow: View {
         popToRoot(.search)
     }
 
-    @ViewBuilder
-    private var selectedPage: some View {
-        switch selectedTab {
-        case .home: homePage
-        case .explore: explorePage
-        case .search: tabStack(.search) { SearchView(query: "") }
-        case .playlists: playlistsPage
-        case .profile: profilePage
-        case .settings: settingsPage
-        }
-    }
-
-    @ViewBuilder
-    private var homePage: some View {
-        tabStack(.home) {
-            HomeView()
-        }
-    }
-
-    @ViewBuilder
-    private var explorePage: some View {
-        tabStack(.explore) {
-            DiscoverView()
-        }
-    }
-
-    @ViewBuilder
-    private var playlistsPage: some View {
-        tabStack(.playlists) {
-            LibraryView()
-        }
-    }
-
-    @ViewBuilder
-    private var profilePage: some View {
-        tabStack(.profile) { MyProfileView() }
-    }
-
-    @ViewBuilder
-    private var settingsPage: some View {
-        tabStack(.settings) { SettingsView() }
-    }
-
     private func push(_ destination: Destination) {
         switch selectedTab {
         case .home: homePath.append(destination)
@@ -1134,6 +991,7 @@ public struct IOSMainWindow: View {
         case .playlists: playlistsPath.append(destination)
         case .profile: profilePath.append(destination)
         case .settings: settingsPath.append(destination)
+        default: sidebarPaths[selectedTab, default: NavigationPath()].append(destination)
         }
     }
 
@@ -1145,6 +1003,7 @@ public struct IOSMainWindow: View {
         case .playlists: playlistsPath = NavigationPath()
         case .profile: profilePath = NavigationPath()
         case .settings: settingsPath = NavigationPath()
+        default: sidebarPaths[tab] = NavigationPath()
         }
     }
 
@@ -1231,6 +1090,11 @@ public struct IOSMainWindow: View {
         case .playlists: return $playlistsPath
         case .profile: return $profilePath
         case .settings: return $settingsPath
+        default:
+            return Binding(
+                get: { sidebarPaths[tab] ?? NavigationPath() },
+                set: { sidebarPaths[tab] = $0 }
+            )
         }
     }
 }
@@ -1861,6 +1725,88 @@ private struct MiniPlayerAccessoryView: View {
 
 enum IOSTab: Hashable {
     case home, explore, search, playlists, profile, settings
+    case libraryArtists, libraryAlbums, libraryPlaylists, libraryDownloads, recents
+    case likedSongs
+    case localPlaylist(UUID)
+    case neteasePlaylist(Int)
+}
+
+private struct PadSidebarAccountFooter: View {
+    let onTap: () -> Void
+
+    private var account = AccountStore.shared
+    private var qqMusic = QQMusicSessionStore.shared
+
+    private var displayName: String {
+        let neteaseName = account.profile?.nickname
+        let qqName = qqMusic.profileName
+        if let neteaseName, !neteaseName.isEmpty, let qqName, !qqName.isEmpty {
+            return "\(neteaseName) · \(qqName)"
+        }
+        if let neteaseName, !neteaseName.isEmpty { return neteaseName }
+        if let qqName, !qqName.isEmpty { return qqName }
+        return "我的账号"
+    }
+
+    private var subtitleText: String {
+        var parts: [String] = []
+        if account.hasAuthCookie { parts.append("网易云") }
+        if qqMusic.isLoggedIn { parts.append("QQ 音乐") }
+        return parts.isEmpty ? "点击登录音乐平台" : parts.joined(separator: " / ")
+    }
+
+    private var avatarURL: URL? {
+        if let raw = account.profile?.avatarUrl, let url = raw.resizedImageURL(96) {
+            return url
+        }
+        if let raw = qqMusic.avatarURL, let url = URL(string: raw) {
+            return url
+        }
+        return nil
+    }
+
+    var body: some View {
+        Button {
+            Haptics.tap()
+            onTap()
+        } label: {
+            HStack(spacing: Theme.Spacing.md) {
+                Group {
+                    if let avatarURL {
+                        CachedAsyncImage(url: avatarURL, maxPixelSize: 96)
+                            .aspectRatio(contentMode: .fill)
+                    } else {
+                        Circle()
+                            .fill(Color.secondary.opacity(0.18))
+                            .overlay {
+                                Image(systemName: "person.fill")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                    }
+                }
+                .frame(width: 34, height: 34)
+                .clipShape(Circle())
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(displayName)
+                        .font(AppFont.font(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(subtitleText)
+                        .font(AppFont.font(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Theme.Spacing.sm)
+            .padding(.vertical, Theme.Spacing.xs)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 }
 
 private enum PadSidebarPalette {

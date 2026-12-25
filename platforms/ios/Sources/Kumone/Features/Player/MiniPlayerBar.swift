@@ -81,6 +81,8 @@ struct MiniPlayerBar: View {
                 isPlaying: player.isPlaying,
                 isBuffering: player.isBuffering,
                 isPresenting: player.showNowPlaying,
+                shuffleEnabled: player.shuffleEnabled,
+                repeatMode: player.repeatMode,
                 resetToken: track.playbackKey,
                 artworkTransitionID: artworkTransitionID,
                 artworkTransitionNamespace: artworkTransitionNamespace,
@@ -93,7 +95,9 @@ struct MiniPlayerBar: View {
                 onExpand: onExpand,
                 onTogglePlayPause: { player.togglePlayPause() },
                 onNext: { player.next() },
-                onPrevious: { player.previous() }
+                onPrevious: { player.previous() },
+                onToggleShuffle: { player.toggleShuffle() },
+                onCycleRepeat: { player.cycleRepeatMode() }
             )
             .equatable()
         }
@@ -120,6 +124,8 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// Whether Now Playing is presented; drives the
     /// marquee freeze during the morph.
     let isPresenting: Bool
+    let shuffleEnabled: Bool
+    let repeatMode: RepeatMode
     /// Per-track token; changing track resets the
     /// marquee scroll to its dwell start.
     let resetToken: String?
@@ -130,6 +136,8 @@ private struct MiniPlayerBarContent: View, Equatable {
     let onTogglePlayPause: () -> Void
     let onNext: () -> Void
     let onPrevious: () -> Void
+    let onToggleShuffle: () -> Void
+    let onCycleRepeat: () -> Void
 
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -174,6 +182,8 @@ private struct MiniPlayerBarContent: View, Equatable {
             && lhs.isPlaying == rhs.isPlaying
             && lhs.isBuffering == rhs.isBuffering
             && lhs.isPresenting == rhs.isPresenting
+            && lhs.shuffleEnabled == rhs.shuffleEnabled
+            && lhs.repeatMode == rhs.repeatMode
             && lhs.resetToken == rhs.resetToken
             && lhs.artworkTransitionID == rhs.artworkTransitionID
             && lhs.melismaControls == rhs.melismaControls
@@ -283,12 +293,38 @@ private struct MiniPlayerBarContent: View, Equatable {
         return isSidebarForm ? 12 : 17
     }
 
+    private var isPadWideLayout: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad && !isInline && measuredWidth >= 520
+    }
+
     var body: some View {
-        HStack(alignment: .center, spacing: isInline ? 8 : 10) {
-            expandButton
-            playPauseButton
-            if !isInline {
-                nextButton
+        Group {
+            if isPadWideLayout {
+                HStack(alignment: .center, spacing: 14) {
+                    HStack(alignment: .center, spacing: 4) {
+                        shuffleButton
+                        previousButton
+                        playPauseButton
+                        nextButton
+                        repeatButton
+                    }
+
+                    expandButton
+                        .frame(maxWidth: .infinity)
+
+                    HStack(alignment: .center, spacing: 6) {
+                        accessoryUtilityButton(icon: "quote.bubble", label: "歌词")
+                        accessoryUtilityButton(icon: "list.bullet", label: "播放队列")
+                    }
+                }
+            } else {
+                HStack(alignment: .center, spacing: isInline ? 8 : 10) {
+                    expandButton
+                    playPauseButton
+                    if !isInline {
+                        nextButton
+                    }
+                }
             }
         }
         .padding(.leading, leadingInset)
@@ -432,6 +468,18 @@ private struct MiniPlayerBarContent: View, Equatable {
         )
     }
 
+    private var melismaPreviousConfiguration: ControlConfiguration {
+        MelismaTransport.configuration(
+            haptics: melismaControls.haptics,
+            springDuration: melismaControls.springDuration,
+            springBounce: melismaControls.springBounce,
+            tint: ink,
+            hitSize: max(nextButtonWidth, controlButtonHeight),
+            playSymbolSize: 18,
+            skipSymbolSize: 30
+        )
+    }
+
     private var melismaNextConfiguration: ControlConfiguration {
         MelismaTransport.configuration(
             haptics: melismaControls.haptics,
@@ -468,6 +516,65 @@ private struct MiniPlayerBarContent: View, Equatable {
                     : L10n.string(isPlaying ? "ui.player.pause" : "ui.common.play")
             )
         )
+    }
+
+    @ViewBuilder
+    private var previousButton: some View {
+        if melismaControls.enabled {
+            SkipButton(
+                direction: .previous,
+                configuration: melismaPreviousConfiguration
+            ) {
+                guardedTap(onPrevious)
+            }
+            .frame(width: nextButtonWidth, height: controlButtonHeight)
+        } else {
+            Button { Haptics.tap(); guardedTap(onPrevious) } label: {
+                Image(systemName: "backward.fill")
+                    .font(controlGlyphFont)
+                    .foregroundStyle(ink)
+                    .frame(width: nextButtonWidth, height: controlButtonHeight)
+                    .contentShape(.circle)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: L10n.string("ui.player.previous")))
+        }
+    }
+
+    private var shuffleButton: some View {
+        Button { Haptics.tap(); guardedTap(onToggleShuffle) } label: {
+            Image(systemName: "shuffle")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(shuffleEnabled ? Theme.accent : ink.opacity(0.68))
+                .frame(width: 30, height: controlButtonHeight)
+                .contentShape(.circle)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("随机播放")
+    }
+
+    private var repeatButton: some View {
+        Button { Haptics.tap(); guardedTap(onCycleRepeat) } label: {
+            Image(systemName: repeatMode == .one ? "repeat.1" : "repeat")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(repeatMode != .off ? Theme.accent : ink.opacity(0.68))
+                .frame(width: 30, height: controlButtonHeight)
+                .contentShape(.circle)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("循环模式")
+    }
+
+    private func accessoryUtilityButton(icon: String, label: String) -> some View {
+        Button { Haptics.tap(); guardedTap(onExpand) } label: {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(ink.opacity(0.82))
+                .frame(width: 32, height: controlButtonHeight)
+                .contentShape(.circle)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 
     @ViewBuilder

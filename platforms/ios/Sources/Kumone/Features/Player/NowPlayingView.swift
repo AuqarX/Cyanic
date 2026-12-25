@@ -315,9 +315,8 @@ struct NowPlayingView: View {
     /// 右上星星与 •••（拆出 body 防类型检查超时，行为不变）。
     @ViewBuilder
     private func trailingChromeOverlay(isCompact: Bool) -> some View {
+        #if !os(iOS)
         HStack(spacing: Theme.Spacing.md) {
-            // 手机宽度下星星与 ••• 在歌名行内（CompactTrackHeader），
-            // 右上只在宽屏出现，避免两处重复。
             if !isCompact {
                 TrackFavoriteStarButton(
                     onControlsInteraction: { noteControlsInteraction() }
@@ -327,6 +326,7 @@ struct NowPlayingView: View {
         }
         .padding(.top, chromeTopPadding)
         .padding(.trailing, Theme.Spacing.section)
+        #endif
     }
 
     /// GeometryReader 内容（拆出 body 防类型检查超时，行为不变）。
@@ -887,55 +887,81 @@ struct NowPlayingView: View {
     }
 
     /// 宽屏两栏：左边封面 + 右边歌词，底部一整条控制条。
-    /// `full` 为 true 时是隐藏功能栏后的全屏版式（更大的封面与留白）。
+    /// `full` 为 true 时是 iPad 全屏双栏版式（对齐 Apple Music iPad：左栏封面+标题+播控+功能行，右栏独立滚动歌词/队列/评论）。
     private func padSplitLayout(size: CGSize, full: Bool) -> some View {
-        let horizontalPadding = full ? max(26, size.width * 0.045) : 20
-        // Apple Music/AMLL：大封面 + 完整歌词栏，底部含音量条。
-        let artworkLimit = min(size.width * 0.42,
-                               size.height * (full ? 0.56 : 0.50))
-        let artworkCap: CGFloat = 380 * (full ? 1.2 : 1)
-        let artworkSize = max(180, min(artworkCap, artworkLimit))
-        let columnSpacing: CGFloat = full ? 36 : 22
-        let controlsWidth: CGFloat = full ? 560 : 420
+        let horizontalPadding = full ? max(28, size.width * 0.045) : 20
+        let columnSpacing: CGFloat = full ? 40 : 22
+        let leftColumnWidth = min(420, max(280, size.width * 0.42))
+        let artworkLimit = min(leftColumnWidth, size.height * (full ? 0.44 : 0.40))
+        let artworkSize = max(180, min(400, artworkLimit))
 
-        return VStack(spacing: full ? 16 : 10) {
-            compactTrackMetaView
-                .padding(.top, compactTitleTopPadding)
-                // 全屏时左上角是关闭/展开按钮、右上角是更多菜单，标题左右都要让开，
-                // 否则会压在按钮上。
-                .padding(.leading, full ? 72 : horizontalPadding)
-                .padding(.trailing, full ? 64 : horizontalPadding)
+        return HStack(alignment: .center, spacing: columnSpacing) {
+            VStack(spacing: Theme.Spacing.xl) {
+                padSplitArtwork(size: artworkSize)
 
-            HStack(alignment: .center, spacing: columnSpacing) {
-                VStack(spacing: Theme.Spacing.xl) {
-                    padSplitArtwork(size: artworkSize)
-                }
-                .frame(maxWidth: .infinity)
+                CompactTrackHeader(
+                    showsExpandedArtwork: true,
+                    menuOpen: $moreMenuOpen,
+                    sheetOpen: $headerSheetOpen,
+                    controlsHidden: controlsHidden,
+                    onControlsInteraction: { noteControlsInteraction() },
+                    morphNamespace: headerMorphNamespace,
+                    marqueeFrozen: marqueeMorphFrozen
+                )
 
-                padSplitLyrics
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .padding(.horizontal, horizontalPadding)
-            .frame(maxHeight: .infinity)
-
-            autoHideControls {
-                VStack(spacing: full ? 18 : 12) {
-                    NowPlayingScrubber(
-                        onShowQuality: { openQualityPicker() },
-                        onInteraction: { noteControlsInteraction() },
-                        onMenuOpenChange: { open in
-                            moreMenuOpen = open
-                            if !open { lastControlsInteraction = Date() }
+                autoHideControls {
+                    VStack(spacing: Theme.Spacing.xl) {
+                        if !showCommentsOnMobile {
+                            NowPlayingScrubber(
+                                onShowQuality: { openQualityPicker() },
+                                onInteraction: { noteControlsInteraction() },
+                                onMenuOpenChange: { open in
+                                    moreMenuOpen = open
+                                    if !open { lastControlsInteraction = Date() }
+                                }
+                            )
+                            CompactTransportControls(onInteraction: { noteControlsInteraction() })
+                            CompactVolumeControl(onInteraction: { noteControlsInteraction() })
                         }
-                    )
-                    CompactTransportControls(onInteraction: { noteControlsInteraction() })
-                    CompactVolumeControl(onInteraction: { noteControlsInteraction() })
-                        .frame(maxWidth: controlsWidth)
+                        CompactSecondaryControls(
+                            showsLyrics: !showQueueOnMobile && !showCommentsOnMobile,
+                            showsQueue: showQueueOnMobile,
+                            showsComments: showCommentsOnMobile,
+                            onToggleLyrics: {
+                                noteControlsInteraction()
+                                withAnimation(AppAnimation.standard) {
+                                    showQueueOnMobile = false
+                                    showCommentsOnMobile = false
+                                }
+                            },
+                            onToggleQueue: {
+                                noteControlsInteraction()
+                                withAnimation(AppAnimation.standard) {
+                                    showCommentsOnMobile = false
+                                    showQueueOnMobile.toggle()
+                                }
+                            },
+                            onComments: {
+                                noteControlsInteraction()
+                                withAnimation(AppAnimation.standard) {
+                                    showQueueOnMobile = false
+                                    showCommentsOnMobile.toggle()
+                                }
+                            },
+                            onInteraction: { noteControlsInteraction() }
+                        )
+                    }
                 }
-                .padding(.horizontal, horizontalPadding + 4)
-                .padding(.bottom, full ? 24 : 12)
             }
+            .frame(maxWidth: leftColumnWidth)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+
+            padSplitLyrics
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .padding(.horizontal, horizontalPadding)
+        .padding(.top, chromeTopPadding + 12)
+        .padding(.bottom, full ? 28 : 16)
     }
 
     @ViewBuilder
@@ -948,7 +974,8 @@ struct NowPlayingView: View {
                     return
                 }
                 withAnimation(AppAnimation.standard) {
-                    showLyricsOnMobile.toggle()
+                    showQueueOnMobile = false
+                    showCommentsOnMobile = false
                 }
             }
     }
@@ -958,10 +985,17 @@ struct NowPlayingView: View {
         if showCommentsOnMobile, let track = player.currentTrack {
             SongCommentsView(track: track)
                 .transition(.opacity)
+        } else if showQueueOnMobile {
+            CompactQueueContent()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .simultaneousGesture(
+                    TapGesture().onEnded { noteControlsInteraction() }
+                )
+                .transition(.opacity)
         } else {
             IOSImmersiveLyricsColumn(
-            isInterfaceHidden: controlsHidden,
-            stageActive: melismaStageActive,
+                isInterfaceHidden: controlsHidden,
+                stageActive: melismaStageActive,
                 onInterfaceInteraction: { noteControlsInteraction() }
             )
         }
