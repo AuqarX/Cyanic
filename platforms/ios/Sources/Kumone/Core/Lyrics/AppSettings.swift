@@ -125,6 +125,17 @@ final class AppSettings {
     static let defaultPlayerBackgroundSaturation = 1.0
     static let playerBackgroundSaturationRange = 0.4...1.2
     static let defaultShrinksPausedArtwork = true
+    static let defaultIslandRingCustomEnabled = false
+    static let defaultIslandRingWidth = 129.0
+    static let islandRingWidthRange = 90.0...220.0
+    static let defaultIslandRingHeight = 41.0
+    static let islandRingHeightRange = 24.0...72.0
+    static let defaultIslandRingLineWidth = 2.5
+    static let islandRingLineWidthRange = 1.0...6.0
+    static let defaultIslandRingOffsetX = 0.0
+    static let islandRingOffsetXRange = -40.0...40.0
+    static let defaultIslandRingOffsetY = 0.0
+    static let islandRingOffsetYRange = -24.0...32.0
     // #135: MelismaKit is the default Apple Music lyrics renderer.
     // Users who never touched the toggle have no stored value and
     // follow this default; an explicitly stored false is respected.
@@ -274,6 +285,12 @@ final class AppSettings {
         static let playerBackgroundStyle = "cyanic.playerBackgroundStyle"
         static let playerScreenAwakeMode = "playerScreenAwakeMode"
         static let shrinksPausedArtwork = "cyanic.shrinksPausedArtwork"
+        static let islandRingCustomEnabled = "cyanic.islandRingCustomEnabled"
+        static let islandRingWidth = "cyanic.islandRingWidth"
+        static let islandRingHeight = "cyanic.islandRingHeight"
+        static let islandRingLineWidth = "cyanic.islandRingLineWidth"
+        static let islandRingOffsetX = "cyanic.islandRingOffsetX"
+        static let islandRingOffsetY = "cyanic.islandRingOffsetY"
         static let systemFavoriteCommandEnabled = "systemFavoriteCommandEnabled"
         static let systemNowPlayingLyricsEnabled =
             "systemNowPlayingLyricsEnabled"
@@ -1120,6 +1137,30 @@ final class AppSettings {
         }
     }
 
+    var islandRingCustomEnabled: Bool {
+        didSet { defaults.set(islandRingCustomEnabled, forKey: Key.islandRingCustomEnabled) }
+    }
+
+    var islandRingWidth: Double {
+        didSet { defaults.set(islandRingWidth, forKey: Key.islandRingWidth) }
+    }
+
+    var islandRingHeight: Double {
+        didSet { defaults.set(islandRingHeight, forKey: Key.islandRingHeight) }
+    }
+
+    var islandRingLineWidth: Double {
+        didSet { defaults.set(islandRingLineWidth, forKey: Key.islandRingLineWidth) }
+    }
+
+    var islandRingOffsetX: Double {
+        didSet { defaults.set(islandRingOffsetX, forKey: Key.islandRingOffsetX) }
+    }
+
+    var islandRingOffsetY: Double {
+        didSet { defaults.set(islandRingOffsetY, forKey: Key.islandRingOffsetY) }
+    }
+
 
     let appleMusicLyrics: AppleMusicLyricsPreferences
     let lyricsInterlude: LyricsInterludePreferences
@@ -1671,6 +1712,53 @@ final class AppSettings {
         shrinksPausedArtwork = defaults.object(
             forKey: Key.shrinksPausedArtwork
         ) as? Bool ?? Self.defaultShrinksPausedArtwork
+        islandRingCustomEnabled = defaults.object(
+            forKey: Key.islandRingCustomEnabled
+        ) as? Bool ?? Self.defaultIslandRingCustomEnabled
+        let storedIslandRingWidth = defaults.object(
+            forKey: Key.islandRingWidth
+        ) as? Double ?? Self.defaultIslandRingWidth
+        islandRingWidth = min(
+            max(storedIslandRingWidth, Self.islandRingWidthRange.lowerBound),
+            Self.islandRingWidthRange.upperBound
+        )
+        let storedIslandRingHeight = defaults.object(
+            forKey: Key.islandRingHeight
+        ) as? Double ?? Self.defaultIslandRingHeight
+        islandRingHeight = min(
+            max(storedIslandRingHeight, Self.islandRingHeightRange.lowerBound),
+            Self.islandRingHeightRange.upperBound
+        )
+        let storedIslandRingLineWidth = defaults.object(
+            forKey: Key.islandRingLineWidth
+        ) as? Double ?? Self.defaultIslandRingLineWidth
+        islandRingLineWidth = min(
+            max(storedIslandRingLineWidth, Self.islandRingLineWidthRange.lowerBound),
+            Self.islandRingLineWidthRange.upperBound
+        )
+        let storedIslandRingOffsetX = defaults.object(
+            forKey: Key.islandRingOffsetX
+        ) as? Double ?? Self.defaultIslandRingOffsetX
+        islandRingOffsetX = min(
+            max(storedIslandRingOffsetX, Self.islandRingOffsetXRange.lowerBound),
+            Self.islandRingOffsetXRange.upperBound
+        )
+        let storedIslandRingOffsetY = defaults.object(
+            forKey: Key.islandRingOffsetY
+        ) as? Double ?? Self.defaultIslandRingOffsetY
+        islandRingOffsetY = min(
+            max(storedIslandRingOffsetY, Self.islandRingOffsetYRange.lowerBound),
+            Self.islandRingOffsetYRange.upperBound
+        )
+    }
+
+    func resetIslandRing() {
+        islandRingCustomEnabled = Self.defaultIslandRingCustomEnabled
+        islandRingWidth = Self.defaultIslandRingWidth
+        islandRingHeight = Self.defaultIslandRingHeight
+        islandRingLineWidth = Self.defaultIslandRingLineWidth
+        islandRingOffsetX = Self.defaultIslandRingOffsetX
+        islandRingOffsetY = Self.defaultIslandRingOffsetY
     }
 
     /// MeloX name kept for callers ported from MeloX's player settings;
@@ -1819,6 +1907,7 @@ final class AppSettings {
         playerBackgroundSaturation =
             Self.defaultPlayerBackgroundSaturation
         shrinksPausedArtwork = Self.defaultShrinksPausedArtwork
+        resetIslandRing()
         appleMusicLyrics.reset()
     }
 }

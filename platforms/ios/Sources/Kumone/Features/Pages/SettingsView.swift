@@ -577,6 +577,7 @@ struct SettingsView: View {
             playerBackgroundGroup
             melismaControlsGroup
             playerScreenGroup
+            islandRingGroup
         case .lyrics, .systemLyrics, .floatingLyrics:
             // iOS 上由 settingsDetailPage 直接呈现 MeloX 页；
             // 此处仅 macOS 内联占位。
@@ -1009,6 +1010,76 @@ struct SettingsView: View {
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
     }
+
+    @ViewBuilder
+    private var islandRingGroup: some View {
+        if UIDevice.current.userInterfaceIdiom == .phone, isGroupVisible("灵动岛进度环") {
+            MeloXSettingsCard(
+                title: "灵动岛进度环",
+                footerText: "开启自定义后可微调顶部进度环的宽高、线宽与水平/垂直偏移，用来适配不同机型的灵动岛；播放中切换滑块即可在顶部实时看到变化。"
+            ) {
+                islandRingControls
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var islandRingControls: some View {
+        @Bindable var appSettings = appSettings
+        Toggle("自定义尺寸与位置", isOn: $appSettings.islandRingCustomEnabled)
+            .settingFeedback(of: appSettings.islandRingCustomEnabled, name: "灵动岛进度环自定义")
+
+        if appSettings.islandRingCustomEnabled {
+            playerBackgroundSlider(
+                title: "宽度",
+                value: $appSettings.islandRingWidth,
+                range: AppSettings.islandRingWidthRange,
+                step: 0.5,
+                valueText: String(format: "%.1f", appSettings.islandRingWidth),
+                feedback: { String(format: "进度环宽度已设为 %.1fpt", appSettings.islandRingWidth) }
+            )
+            playerBackgroundSlider(
+                title: "高度",
+                value: $appSettings.islandRingHeight,
+                range: AppSettings.islandRingHeightRange,
+                step: 0.5,
+                valueText: String(format: "%.1f", appSettings.islandRingHeight),
+                feedback: { String(format: "进度环高度已设为 %.1fpt", appSettings.islandRingHeight) }
+            )
+            playerBackgroundSlider(
+                title: "线宽",
+                value: $appSettings.islandRingLineWidth,
+                range: AppSettings.islandRingLineWidthRange,
+                step: 0.25,
+                valueText: String(format: "%.2f", appSettings.islandRingLineWidth),
+                feedback: { String(format: "进度环线宽已设为 %.2fpt", appSettings.islandRingLineWidth) }
+            )
+            playerBackgroundSlider(
+                title: "水平偏移",
+                value: $appSettings.islandRingOffsetX,
+                range: AppSettings.islandRingOffsetXRange,
+                step: 0.5,
+                valueText: String(format: "%+.1f", appSettings.islandRingOffsetX),
+                feedback: { String(format: "进度环水平偏移已设为 %+.1fpt", appSettings.islandRingOffsetX) }
+            )
+            playerBackgroundSlider(
+                title: "垂直偏移",
+                value: $appSettings.islandRingOffsetY,
+                range: AppSettings.islandRingOffsetYRange,
+                step: 0.5,
+                valueText: String(format: "%+.1f", appSettings.islandRingOffsetY),
+                feedback: { String(format: "进度环垂直偏移已设为 %+.1fpt", appSettings.islandRingOffsetY) }
+            )
+            Button("恢复默认") {
+                appSettings.resetIslandRing()
+                FeedbackCenter.shared.show("已恢复灵动岛进度环默认尺寸与位置", kind: .success)
+            }
+            .foregroundStyle(Color.accentColor)
+        }
+    }
+#else
+    @ViewBuilder
+    private var islandRingGroup: some View { EmptyView() }
 #endif
 
     private var wallpaperGroup: some View {
@@ -1560,6 +1631,7 @@ struct SettingsView: View {
         "AutoMix": "automix 自动混音 过渡 混音 交叉淡化 节拍 响度",
         "背景与封面": "背景 封面 模糊 色彩 饱和度 渲染画质 动态速度 流动光影 重拍 暗角 音乐响应 暂停缩小 Apple Music",
         "屏幕": "屏幕常亮 自动锁屏 锁屏",
+        "灵动岛进度环": "灵动岛 进度环 尺寸 大小 宽度 高度 线宽 位置 偏移 居中",
         "壁纸": "自定义壁纸 图片背景 背景 同步 模糊 静态壁纸",
         "歌词": "样式 逐字 翻译 注音 偏移 提前 同步 来源 amll qq 自定义 悬浮窗 实时活动 通知 外观 内容 交互 动画 字号 字重 刷新率 跟随 对唱 长按 辉光 间奏 melisma",
         "系统歌词显示": "锁屏 灵动岛 控制中心 实时活动 歌词通知 系统歌词 格式 收藏 沉浸封面 动态封面 动态效果 低分辨率",
@@ -1666,7 +1738,7 @@ struct SettingsView: View {
             switch self {
             case .playbackAudio: return ["播放行为"]
             case .autoMix: return ["AutoMix"]
-            case .playerInterface: return ["播放行为", "背景与封面", "Melisma 播放控件", "屏幕"]
+            case .playerInterface: return ["播放行为", "背景与封面", "Melisma 播放控件", "屏幕", "灵动岛进度环"]
             case .lyrics: return ["歌词"]
             case .systemLyrics: return ["锁屏与悬浮歌词", "悬浮窗歌词"]
             case .floatingLyrics: return ["悬浮窗歌词"]

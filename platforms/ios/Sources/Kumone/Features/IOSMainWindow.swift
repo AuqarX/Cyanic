@@ -451,6 +451,7 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private func dynamicIslandRing(geo: GeometryProxy) -> some View {
+        let appSettings = AppSettings.shared
         if let layout = DynamicIslandRingLayout.resolve(
             safeAreaTop: geo.safeAreaInsets.top,
             screenSize: CGSize(
@@ -458,14 +459,20 @@ public struct IOSMainWindow: View {
                 height: geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom),
             pixelScale: UIScreen.main.scale,
             nativeWidth: UIScreen.main.nativeBounds.width,
-            isPhone: UIDevice.current.userInterfaceIdiom == .phone) {
+            isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+            customEnabled: appSettings.islandRingCustomEnabled,
+            customWidth: appSettings.islandRingWidth,
+            customHeight: appSettings.islandRingHeight,
+            customLineWidth: appSettings.islandRingLineWidth,
+            offsetX: appSettings.islandRingOffsetX,
+            offsetY: appSettings.islandRingOffsetY) {
             DynamicIslandProgressRing(layout: layout,
                                       duration: player.duration)
                 // 切歌换 identity：新歌进度从头画，不从上一首
                 // 的进度倒扫回来。
                 .id(player.currentTrack?.playbackKey)
                 .transition(.opacity)
-                .position(x: geo.size.width / 2,
+                .position(x: geo.size.width / 2 + layout.centerXOffset,
                           y: layout.centerY - geo.safeAreaInsets.top)
         }
     }

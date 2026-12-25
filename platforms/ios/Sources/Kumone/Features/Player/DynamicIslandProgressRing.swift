@@ -23,6 +23,8 @@ struct DynamicIslandRingLayout: Equatable {
     var size: CGSize
     /// 环中心距屏幕顶的距离（pt）。
     var centerY: CGFloat
+    /// 环中心相对屏幕水平中线的偏移（pt）。
+    var centerXOffset: CGFloat = 0
     var lineWidth: CGFloat
     var isIslandMode: Bool
 
@@ -30,7 +32,13 @@ struct DynamicIslandRingLayout: Equatable {
                         screenSize: CGSize,
                         pixelScale: CGFloat,
                         nativeWidth: CGFloat,
-                        isPhone: Bool) -> DynamicIslandRingLayout? {
+                        isPhone: Bool,
+                        customEnabled: Bool = false,
+                        customWidth: CGFloat = 129,
+                        customHeight: CGFloat = 41,
+                        customLineWidth: CGFloat = 2.5,
+                        offsetX: CGFloat = 0,
+                        offsetY: CGFloat = 0) -> DynamicIslandRingLayout? {
         // iPad（非 phone idiom）无灵动岛，退化胶囊也不显示，
         // 整环不渲染（调用方以 userInterfaceIdiom == .phone
         // 传 isPhone，见 IOSMainWindow.dynamicIslandRing）。
@@ -73,15 +81,16 @@ struct DynamicIslandRingLayout: Equatable {
             // 真机实测约 143×49pt；#124 收紧到 129×41 但
             // 缩放误用 safeAreaTop/59，16 Pro Max 上仍放大
             // 1.0508 倍（实测 135.3×43.3pt），#125 修正。
-            let ringSize = CGSize(width: 129 * zoomScale,
-                                  height: 41 * zoomScale)
-            // 环顶 11.5×zoomScale，中心 = 顶 + 高/2 =
-            // 32×zoomScale；岛中心 29.5×zoomScale，环中心低
-            // 2.5×zoomScale（与图二下缘间隙大于上缘一致）。
-            let centerY = 32 * zoomScale
-            return DynamicIslandRingLayout(size: ringSize,
-                                           centerY: centerY,
-                                           lineWidth: 2.5 * zoomScale,
+            let baseSize = customEnabled
+                ? CGSize(width: customWidth * zoomScale, height: customHeight * zoomScale)
+                : CGSize(width: 129 * zoomScale, height: 41 * zoomScale)
+            let baseCenterY = 32 * zoomScale
+            let resolvedCenterY = baseCenterY + (customEnabled ? offsetY * zoomScale : 0)
+            let resolvedLineWidth = (customEnabled ? customLineWidth : 2.5) * zoomScale
+            return DynamicIslandRingLayout(size: baseSize,
+                                           centerY: resolvedCenterY,
+                                           centerXOffset: customEnabled ? offsetX * zoomScale : 0,
+                                           lineWidth: resolvedLineWidth,
                                            isIslandMode: true)
         }
 
@@ -89,12 +98,16 @@ struct DynamicIslandRingLayout: Equatable {
         // 可见；宽高比与图二一致（129:41≈3.15，宽 110
         // 对应高 110×41/129≈35）。尺寸同乘 zoomScale，
         // 放大显示下与岛模式同比例（标准显示为 1、不变）。
-        let capsuleSize = CGSize(width: 110 * zoomScale,
-                                 height: 35 * zoomScale)
-        let centerY = safeAreaTop + 4 + capsuleSize.height / 2
+        let capsuleSize = customEnabled
+            ? CGSize(width: customWidth * zoomScale, height: customHeight * zoomScale)
+            : CGSize(width: 110 * zoomScale, height: 35 * zoomScale)
+        let baseCenterY = safeAreaTop + 4 + capsuleSize.height / 2
+        let resolvedCenterY = baseCenterY + (customEnabled ? offsetY * zoomScale : 0)
+        let resolvedLineWidth = (customEnabled ? customLineWidth : 2.5) * zoomScale
         return DynamicIslandRingLayout(size: capsuleSize,
-                                       centerY: centerY,
-                                       lineWidth: 2.5 * zoomScale,
+                                       centerY: resolvedCenterY,
+                                       centerXOffset: customEnabled ? offsetX * zoomScale : 0,
+                                       lineWidth: resolvedLineWidth,
                                        isIslandMode: false)
     }
 }
