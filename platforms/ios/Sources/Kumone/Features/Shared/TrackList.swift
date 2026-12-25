@@ -232,8 +232,8 @@ struct TrackRow: View, Equatable {
     }
 
     /// iPad regular 行几何按 Apple Music 真机图
-    /// （2026-12-25）：封面在前、序号其次、专辑列
-    /// 始于约屏宽一半、行高 60。
+    /// （2026-12-25）：专辑列始于约屏宽一半、行高 60；
+    /// 行序保持原样（序号在前、封面其次）。
     private var isPadRegular: Bool {
         #if os(iOS)
         return UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular
@@ -322,11 +322,6 @@ struct TrackRow: View, Equatable {
 
     private var rowContent: some View {
         HStack(spacing: isPadRegular ? 14 : Theme.Spacing.xl) {
-            if isPadRegular && showsArtwork && style != .search {
-                artwork
-                    .libraryZoomSource(zoomSourceID)
-            }
-
             if style == .artist {
                 // 歌手排行行（build126）：左侧名次序号与发现
                 // 页榜单同口径（SF 粗体窄体），正在播放时
@@ -359,7 +354,7 @@ struct TrackRow: View, Equatable {
                 .frame(width: 36)
             }
 
-            if showsArtwork && !(isPadRegular && style != .search) {
+            if showsArtwork {
                 artwork
                     .libraryZoomSource(zoomSourceID)
             }

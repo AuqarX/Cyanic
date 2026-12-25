@@ -668,29 +668,10 @@ struct DetailExpandableDescription: View {
 /// 详情页歌曲区标题行：「歌曲」+ 数量。
 struct DetailTracksHeader: View {
     @Environment(\.detailInk) private var ink
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     let count: Int
 
-    /// iPad regular 按 Apple Music 形态不设列表标题行
-    /// （2026-12-25 真机图：头部下方直接进歌曲行）。
-    private var isPadRegular: Bool {
-        #if os(iOS)
-        return UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular
-        #else
-        return false
-        #endif
-    }
-
     var body: some View {
-        if isPadRegular {
-            EmptyView()
-        } else {
-            headerRow
-        }
-    }
-
-    private var headerRow: some View {
         HStack(spacing: Theme.Spacing.md) {
             Text("歌曲")
                 .font(AppFont.font(size: 20, weight: .bold))
