@@ -1981,8 +1981,9 @@ struct DiscoverView: View {
     /// 横滑吸附对齐；卡高由卡面 1.77:1 宽高比决定。
     /// 边距走 contentMargins：每卡吸附后左距恒为 contentInset。
     private var dynamicsRail: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(alignment: .top, spacing: Theme.Spacing.xl) {
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        return ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: isPad ? 14 : Theme.Spacing.xl) {
                 ForEach(Array(filteredDynamics.enumerated()), id: \.element.id) { index, item in
                     dynamicCard(item)
                         .onAppear { prefetchDynamicsWindow(from: index) }
@@ -2112,13 +2113,20 @@ struct DiscoverView: View {
                 .contentShape(Rectangle())
                 .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
             }
-            .aspectRatio(1.77, contentMode: .fit)
-            .containerRelativeFrame(.horizontal) { length, _ in
-                // length 已扣除轨的 contentMargins，再留 44pt
-                // 给下一卡露边（#137 A10：扣除 12pt 卡间距
-                // 后下一卡露约 32pt，横滑可发现；此前留
-                // 20pt 只露约 8pt）。
-                min(max(length - 44, 0), 560)
+            .modifier(DynamicCardFrameModifier())
+        }
+    }
+
+    private struct DynamicCardFrameModifier: ViewModifier {
+        func body(content: Content) -> some View {
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                content.frame(width: 240, height: 300)
+            } else {
+                content
+                    .aspectRatio(1.77, contentMode: .fit)
+                    .containerRelativeFrame(.horizontal) { length, _ in
+                        min(max(length - 44, 0), 560)
+                    }
             }
         }
     }
@@ -2301,16 +2309,20 @@ struct DiscoverView: View {
             // 下一榜在右侧露边；无卡片/玻璃背景，榜名与
             // 前三名直接排在页面背景上。
             GeometryReader { geometry in
-                let columnWidth = geometry.size.width * 0.86
+                let isPad = UIDevice.current.userInterfaceIdiom == .pad
+                let columnWidth = isPad
+                    ? min(geometry.size.width * 0.86, max(260, (geometry.size.width - Theme.Layout.contentInset * 2 - 28) / 3))
+                    : geometry.size.width * 0.86
                 if #available(iOS 17.0, macOS 14.0, *) {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        chartCardStack(columnWidth: columnWidth).scrollTargetLayout()
+                        chartCardStack(columnWidth: columnWidth, spacing: isPad ? 14 : Theme.Spacing.xl)
+                            .scrollTargetLayout()
                     }
                     .scrollTargetBehavior(.viewAligned)
                     .compatScrollClipDisabled()
                 } else {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        chartCardStack(columnWidth: columnWidth)
+                        chartCardStack(columnWidth: columnWidth, spacing: isPad ? 14 : Theme.Spacing.xl)
                     }
                     .compatScrollClipDisabled()
                 }
@@ -2319,8 +2331,8 @@ struct DiscoverView: View {
         }
     }
 
-    private func chartCardStack(columnWidth: CGFloat) -> some View {
-        LazyHStack(alignment: .top, spacing: Theme.Spacing.xl) {
+    private func chartCardStack(columnWidth: CGFloat, spacing: CGFloat) -> some View {
+        LazyHStack(alignment: .top, spacing: spacing) {
             Color.clear.frame(width: max(0, Theme.Layout.contentInset - 12), height: 1)
             if isNetEaseCharts {
                 ForEach(netEaseCharts) { chart in

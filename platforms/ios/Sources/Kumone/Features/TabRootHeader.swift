@@ -40,10 +40,14 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
     /// 约一半与系统观感一致。
     private let materialOpacity: Double = 0.55
 
+    private var isPad: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad
+    }
+
     /// 折叠进度：正文上滚约 28pt 内完成大标题→小标题栏
     /// 交叉淡化（系统大标题折叠同款节奏）。
     private var collapseProgress: CGFloat {
-        min(1, max(0, (scrollOffset - 2) / 26))
+        isPad ? 0 : min(1, max(0, (scrollOffset - 2) / 26))
     }
 
     /// 大标题淡出曲线：进度过半前完全淡出，避免与居中小
@@ -83,7 +87,9 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
             ZStack(alignment: .top) {
                 content
                     .safeAreaInset(edge: .top, spacing: Theme.Spacing.none) {
-                        Color.clear.frame(height: max(0, headerHeight + contentGap - phantom))
+                        if !isPad {
+                            Color.clear.frame(height: max(0, headerHeight + contentGap - phantom))
+                        }
                     }
                     .onScrollGeometryChange(
                         for: CGFloat.self,
@@ -93,8 +99,10 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
                             scrollOffset = newValue
                         }
                     }
-                largeTitle(phantom: phantom, progress: progress)
-                collapsedBar(statusTop: statusTop, phantom: phantom, progress: progress)
+                if !isPad {
+                    largeTitle(phantom: phantom, progress: progress)
+                    collapsedBar(statusTop: statusTop, phantom: phantom, progress: progress)
+                }
                 trailingBar(phantom: phantom, progress: progress)
             }
         }

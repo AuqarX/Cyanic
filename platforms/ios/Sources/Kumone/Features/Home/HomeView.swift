@@ -3553,7 +3553,58 @@ struct HomeView: View {
 
     // MARK: - 三卡片
 
+    @ViewBuilder
     private func heroCards(width: CGFloat) -> some View {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            padHeroCardsRail
+        } else {
+            phoneHeroCards(width: width)
+        }
+    }
+
+    private var padHeroCardsRail: some View {
+        let cardWidth: CGFloat = 224
+        let cardHeight: CGFloat = 288
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(alignment: .top, spacing: 14) {
+                dailyHeroCard(height: cardHeight)
+                    .frame(width: cardWidth)
+                heartbeatHeroCard(height: cardHeight)
+                    .frame(width: cardWidth)
+                roamHeroCard(height: cardHeight)
+                    .frame(width: cardWidth)
+                if pageTwoPlatform == .wy {
+                    if similarArtistCard != nil || !similarArtistSettled {
+                        similarArtistCardView(height: cardHeight)
+                            .frame(width: cardWidth)
+                    }
+                    if !similarSongsTracks.isEmpty {
+                        similarSongsCardView(height: cardHeight)
+                            .frame(width: cardWidth)
+                    }
+                } else if pageTwoPlatform == .tx {
+                    if starMixCard != nil || !starMixSettled {
+                        starMixCardView(height: cardHeight)
+                            .frame(width: cardWidth)
+                    }
+                    if listeningCard != nil || !listeningSettled {
+                        listeningCardView(height: cardHeight)
+                            .frame(width: cardWidth)
+                    }
+                }
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.vertical, Theme.Spacing.sm)
+        }
+        .task(id: pageTwoKey) {
+            await loadPageTwoCards()
+        }
+        .task(id: listeningChartKey) {
+            await loadListeningCard()
+        }
+    }
+
+    private func phoneHeroCards(width: CGFloat) -> some View {
         let gap: CGFloat = 10
         let contentWidth = max(width - Theme.Layout.contentInset * 2, 0)
         // 心动卡缩小为较窄卡、LX 漫游拉伸成长方形补齐
@@ -4645,28 +4696,30 @@ private struct HomeRevisitFavoritesSection: View {
     @ViewBuilder
     private var pager: some View {
         GeometryReader { geo in
-            let pageWidth = max(geo.size.width - Theme.Layout.contentInset * 2 - 28, 220)
+            let isPad = UIDevice.current.userInterfaceIdiom == .pad
+            let rawWidth = max(geo.size.width - Theme.Layout.contentInset * 2 - 28, 220)
+            let pageWidth = isPad ? min(rawWidth, 320) : rawWidth
             if #available(iOS 17.0, macOS 14.0, *) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    pageStack(pageWidth: pageWidth)
+                    pageStack(pageWidth: pageWidth, spacing: isPad ? Theme.Spacing.md : Theme.Spacing.xl)
                         .scrollTargetLayout()
                 }
                 .scrollTargetBehavior(.viewAligned)
                 .scrollPosition(id: $currentPage)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    pageStack(pageWidth: pageWidth)
+                    pageStack(pageWidth: pageWidth, spacing: isPad ? Theme.Spacing.md : Theme.Spacing.xl)
                 }
             }
         }
         .frame(height: 196)
     }
 
-    private func pageStack(pageWidth: CGFloat) -> some View {
+    private func pageStack(pageWidth: CGFloat, spacing: CGFloat) -> some View {
         let queue = displayTracks
         let currentKey = player.currentTrack?.playbackKey
         let isPlaying = player.isPlaying
-        return LazyHStack(alignment: .top, spacing: Theme.Spacing.xl) {
+        return LazyHStack(alignment: .top, spacing: spacing) {
             ForEach(Array(displayPages.enumerated()), id: \.offset) { index, pageTracks in
                 VStack(spacing: Theme.Spacing.none) {
                     ForEach(pageTracks, id: \.playbackKey) { track in
@@ -5334,25 +5387,27 @@ struct LikedSimilarPagerSection: View {
     @ViewBuilder
     private var pager: some View {
         GeometryReader { geo in
-            let pageWidth = max(geo.size.width - Theme.Layout.contentInset * 2 - 28, 220)
+            let isPad = UIDevice.current.userInterfaceIdiom == .pad
+            let rawWidth = max(geo.size.width - Theme.Layout.contentInset * 2 - 28, 220)
+            let pageWidth = isPad ? min(rawWidth, 320) : rawWidth
             if #available(iOS 17.0, macOS 14.0, *) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    pageStack(pageWidth: pageWidth)
+                    pageStack(pageWidth: pageWidth, spacing: isPad ? Theme.Spacing.md : Theme.Spacing.xl)
                         .scrollTargetLayout()
                 }
                 .scrollTargetBehavior(.viewAligned)
                 .scrollPosition(id: $currentPage)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    pageStack(pageWidth: pageWidth)
+                    pageStack(pageWidth: pageWidth, spacing: isPad ? Theme.Spacing.md : Theme.Spacing.xl)
                 }
             }
         }
         .frame(height: 196)
     }
 
-    private func pageStack(pageWidth: CGFloat) -> some View {
-        LazyHStack(alignment: .top, spacing: Theme.Spacing.xl) {
+    private func pageStack(pageWidth: CGFloat, spacing: CGFloat) -> some View {
+        LazyHStack(alignment: .top, spacing: spacing) {
             ForEach(Array(displayPages.enumerated()), id: \.offset) { index, pageTracks in
                 VStack(spacing: Theme.Spacing.none) {
                     ForEach(pageTracks, id: \.playbackKey) { track in

@@ -3185,17 +3185,21 @@ private struct SearchHeaderZoneModifier: ViewModifier {
     private let barHeight: CGFloat = 41
     private let fadeDepth: CGFloat = 46
 
+    private var isPad: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad
+    }
+
     private var collapseProgress: CGFloat {
-        min(1, max(0, (scrollOffset - 2) / 26))
+        isPad ? 0 : min(1, max(0, (scrollOffset - 2) / 26))
     }
 
     private var titleRowHeight: CGFloat {
-        activated ? 0
+        (isPad || activated) ? 0
             : expandedTitleHeight
                 - (expandedTitleHeight - collapsedTitleHeight) * collapseProgress
     }
 
-    private var segmentVisible: Bool { activated && queryIsEmpty }
+    private var segmentVisible: Bool { !isPad && activated && queryIsEmpty }
 
     /// 区高（状态栏下沿起算）：标题行 + 条上间距 +
     /// 搜索条 + 分段条 + 底距。展开 103、激活 50、
@@ -3277,7 +3281,9 @@ private struct SearchHeaderZoneModifier: ViewModifier {
 
     private var rowsStack: some View {
         VStack(spacing: Theme.Spacing.none) {
-            titleRow
+            if !isPad {
+                titleRow
+            }
             barRow
         }
     }
@@ -3332,9 +3338,11 @@ private struct SearchHeaderZoneModifier: ViewModifier {
     }
 
     private var barRow: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             searchBar
-            if activated {
+            if isPad {
+                platformCapsule
+            } else if activated {
                 closeBall
             }
         }
@@ -3369,7 +3377,7 @@ private struct SearchHeaderZoneModifier: ViewModifier {
         .padding(.horizontal, Theme.Spacing.xl)
         .frame(maxWidth: .infinity)
         .frame(height: barHeight)
-        .modifier(SearchBarSurfaceModifier(activated: activated))
+        .modifier(SearchBarSurfaceModifier(activated: isPad || activated))
         .contentShape(Capsule())
         .simultaneousGesture(
             TapGesture().onEnded {

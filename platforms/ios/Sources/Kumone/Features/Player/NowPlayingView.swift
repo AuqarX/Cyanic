@@ -702,7 +702,7 @@ struct NowPlayingView: View {
     /// 点按与下滑/侧滑收回。
     private func showsCloseChrome(isCompact: Bool) -> Bool {
         #if os(iOS)
-        return !isCompact
+        return false
         #else
         return true
         #endif

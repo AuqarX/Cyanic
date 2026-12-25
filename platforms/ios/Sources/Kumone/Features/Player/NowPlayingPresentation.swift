@@ -131,7 +131,7 @@ struct IOSNowPlayingPresentation<Content: View>: View {
             // 横屏靠系统下滑收回与页内关闭按钮。下滑收回
             // 本身由 fullScreenCover 的 .resizes 交互接管
             // （系统 zoom 反向形变回迷你栏封面）。
-            let showsDismissalHandle = proxy.size.width < 720
+            let showsDismissalHandle = proxy.size.width < 720 || UIDevice.current.userInterfaceIdiom == .pad
 
             ZStack(alignment: .top) {
                 content

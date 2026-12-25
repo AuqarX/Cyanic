@@ -1112,7 +1112,7 @@ public struct IOSMainWindow: View {
                miniPlayerAccessoryEnabled {
                 miniPlayerBar
                     .frame(maxWidth: 660)
-                    .frame(height: 58)
+                    .frame(height: 60)
                     .glassEffect(.regular.interactive(), in: Capsule())
                     .shadow(color: .black.opacity(0.16), radius: 18, y: 6)
                     .padding(.horizontal, 24)
@@ -1773,6 +1773,7 @@ enum IOSTab: Hashable {
 private struct PadSidebarAccountFooter: View {
     let onTap: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     private var account = AccountStore.shared
     private var qqMusic = QQMusicSessionStore.shared
 
@@ -1830,11 +1831,11 @@ private struct PadSidebarAccountFooter: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(displayName)
                         .font(AppFont.font(size: 14, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(colorScheme == .dark ? Color.white : Color.black)
                         .lineLimit(1)
                     Text(subtitleText)
                         .font(AppFont.font(size: 11.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle((colorScheme == .dark ? Color.white : Color.black).opacity(0.62))
                         .lineLimit(1)
                 }
 
