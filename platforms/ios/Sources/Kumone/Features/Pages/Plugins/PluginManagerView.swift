@@ -157,6 +157,7 @@ struct PluginManagerView: View {
                     if index > 0 { PluginCardDivider() }
                     NavigationLink {
                         PluginDetailView(pluginID: plugin.id)
+                            .padAlignedBackButton()
                     } label: {
                         installedRow(plugin)
                     }
@@ -250,6 +251,7 @@ struct PluginManagerView: View {
             PluginCardDivider()
             NavigationLink {
                 PluginIndexesView()
+                    .padAlignedBackButton()
             } label: {
                 HStack(spacing: Theme.Spacing.xxl) {
                     Image(systemName: "tray.full")

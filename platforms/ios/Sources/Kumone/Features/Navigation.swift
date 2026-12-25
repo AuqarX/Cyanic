@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 private struct OpenLoginKey: EnvironmentKey {
     static let defaultValue: () -> Void = {}
@@ -229,6 +232,86 @@ enum Destination: Hashable {
             return false
         }
     }
+
+    /// 自带 ArtistTopBar 返回键的页面（顶行已同行）；
+    /// 其余 pushed 页面走系统返回，iPad 上由
+    /// PadAlignedBackButton 收进悬浮栏同行。
+    var hasOwnTopBar: Bool {
+        switch self {
+        case .playlist, .toplist, .lxPlaylist, .album, .lxAlbum,
+             .artist, .lxArtist, .localPlaylist, .accountPlaylist:
+            return true
+        case .daily, .accountSync, .toplists, .recents, .collections,
+             .cloud, .search, .localPlaylists, .likedSongs,
+             .pluginManager, .accountPlaylists, .platformPlaylistsAll,
+             .listeningRank, .qqListeningHeat, .qqSingerMix,
+             .listeningReport, .homePlaylistsAll, .likedSimilarAll,
+             .followedArtistsAll, .artistAllSongs, .artistAlbums,
+             .lxArtistAllSongs, .lxArtistAlbums:
+            return false
+        }
+    }
+}
+
+
+/// iPad 全部页面返回键与顶部悬浮栏并行（2026-12-25
+/// 扩范围）：系统导航栏返回键落在悬浮栏下一行，
+/// iPad 上隐藏系统返回、改自绘 44 圆玻璃钮钉在
+/// 状态栏行（top 30，与悬浮栏同行等高）；iPhone
+/// 与 macOS 原样不动。无返回键的根页不挂此修饰符。
+struct PadAlignedBackButton: ViewModifier {
+    @Environment(\.dismiss) private var dismiss
+
+    private var isPad: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad
+        #else
+        return false
+        #endif
+    }
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isPad {
+            content
+                .navigationBarBackButtonHidden(true)
+                .overlay(alignment: .topLeading) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 17, weight: .semibold))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .modifier(PadBackGlass())
+                    .accessibilityLabel("返回")
+                    .padding(.leading, 16)
+                    .padding(.top, 30)
+                    .ignoresSafeArea(.container, edges: .top)
+                }
+        } else {
+            content
+        }
+    }
+}
+
+private struct PadBackGlass: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            content.background(.ultraThinMaterial, in: Circle())
+        }
+    }
+}
+
+extension View {
+    func padAlignedBackButton() -> some View {
+        modifier(PadAlignedBackButton())
+    }
 }
 
 extension View {
@@ -286,6 +369,20 @@ private struct LibraryZoomSourceModifier: ViewModifier {
     }
 }
 
+
+private struct PadBackGate: ViewModifier {
+    let hasOwnTopBar: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if hasOwnTopBar {
+            content
+        } else {
+            content.padAlignedBackButton()
+        }
+    }
+}
+
 /// Registers all shared navigation destinations on a stack.
 ///
 /// 命名空间在 View 层声明（Apple zoom 规范式：@Namespace
@@ -305,6 +402,7 @@ struct AppDestinationsView<Content: View>: View {
             .environment(\.libraryZoomNamespace, libraryZoomNamespace)
             .navigationDestination(for: Destination.self) { destination in
             destinationView(destination)
+            .modifier(PadBackGate(hasOwnTopBar: destination.hasOwnTopBar))
             .playerContentInset()
             .onAppear {
                 // 内存采样（内存优化 A 组）：进详情页记
