@@ -322,6 +322,8 @@ struct ArtistDetailView: View {
 
         if isSearching {
             searchResults
+        } else if !isCompact {
+            padTopSections(artist)
         } else {
             if let latestRelease {
                 ArtistLatestReleaseCard(album: latestRelease,
@@ -333,6 +335,9 @@ struct ArtistDetailView: View {
                 hotSongsSection(artist, tracks: Array(hotSongs.prefix(8)),
                                 showsChevron: artist.musicSize > 8 || hotSongs.count > 8)
             }
+        }
+
+        if !isSearching {
 
             if !albums.isEmpty {
                 albumSection(title: "专辑", albums: albums,
@@ -426,7 +431,7 @@ struct ArtistDetailView: View {
     private func seedContent(name: String, pageWidth: CGFloat) -> some View {
         ArtistHeroView(
             imageURL: seedAvatarURL,
-            width: isCompact ? pageWidth : min(920, max(0, pageWidth - Theme.Layout.contentInset * 2)),
+            width: pageWidth,
             name: name,
             buttons: [
                 ArtistHeroButton(id: "info", systemImage: "info", isDisabled: true, accessibilityLabel: "艺人简介") {},
@@ -437,8 +442,6 @@ struct ArtistDetailView: View {
             ],
             isCompact: isCompact
         )
-        .padding(.horizontal, isCompact ? 0 : Theme.Layout.contentInset)
-        .padding(.top, isCompact ? 0 : 16)
         .frame(maxWidth: .infinity)
 
         HStack(spacing: Theme.Spacing.md) {
@@ -455,7 +458,7 @@ struct ArtistDetailView: View {
     private func hero(_ artist: ArtistSummary, pageWidth: CGFloat) -> some View {
         ArtistHeroView(
             imageURL: artist.picUrl?.resizedImageURL(1024),
-            width: isCompact ? pageWidth : min(920, max(0, pageWidth - Theme.Layout.contentInset * 2)),
+            width: pageWidth,
             name: artist.name,
             subtitle: artist.alias.isEmpty ? nil : artist.alias.joined(separator: " / "),
             detailLine: "\(artist.musicSize) 首歌曲 · \(artist.albumSize) 张专辑",
@@ -479,9 +482,63 @@ struct ArtistDetailView: View {
             ],
             isCompact: isCompact
         )
-        .padding(.horizontal, isCompact ? 0 : Theme.Layout.contentInset)
-        .padding(.top, isCompact ? 0 : 16)
         .frame(maxWidth: .infinity)
+    }
+
+
+    /// iPad 顶部双列（照 Apple Music 图1）：左最新发行、
+    /// 右歌曲排行三行一列横滑；无最新发行数据时排行
+    /// 占满整行，不拿旧专辑冒充最新。
+    @ViewBuilder
+    private func padTopSections(_ artist: ArtistSummary) -> some View {
+        let tracks = Array(hotSongs.prefix(12))
+        if latestRelease != nil || !tracks.isEmpty {
+            HStack(alignment: .top, spacing: Theme.Spacing.xxl) {
+                if let latestRelease {
+                    ArtistPadLatestRelease(
+                        album: latestRelease,
+                        artistDestination: .artist(artistID, seedName: artist.name, seedAvatarURL: artist.picUrl?.resizedImageURL(512))
+                    )
+                    .frame(width: 400)
+                }
+                if !tracks.isEmpty {
+                    ArtistPadRankingSection(
+                        tracks: tracks,
+                        subtitles: tracks.map { rankingSubtitle(for: $0) },
+                        destination: (artist.musicSize > 12 || hotSongs.count > 12)
+                            ? .artistAllSongs(artistID: artistID, artistName: artist.name,
+                                              tracks: [],
+                                              totalCount: artist.musicSize > 0 ? artist.musicSize : nil,
+                                              backgroundURL: artist.picUrl?.resizedImageURL(512))
+                            : nil,
+                        currentKey: player.currentTrack?.playbackKey,
+                        onPlay: { index in
+                            player.play(tracks: hotSongs,
+                                        source: .artist(artistID),
+                                        startAtIndex: index,
+                                        context: .artist(id: artistID, name: artist.name))
+                        },
+                        onToggleFavorite: { toggleTrackFavoriteWithToast($0) }
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.horizontal, Theme.Spacing.page)
+        }
+    }
+
+    /// 排行行副标题：专辑名 + 年份。曲目本身不带年份，
+    /// 按专辑 id/名在已加载专辑里匹配 publishYear，
+    /// 匹配不到只显示专辑名，不编年份。
+    private func rankingSubtitle(for track: Track) -> String {
+        let albumName = track.album.name
+        let matched = (albums + epsAndSingles).first {
+            $0.id == track.album.id || $0.name == albumName
+        }
+        if let year = matched?.publishYear, !year.isEmpty {
+            return albumName.isEmpty ? "\(year)年" : "\(albumName) · \(year)年"
+        }
+        return albumName
     }
 
     private func hotSongsSection(_ artist: ArtistSummary, tracks: [Track], showsChevron: Bool,

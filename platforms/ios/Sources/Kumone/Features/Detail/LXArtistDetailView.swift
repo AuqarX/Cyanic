@@ -1047,7 +1047,7 @@ struct LXArtistDetailView: View {
     private func hero(pageWidth: CGFloat) -> some View {
         ArtistHeroView(
             imageURL: resolvedImageURL,
-            width: isCompact ? pageWidth : min(920, max(0, pageWidth - Theme.Layout.contentInset * 2)),
+            width: pageWidth,
             name: artistName,
             subtitle: source.displayName,
             detailLine: model.detailLine,
@@ -1069,8 +1069,6 @@ struct LXArtistDetailView: View {
             ],
             isCompact: isCompact
         )
-        .padding(.horizontal, isCompact ? 0 : Theme.Layout.contentInset)
-        .padding(.top, isCompact ? 0 : 16)
         .frame(maxWidth: .infinity)
     }
 
@@ -1227,7 +1225,42 @@ struct LXArtistDetailView: View {
         }
     }
 
+    @ViewBuilder
     private var songsSection: some View {
+        if !isCompact && !isSearching {
+            padRankingSection
+        } else {
+            compactSongsSection
+        }
+    }
+
+    /// iPad 歌曲排行横滑（照 Apple Music 图1）：三行
+    /// 一列。LX 专辑数据无发行日期/年份，最新发行列
+    /// 与行年份取不到不编，排行占满整行、副标题只
+    /// 显示专辑名。
+    private var padRankingSection: some View {
+        let tracks = Array(model.tracks.prefix(12))
+        let destination: Destination? = ((model.totalSongs ?? model.tracks.count) > 12)
+            ? .lxArtistAllSongs(source: source, artistID: model.pagingArtistID,
+                                tracks: model.tracks,
+                                totalCount: model.totalSongs,
+                                backgroundURL: resolvedImageURL)
+            : nil
+        return ArtistPadRankingSection(
+            tracks: tracks,
+            subtitles: tracks.map(\.album.name),
+            destination: destination,
+            currentKey: player.currentTrack?.playbackKey,
+            onPlay: { index in
+                player.play(tracks: model.tracks, source: .none,
+                            startAtIndex: index)
+            },
+            onToggleFavorite: { toggleTrackFavoriteWithToast($0) }
+        )
+        .padding(.horizontal, Theme.Spacing.page)
+    }
+
+    private var compactSongsSection: some View {
         let tracks = isSearching ? filteredTracks : Array(model.tracks.prefix(8))
         let allSongsDestination: Destination? = (!isSearching
             && ((model.totalSongs ?? model.tracks.count) > 8))

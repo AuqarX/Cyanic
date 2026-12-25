@@ -851,47 +851,26 @@ struct ArtistHeroView: View {
         }
     }
 
-    /// iPad regular：左方形写真、右大名/副信息/圆钮行
-    /// 左对齐，背景仍取色融合（页面层不动）。
+    /// iPad regular（照 Apple Music 图1）：歌手大图全幅
+    /// 通顶渐隐，歌手名居中压图，i + 大播放圆钮 + 星星
+    /// 居中一行；副信息/计数不压图（简介 sheet 内可见）。
     private var padBody: some View {
-        HStack(alignment: .top, spacing: DetailPadLayout.columnGap) {
-            CachedAsyncImage(url: imageURL, animated: false) {
-                Color.clear
-            }
-            .frame(width: DetailPadLayout.coverSide(pageWidth: width),
-                   height: DetailPadLayout.coverSide(pageWidth: width))
-            .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .shadow(color: .black.opacity(0.25), radius: 16, y: 8)
-
-            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+        ZStack(alignment: .bottom) {
+            photo
+            VStack(spacing: Theme.Spacing.md) {
                 Text(name)
-                    .font(AppFont.font(size: 30, weight: .black))
+                    .font(AppFont.font(size: 34, weight: .black))
                     .lineLimit(2)
                     .minimumScaleFactor(0.6)
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(AppFont.font(size: 14, weight: .medium))
-                        .foregroundColor(ink.opacity(0.78))
-                        .lineLimit(1)
-                }
-                if let detailLine, !detailLine.isEmpty {
-                    Text(detailLine)
-                        .font(AppFont.font(size: 12))
-                        .foregroundColor(ink.opacity(0.64))
-                }
+                    .multilineTextAlignment(.center)
                 heroButtonRow
                     .padding(.top, Theme.Spacing.lg)
-                Spacer(minLength: 0)
             }
-            .padding(.top, 54)
-            .frame(maxWidth: .infinity,
-                   minHeight: DetailPadLayout.coverSide(pageWidth: width),
-                   alignment: .topLeading)
+            .frame(width: max(0, min(620, width) - 48))
+            .padding(.horizontal, Theme.Spacing.wide)
+            .padding(.bottom, 36)
         }
-        .padding(.horizontal, DetailPadLayout.pageMargin)
-        .padding(.top, 96)
-        .frame(width: width)
+        .frame(width: width, height: photoHeight)
         .foregroundStyle(ink)
     }
 
@@ -1051,9 +1030,9 @@ struct ArtistHeroView: View {
         if button.isProminent {
             Button(action: button.action) {
                 Image(systemName: button.systemImage)
-                    .font(.system(size: 24, weight: .bold))
+                    .font(.system(size: isCompact ? 24 : 28, weight: .bold))
                     .foregroundStyle(onInk)
-                    .frame(width: 60, height: 60)
+                    .frame(width: isCompact ? 60 : 72, height: isCompact ? 60 : 72)
             }
             .buttonStyle(.glassProminent)
             .buttonBorderShape(.circle)
@@ -1064,9 +1043,9 @@ struct ArtistHeroView: View {
         } else {
             Button(action: button.action) {
                 Image(systemName: button.systemImage)
-                    .font(.system(size: 19, weight: .semibold))
+                    .font(.system(size: isCompact ? 19 : 21, weight: .semibold))
                     .foregroundStyle(ink)
-                    .frame(width: 46, height: 46)
+                    .frame(width: isCompact ? 46 : 52, height: isCompact ? 46 : 52)
             }
             .buttonStyle(.glass)
             .buttonBorderShape(.circle)
@@ -1081,9 +1060,9 @@ struct ArtistHeroView: View {
         if button.isProminent {
             Button(action: button.action) {
                 Image(systemName: button.systemImage)
-                    .font(.system(size: 24, weight: .bold))
+                    .font(.system(size: isCompact ? 24 : 28, weight: .bold))
                     .foregroundColor(onInk)
-                    .frame(width: 60, height: 60)
+                    .frame(width: isCompact ? 60 : 72, height: isCompact ? 60 : 72)
                     .background(ink, in: Circle())
                     .shadow(color: .black.opacity(0.25), radius: 12, y: 6)
                     .contentShape(Circle())
@@ -1095,9 +1074,9 @@ struct ArtistHeroView: View {
         } else {
             Button(action: button.action) {
                 Image(systemName: button.systemImage)
-                    .font(.system(size: 19, weight: .semibold))
+                    .font(.system(size: isCompact ? 19 : 21, weight: .semibold))
                     .foregroundColor(ink)
-                    .frame(width: 46, height: 46)
+                    .frame(width: isCompact ? 46 : 52, height: isCompact ? 46 : 52)
                     .artistGlass(interactive: true, in: Circle())
                     .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
                     .contentShape(Circle())
@@ -1302,6 +1281,191 @@ struct ArtistAlbumShelfCard: View {
             guard album.size <= 0 else { return }
             resolvedCount = await LXCatalogService.albumSongCount(source: .wy, albumID: String(album.id))
         }
+    }
+}
+
+
+// MARK: - iPad latest release + ranking (Apple Music 图1)
+
+/// iPad「最新发行」左列：标题 + 大封面 + 日期/专辑名/
+/// 曲目数。日期与曲目数取不到不显示，不编。
+struct ArtistPadLatestRelease: View {
+    @Environment(\.detailInk) private var ink
+
+    let album: AlbumSummary
+    var artistDestination: Destination? = nil
+
+    @State private var resolvedCount: Int?
+
+    private var displayCount: Int? {
+        album.size > 0 ? album.size : resolvedCount
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+            Text("最新发行")
+                .font(AppFont.font(size: 17, weight: .bold))
+                .foregroundColor(ink)
+            NavigationLink(value: Destination.album(album.id)) {
+                HStack(alignment: .top, spacing: Theme.Spacing.xl) {
+                    CachedAsyncImage(url: album.picUrl?.resizedImageURL(384))
+                        .frame(width: 152, height: 152)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous)
+                                .strokeBorder(ink.opacity(0.10), lineWidth: 0.8)
+                        )
+                        .shadow(color: .black.opacity(0.25), radius: 10, y: 6)
+                        .libraryZoomSource(Destination.album(album.id).zoomSourceID)
+                    VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                        if album.publishTime > 0 {
+                            Text(Formatters.date(fromMS: album.publishTime))
+                                .font(AppFont.font(size: 12))
+                                .foregroundColor(ink.opacity(0.62))
+                        }
+                        Text(album.name)
+                            .font(AppFont.font(size: 14, weight: .semibold))
+                            .foregroundColor(ink)
+                            .lineLimit(3)
+                            .multilineTextAlignment(.leading)
+                        if let count = displayCount {
+                            Text("\(count) 首歌曲")
+                                .font(AppFont.font(size: 12))
+                                .foregroundColor(ink.opacity(0.62))
+                        }
+                    }
+                    .padding(.top, Theme.Spacing.sm)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.interactiveCard)
+            .collectionContextMenu(.netEaseAlbum(album, artistDestination: artistDestination))
+        }
+        .task(id: album.id) {
+            guard album.size <= 0 else { return }
+            resolvedCount = await LXCatalogService.albumSongCount(source: .wy, albumID: String(album.id))
+        }
+    }
+}
+
+/// iPad「歌曲排行」横滑：三行一列横向滚动，行面为
+/// 封面 + 歌名 + 专辑·年份 + •••（年份由调用方按
+/// 专辑数据匹配，取不到只显示专辑名，不编年份）。
+struct ArtistPadRankingSection: View {
+    @Environment(\.detailInk) private var ink
+
+    let tracks: [Track]
+    /// 与 tracks 等长的行副标题（专辑名或专辑·年份）。
+    let subtitles: [String]
+    var destination: Destination? = nil
+    var currentKey: String? = nil
+    let onPlay: (Int) -> Void
+    let onToggleFavorite: (Track) -> Void
+
+    private var columns: [[Int]] {
+        stride(from: 0, to: tracks.count, by: 3).map { start in
+            Array(start..<min(start + 3, tracks.count))
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+            ArtistSectionTitle(title: "歌曲排行", destination: destination)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: Theme.Spacing.xxl) {
+                    ForEach(Array(columns.enumerated()), id: \.offset) { column in
+                        VStack(spacing: 0) {
+                            ForEach(column.element, id: \.self) { index in
+                                ArtistPadRankingRow(
+                                    track: tracks[index],
+                                    subtitle: index < subtitles.count ? subtitles[index] : tracks[index].album.name,
+                                    isCurrent: tracks[index].playbackKey == currentKey,
+                                    onPlay: { onPlay(index) },
+                                    onToggleFavorite: { onToggleFavorite(tracks[index]) }
+                                )
+                                if index != column.element.last {
+                                    Divider()
+                                        .padding(.leading, 56)
+                                }
+                            }
+                        }
+                        .frame(width: 360)
+                    }
+                }
+                .padding(.trailing, Theme.Spacing.page)
+            }
+        }
+    }
+}
+
+private struct ArtistPadRankingRow: View {
+    @Environment(\.detailInk) private var ink
+
+    let track: Track
+    let subtitle: String
+    var isCurrent = false
+    let onPlay: () -> Void
+    let onToggleFavorite: () -> Void
+
+    @State private var showCredits = false
+    @State private var showDownloadOptions = false
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.md) {
+            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false, maxPixelSize: 160)
+                .frame(width: 44, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(track.name)
+                    .font(AppFont.font(size: 15, weight: isCurrent ? .bold : .medium))
+                    .foregroundColor(isCurrent ? .accentColor : ink)
+                    .lineLimit(1)
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(AppFont.font(size: 12))
+                        .foregroundColor(ink.opacity(0.58))
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: Theme.Spacing.sm)
+            Menu {
+                TrackMenuContent(
+                    track: track,
+                    isFavorite: { TrackFavoriteAction.isLiked(track) },
+                    onToggleFavorite: { onToggleFavorite() },
+                    onAddToPlaylist: { PlayerService.shared.addToQueue([track]) },
+                    onShowCredits: { showCredits = true },
+                    onDownload: downloadAction
+                ) {
+                    EmptyView()
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(ink.opacity(0.55))
+                    .frame(width: 36, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+        }
+        .frame(height: 56)
+        .contentShape(Rectangle())
+        .onTapGesture { onPlay() }
+        .sheet(isPresented: $showCredits) {
+            TrackCreditsSheet(track: track)
+        }
+        .sheet(isPresented: $showDownloadOptions) {
+            DownloadOptionsSheet(tracks: [track])
+        }
+    }
+
+    private var downloadAction: (@MainActor () -> Void)? {
+        #if os(iOS)
+        return { showDownloadOptions = true }
+        #else
+        return nil
+        #endif
     }
 }
 
