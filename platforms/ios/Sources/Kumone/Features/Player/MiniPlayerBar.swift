@@ -294,14 +294,14 @@ private struct MiniPlayerBarContent: View, Equatable {
     }
 
     private var isPadWideLayout: Bool {
-        UIDevice.current.userInterfaceIdiom == .pad && !isInline && measuredWidth >= 520
+        UIDevice.current.userInterfaceIdiom == .pad && !isInline && measuredWidth >= 460
     }
 
     var body: some View {
         Group {
             if isPadWideLayout {
-                HStack(alignment: .center, spacing: 14) {
-                    HStack(alignment: .center, spacing: 4) {
+                HStack(alignment: .center, spacing: 12) {
+                    HStack(alignment: .center, spacing: 2) {
                         shuffleButton
                         previousButton
                         playPauseButton
@@ -309,10 +309,15 @@ private struct MiniPlayerBarContent: View, Equatable {
                         repeatButton
                     }
 
-                    expandButton
-                        .frame(maxWidth: .infinity)
+                    Spacer(minLength: 4)
 
-                    HStack(alignment: .center, spacing: 6) {
+                    expandButton
+                        .frame(maxWidth: 260)
+
+                    Spacer(minLength: 4)
+
+                    HStack(alignment: .center, spacing: 4) {
+                        accessoryUtilityButton(icon: "ellipsis", label: "更多")
                         accessoryUtilityButton(icon: "quote.bubble", label: "歌词")
                         accessoryUtilityButton(icon: "list.bullet", label: "播放队列")
                     }

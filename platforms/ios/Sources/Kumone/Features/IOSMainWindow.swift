@@ -780,7 +780,9 @@ public struct IOSMainWindow: View {
     @available(iOS 26.0, *)
     @ViewBuilder
     private var tabViewWithMiniPlayer: some View {
-        if player.hasCurrentTrack {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            tabs
+        } else if player.hasCurrentTrack {
             if #available(iOS 26.1, *) {
                 tabs
                     .tabViewBottomAccessory(
@@ -887,6 +889,7 @@ public struct IOSMainWindow: View {
                 }
             }
         }
+        .tabPlacement(.sidebarOnly)
     }
 
     @available(iOS 26.0, *)
@@ -923,6 +926,7 @@ public struct IOSMainWindow: View {
                 }
             }
         }
+        .tabPlacement(.sidebarOnly)
     }
 
     @available(iOS 26.0, *)
@@ -1101,6 +1105,19 @@ public struct IOSMainWindow: View {
         // TabView 宿主是否透明无关。
         .background {
             AppWallpaperBackdropView(resolvedColorScheme: resolvedColorScheme)
+        }
+        .overlay(alignment: .bottom) {
+            if UIDevice.current.userInterfaceIdiom == .pad,
+               player.hasCurrentTrack,
+               miniPlayerAccessoryEnabled {
+                miniPlayerBar
+                    .frame(maxWidth: 660)
+                    .frame(height: 58)
+                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .shadow(color: .black.opacity(0.16), radius: 18, y: 6)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 18)
+            }
         }
     }
 
