@@ -241,15 +241,12 @@ struct IOSNowPlayingPresentation<Content: View>: View {
     }
 
     /// 顶部下拉收起手势（抓手条与封面以上区域共用，
-    /// fix237 与原收起统一形态）：simultaneous 挂载
-    /// 放行系统 .resizes 交互——拖动中整卡 zoom 缩小
-    /// 跟手，与系统下滑/左边缘同形态，不再内容
-    /// offset 整页下滑。竖直主导才锁定（水平主导不
-    /// 收起，左边缘手势照常）；松手位移过 90pt、或
-    /// 位移过 40pt 且预测落点过 220pt（甩动）即
-    /// dismiss 兜底（系统已收起时重复置位无害，
-    /// 动画同为系统 zoom 反向形变），未过不位移、
-    /// 系统自行回弹。
+    /// 方案 A）：simultaneous 挂载放行系统 .resizes +
+    /// .zoom 交互——拖动中完全交由系统原生交互式缩放
+    /// 接管与收尾，不再在 onEnded 里手动调用 dismiss()
+    /// 兜底，避免与系统 .zoom 收尾动画撞车引发二次跳变。
+    /// 本手势仅负责在竖直拖动起手时发出 Melisma 模糊
+    /// 门信号（F4-10）。
     private var topDragGesture: some Gesture {
         DragGesture(minimumDistance: 10)
             .onChanged { value in
@@ -265,19 +262,9 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                 let wasLocked = topDragDirectionLocked
                 topDragDirectionLocked = false
                 guard wasLocked else { return }
-                let height = value.translation.height
-                if height > 90
-                    || (height > 40
-                        && value.predictedEndTranslation.height > 220) {
-                    onGestureLog(
-                        "顶部拖动收起 dy=\(Int(height))"
-                    )
-                    dismiss()
-                } else {
-                    onGestureLog(
-                        "顶部拖动回弹 dy=\(Int(height))"
-                    )
-                }
+                onGestureLog(
+                    "顶部拖动结束(系统zoom接管) dy=\(Int(value.translation.height))"
+                )
             }
     }
 
