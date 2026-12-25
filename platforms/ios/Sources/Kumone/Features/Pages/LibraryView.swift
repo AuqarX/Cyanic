@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 import Observation
 import UniformTypeIdentifiers
 
@@ -45,6 +48,18 @@ struct LibraryView: View {
     private var cloudFavorites = CloudFavoriteStore.shared
     @State private var downloads = DownloadManager.shared
     @Environment(AccountStore.self) private var account
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    /// iPad regular：右上筛选球与 +••• 胶囊撑到 44
+    /// 与顶部悬浮栏等高同行（TabRootHeader 钉行位）；
+    /// iPhone 与分屏窄窗原 40。
+    private var padHeaderAligned: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular
+        #else
+        return false
+        #endif
+    }
     private var pendingSync = PendingFavoriteSyncStore.shared
     private var player: PlayerService { PlayerService.shared }
     @State private var showImport = false
@@ -294,7 +309,7 @@ struct LibraryView: View {
                 Image(systemName: "plus")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.primary)
-                    .frame(width: 42, height: 40)
+                    .frame(width: 42, height: padHeaderAligned ? 44 : 40)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("导入或新建歌单")
@@ -305,7 +320,7 @@ struct LibraryView: View {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 17, weight: .bold))
                     .foregroundStyle(.primary)
-                    .frame(width: 42, height: 40)
+                    .frame(width: 42, height: padHeaderAligned ? 44 : 40)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("呈现与排序")
@@ -392,7 +407,7 @@ struct LibraryView: View {
         } label: {
             playlistFilter.glyph
                 .foregroundStyle(.primary)
-                .frame(width: 40, height: 40)
+                .frame(width: padHeaderAligned ? 44 : 40, height: padHeaderAligned ? 44 : 40)
                 .contentShape(Circle())
                 .modifier(LibraryGlassCircle())
         }

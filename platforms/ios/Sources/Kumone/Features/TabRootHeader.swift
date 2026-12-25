@@ -103,7 +103,16 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
                     largeTitle(phantom: phantom, progress: progress)
                     collapsedBar(statusTop: statusTop, phantom: phantom, progress: progress)
                 }
-                trailingBar(phantom: phantom, progress: progress)
+                // iPad regular（页宽 ≥760，与详情页
+                // DetailPadLayout 同门）：尾随胶囊钉
+                // 悬浮栏行，不随正文滚动；分屏窄窗
+                // 回退原落点。无尾随控件的 tab 根页
+                // （推荐/发现/搜索）渲染空视图，无影响。
+                trailingBar(
+                    phantom: phantom,
+                    progress: progress,
+                    padAligned: isPad && proxy.size.width >= 760,
+                    globalTop: proxy.frame(in: .global).minY)
             }
         }
         .onChange(of: resetID) { _, _ in
@@ -187,10 +196,19 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
     /// 中平滑落到小标题栏行位。此前大标题行与折叠栏各
     /// 渲染一份交叉淡入，两份液态玻璃叠加产生重影；改单
     /// 实例后任意时刻只有一份玻璃。
-    private func trailingBar(phantom: CGFloat, progress: CGFloat) -> some View {
+    private func trailingBar(
+        phantom: CGFloat,
+        progress: CGFloat,
+        padAligned: Bool,
+        globalTop: CGFloat
+    ) -> some View {
         // 大标题行中心（随滚动上移）→ 折叠栏中心，按折叠
         // 进度插值；下拉回弹（scrollOffset 为负）时随正文
-        // 一起下移。
+        // 一起下移。iPad regular 改按全局坐标钉悬浮栏行：
+        // 顶边恒为屏幕 top 30（详情页顶栏与返回键同锚，
+        // 真机图量测悬浮栏顶 30、高 44），右距走
+        // Spacing.page=16 与详情页右上三键一致，滚动
+        // 不再牵动胶囊。
         let largeCenter = headerHeight / 2 - scrollOffset
         let center = largeCenter * (1 - progress) + (barHeight / 2) * progress
         return HStack(spacing: Theme.Spacing.xl) {
@@ -200,7 +218,7 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
         .padding(.horizontal, Theme.Spacing.page)
         .frame(height: barHeight)
         .frame(maxWidth: .infinity)
-        .offset(y: -phantom + center - barHeight / 2)
+        .offset(y: padAligned ? 30 - globalTop : -phantom + center - barHeight / 2)
     }
 }
 #else
