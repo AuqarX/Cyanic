@@ -8,6 +8,78 @@ import UIKit
 /// 播放页控件（#139 自 NowPlayingView.swift 机械拆分，行为不变）：
 /// 控件自动收起、••• 菜单、传输/音量/次级控件与进度条。
 
+
+/// 播放页 ••• 菜单内容（共享）：播放页与 iPad 迷你栏
+/// 同一菜单、同一动作；需 sheet 的动作经 onSheet 交回
+/// 宿主呈现，迷你栏不展开播放页也能用全项。
+struct NowPlayingMoreMenuContent: View {
+    enum Sheet: String, Identifiable {
+        case addToPlaylist
+        case lyricPoster
+        case lyricsOptions
+        case downloads
+        var id: String { rawValue }
+    }
+
+    let track: Track
+    let onSheet: (Sheet) -> Void
+    private var player: PlayerService { PlayerService.shared }
+
+    var body: some View {
+        let liked = TrackFavoriteAction.isLiked(track)
+        ControlGroup {
+            Button {
+                Haptics.tap()
+                TrackFavoriteAction.toggle(track)
+            } label: {
+                Label(liked ? "已收藏" : "收藏", systemImage: liked ? "star.fill" : "star")
+            }
+            OfficialShareLink(content: OfficialShareLinkBuilder.trackContent(track)) {
+                Label("分享", systemImage: "square.and.arrow.up")
+            }
+            Button {
+                onSheet(.addToPlaylist)
+            } label: {
+                Label("加入歌单", systemImage: "music.note.list")
+            }
+        }
+
+#if os(iOS)
+        Section {
+            Button {
+                onSheet(.lyricPoster)
+            } label: {
+                Label("分享歌词海报", systemImage: "text.quote")
+            }
+        }
+#endif
+
+        Section {
+            MeloXLyricsSourceMenu()
+            Button {
+                onSheet(.lyricsOptions)
+            } label: {
+                Label("歌词设置", systemImage: "slider.horizontal.3")
+            }
+        }
+
+        Section {
+            SleepTimerMenu()
+            Button { player.queueSimilarSongs() } label: { Label("播放相似歌曲", systemImage: "wand.and.stars") }
+        }
+
+#if os(iOS)
+        Section {
+            Button {
+                onSheet(.downloads)
+            } label: {
+                Label("下载歌曲", systemImage: "arrow.down.circle")
+            }
+        }
+#endif
+    }
+}
+
 extension NowPlayingView {
 
     // MARK: - 底部控件自动收起
@@ -157,59 +229,18 @@ extension NowPlayingView {
     /// 加入歌单），其后按 Section 分组——分享歌词海报；
     /// 歌词来源/歌词设置；定时关闭/播放相似歌曲；下载歌曲。
     /// 歌词样式切换与逐字开关在设置页，菜单内不重复设入口。
+    /// 内容抽为共享组件，iPad 迷你栏 ••• 复用同一菜单，
+    /// sheet 由各自宿主呈现。
     @ViewBuilder
     private func nowPlayingMoreMenuContent(_ track: Track) -> some View {
-        let liked = TrackFavoriteAction.isLiked(track)
-        ControlGroup {
-            Button {
-                Haptics.tap()
-                TrackFavoriteAction.toggle(track)
-            } label: {
-                Label(liked ? "已收藏" : "收藏", systemImage: liked ? "star.fill" : "star")
-            }
-            OfficialShareLink(content: OfficialShareLinkBuilder.trackContent(track)) {
-                Label("分享", systemImage: "square.and.arrow.up")
-            }
-            Button {
-                activeSheet = .addToPlaylist
-            } label: {
-                Label("加入歌单", systemImage: "music.note.list")
+        NowPlayingMoreMenuContent(track: track) { sheet in
+            switch sheet {
+            case .addToPlaylist: activeSheet = .addToPlaylist
+            case .lyricPoster: activeSheet = .lyricPoster
+            case .lyricsOptions: activeSheet = .lyricsOptions
+            case .downloads: activeSheet = .downloads
             }
         }
-
-#if os(iOS)
-        Section {
-            Button {
-                activeSheet = .lyricPoster
-            } label: {
-                Label("分享歌词海报", systemImage: "text.quote")
-            }
-        }
-#endif
-
-        Section {
-            MeloXLyricsSourceMenu()
-            Button {
-                activeSheet = .lyricsOptions
-            } label: {
-                Label("歌词设置", systemImage: "slider.horizontal.3")
-            }
-        }
-
-        Section {
-            SleepTimerMenu()
-            Button { player.queueSimilarSongs() } label: { Label("播放相似歌曲", systemImage: "wand.and.stars") }
-        }
-
-#if os(iOS)
-        Section {
-            Button {
-                activeSheet = .downloads
-            } label: {
-                Label("下载歌曲", systemImage: "arrow.down.circle")
-            }
-        }
-#endif
     }
 
     func leftColumn(artworkSize: CGFloat) -> some View {

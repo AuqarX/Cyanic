@@ -171,6 +171,8 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// render statically; released on a timer unless a
     /// new presentation supersedes it.
     @State private var landingFrozen = false
+    /// iPad 迷你栏 ••• 菜单的 sheet 呈现（与播放页同一菜单）。
+    @State private var moreSheet: NowPlayingMoreMenuContent.Sheet?
     @State private var freezeGeneration = 0
 
     static func == (lhs: MiniPlayerBarContent, rhs: MiniPlayerBarContent) -> Bool {
@@ -221,6 +223,7 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// (expanded bar ~56 pt → 34 pt; inline ~48 pt → 32 pt,
     /// close to the expanded size as instructed).
     private var artworkSize: CGFloat {
+        if isPadWideLayout { return 44 }
         if isInline { return 32 }
         return isSidebarForm ? 32 : 34
     }
@@ -236,11 +239,13 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// ~33 pt of the ~56 pt bar; inline and sidebar
     /// 13/11).
     private var titleFontSize: CGFloat {
+        if isPadWideLayout { return 15 }
         if isInline { return 13 }
         return isSidebarForm ? 13 : 14
     }
 
     private var artistFontSize: CGFloat {
+        if isPadWideLayout { return 13 }
         if isInline { return 11 }
         return isSidebarForm ? 11 : 12
     }
@@ -270,18 +275,27 @@ private struct MiniPlayerBarContent: View, Equatable {
     private var controlGlyphFont: Font {
         // SF Symbol glyphs keep the system font; imported
         // text fonts must not restyle control icons.
-        .system(size: 18, weight: .semibold)
+        // iPad 宽栏上一首/下一首略放大，播放键再大一档，
+        // 随机/循环反之缩小（2026-12-25 参考 Apple Music）。
+        .system(size: isPadWideLayout ? 21 : 18, weight: .semibold)
+    }
+
+    private var playGlyphFont: Font {
+        .system(size: isPadWideLayout ? 26 : 18, weight: .semibold)
     }
 
     private var playButtonWidth: CGFloat {
-        isSidebarForm ? 32 : 34
+        if isPadWideLayout { return 44 }
+        return isSidebarForm ? 32 : 34
     }
 
     private var nextButtonWidth: CGFloat {
-        isSidebarForm ? 34 : 38
+        if isPadWideLayout { return 40 }
+        return isSidebarForm ? 34 : 38
     }
 
     private var controlButtonHeight: CGFloat {
+        if isPadWideLayout { return 44 }
         if isInline { return 32 }
         return isSidebarForm ? 32 : 34
     }
@@ -289,6 +303,8 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// Leading inset keeps the artwork clear of the
     /// capsule's left edge.
     private var leadingInset: CGFloat {
+        // iPad 宽栏元素往中间集中：两端内缩加大。
+        if isPadWideLayout { return 40 }
         if isInline { return 14 }
         return isSidebarForm ? 12 : 17
     }
@@ -300,8 +316,8 @@ private struct MiniPlayerBarContent: View, Equatable {
     var body: some View {
         Group {
             if isPadWideLayout {
-                HStack(alignment: .center, spacing: 12) {
-                    HStack(alignment: .center, spacing: 2) {
+                HStack(alignment: .center, spacing: 16) {
+                    HStack(alignment: .center, spacing: 4) {
                         shuffleButton
                         previousButton
                         playPauseButton
@@ -309,15 +325,15 @@ private struct MiniPlayerBarContent: View, Equatable {
                         repeatButton
                     }
 
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 12)
 
                     expandButton
-                        .frame(maxWidth: 260)
+                        .frame(maxWidth: 320)
 
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 12)
 
-                    HStack(alignment: .center, spacing: 4) {
-                        accessoryUtilityButton(icon: "ellipsis", label: "更多")
+                    HStack(alignment: .center, spacing: 8) {
+                        moreMenuButton
                         accessoryUtilityButton(icon: "quote.bubble", label: "歌词")
                         accessoryUtilityButton(icon: "list.bullet", label: "播放队列")
                     }
@@ -333,7 +349,7 @@ private struct MiniPlayerBarContent: View, Equatable {
             }
         }
         .padding(.leading, leadingInset)
-        .padding(.trailing, isInline ? 10 : (isSidebarForm ? 12 : 14))
+        .padding(.trailing, isPadWideLayout ? 40 : (isInline ? 10 : (isSidebarForm ? 12 : 14)))
         .padding(.vertical, isInline ? 4 : 6)
         .offset(x: dragOffset)
         .frame(maxWidth: .infinity)
@@ -378,6 +394,53 @@ private struct MiniPlayerBarContent: View, Equatable {
         .accessibilityActions {
             Button(L10n.string("ui.player.previous")) { onPrevious() }
             Button(L10n.string("ui.player.next")) { onNext() }
+        }
+        .sheet(item: $moreSheet) { sheet in
+            miniMoreSheetContent(sheet)
+        }
+    }
+
+    /// iPad 迷你栏 •••：直接展开与播放页同一菜单，
+    /// 不展开播放页；sheet 项由迷你栏宿主呈现。
+    private var moreMenuButton: some View {
+        Menu {
+            if let track = PlayerService.shared.currentTrack {
+                NowPlayingMoreMenuContent(track: track) { sheet in
+                    moreSheet = sheet
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(ink.opacity(0.82))
+                .frame(width: 36, height: controlButtonHeight)
+                .contentShape(.circle)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("更多")
+    }
+
+    @ViewBuilder
+    private func miniMoreSheetContent(
+        _ sheet: NowPlayingMoreMenuContent.Sheet
+    ) -> some View {
+        if let track = PlayerService.shared.currentTrack {
+            switch sheet {
+            case .addToPlaylist:
+                AddToPlaylistSheet(track: track)
+            case .lyricPoster:
+                LyricPosterSheet(
+                    track: track,
+                    lyrics: PlayerService.shared.lyricsStore.lyrics,
+                    currentTime: PlayerService.shared.karaokeTime
+                )
+            case .lyricsOptions:
+                LyricPresentationSheet()
+            case .downloads:
+                DownloadOptionsSheet(tracks: [track])
+            }
+        } else {
+            EmptyView()
         }
     }
 
@@ -462,7 +525,7 @@ private struct MiniPlayerBarContent: View, Equatable {
             springBounce: melismaControls.springBounce,
             tint: ink,
             hitSize: max(playButtonWidth, controlButtonHeight),
-            playSymbolSize: 18,
+            playSymbolSize: isPadWideLayout ? 26 : 18,
             skipSymbolSize: 30,
             playAccessibilityLabel: isBuffering
                 ? L10n.string("ui.common.play") + "，正在缓冲"
@@ -481,7 +544,7 @@ private struct MiniPlayerBarContent: View, Equatable {
             tint: ink,
             hitSize: max(nextButtonWidth, controlButtonHeight),
             playSymbolSize: 18,
-            skipSymbolSize: 30
+            skipSymbolSize: isPadWideLayout ? 34 : 30
         )
     }
 
@@ -493,14 +556,14 @@ private struct MiniPlayerBarContent: View, Equatable {
             tint: ink,
             hitSize: max(nextButtonWidth, controlButtonHeight),
             playSymbolSize: 18,
-            skipSymbolSize: 30
+            skipSymbolSize: isPadWideLayout ? 34 : 30
         )
     }
 
     private var classicPlayPauseButton: some View {
         Button { Haptics.tap(); guardedTap(onTogglePlayPause) } label: {
             Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                .font(controlGlyphFont)
+                .font(playGlyphFont)
                 .foregroundStyle(ink)
                 .contentTransition(
                     reduceMotion
@@ -549,9 +612,9 @@ private struct MiniPlayerBarContent: View, Equatable {
     private var shuffleButton: some View {
         Button { Haptics.tap(); guardedTap(onToggleShuffle) } label: {
             Image(systemName: "shuffle")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: isPadWideLayout ? 13 : 15, weight: .semibold))
                 .foregroundStyle(shuffleEnabled ? Theme.accent : ink.opacity(0.68))
-                .frame(width: 30, height: controlButtonHeight)
+                .frame(width: isPadWideLayout ? 26 : 30, height: controlButtonHeight)
                 .contentShape(.circle)
         }
         .buttonStyle(.plain)
@@ -561,9 +624,9 @@ private struct MiniPlayerBarContent: View, Equatable {
     private var repeatButton: some View {
         Button { Haptics.tap(); guardedTap(onCycleRepeat) } label: {
             Image(systemName: repeatMode == .one ? "repeat.1" : "repeat")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: isPadWideLayout ? 13 : 15, weight: .semibold))
                 .foregroundStyle(repeatMode != .off ? Theme.accent : ink.opacity(0.68))
-                .frame(width: 30, height: controlButtonHeight)
+                .frame(width: isPadWideLayout ? 26 : 30, height: controlButtonHeight)
                 .contentShape(.circle)
         }
         .buttonStyle(.plain)
@@ -573,9 +636,9 @@ private struct MiniPlayerBarContent: View, Equatable {
     private func accessoryUtilityButton(icon: String, label: String) -> some View {
         Button { Haptics.tap(); guardedTap(onExpand) } label: {
             Image(systemName: icon)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: isPadWideLayout ? 17 : 16, weight: .semibold))
                 .foregroundStyle(ink.opacity(0.82))
-                .frame(width: 32, height: controlButtonHeight)
+                .frame(width: isPadWideLayout ? 36 : 32, height: controlButtonHeight)
                 .contentShape(.circle)
         }
         .buttonStyle(.plain)
