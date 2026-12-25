@@ -186,7 +186,7 @@ struct NowPlayingAppleMusicBackground: View {
                     // 响应关/暂停/闪烁调暗时 reset，恢复不窜峰。
                     let beatPulse = needsAudioSpectrum
                         ? beatPulseTracker.update(
-                            spectrum: pulsedSpectrum,
+                            spectrum: spectrum,
                             at: context.date
                         )
                         : beatPulseTracker.reset()
@@ -201,7 +201,7 @@ struct NowPlayingAppleMusicBackground: View {
                         artwork: Image(uiImage: image),
                         size: surfaceSize,
                         time: time,
-                        spectrum: spectrum,
+                        spectrum: pulsedSpectrum,
                         saturation: saturation,
                         blackScrimAlpha: colorScheme == .dark ? 0.5 : 0.35,
                         motionIntensity: motionIntensity,
