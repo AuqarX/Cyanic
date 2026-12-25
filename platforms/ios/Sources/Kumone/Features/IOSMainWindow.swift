@@ -788,13 +788,13 @@ public struct IOSMainWindow: View {
                     .tabViewBottomAccessory(
                         isEnabled: miniPlayerAccessoryEnabled
                     ) {
-                        miniPlayerBar
+                        miniPlayerBar()
                     }
             } else {
                 tabs
                     .tabViewBottomAccessory {
                         if miniPlayerAccessoryEnabled {
-                            miniPlayerBar
+                            miniPlayerBar()
                         }
                     }
             }
@@ -810,7 +810,7 @@ public struct IOSMainWindow: View {
     }
 
     @ViewBuilder
-    private var miniPlayerBar: some View {
+    private func miniPlayerBar(padGlassCapsule: Bool = false) -> some View {
         // 墨色信号观察下沉到 accessory 子视图
         // （#138 P7）：详情/我的沉浸明暗变化只重算
         // 迷你栏，不再触发根 body 重算。
@@ -818,7 +818,8 @@ public struct IOSMainWindow: View {
             selectedTab: selectedTab,
             resolvedColorScheme: resolvedColorScheme,
             transitionNamespace: playerTransitionNamespace,
-            transitionID: playerTransitionID
+            transitionID: playerTransitionID,
+            padGlassCapsule: padGlassCapsule
         ) {
             player.showNowPlaying = true
         }
@@ -1113,14 +1114,11 @@ public struct IOSMainWindow: View {
                 // 系统原生液态玻璃胶囊（glassEffect）：
                 // iPad 无 tabViewBottomAccessory，底栏
                 // 迷你栏以 overlay 形态挂系统玻璃胶囊，
-                // 栏内不自绘任何底。
-                miniPlayerBar
-                    .frame(maxWidth: 660)
-                    .frame(height: 60)
-                    .glassEffect(.regular.interactive(), in: Capsule())
-                    .shadow(color: .black.opacity(0.16), radius: 18, y: 6)
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 18)
+                // 栏内不自绘任何底。胶囊在 accessory
+                // 子视图内施加（padGlassCapsule），使
+                // 详情明暗 colorScheme 注入能套在
+                // glassEffect 外层、系统玻璃自己适配。
+                miniPlayerBar(padGlassCapsule: true)
             }
         }
     }
@@ -1669,6 +1667,10 @@ private struct MiniPlayerAccessoryView: View {
     let resolvedColorScheme: ColorScheme
     let transitionNamespace: Namespace.ID
     let transitionID: String
+    /// iPad overlay 形态：系统玻璃胶囊在本视图内
+    /// 施加，详情明暗注入套其外层（见 body）。
+    /// iPhone accessory 由系统容器供胶囊，恒 false。
+    let padGlassCapsule: Bool
     let onExpand: () -> Void
 
     /// 当前可见详情页沉浸背景明暗（G6）：详情页在
@@ -1736,13 +1738,26 @@ private struct MiniPlayerAccessoryView: View {
         resolvedColorScheme: ColorScheme,
         transitionNamespace: Namespace.ID,
         transitionID: String,
+        padGlassCapsule: Bool = false,
         onExpand: @escaping () -> Void
     ) {
         self.selectedTab = selectedTab
         self.resolvedColorScheme = resolvedColorScheme
         self.transitionNamespace = transitionNamespace
         self.transitionID = transitionID
+        self.padGlassCapsule = padGlassCapsule
         self.onExpand = onExpand
+    }
+
+    @ViewBuilder
+    private var bar: some View {
+        MiniPlayerBar(
+            artworkTransitionID: transitionID,
+            artworkTransitionNamespace: transitionNamespace,
+            ink: miniPlayerInk
+        ) {
+            onExpand()
+        }
     }
 
     var body: some View {
@@ -1751,13 +1766,23 @@ private struct MiniPlayerAccessoryView: View {
         // accessory 在 TabView 子树内，会吃到
         // TabView 的底栏蓝 tint 与系统外观；迷你栏
         // 恢复品牌强调色与 App 内外观，我的页沉浸
-        // 时改随封面明暗（#125）。
-        MiniPlayerBar(
-            artworkTransitionID: transitionID,
-            artworkTransitionNamespace: transitionNamespace,
-            ink: miniPlayerInk
-        ) {
-            onExpand()
+        // 时改随封面明暗（#125）。iPad 的系统玻璃
+        // 胶囊在此施加、明暗注入套在 glassEffect
+        // 外层，玻璃与墨色同吃详情明暗、无自绘层；
+        // 几何与原 overlay 处一致（660×60、底距
+        // 18、横距 24）。
+        Group {
+            if padGlassCapsule, #available(iOS 26.0, *) {
+                bar
+                    .frame(maxWidth: 660)
+                    .frame(height: 60)
+                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .shadow(color: .black.opacity(0.16), radius: 18, y: 6)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 18)
+            } else {
+                bar
+            }
         }
         .environment(\.colorScheme, miniPlayerColorScheme)
         .tint(Theme.accent)
