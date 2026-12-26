@@ -120,6 +120,40 @@ nonisolated struct LyricsSongMetadata: Hashable, Sendable {
         qqSongMid = song.qqSongMid
         kugouHash = song.kugouHash
     }
+
+    private init(
+        id: Int,
+        title: String,
+        album: String,
+        artist: String,
+        durationSeconds: Int,
+        qqSongID: Int64?,
+        qqSongMid: String?,
+        kugouHash: String?
+    ) {
+        self.id = id
+        self.title = title
+        self.album = album
+        self.artist = artist
+        self.durationSeconds = durationSeconds
+        self.qqSongID = qqSongID
+        self.qqSongMid = qqSongMid
+        self.kugouHash = kugouHash
+    }
+
+    func withResolvedIDs(neteaseID: Int?, qqMid: String?) -> LyricsSongMetadata {
+        LyricsSongMetadata(
+            id: id > 0 ? id : (neteaseID ?? id),
+            title: title,
+            album: album,
+            artist: artist,
+            durationSeconds: durationSeconds,
+            qqSongID: qqSongID,
+            qqSongMid: CyanicLyricsFetchers.normalizedText(qqSongMid)
+                ?? CyanicLyricsFetchers.normalizedText(qqMid),
+            kugouHash: kugouHash
+        )
+    }
 }
 
 nonisolated struct NeteaseLyricPayload: Sendable {

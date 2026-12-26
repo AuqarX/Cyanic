@@ -257,6 +257,37 @@ final class LyricsService {
                 }
             }
             try Task.checkCancellation()
+
+            // 若 AMLL 因原曲缺少跨平台 ID 而被跳过，复用 QQ/网易云搜索到的 ID 补查一次 TTML
+            // （只限原曲确实缺 ID 的情况，避免并发短跳取消后重复请求 AMLL）
+            if outcomes[.amll] == .skipped, remaining.contains(.amll),
+               song.id <= 0, CyanicLyricsFetchers.normalizedText(song.qqSongMid) == nil {
+                let resolvedQQMid = candidates.compactMap(\.resolvedQQMid).first
+                let resolvedWyID = candidates.compactMap(\.resolvedNeteaseID).first
+                if resolvedQQMid != nil || resolvedWyID != nil {
+                    let enrichedSong = song.withResolvedIDs(
+                        neteaseID: resolvedWyID,
+                        qqMid: resolvedQQMid
+                    )
+                    let amllEvent = await Self.fetch(
+                        source: .amll, song: enrichedSong, neteaseLyrics: seam
+                    )
+                    if !Task.isCancelled {
+                        apply(
+                            amllEvent, outcomes: &outcomes,
+                            candidates: &candidates, neteasePayload: &neteasePayload
+                        )
+                        let ranked = await rankOffMain(candidates: candidates, song: song)
+                        lastRanked = ranked.ranked
+                        raceWinner = ranked.winner
+                        publish(
+                            winner: ranked.winner, ranked: ranked.ranked,
+                            fallbackFrom: fallbackFrom,
+                            into: &latest, key: &latestKey, onUpdate: onUpdate
+                        )
+                    }
+                }
+            }
         }
 
         // A pinned AMLL source carries no pure-music
@@ -367,7 +398,13 @@ final class LyricsService {
         song: LyricsSongMetadata
     ) -> Set<LyricSource> {
         var attempted: Set<LyricSource> = []
-        if song.id > 0 { attempted.insert(.netease) }
+        if song.id > 0 {
+            attempted.insert(.netease)
+        } else if PluginManager.shared.canSearchSongs(provider: .netease),
+                  PluginManager.shared.canFetchLyrics(provider: .netease) {
+            // 跨平台/本地曲目：网易云插件可搜索时也加入竞速，反搜官方 YRC 逐字与翻译/音译
+            attempted.insert(.netease)
+        }
         if settings.lyricsQQMusicSourceEnabled { attempted.insert(.qqMusic) }
         if settings.lyricsKugouSourceEnabled { attempted.insert(.kugou) }
         if settings.lyricsAMLLSourceEnabled { attempted.insert(.amll) }
@@ -379,7 +416,7 @@ final class LyricsService {
         attempted: Set<LyricSource>,
         song: LyricsSongMetadata
     ) -> LyricSource? {
-        if attempted.contains(.netease) { return .netease }
+        if attempted.contains(.netease), song.id > 0 { return .netease }
         if attempted.contains(.qqMusic), song.qqSongMid != nil { return .qqMusic }
         if attempted.contains(.kugou), song.kugouHash != nil { return .kugou }
         return nil

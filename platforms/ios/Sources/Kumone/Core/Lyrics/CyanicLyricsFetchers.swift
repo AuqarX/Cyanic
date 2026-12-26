@@ -25,6 +25,8 @@ nonisolated struct CyanicLyricCandidate: Sendable {
     let matchScore: Double
     let candidateDurationSeconds: Int?
     let note: String
+    var resolvedNeteaseID: Int? = nil
+    var resolvedQQMid: String? = nil
 }
 
 /// Result of one fetcher run: a candidate when the source
@@ -56,29 +58,110 @@ nonisolated enum CyanicLyricsFetchers {
         song: LyricsSongMetadata,
         using seam: @Sendable (Int) async throws -> NeteaseLyricPayload
     ) async -> NeteaseFetchResult {
-        guard song.id > 0 else {
+        if song.id > 0 {
+            BatteryUsageStore.shared.noteLyricFetch()
+            let payload: NeteaseLyricPayload
+            do {
+                payload = try await seam(song.id)
+            } catch {
+                return NeteaseFetchResult(candidate: nil, payload: nil, outcome: .failed)
+            }
+            let lines = parseNetease(payload)
+            guard !lines.isEmpty else {
+                return NeteaseFetchResult(candidate: nil, payload: payload, outcome: .empty)
+            }
+            let shape = normalizedText(payload.yrc) != nil ? "YRC 逐字" : "LRC 逐行"
+            let candidate = CyanicLyricCandidate(
+                source: .netease,
+                lines: lines,
+                matchScore: 1.0,
+                candidateDurationSeconds: song.durationSeconds > 0 ? song.durationSeconds : nil,
+                note: "网易云 ID 精确命中（\(shape)）",
+                resolvedNeteaseID: song.id
+            )
+            return NeteaseFetchResult(candidate: candidate, payload: payload, outcome: .responded)
+        }
+
+        // 跨平台曲目（QQ/酷狗/本地）：反搜网易云获取官方 YRC 逐字与翻译/音译
+        let canSearch = await MainActor.run {
+            PluginManager.shared.canSearchSongs(provider: .netease)
+                && PluginManager.shared.canFetchLyrics(provider: .netease)
+        }
+        guard canSearch else {
             return NeteaseFetchResult(candidate: nil, payload: nil, outcome: .skipped)
         }
+        let manager = await MainActor.run { PluginManager.shared }
         BatteryUsageStore.shared.noteLyricFetch()
-        let payload: NeteaseLyricPayload
         do {
-            payload = try await seam(song.id)
+            let keyword = CyanicLyricMatching.searchKeyword(artist: song.artist, title: song.title)
+            let results = try await manager.searchSongs(
+                provider: .netease, keyword: keyword, limit: 12
+            )
+            let candidates = bestNeteaseMatches(song: song, results: results, limit: 2)
+            guard !candidates.isEmpty else {
+                return NeteaseFetchResult(candidate: nil, payload: nil, outcome: .empty)
+            }
+            var fallback: (candidate: CyanicLyricCandidate, payload: NeteaseLyricPayload)?
+            var lastPayload: NeteaseLyricPayload?
+            for matched in candidates {
+                let neteaseID = matched.song.id
+                guard neteaseID > 0 else { continue }
+                let payload = try await seam(neteaseID)
+                lastPayload = payload
+                let lines = parseNetease(payload)
+                guard !lines.isEmpty else { continue }
+                let hasVerbatim = normalizedText(payload.yrc) != nil
+                    && lines.contains(where: { !$0.syllables.isEmpty })
+                let shape = hasVerbatim ? "YRC 逐字" : "LRC 逐行"
+                let duration = matched.song.duration > 0
+                    ? Int(matched.song.duration.rounded()) : nil
+                let candidate = CyanicLyricCandidate(
+                    source: .netease,
+                    lines: lines,
+                    matchScore: matched.score,
+                    candidateDurationSeconds: duration,
+                    note: "\(matched.note)（\(shape)）",
+                    resolvedNeteaseID: neteaseID
+                )
+                if hasVerbatim {
+                    return NeteaseFetchResult(candidate: candidate, payload: payload, outcome: .responded)
+                }
+                if fallback == nil {
+                    fallback = (candidate, payload)
+                }
+            }
+            if let fallback {
+                return NeteaseFetchResult(
+                    candidate: fallback.candidate, payload: fallback.payload, outcome: .responded
+                )
+            }
+            return NeteaseFetchResult(candidate: nil, payload: lastPayload, outcome: .empty)
         } catch {
             return NeteaseFetchResult(candidate: nil, payload: nil, outcome: .failed)
         }
-        let lines = parseNetease(payload)
-        guard !lines.isEmpty else {
-            return NeteaseFetchResult(candidate: nil, payload: payload, outcome: .empty)
+    }
+
+    private static func bestNeteaseMatches(
+        song: LyricsSongMetadata,
+        results: [ProviderSong],
+        limit: Int
+    ) -> [(song: ProviderSong, score: Double, note: String)] {
+        var scored: [(song: ProviderSong, score: Double, note: String)] = []
+        for result in results {
+            guard result.id > 0 else { continue }
+            let duration = result.duration > 0 ? Int(result.duration.rounded()) : nil
+            guard let match = CyanicLyricMatching.score(
+                song: song,
+                candidateTitle: result.name,
+                candidateArtists: CyanicLyricMatching.artistNames(from: result.artists),
+                candidateAlbum: result.album,
+                candidateDurationSeconds: duration,
+                durationTolerance: 5
+            ) else { continue }
+            scored.append((result, match.score, "网易云搜索匹配：\(match.note)"))
         }
-        let shape = normalizedText(payload.yrc) != nil ? "YRC 逐字" : "LRC 逐行"
-        let candidate = CyanicLyricCandidate(
-            source: .netease,
-            lines: lines,
-            matchScore: 1.0,
-            candidateDurationSeconds: song.durationSeconds > 0 ? song.durationSeconds : nil,
-            note: "网易云 ID 精确命中（\(shape)）"
-        )
-        return NeteaseFetchResult(candidate: candidate, payload: payload, outcome: .responded)
+        scored.sort { $0.score > $1.score }
+        return Array(scored.prefix(limit))
     }
 
     private static func parseNetease(_ payload: NeteaseLyricPayload) -> [LyricLine] {
@@ -113,12 +196,8 @@ nonisolated enum CyanicLyricsFetchers {
             return CyanicFetchResult(candidate: nil, outcome: .skipped)
         }
         do {
-            let target: ProviderSong
-            let matchScore: Double
-            let matchNote: String
-            let candidateDuration: Int?
             if let mid = normalizedText(song.qqSongMid) {
-                target = ProviderSong(
+                let target = ProviderSong(
                     id: Int(song.qqSongID ?? 0),
                     name: song.title,
                     artists: song.artist,
@@ -129,9 +208,23 @@ nonisolated enum CyanicLyricsFetchers {
                         mid: mid, mediaMid: nil, albumMID: nil, artists: nil
                     ))
                 )
-                matchScore = 1.0
-                matchNote = "QQ songmid 精确命中"
-                candidateDuration = song.durationSeconds > 0 ? song.durationSeconds : nil
+                guard let response = try await manager.lyrics(provider: .qq, song: target) else {
+                    return CyanicFetchResult(candidate: nil, outcome: .empty)
+                }
+                let lines = parseQQ(response)
+                guard !lines.isEmpty else {
+                    return CyanicFetchResult(candidate: nil, outcome: .empty)
+                }
+                let shape = normalizedText(response.yrc?.lyric) != nil ? "QRC 逐字" : "LRC 逐行"
+                let candidate = CyanicLyricCandidate(
+                    source: .qqMusic,
+                    lines: lines,
+                    matchScore: 1.0,
+                    candidateDurationSeconds: song.durationSeconds > 0 ? song.durationSeconds : nil,
+                    note: "QQ songmid 精确命中（\(shape)）",
+                    resolvedQQMid: mid
+                )
+                return CyanicFetchResult(candidate: candidate, outcome: .responded)
             } else {
                 let canSearch = await MainActor.run {
                     PluginManager.shared.canSearchSongs(provider: .qq)
@@ -139,35 +232,58 @@ nonisolated enum CyanicLyricsFetchers {
                 guard canSearch else {
                     return CyanicFetchResult(candidate: nil, outcome: .skipped)
                 }
-                let keyword = "\(song.artist) \(song.title)"
+                let keyword = CyanicLyricMatching.searchKeyword(artist: song.artist, title: song.title)
                 let results = try await manager.searchSongs(
                     provider: .qq, keyword: keyword, limit: 12
                 )
-                guard let matched = bestQQMatch(song: song, results: results) else {
+                let matchedList = bestQQMatches(song: song, results: results, limit: 2)
+                guard !matchedList.isEmpty else {
                     return CyanicFetchResult(candidate: nil, outcome: .empty)
                 }
-                target = matched.song
-                matchScore = matched.score
-                matchNote = matched.note
-                candidateDuration = matched.song.duration > 0
-                    ? Int(matched.song.duration.rounded()) : nil
-            }
-            guard let response = try await manager.lyrics(provider: .qq, song: target) else {
+                var fallbackCandidate: CyanicLyricCandidate?
+                var lastFailure: Error?
+                for matched in matchedList {
+                    do {
+                        guard let response = try await manager.lyrics(provider: .qq, song: matched.song) else {
+                            continue
+                        }
+                        let lines = parseQQ(response)
+                        guard !lines.isEmpty else { continue }
+                        let hasVerbatim = normalizedText(response.yrc?.lyric) != nil
+                            && lines.contains(where: { !$0.syllables.isEmpty })
+                        let shape = hasVerbatim ? "QRC 逐字" : "LRC 逐行"
+                        let candidateDuration = matched.song.duration > 0
+                            ? Int(matched.song.duration.rounded()) : nil
+                        let candidate = CyanicLyricCandidate(
+                            source: .qqMusic,
+                            lines: lines,
+                            matchScore: matched.score,
+                            candidateDurationSeconds: candidateDuration,
+                            note: "\(matched.note)（\(shape)）",
+                            resolvedQQMid: normalizedText(matched.song.qq?.mid)
+                        )
+                        if hasVerbatim {
+                            return CyanicFetchResult(candidate: candidate, outcome: .responded)
+                        }
+                        if fallbackCandidate == nil {
+                            fallbackCandidate = candidate
+                        }
+                    } catch {
+                        if error is CancellationError || Task.isCancelled {
+                            return CyanicFetchResult(candidate: nil, outcome: .failed)
+                        }
+                        lastFailure = error
+                    }
+                }
+                if let fallbackCandidate {
+                    return CyanicFetchResult(candidate: fallbackCandidate, outcome: .responded)
+                }
+                if let lastFailure {
+                    await journalQQFailure(song: song, error: lastFailure)
+                    return CyanicFetchResult(candidate: nil, outcome: .failed)
+                }
                 return CyanicFetchResult(candidate: nil, outcome: .empty)
             }
-            let lines = parseQQ(response)
-            guard !lines.isEmpty else {
-                return CyanicFetchResult(candidate: nil, outcome: .empty)
-            }
-            let shape = normalizedText(response.yrc?.lyric) != nil ? "QRC 逐字" : "LRC 逐行"
-            let candidate = CyanicLyricCandidate(
-                source: .qqMusic,
-                lines: lines,
-                matchScore: matchScore,
-                candidateDurationSeconds: candidateDuration,
-                note: "\(matchNote)（\(shape)）"
-            )
-            return CyanicFetchResult(candidate: candidate, outcome: .responded)
         } catch {
             if error is CancellationError || Task.isCancelled {
                 return CyanicFetchResult(candidate: nil, outcome: .failed)
@@ -197,11 +313,12 @@ nonisolated enum CyanicLyricsFetchers {
         )
     }
 
-    private static func bestQQMatch(
+    private static func bestQQMatches(
         song: LyricsSongMetadata,
-        results: [ProviderSong]
-    ) -> (song: ProviderSong, score: Double, note: String)? {
-        var best: (song: ProviderSong, score: Double, note: String)?
+        results: [ProviderSong],
+        limit: Int
+    ) -> [(song: ProviderSong, score: Double, note: String)] {
+        var scored: [(song: ProviderSong, score: Double, note: String)] = []
         for result in results {
             let duration = result.duration > 0 ? Int(result.duration.rounded()) : nil
             guard let match = CyanicLyricMatching.score(
@@ -210,13 +327,12 @@ nonisolated enum CyanicLyricsFetchers {
                 candidateArtists: CyanicLyricMatching.artistNames(from: result.artists),
                 candidateAlbum: result.album,
                 candidateDurationSeconds: duration,
-                durationTolerance: 3
+                durationTolerance: 5
             ) else { continue }
-            if best == nil || match.score > best!.score {
-                best = (result, match.score, "QQ 搜索匹配：\(match.note)")
-            }
+            scored.append((result, match.score, "QQ 搜索匹配：\(match.note)"))
         }
-        return best
+        scored.sort { $0.score > $1.score }
+        return Array(scored.prefix(limit))
     }
 
     private static func journalQQFailure(song: LyricsSongMetadata, error: Error) async {
@@ -234,44 +350,71 @@ nonisolated enum CyanicLyricsFetchers {
     static func kugou(song: LyricsSongMetadata) async -> CyanicFetchResult {
         BatteryUsageStore.shared.noteLyricFetch()
         do {
-            let hash: String
-            let matchScore: Double
-            let matchNote: String
-            let candidateDuration: Int?
             if let directHash = normalizedText(song.kugouHash) {
-                hash = directHash
-                matchScore = 1.0
-                matchNote = "酷狗 hash 精确命中"
-                candidateDuration = song.durationSeconds > 0 ? song.durationSeconds : nil
+                let candidateDuration = song.durationSeconds > 0 ? song.durationSeconds : nil
+                let lyric = try await KugouCatalogClient.lyricKRC(
+                    hash: directHash, durationMS: song.durationSeconds * 1000
+                )
+                let lines = parseKugou(wordLyric: lyric.wordLyric, lineLyric: lyric.lineLyric)
+                guard !lines.isEmpty else {
+                    return CyanicFetchResult(candidate: nil, outcome: .empty)
+                }
+                let shape = normalizedText(lyric.wordLyric) != nil ? "KRC 逐字" : "LRC 逐行"
+                let candidate = CyanicLyricCandidate(
+                    source: .kugou,
+                    lines: lines,
+                    matchScore: 1.0,
+                    candidateDurationSeconds: candidateDuration,
+                    note: "酷狗 hash 精确命中（\(shape)）"
+                )
+                return CyanicFetchResult(candidate: candidate, outcome: .responded)
             } else {
-                let keyword = "\(song.artist) \(song.title)"
+                let keyword = CyanicLyricMatching.searchKeyword(artist: song.artist, title: song.title)
                 let tracks = try await KugouCatalogClient.searchSongs(
                     keyword: keyword, page: 1, limit: 12
                 ).tracks
-                guard let matched = bestKugouMatch(song: song, tracks: tracks) else {
+                let matchedList = bestKugouMatches(song: song, tracks: tracks, limit: 2)
+                guard !matchedList.isEmpty else {
                     return CyanicFetchResult(candidate: nil, outcome: .empty)
                 }
-                hash = matched.hash
-                matchScore = matched.score
-                matchNote = matched.note
-                candidateDuration = matched.durationSeconds
+                var fallbackCandidate: CyanicLyricCandidate?
+                var sawFailure = false
+                for matched in matchedList {
+                    do {
+                        let durationSec = matched.durationSeconds ?? song.durationSeconds
+                        let lyric = try await KugouCatalogClient.lyricKRC(
+                            hash: matched.hash, durationMS: max(durationSec, 0) * 1000
+                        )
+                        let lines = parseKugou(wordLyric: lyric.wordLyric, lineLyric: lyric.lineLyric)
+                        guard !lines.isEmpty else { continue }
+                        let hasVerbatim = normalizedText(lyric.wordLyric) != nil
+                            && lines.contains(where: { !$0.syllables.isEmpty })
+                        let shape = hasVerbatim ? "KRC 逐字" : "LRC 逐行"
+                        let candidate = CyanicLyricCandidate(
+                            source: .kugou,
+                            lines: lines,
+                            matchScore: matched.score,
+                            candidateDurationSeconds: matched.durationSeconds,
+                            note: "\(matched.note)（\(shape)）"
+                        )
+                        if hasVerbatim {
+                            return CyanicFetchResult(candidate: candidate, outcome: .responded)
+                        }
+                        if fallbackCandidate == nil {
+                            fallbackCandidate = candidate
+                        }
+                    } catch {
+                        if error is CancellationError || Task.isCancelled {
+                            return CyanicFetchResult(candidate: nil, outcome: .failed)
+                        }
+                        sawFailure = true
+                    }
+                }
+                if let fallbackCandidate {
+                    return CyanicFetchResult(candidate: fallbackCandidate, outcome: .responded)
+                }
+                return CyanicFetchResult(candidate: nil, outcome: sawFailure ? .failed : .empty)
             }
-            let lyric = try await KugouCatalogClient.lyricKRC(
-                hash: hash, durationMS: song.durationSeconds * 1000
-            )
-            let lines = parseKugou(wordLyric: lyric.wordLyric, lineLyric: lyric.lineLyric)
-            guard !lines.isEmpty else {
-                return CyanicFetchResult(candidate: nil, outcome: .empty)
-            }
-            let shape = normalizedText(lyric.wordLyric) != nil ? "KRC 逐字" : "LRC 逐行"
-            let candidate = CyanicLyricCandidate(
-                source: .kugou,
-                lines: lines,
-                matchScore: matchScore,
-                candidateDurationSeconds: candidateDuration,
-                note: "\(matchNote)（\(shape)）"
-            )
-            return CyanicFetchResult(candidate: candidate, outcome: .responded)
         } catch {
             return CyanicFetchResult(candidate: nil, outcome: .failed)
         }
@@ -285,11 +428,12 @@ nonisolated enum CyanicLyricsFetchers {
         return LyricParser.parse(yrc: "", lrc: line)
     }
 
-    private static func bestKugouMatch(
+    private static func bestKugouMatches(
         song: LyricsSongMetadata,
-        tracks: [Track]
-    ) -> (hash: String, score: Double, note: String, durationSeconds: Int?)? {
-        var best: (hash: String, score: Double, note: String, durationSeconds: Int?)?
+        tracks: [Track],
+        limit: Int
+    ) -> [(hash: String, score: Double, note: String, durationSeconds: Int?)] {
+        var scored: [(hash: String, score: Double, note: String, durationSeconds: Int?)] = []
         for track in tracks {
             guard let hash = normalizedText(track.sourceMetadata["hash"]) else { continue }
             let duration = track.durationMS > 0 ? track.durationMS / 1000 : nil
@@ -299,13 +443,12 @@ nonisolated enum CyanicLyricsFetchers {
                 candidateArtists: track.artists.map(\.name),
                 candidateAlbum: track.album.name,
                 candidateDurationSeconds: duration,
-                durationTolerance: 3
+                durationTolerance: 5
             ) else { continue }
-            if best == nil || match.score > best!.score {
-                best = (hash, match.score, "酷狗搜索匹配：\(match.note)", duration)
-            }
+            scored.append((hash, match.score, "酷狗搜索匹配：\(match.note)", duration))
         }
-        return best
+        scored.sort { $0.score > $1.score }
+        return Array(scored.prefix(limit))
     }
 
     // MARK: - AMLL (TTML mirror + raw LYS fallback)
@@ -693,8 +836,12 @@ nonisolated enum CyanicLyricMatching {
         durationTolerance: Int
     ) -> Match? {
         let titleKey = AggregateSearchService.normalized(song.title)
-        guard !titleKey.isEmpty,
-              AggregateSearchService.normalized(candidateTitle) == titleKey else {
+        let candidateTitleKey = AggregateSearchService.normalized(candidateTitle)
+        let coreTitleKey = AggregateSearchService.normalized(coreTitle(song.title))
+        let candidateCoreKey = AggregateSearchService.normalized(coreTitle(candidateTitle))
+        let exactTitle = !titleKey.isEmpty && candidateTitleKey == titleKey
+        let coreMatch = !exactTitle && !coreTitleKey.isEmpty && candidateCoreKey == coreTitleKey
+        guard exactTitle || coreMatch else {
             return nil
         }
         let songIsVariant = variantMarkers.contains {
@@ -705,7 +852,7 @@ nonisolated enum CyanicLyricMatching {
             return nil
         }
 
-        var notes = ["标题相等"]
+        var notes = [exactTitle ? "标题相等" : "主标题相等"]
         let songArtists = artistNames(from: song.artist)
             .map { AggregateSearchService.normalized($0) }
             .filter { !$0.isEmpty }
@@ -753,8 +900,34 @@ nonisolated enum CyanicLyricMatching {
             notes.append("专辑不同")
         }
 
-        let total = min(0.4 + artistCredit + durationCredit + albumCredit, 1.0)
-        return Match(score: total, note: notes.joined(separator: "·"))
+        let total = min(0.4 + artistCredit + durationCredit + albumCredit - (exactTitle ? 0 : 0.05), 1.0)
+        return Match(score: max(total, 0), note: notes.joined(separator: "·"))
+    }
+
+    static func searchKeyword(artist: String, title: String) -> String {
+        let stripped = coreTitle(title)
+        let useTitle = stripped.isEmpty ? title : stripped
+        let trimmedArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedArtist.isEmpty ? useTitle : "\(trimmedArtist) \(useTitle)"
+    }
+
+    /// Strips non-variant decorative suffixes such as `(feat. ...)`,
+    /// `(Remaster)`, `[Explicit]`, or `- 2022 Remastered` so cross-platform
+    /// matches don't fail on formatting differences while variant markers
+    /// (live/dj/remix/伴奏/翻唱) stay checked separately.
+    static func coreTitle(_ title: String) -> String {
+        var result = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let patterns = [
+            #"\s*[\(\[（【](?:feat\.?|ft\.?|with|prod\.?|remaster(?:ed)?|explicit|deluxe|bonus|original|album\s*version|\d{4}\s*版?)[^)\]）】]*[\)\]）】]"#,
+            #"\s*[-–—]\s*(?:remaster(?:ed)?(?:\s*\d{4})?|\d{4}\s*(?:remaster(?:ed)?|版)|explicit).*$"#,
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let range = NSRange(result.startIndex..., in: result)
+                result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
+            }
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Splits a joined artist string ("A,B" / "A/B" / "A、B")

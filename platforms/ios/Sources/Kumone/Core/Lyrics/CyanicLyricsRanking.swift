@@ -39,7 +39,9 @@ nonisolated enum CyanicLyricsRanking {
             let substantive = candidate.lines.filter { isSubstantiveLine($0.text) }
             guard !substantive.isEmpty else { continue }
             let coverage = wordCoverage(substantiveLines: substantive)
-            let tier = tier(forCoverage: coverage)
+            let health = wordTimingHealth(substantiveLines: substantive)
+            let rawTier = tier(forCoverage: coverage)
+            let tier = (rawTier < 2 && health < 0.35) ? 2 : rawTier
             let score = score(
                 candidate: candidate,
                 substantiveLines: substantive,
@@ -51,7 +53,9 @@ nonisolated enum CyanicLyricsRanking {
                 "匹配 \(formatRatio(candidate.matchScore))",
                 "实质行 \(substantive.count)",
             ]
-            if tier == 2 && substantive.contains(where: { !$0.syllables.isEmpty }) {
+            if rawTier < 2 && tier == 2 {
+                noteParts.append("逐字时间轴异常降档")
+            } else if tier == 2 && substantive.contains(where: { !$0.syllables.isEmpty }) {
                 noteParts.append("逐字覆盖过低降档")
             }
             ranked.append(CyanicRankedCandidate(
@@ -113,6 +117,30 @@ nonisolated enum CyanicLyricsRanking {
         if coverage >= 0.85 { return 0 }
         if coverage >= 0.35 { return 1 }
         return 2
+    }
+
+    /// Fraction of syllables whose timing looks genuinely word-by-word
+    /// (positive duration and advancing start times across the line),
+    /// catching fake verbatim payloads where every syllable shares 0ms
+    /// duration or collapses onto one timestamp.
+    static func wordTimingHealth(substantiveLines: [LyricLine]) -> Double {
+        var totalSyllables = 0
+        var healthySyllables = 0
+        for line in substantiveLines where !line.syllables.isEmpty {
+            var lastTime: TimeInterval = -1
+            for syllable in line.syllables {
+                totalSyllables += 1
+                let duration = syllable.endTime - syllable.startTime
+                let hasPositiveDuration = duration > 0.015
+                let advances = syllable.startTime > lastTime + 0.005 || lastTime < 0
+                if hasPositiveDuration && advances {
+                    healthySyllables += 1
+                }
+                lastTime = max(lastTime, syllable.startTime)
+            }
+        }
+        guard totalSyllables > 0 else { return 0 }
+        return Double(healthySyllables) / Double(totalSyllables)
     }
 
     private static func score(
