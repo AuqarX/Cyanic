@@ -308,13 +308,16 @@ struct TrackRow: View, Equatable {
 
     private var rowContent: some View {
         let isFavorite = isLocallyFavorite || isCloudFavorite
-        return HStack(spacing: isPadRegular ? 14 : Theme.Spacing.xl) {
-            if isFavorite {
-                Image(systemName: "star.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .accessibilityLabel("已收藏")
-            } else if !showsArtwork, isCurrent {
+        let leadingPad: CGFloat = isPadRegular ? (style == .search ? 10 : 32) : 22
+        let trailingPad: CGFloat = isPadRegular ? (style == .search ? 10 : 32) : 12
+        let hSpacing: CGFloat = isPadRegular ? 14 : 12
+        let artworkWidth: CGFloat = (style == .search || style == .artist || style == .playlist)
+            ? 50
+            : (isCompact ? compactArtworkSize : 42)
+        let dividerLeading = leadingPad + (showsArtwork ? artworkWidth + hSpacing : 0)
+
+        return HStack(spacing: hSpacing) {
+            if !showsArtwork, isCurrent {
                 PlayingIndicator(animating: isPlayingCurrent)
             }
 
@@ -418,16 +421,28 @@ struct TrackRow: View, Equatable {
                 }
             }
         }
-        // 搜索行内距 10 + 容器 14 = 页边距 24，与
-        // 搜索条左缘对齐；详情行保持 32。
-        .padding(
-            .horizontal,
-            isPadRegular ? (style == .search ? 10 : 32) : Theme.Spacing.lg
-        )
+        .padding(.leading, leadingPad)
+        .padding(.trailing, trailingPad)
         .padding(.vertical, isCompact ? 6 : 5)
         // Fixed row height keeps lazy-stack height estimation exact,
         // preventing scroll-offset jumps in long lists (#3).
         .frame(height: rowHeight)
+        .overlay(alignment: .leading) {
+            if isFavorite {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, isPadRegular ? 12 : 6)
+                    .accessibilityLabel("已收藏")
+            }
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.primary.opacity(0.08))
+                .frame(height: 0.5)
+                .padding(.leading, dividerLeading)
+                .padding(.trailing, trailingPad)
+        }
         .opacity(isPlayable ? 1 : 0.45)
         .background(
             RoundedRectangle(cornerRadius: style == .artist ? Theme.Radius.large : Theme.Radius.standard, style: .continuous)
