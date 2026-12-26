@@ -1626,13 +1626,15 @@ private final class DiscoverColdStartTopGate {
 
 struct DiscoverView: View {
     @State private var model = DiscoverViewModel.shared
-    @State private var home = HomeViewModel.shared
+    @State private var wyHome = HomeViewModel.shared
+    @State private var txHome = HomeViewModel.txShared
     /// 订阅插件 bootstrap 翻转（与推荐页同口径）：task id
     /// 里的 isBootstrapped 读数靠此订阅在落定时重算，
     /// 冷启动落定后自动重跑加载、不等其他失效顺带。
     @ObservedObject private var pluginManager = PluginManager.shared
-    @Environment(SettingsManager.self) private var settings
     @Environment(AccountStore.self) private var account
+    private var qqMusic: QQMusicSessionStore { QQMusicSessionStore.shared }
+    @State private var plazaPlatformInitialized = false
     /// 播放状态直读 @Observable 的 PlayerService（#139 批 4，
     /// 计算属性 player 见下）；按读追踪，未读属性变化不陪跑。
     private var favorites = FavoritesStore.shared
@@ -1666,36 +1668,35 @@ struct DiscoverView: View {
     @State private var dynamicsGeneration = 0
 
     private var player: PlayerService { PlayerService.shared }
-    private var isNetEaseCharts: Bool {
-        home.activeMode == .netease || home.activePlatform == .wy
+
+    private var visiblePlatforms: [LXCatalogPlatform] {
+        var platforms: [LXCatalogPlatform] = []
+        if account.isLoggedIn { platforms.append(.wy) }
+        if qqMusic.isLoggedIn { platforms.append(.tx) }
+        if platforms.isEmpty { platforms.append(.wy) }
+        return platforms
     }
 
-    /// 首页数据是否仍在落地（核心区或补充区未跑完）：发现页
-    /// 板块据此决定占位还是收起，避免数据到了才插入顶开
-    /// 下方内容（#123）。
-    private var homeDataPending: Bool {
-        // 只认加载中/未开始为 pending：首页 .error 终态时
-        // 板块收起，不让骨架永驻（#123 复核修正）。
-        home.state == .loading || home.state == .idle
-            || home.corePending || home.deferredPending
-    }
+    private var showsNetEase: Bool { visiblePlatforms.contains(.wy) }
+    private var showsQQ: Bool { visiblePlatforms.contains(.tx) }
 
-    // 分区级占位判据：各板块只等自己分区的 pending，
-    // 已落地分区不再陪最慢分区一起骨架（整页
-    // homeDataPending 保留给整页语义处）。
+    // 分区级占位判据：各板块只等已登录平台里自己分区的 pending。
     private var chartsPending: Bool {
-        !sectionsMounted || home.isPending(.toplists) || home.isPending(.chartPreviews)
+        !sectionsMounted
+            || (showsNetEase && (wyHome.isPending(.toplists) || wyHome.isPending(.chartPreviews)))
+            || (showsQQ && (txHome.isPending(.toplists) || txHome.isPending(.chartPreviews)))
     }
 
     private var newReleasesPending: Bool {
-        // 网易（含 LX 网易）新歌首发绑新碟分区；LX 非网易
-        // 新歌速递与排行榜预览同路产出，同绑 .chartPreviews。
         !sectionsMounted
-            || (isNetEaseCharts ? home.isPending(.albums) : home.isPending(.chartPreviews))
+            || (showsNetEase && wyHome.isPending(.albums))
+            || (showsQQ && txHome.isPending(.chartPreviews))
     }
 
     private var hotArtistsPending: Bool {
-        !sectionsMounted || home.isPending(.artists)
+        !sectionsMounted
+            || (showsNetEase && wyHome.isPending(.artists))
+            || (showsQQ && txHome.isPending(.artists))
     }
 
     /// 与真实板块等高的占位（#123）：标题用真实文案，内容区
@@ -1703,7 +1704,7 @@ struct DiscoverView: View {
     private func shelfPlaceholder(title: LocalizedStringKey, contentHeight: CGFloat) -> some View {
         SkeletonTimelineScope {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            HomeSectionHeader(title: title, platforms: [home.activePlatform])
+            HomeSectionHeader(title: title, platforms: visiblePlatforms)
             SkeletonView(cornerRadius: Theme.Radius.standard)
                 .frame(height: contentHeight - 8)
                 .padding(.horizontal, Theme.Layout.contentInset)
@@ -1715,7 +1716,7 @@ struct DiscoverView: View {
     private var chartsPlaceholder: some View {
         SkeletonTimelineScope {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            HomeSectionHeader(title: "排行榜", platforms: [home.activePlatform])
+            HomeSectionHeader(title: "排行榜", platforms: visiblePlatforms)
             SkeletonView(cornerRadius: Theme.Radius.standard)
                 .frame(height: 240)
                 .padding(.horizontal, Theme.Layout.contentInset)
@@ -1819,42 +1820,82 @@ struct DiscoverView: View {
         // 滚动帧重算）。
         .tabRootHeader(title: "发现")
         .refreshable {
-            // 三路并行（#137 A8）：广场/主页/动态同时启动，
-            // 转圈时长取三者最长而非串行之和；主页一路
-            // 改转圈解耦（核心齐或 2s 预算），转圈 =
-            // max(广场, 动态, 核心预算)，慢分区后台续跑。
-            async let plaza: Void = model.refresh()
+            // 多平台与广场/动态并行刷新。
+            // 任务组子任务不继承主线程隔离：模型、账号态、平台开关
+            // 先在主线程取好；动态刷新走 async let（与改造前同口径）。
+            let plazaModel = model
+            let wyModel = wyHome
+            let txModel = txHome
+            let loggedIn = account.isLoggedIn
+            let includeWY = showsNetEase
+            let includeTX = showsQQ
             async let dynamics: Void = loadDynamics(force: true)
-            await home.reloadForRefresh(loggedIn: account.isLoggedIn,
-                                        mode: settings.homeRecommendationMode,
-                                        platform: settings.homeRecommendationPlatform)
-            await plaza
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await plazaModel.refresh() }
+                if includeWY {
+                    group.addTask {
+                        await wyModel.reloadForRefresh(loggedIn: loggedIn,
+                                                       mode: .netease,
+                                                       platform: .wy)
+                    }
+                }
+                if includeTX {
+                    group.addTask {
+                        await txModel.reloadForRefresh(loggedIn: loggedIn,
+                                                       mode: .lx,
+                                                       platform: .tx)
+                    }
+                }
+            }
             await dynamics
         }
-        .task(id: "\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)-\(LXCatalogPlatform.wy.isPluginAvailable)-\(LXCatalogPlatform.tx.isPluginAvailable)-\(pluginManager.isBootstrapped)") {
+        .task(id: "\(account.isLoggedIn)-\(qqMusic.isLoggedIn)-\(LXCatalogPlatform.wy.isPluginAvailable)-\(LXCatalogPlatform.tx.isPluginAvailable)-\(pluginManager.isBootstrapped)") {
             // 首帧只渲染占位，下一帧挂载重板块（#123）：
             // 切 tab 时旧页即时让位，不等整页构建。
             await Task.yield()
             sectionsMounted = true
-            model.followHome(platform: settings.homeRecommendationPlatform,
-                             mode: settings.homeRecommendationMode.rawValue)
+            if !plazaPlatformInitialized {
+                plazaPlatformInitialized = true
+                if !visiblePlatforms.contains(model.platform),
+                   let fallback = visiblePlatforms.first {
+                    model.followHome(platform: fallback,
+                                     mode: fallback == .wy ? "netease" : "lx")
+                }
+            }
             model.loadQQCategoriesIfNeeded()
-            async let plaza: Void = model.load(category: model.category)
-            await home.load(loggedIn: account.isLoggedIn,
-                            mode: settings.homeRecommendationMode,
-                            platform: settings.homeRecommendationPlatform)
-            await plaza
+            // 任务组子任务不继承主线程隔离：先在主线程取好模型与参数。
+            let plazaModel = model
+            let plazaCategory = model.category
+            let wyModel = wyHome
+            let txModel = txHome
+            let loggedIn = account.isLoggedIn
+            let includeWY = showsNetEase
+            let includeTX = showsQQ
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await plazaModel.load(category: plazaCategory) }
+                if includeWY {
+                    group.addTask {
+                        await wyModel.load(loggedIn: loggedIn,
+                                           mode: .netease,
+                                           platform: .wy)
+                    }
+                }
+                if includeTX {
+                    group.addTask {
+                        await txModel.load(loggedIn: loggedIn,
+                                           mode: .lx,
+                                           platform: .tx)
+                    }
+                }
+            }
             refreshChartCaches()
             refreshFavoriteSnapshots()
-            // 插件装回后动态为空时强制重拉（阶段4）：
-            // 非 force 路径在 dynamicsLoaded 后直接
-            // 返回，装回插件不会自动补动态。
             await loadDynamics(force: dynamics.isEmpty)
         }
-        .onChange(of: home.toplists) { _, _ in refreshChartCaches() }
-        .onChange(of: home.chartPreviews) { _, _ in refreshChartCaches() }
-        .onChange(of: home.lxToplists) { _, _ in refreshChartCaches() }
-        .onChange(of: home.lxChartPreviews) { _, _ in refreshChartCaches() }
+        .onChange(of: wyHome.toplists) { _, _ in refreshChartCaches() }
+        .onChange(of: wyHome.chartPreviews) { _, _ in refreshChartCaches() }
+        .onChange(of: txHome.lxToplists) { _, _ in refreshChartCaches() }
+        .onChange(of: txHome.lxChartPreviews) { _, _ in refreshChartCaches() }
         .onChange(of: notInterested.playlistKeys) { _, _ in refreshChartCaches() }
         .onChange(of: model.contentGeneration) { _, _ in
             refreshFavoriteSnapshots()
@@ -1921,12 +1962,8 @@ struct DiscoverView: View {
     /// 云模式/网易云平台/搜索源平台）显示网易云。
     /// 两平台数据仍一并加载，切平台即时切换展示，
     /// 不串数据。
-    private var dynamicsPlatform: LXCatalogPlatform {
-        home.activePlatform == .tx ? .tx : .wy
-    }
-
     private var filteredDynamics: [MusicDynamicItem] {
-        dynamics.filter { $0.platform == dynamicsPlatform }.filter { item in
+        dynamics.filter { visiblePlatforms.contains($0.platform) }.filter { item in
             switch item.menu {
             case .netEaseAlbum(let album):
                 return !notInterested.isAlbumFiltered(platform: .wy, id: String(album.id))
@@ -1941,9 +1978,7 @@ struct DiscoverView: View {
 
     private var dynamicsSection: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            // fix171：标题「音乐动态」，平台标识跟随
-            // 当前登录平台一枚，数据同平台切换。
-            HomeSectionHeader(title: "音乐动态", platforms: [dynamicsPlatform])
+            HomeSectionHeader(title: "音乐动态", platforms: visiblePlatforms)
             if !dynamicsLoaded {
                 HStack(spacing: Theme.Spacing.md) {
                     ProgressView()
@@ -1959,8 +1994,8 @@ struct DiscoverView: View {
                 .padding(.leading, Theme.Layout.contentInset)
                 .padding(.vertical, Theme.Spacing.xs)
             } else if filteredDynamics.isEmpty {
-                Text(!dynamicsPlatform.isPluginAvailable
-                    ? "启用\(dynamicsPlatform.displayName)插件后显示动态"
+                Text(!visiblePlatforms.contains(where: \.isPluginAvailable)
+                    ? "启用音乐平台插件后显示动态"
                     : "暂时没有获取到新歌与新专辑动态")
                     .font(AppFont.font(size: 13))
                     .foregroundStyle(.secondary)
@@ -2290,13 +2325,13 @@ struct DiscoverView: View {
     // MARK: - 排行榜（三卡横滑）
 
     private var hasCharts: Bool {
-        isNetEaseCharts ? !netEaseCharts.isEmpty : !lxCharts.isEmpty
+        (showsNetEase && !netEaseCharts.isEmpty) || (showsQQ && !lxCharts.isEmpty)
     }
 
     private var chartsSection: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            HomeSectionHeader(title: "排行榜", platforms: [home.activePlatform]) {
-                if isNetEaseCharts {
+            HomeSectionHeader(title: "排行榜", platforms: visiblePlatforms) {
+                if showsNetEase {
                     NavigationLink(value: Destination.toplists) {
                         Text("查看全部")
                             .font(AppFont.font(size: 13, weight: .medium))
@@ -2334,11 +2369,12 @@ struct DiscoverView: View {
     private func chartCardStack(columnWidth: CGFloat, spacing: CGFloat) -> some View {
         LazyHStack(alignment: .top, spacing: spacing) {
             Color.clear.frame(width: max(0, Theme.Layout.contentInset - 12), height: 1)
-            if isNetEaseCharts {
+            if showsNetEase {
                 ForEach(netEaseCharts) { chart in
                     netEaseChartCard(chart, width: columnWidth)
                 }
-            } else {
+            }
+            if showsQQ {
                 ForEach(lxCharts, id: \.compositeKey) { chart in
                     lxChartCard(chart, width: columnWidth)
                 }
@@ -2368,7 +2404,7 @@ struct DiscoverView: View {
             .buttonStyle(.plain)
             .collectionContextMenu(.toplist(chart))
             let currentKey = player.currentTrack?.playbackKey
-            ForEach(Array((home.chartPreviews[chart.id] ?? []).prefix(3).enumerated()),
+            ForEach(Array((wyHome.chartPreviews[chart.id] ?? []).prefix(3).enumerated()),
                     id: \.offset) { index, track in
                 RankedTrackRow(
                     track: track, rank: index + 1, coverSize: 48,
@@ -2403,7 +2439,7 @@ struct DiscoverView: View {
             .buttonStyle(.plain)
             .collectionContextMenu(.lxPlaylist(chart))
             let currentKey = player.currentTrack?.playbackKey
-            ForEach(Array((home.lxChartPreviews[chart.id] ?? []).prefix(3).enumerated()),
+            ForEach(Array((txHome.lxChartPreviews[chart.id] ?? []).prefix(3).enumerated()),
                     id: \.offset) { index, track in
                 RankedTrackRow(
                     track: track, rank: index + 1, coverSize: 48,
@@ -2422,19 +2458,19 @@ struct DiscoverView: View {
 
     private func refreshChartCaches() {
         let wanted: [Int] = [3_778_678, 19_723_756, 3_779_629]
-        var charts = wanted.compactMap { id in home.officialCharts.first { $0.id == id } }
+        var charts = wanted.compactMap { id in wyHome.officialCharts.first { $0.id == id } }
         if charts.isEmpty {
-            charts = Array(home.officialCharts.prefix(3))
+            charts = Array(wyHome.officialCharts.prefix(3))
         }
         netEaseCharts = charts
-        lxCharts = Array(home.lxOfficialCharts.prefix(3))
+        lxCharts = Array(txHome.lxOfficialCharts.prefix(3))
         prefetchChartCovers()
     }
 
     private func prefetchChartCovers() {
         var rowURLs: [URL] = []
-        rowURLs += home.chartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(256) }
-        rowURLs += home.lxChartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(256) }
+        rowURLs += wyHome.chartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(256) }
+        rowURLs += txHome.lxChartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(256) }
         ImageCache.prefetch(urls: rowURLs, maxPixelSize: 256)
     }
 
@@ -2458,7 +2494,7 @@ struct DiscoverView: View {
         if !tracks.isEmpty {
             chartFullTracks[chart.id] = tracks
         }
-        return tracks.isEmpty ? (home.chartPreviews[chart.id] ?? []) : tracks
+        return tracks.isEmpty ? (wyHome.chartPreviews[chart.id] ?? []) : tracks
     }
 
     private func playLXChartTrack(chart: LXPlaylistSummary, track: Track) {
@@ -2479,52 +2515,54 @@ struct DiscoverView: View {
         if !tracks.isEmpty {
             lxChartFullTracks[chart.id] = tracks
         }
-        return tracks.isEmpty ? (home.lxChartPreviews[chart.id] ?? []) : tracks
+        return tracks.isEmpty ? (txHome.lxChartPreviews[chart.id] ?? []) : tracks
     }
 
     // MARK: - 新歌首发
 
     private var filteredNewAlbums: [AlbumSummary] {
-        home.newAlbums.filter {
+        wyHome.newAlbums.filter {
             !notInterested.isAlbumFiltered(platform: .wy, id: String($0.id))
         }
     }
 
     private var filteredLXNewAlbums: [LXCatalogService.LXAlbumSummary] {
-        home.lxNewAlbums.filter { album in
+        txHome.lxNewAlbums.filter { album in
             let id = album.id.isEmpty ? "name:\(album.name)" : album.id
             return !notInterested.isAlbumFiltered(platform: album.source, id: id)
         }
     }
 
     private var filteredLXNewSongs: [Track] {
-        notInterested.filterTracks(home.lxNewSongs)
+        notInterested.filterTracks(txHome.lxNewSongs)
     }
 
     private var hasNewReleases: Bool {
-        isNetEaseCharts
-            ? !filteredNewAlbums.isEmpty
-            : (!filteredLXNewAlbums.isEmpty || !filteredLXNewSongs.isEmpty)
+        (showsNetEase && !filteredNewAlbums.isEmpty)
+            || (showsQQ && (!filteredLXNewAlbums.isEmpty || !filteredLXNewSongs.isEmpty))
     }
 
     private var newReleasesSection: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            HomeSectionHeader(title: "新歌首发", platforms: [home.activePlatform])
+            HomeSectionHeader(title: "新歌首发", platforms: visiblePlatforms)
             HorizontalShelfRow(rowHeight: 196) {
-                if isNetEaseCharts {
+                if showsNetEase {
                     ForEach(Array(filteredNewAlbums.enumerated()), id: \.element.id) { index, album in
                         netEaseAlbumCard(album)
-                            .onAppear { prefetchNewReleaseWindow(from: index) }
+                            .onAppear { prefetchNewReleaseWindow(from: index, isNetEase: true) }
                     }
-                } else if !filteredLXNewAlbums.isEmpty {
-                    ForEach(Array(filteredLXNewAlbums.enumerated()), id: \.element.id) { index, album in
-                        lxAlbumCard(album)
-                            .onAppear { prefetchNewReleaseWindow(from: index) }
-                    }
-                } else {
-                    ForEach(Array(filteredLXNewSongs.enumerated()), id: \.offset) { index, track in
-                        lxNewSongCard(track)
-                            .onAppear { prefetchNewReleaseWindow(from: index) }
+                }
+                if showsQQ {
+                    if !filteredLXNewAlbums.isEmpty {
+                        ForEach(Array(filteredLXNewAlbums.enumerated()), id: \.element.id) { index, album in
+                            lxAlbumCard(album)
+                                .onAppear { prefetchNewReleaseWindow(from: index, isNetEase: false) }
+                        }
+                    } else {
+                        ForEach(Array(filteredLXNewSongs.enumerated()), id: \.offset) { index, track in
+                            lxNewSongCard(track)
+                                .onAppear { prefetchNewReleaseWindow(from: index, isNetEase: false) }
+                        }
                     }
                 }
             }
@@ -2533,8 +2571,8 @@ struct DiscoverView: View {
 
     /// 新歌首发窗口预取（#137）：当前卡之后 12 张
     /// 封面提前进缓存，横滑不闪块。
-    private func prefetchNewReleaseWindow(from index: Int) {
-        if isNetEaseCharts {
+    private func prefetchNewReleaseWindow(from index: Int, isNetEase: Bool) {
+        if isNetEase {
             let urls = filteredNewAlbums.dropFirst(index + 1).prefix(12)
                 .compactMap { $0.picUrl?.resizedImageURL(480) }
             ImageCache.prefetch(urls: urls, maxPixelSize: 480, urgent: true)
@@ -2644,7 +2682,7 @@ struct DiscoverView: View {
     private var plazaSection: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
             HomeSectionHeader(title: "歌单广场", platforms: [model.platform]) {
-                HStack(spacing: Theme.Spacing.xl) {
+                HStack(spacing: Theme.Spacing.md) {
                     if !filteredPlazaTracks.isEmpty {
                         Text("\(filteredPlazaTracks.count) 首")
                             .font(AppFont.font(.caption))
@@ -2654,6 +2692,7 @@ struct DiscoverView: View {
                             .font(AppFont.font(.caption))
                             .foregroundStyle(.secondary)
                     }
+                    plazaPlatformSwitchButton
                     shuffleButton
                 }
             }
@@ -2671,6 +2710,28 @@ struct DiscoverView: View {
                 }
             plazaContent
         }
+    }
+
+    private var plazaPlatformSwitchButton: some View {
+        let nextPlatform: LXCatalogPlatform = model.platform == .tx ? .wy : .tx
+        return Button {
+            Haptics.tap()
+            let nextMode = nextPlatform == .wy ? "netease" : "lx"
+            model.followHome(platform: nextPlatform, mode: nextMode)
+        } label: {
+            HStack(spacing: 4) {
+                PlatformGlyph(platform: nextPlatform, size: 11)
+                Text(nextPlatform == .tx ? "切 QQ" : "切网易")
+                    .font(AppFont.font(size: 12.5, weight: .medium))
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.primary.opacity(0.06), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("切换歌单广场平台")
     }
 
     /// 「换一批」（build130）：复用模型轮换刷新
@@ -2847,15 +2908,15 @@ struct DiscoverView: View {
     // MARK: - 热门歌手
 
     private var hasHotArtists: Bool {
-        isNetEaseCharts ? !home.topArtists.isEmpty : !home.lxHotArtists.isEmpty
+        (showsNetEase && !wyHome.topArtists.isEmpty) || (showsQQ && !txHome.lxHotArtists.isEmpty)
     }
 
     private var hotArtistsSection: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            HomeSectionHeader(title: "热门歌手", platforms: [home.activePlatform])
+            HomeSectionHeader(title: "热门歌手", platforms: visiblePlatforms)
             HorizontalShelfRow(rowHeight: 108) {
-                if isNetEaseCharts {
-                    ForEach(Array(home.topArtists.enumerated()), id: \.element.id) { index, artist in
+                if showsNetEase {
+                    ForEach(Array(wyHome.topArtists.enumerated()), id: \.element.id) { index, artist in
                         NavigationLink(value: Destination.artist(artist.id, seedName: artist.name, seedAvatarURL: artist.picUrl?.resizedImageURL(512))) {
                             ArtistCircleCell(
                                 name: artist.name,
@@ -2867,10 +2928,11 @@ struct DiscoverView: View {
                         }
                         .buttonStyle(.plain)
                         .artistContextMenu(netEaseArtistMenuModel(artist))
-                        .onAppear { prefetchHotArtistWindow(from: index) }
+                        .onAppear { prefetchHotArtistWindow(from: index, isNetEase: true) }
                     }
-                } else {
-                    ForEach(Array(home.lxHotArtists.enumerated()), id: \.element.id) { index, artist in
+                }
+                if showsQQ {
+                    ForEach(Array(txHome.lxHotArtists.enumerated()), id: \.element.id) { index, artist in
                         let destination = Destination.lxArtist(
                             source: artist.source, name: artist.name,
                             avatarURL: artist.avatarURL,
@@ -2886,7 +2948,7 @@ struct DiscoverView: View {
                         }
                         .buttonStyle(.plain)
                         .artistContextMenu(lxArtistMenuModel(artist, destination: destination))
-                        .onAppear { prefetchHotArtistWindow(from: index) }
+                        .onAppear { prefetchHotArtistWindow(from: index, isNetEase: false) }
                     }
                 }
             }
@@ -2895,13 +2957,13 @@ struct DiscoverView: View {
 
     /// 热门歌手窗口预取（#137）：当前格之后 12 个
     /// 头像提前进缓存，横滑不闪块。
-    private func prefetchHotArtistWindow(from index: Int) {
-        if isNetEaseCharts {
-            let urls = home.topArtists.dropFirst(index + 1).prefix(12)
+    private func prefetchHotArtistWindow(from index: Int, isNetEase: Bool) {
+        if isNetEase {
+            let urls = wyHome.topArtists.dropFirst(index + 1).prefix(12)
                 .compactMap { $0.picUrl?.resizedImageURL(256) }
             ImageCache.prefetch(urls: urls, maxPixelSize: 256, urgent: true)
         } else {
-            let urls = home.lxHotArtists.dropFirst(index + 1).prefix(12)
+            let urls = txHome.lxHotArtists.dropFirst(index + 1).prefix(12)
                 .compactMap { $0.avatarURL?.resizedImageURL(256) }
             ImageCache.prefetch(urls: urls, maxPixelSize: 256, urgent: true)
         }

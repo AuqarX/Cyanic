@@ -5,7 +5,12 @@ import SwiftUI
 @Observable
 final class HomeViewModel {
     /// Shared so the loaded page survives sidebar switches (no skeleton flash).
-    static let shared = HomeViewModel()
+    static let shared = HomeViewModel(preferredPlatform: .wy)
+    static let txShared = HomeViewModel(preferredPlatform: .tx)
+
+    static func forPlatform(_ platform: LXCatalogPlatform) -> HomeViewModel {
+        platform == .tx ? txShared : shared
+    }
 
     enum State: Equatable {
         case idle, loading, loaded
@@ -277,32 +282,52 @@ final class HomeViewModel {
     private static let didPerformInstallRefreshKey = "moumusic.home.didPerformInstallRefresh.v2"
     @ObservationIgnored private let recommendationCache = HomeRecommendationCache.shared
 
-    init() {
+    init(preferredPlatform: LXCatalogPlatform? = nil) {
+        // 推荐页双平台分区：wy/tx 各持一个模型。带平台偏好的模型只认
+        // 自己平台的快照（tx 模型不走快照预热，等 load 落地），不读
+        // 全局 homeRecommendationMode/Platform，避免另一平台的快照或
+        // 平台状态串进本分区。
+        if preferredPlatform == .tx {
+            activeMode = .lx
+            activePlatform = .tx
+            return
+        }
         // 冷启动预热：上次会话的磁盘快照在首帧前直接上屏，
         // 网络刷新随后在后台进行（load() 会按真实请求键对账：
         // 键一致则无缝续用，键不一致则换上对应快照或骨架）。
-        if let (key, snapshot) = recommendationCache.lastSnapshot(), snapshot.hasContent,
-           key.mode == SettingsManager.shared.homeRecommendationMode.rawValue,
-           key.mode == HomeRecommendationMode.netease.rawValue
-               || key.platform == SettingsManager.shared.homeRecommendationPlatform.rawValue {
-            activeMode = HomeRecommendationMode(rawValue: key.mode) ?? .netease
-            activePlatform = activeMode == .netease
-                ? .wy
-                : (LXCatalogPlatform(rawValue: key.platform) ?? .wy)
-            // 插件启动已落定且该平台无插件时不预载
-            // 快照（阶段4：旧内容不得冒充可用）；启动
-            // 未落定时无法判定，保留预载，load 入口
-            // 的可用性门为准、落空态前清内容。
-            guard !PluginManager.shared.isBootstrapped
-                || activePlatform.isPluginAvailable else { return }
-            apply(snapshot)
-            lastLoadedAt = snapshot.savedAt
-            StartupTiming.mark("缓存快照上屏")
-            // 封面预取改首帧后入队：init 只做快照解码+
-            // apply 这一件首帧必需事，预取不占首帧前主线程。
-            Task { @MainActor [weak self] in
-                await StartupTiming.waitForFirstFrame()
-                self?.prefetchHomeCovers()
+        if let (key, snapshot) = recommendationCache.lastSnapshot(), snapshot.hasContent {
+            let matches: Bool
+            if let preferredPlatform {
+                // 带偏好的模型（推荐页分区）：只认网易云快照。
+                matches = preferredPlatform == .wy
+                    ? key.mode == HomeRecommendationMode.netease.rawValue
+                    : key.mode == HomeRecommendationMode.lx.rawValue
+                        && key.platform == preferredPlatform.rawValue
+            } else {
+                matches = key.mode == SettingsManager.shared.homeRecommendationMode.rawValue
+                    && (key.mode == HomeRecommendationMode.netease.rawValue
+                        || key.platform == SettingsManager.shared.homeRecommendationPlatform.rawValue)
+            }
+            if matches {
+                activeMode = HomeRecommendationMode(rawValue: key.mode) ?? .netease
+                activePlatform = activeMode == .netease
+                    ? .wy
+                    : (LXCatalogPlatform(rawValue: key.platform) ?? .wy)
+                // 插件启动已落定且该平台无插件时不预载
+                // 快照（阶段4：旧内容不得冒充可用）；启动
+                // 未落定时无法判定，保留预载，load 入口
+                // 的可用性门为准、落空态前清内容。
+                guard !PluginManager.shared.isBootstrapped
+                    || activePlatform.isPluginAvailable else { return }
+                apply(snapshot)
+                lastLoadedAt = snapshot.savedAt
+                StartupTiming.mark("缓存快照上屏")
+                // 封面预取改首帧后入队：init 只做快照解码+
+                // apply 这一件首帧必需事，预取不占首帧前主线程。
+                Task { @MainActor [weak self] in
+                    await StartupTiming.waitForFirstFrame()
+                    self?.prefetchHomeCovers()
+                }
             }
         }
     }
@@ -2957,12 +2982,93 @@ private func recommendShelfItems(radar: [HomeViewModel.RadarPlaylist],
 
 struct HomeView: View {
     @Environment(AccountStore.self) private var account
+    private var qqMusic: QQMusicSessionStore { QQMusicSessionStore.shared }
+
+    private var visiblePlatforms: [LXCatalogPlatform] {
+        var platforms: [LXCatalogPlatform] = []
+        if account.isLoggedIn { platforms.append(.wy) }
+        if qqMusic.isLoggedIn { platforms.append(.tx) }
+        if platforms.isEmpty { platforms.append(.wy) }
+        return platforms
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            ScrollView {
+                // 单个 LazyVStack 直挂 ScrollView（审计 #6）：
+                // 不再 ScrollView > VStack > LazyVStack 嵌套打折。
+                LazyVStack(alignment: .leading, spacing: Theme.Spacing.none) {
+                    ForEach(visiblePlatforms, id: \.self) { platform in
+                        if platform != visiblePlatforms.first {
+                            Divider()
+                                .opacity(0.35)
+                                .padding(.horizontal, Theme.Layout.contentInset)
+                                .padding(.top, Theme.Spacing.xxl)
+                                .padding(.bottom, Theme.Spacing.md)
+                        }
+                        HomePlatformSectionView(
+                            platform: platform,
+                            model: HomeViewModel.forPlatform(platform),
+                            width: proxy.size.width,
+                            showMacPicker: platform == visiblePlatforms.first
+                        )
+                    }
+                    PlayerClearanceSpacer()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                // Blank space below short content belongs to the
+                // scroll content too, so dragging there still scrolls
+                // and pulls to refresh.
+                .frame(minHeight: proxy.size.height, alignment: .top)
+                .contentShape(Rectangle())
+            }
+            .scrollBounceBehavior(.always)
+            // 自绘大标题头：标题贴状态栏下方（原顶栏按钮行位），
+            // 滚动折叠为居中小标题栏；顶栏不再放切换平台与
+            // 头像入口（平台切换保留在搜索页与「我的」页）。
+            // 折叠进度状态在 TabRootHeaderModifier 内部（子树
+            // 隔离），本页 body 不随滚动帧重算。
+            .tabRootHeader(title: "推荐")
+        }
+        .refreshable {
+            // 转圈与分区完成解耦：核心分区齐或 2s 预算
+            // 即停，慢分区后台落地逐区替换等高占位，
+            // 不再等补充区全部落地才停转圈。
+            // 任务组子任务不继承主线程隔离：先把要喂的值
+            // 在主线程取好，闭包里只捕获值/可发送模型。
+            let loggedIn = account.isLoggedIn
+            let targets = visiblePlatforms.map { platform in
+                (model: HomeViewModel.forPlatform(platform),
+                 mode: platform == .wy ? HomeRecommendationMode.netease : .lx,
+                 platform: platform)
+            }
+            await withTaskGroup(of: Void.self) { group in
+                for target in targets {
+                    group.addTask {
+                        await target.model.reloadForRefresh(
+                            loggedIn: loggedIn,
+                            mode: target.mode,
+                            platform: target.platform
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct HomePlatformSectionView: View {
+    let platform: LXCatalogPlatform
+    @Bindable var model: HomeViewModel
+    let width: CGFloat
+    let showMacPicker: Bool
+
+    @Environment(AccountStore.self) private var account
     @Environment(SettingsManager.self) private var settings
     /// 订阅插件注册落定（fix170）：isBootstrapped 翻转
     /// 须驱动 homeTaskID 重跑与占位/空态判定刷新，
     /// 直读 shared 单例不产生订阅。
     @ObservedObject private var pluginManager = PluginManager.shared
-    @State private var model = HomeViewModel.shared
     /// 播放状态直读 @Observable 的 PlayerService（#139 批 4，
     /// 计算属性 player 见下）：按读追踪，progress/歌词等
     /// 未读属性变化不触发本页重算。
@@ -3004,56 +3110,30 @@ struct HomeView: View {
 
     private var player: PlayerService { PlayerService.shared }
 
+    private var targetMode: HomeRecommendationMode {
+        platform == .wy ? .netease : .lx
+    }
+
+    private var targetPlatform: LXCatalogPlatform {
+        platform
+    }
+
     var body: some View {
-        GeometryReader { proxy in
-            ScrollView {
-                // 单个 LazyVStack 直挂 ScrollView（审计 #6）：
-                // 不再 ScrollView > VStack > LazyVStack 嵌套打折。
-                LazyVStack(alignment: .leading, spacing: Theme.Spacing.none) {
-                    standardHomeBody(width: proxy.size.width)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                // Blank space below short content belongs to the
-                // scroll content too, so dragging there still scrolls
-                // and pulls to refresh.
-                .frame(minHeight: proxy.size.height, alignment: .top)
-                .contentShape(Rectangle())
+        standardHomeBody(width: width)
+            .task(id: homeTaskID) {
+                await loadCurrentHome()
             }
-            .scrollBounceBehavior(.always)
-            // 自绘大标题头：标题贴状态栏下方（原顶栏按钮行位），
-            // 滚动折叠为居中小标题栏；顶栏不再放切换平台与
-            // 头像入口（平台切换保留在搜索页与「我的」页）。
-            // 折叠进度状态在 TabRootHeaderModifier 内部（子树
-            // 隔离），本页 body 不随滚动帧重算。
-            .tabRootHeader(title: "推荐")
-        }
-        .task(id: homeTaskID) {
-            await loadCurrentHome()
-        }
-        .onAppear {
-            // 首帧先出：先标记首屏首帧（打点推迟到下一轮 runloop，
-            // 确保帧已上屏），网络刷新在 loadCurrentHome 里等首帧
-            // 之后才启动，不与首帧渲染抢主线程。加载触发统一走
-            // .task(id: homeTaskID)（出现与键变化都会跑），
-            // 不再在 onAppear 里重复触发一轮。
-            StartupTiming.markFirstFrame()
-            // 关注歌手派生与官方补拉在子视图内随其出现
-            // 执行（perf fix 2.14）。
-        }
-        .refreshable {
-            // 转圈与分区完成解耦：核心分区齐或 2s 预算
-            // 即停，慢分区后台落地逐区替换等高占位，
-            // 不再等补充区全部落地才停转圈。
-            await loadCurrentHome(force: true, forRefresh: true)
-        }
-        .onChange(of: lxShelfCacheKey) { _, _ in refreshLXShelfPlaylists() }
-        .onChange(of: notInterested.playlistKeys) { _, _ in refreshLXShelfPlaylists() }
+            .onAppear {
+                StartupTiming.markFirstFrame()
+            }
+            .onChange(of: lxShelfCacheKey) { _, _ in refreshLXShelfPlaylists() }
+            .onChange(of: notInterested.playlistKeys) { _, _ in refreshLXShelfPlaylists() }
     }
 
     private var homeTaskID: String {
         // 插件在场位并入任务键（阶段4）：装/停
         // 插件回来自动重拉，不停在无插件空态。
-        return "music-\(account.isLoggedIn)-\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)-\(LXCatalogPlatform.wy.isPluginAvailable)-\(LXCatalogPlatform.tx.isPluginAvailable)-\(pluginManager.isBootstrapped)"
+        return "music-\(platform.rawValue)-\(account.isLoggedIn)-\(QQMusicSessionStore.shared.isLoggedIn)-\(platform.isPluginAvailable)-\(pluginManager.isBootstrapped)"
     }
 
     @ViewBuilder
@@ -3081,12 +3161,12 @@ struct HomeView: View {
             // 下拉刷新转圈解耦：核心分区齐或 2s 预算即
             // 停转圈，慢分区后台续跑逐区替换占位。
             await model.reloadForRefresh(loggedIn: account.isLoggedIn,
-                                         mode: settings.homeRecommendationMode,
-                                         platform: settings.homeRecommendationPlatform)
+                                         mode: targetMode,
+                                         platform: targetPlatform)
         } else if force {
             await model.reload(loggedIn: account.isLoggedIn,
-                               mode: settings.homeRecommendationMode,
-                               platform: settings.homeRecommendationPlatform)
+                               mode: targetMode,
+                               platform: targetPlatform)
         } else {
             // 冷启动/切回首页时先等首帧上屏再发网络请求：
             // 首帧只渲染骨架与缓存数据，刷新在帧后异步进行。
@@ -3106,8 +3186,8 @@ struct HomeView: View {
                 await AccountStore.shared.bootstrap()
             }
             await model.load(loggedIn: account.isLoggedIn,
-                             mode: settings.homeRecommendationMode,
-                             platform: settings.homeRecommendationPlatform)
+                             mode: targetMode,
+                             platform: targetPlatform)
         }
         // 功能卡轮播封面是装饰性数据：后台补齐即可，
         // 不阻塞本轮加载完成。官方关注歌手由子视图在
@@ -3150,7 +3230,7 @@ struct HomeView: View {
     private func loadRotatingCovers() async {
         // 输入没变且封面已在手时跳过：切 tab 回来不重复拉
         // FM/红心封面请求（封面本身走图片缓存、零网络）。
-        let signature = "\(settings.homeRecommendationMode.rawValue)-\(model.activePlatform.rawValue)-\(model.recommendTracks.first?.id ?? 0)-\(account.likedTrackIDs.count)-\(model.recommendPlaylists.first?.id ?? 0)-\(QQMusicSessionStore.shared.isLoggedIn)"
+        let signature = "\(targetMode.rawValue)-\(targetPlatform.rawValue)-\(model.recommendTracks.first?.id ?? 0)-\(account.likedTrackIDs.count)-\(model.recommendPlaylists.first?.id ?? 0)-\(QQMusicSessionStore.shared.isLoggedIn)"
         if signature == lastCoverSignature,
            !roamCovers.isEmpty || !heartbeatCovers.isEmpty {
             return
@@ -3158,7 +3238,7 @@ struct HomeView: View {
         lastCoverSignature = signature
         let token = UUID()
         coverToken = token
-        if settings.homeRecommendationMode == .lx {
+        if targetMode == .lx {
             // 漫游卡封面与队列同源（fix259）：网易/QQ
             // 走各自官方私人漫游流首批封面；酷狗/酷我
             // 无官方流，维持推荐流封面。
@@ -3225,8 +3305,10 @@ struct HomeView: View {
     @ViewBuilder
     private func loadedSections(width: CGFloat) -> some View {
 #if os(macOS)
-        homePlatformPicker
-            .padding(.horizontal, Theme.Layout.contentInset)
+        if showMacPicker {
+            homePlatformPicker
+                .padding(.horizontal, Theme.Layout.contentInset)
+        }
 #endif
         if let sectionError = model.lxSectionError {
             HStack(spacing: Theme.Spacing.md) {
@@ -3306,8 +3388,6 @@ struct HomeView: View {
             EmptyStateView(icon: "music.note.list", title: "暂无推荐内容，下拉刷新")
                 .frame(minHeight: 260)
         }
-
-        PlayerClearanceSpacer()
     }
 
     private var isNetEaseHome: Bool {
@@ -4454,7 +4534,7 @@ struct HomeView: View {
     private var recommendPlaylistsSection: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "推荐歌单", platforms: [model.activePlatform]) {
-                NavigationLink(value: Destination.homePlaylistsAll) {
+                NavigationLink(value: Destination.homePlaylistsAll(platform)) {
                     Text("查看全部")
                         .font(AppFont.font(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -5326,7 +5406,7 @@ struct LikedSimilarPagerSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "根据你喜爱的歌曲推荐", platforms: [platform]) {
-                NavigationLink(value: Destination.likedSimilarAll) {
+                NavigationLink(value: Destination.likedSimilarAll(platform)) {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(.secondary)
@@ -5433,11 +5513,17 @@ struct LikedSimilarPagerSection: View {
 
 /// 「根据你喜爱的歌曲推荐」全部列表（圆箭头入口）。
 struct LikedSimilarAllView: View {
-    @State private var model = HomeViewModel.shared
+    let platform: LXCatalogPlatform
+    @State private var model: HomeViewModel
     private var player = PlayerService.shared
     private var notInterested = NotInterestedStore.shared
     @Environment(AccountStore.self) private var account
     @Environment(SettingsManager.self) private var settings
+
+    init(platform: LXCatalogPlatform = .wy) {
+        self.platform = platform
+        _model = State(initialValue: HomeViewModel.forPlatform(platform))
+    }
 
     /// 加载更多只适用网易云种子轮换路径（fix166）；
     /// 非网易 LX 分区走同歌手汇总，无种子游标。
@@ -5534,8 +5620,8 @@ struct LikedSimilarAllView: View {
     @MainActor
     private func reloadHome() async {
         await model.reload(loggedIn: account.isLoggedIn,
-                           mode: settings.homeRecommendationMode,
-                           platform: settings.homeRecommendationPlatform)
+                           mode: platform == .wy ? .netease : .lx,
+                           platform: platform)
     }
 }
 
@@ -5666,10 +5752,16 @@ struct LXPlaylistCard: View, Equatable {
 
 /// 「推荐歌单」查看全部：雷达打头 + 推荐歌单全量网格。
 struct HomePlaylistsAllView: View {
-    @State private var model = HomeViewModel.shared
+    let platform: LXCatalogPlatform
+    @State private var model: HomeViewModel
     private var notInterested = NotInterestedStore.shared
     @Environment(AccountStore.self) private var account
     @Environment(SettingsManager.self) private var settings
+
+    init(platform: LXCatalogPlatform = .wy) {
+        self.platform = platform
+        _model = State(initialValue: HomeViewModel.forPlatform(platform))
+    }
 
     private var isNetEaseHome: Bool {
         model.activeMode == .netease || model.activePlatform == .wy
@@ -5786,8 +5878,8 @@ struct HomePlaylistsAllView: View {
     @MainActor
     private func reloadHome() async {
         await model.reload(loggedIn: account.isLoggedIn,
-                           mode: settings.homeRecommendationMode,
-                           platform: settings.homeRecommendationPlatform)
+                           mode: platform == .wy ? .netease : .lx,
+                           platform: platform)
     }
 }
 

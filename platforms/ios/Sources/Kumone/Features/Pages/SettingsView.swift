@@ -1026,10 +1026,14 @@ struct SettingsView: View {
     @ViewBuilder
     private var islandRingControls: some View {
         @Bindable var appSettings = appSettings
-        Toggle("自定义尺寸与位置", isOn: $appSettings.islandRingCustomEnabled)
-            .settingFeedback(of: appSettings.islandRingCustomEnabled, name: "灵动岛进度环自定义")
+        Toggle("显示灵动岛进度环", isOn: $appSettings.islandRingEnabled)
+            .settingFeedback(of: appSettings.islandRingEnabled, name: "灵动岛进度环")
 
-        if appSettings.islandRingCustomEnabled {
+        if appSettings.islandRingEnabled {
+            Toggle("自定义尺寸与位置", isOn: $appSettings.islandRingCustomEnabled)
+                .settingFeedback(of: appSettings.islandRingCustomEnabled, name: "灵动岛进度环自定义")
+
+            if appSettings.islandRingCustomEnabled {
             playerBackgroundSlider(
                 title: "宽度",
                 value: $appSettings.islandRingWidth,
@@ -1070,11 +1074,12 @@ struct SettingsView: View {
                 valueText: String(format: "%+.1f", appSettings.islandRingOffsetY),
                 feedback: { String(format: "进度环垂直偏移已设为 %+.1fpt", appSettings.islandRingOffsetY) }
             )
-            Button("恢复默认") {
-                appSettings.resetIslandRing()
-                FeedbackCenter.shared.show("已恢复灵动岛进度环默认尺寸与位置", kind: .success)
+                Button("恢复默认") {
+                    appSettings.resetIslandRing()
+                    FeedbackCenter.shared.show("已恢复灵动岛进度环默认尺寸与位置", kind: .success)
+                }
+                .foregroundStyle(Color.accentColor)
             }
-            .foregroundStyle(Color.accentColor)
         }
     }
 #else
@@ -1631,7 +1636,7 @@ struct SettingsView: View {
         "AutoMix": "automix 自动混音 过渡 混音 交叉淡化 节拍 响度",
         "背景与封面": "背景 封面 模糊 色彩 饱和度 渲染画质 动态速度 流动光影 重拍 暗角 音乐响应 暂停缩小 Apple Music",
         "屏幕": "屏幕常亮 自动锁屏 锁屏",
-        "灵动岛进度环": "灵动岛 进度环 尺寸 大小 宽度 高度 线宽 位置 偏移 居中",
+        "灵动岛进度环": "灵动岛 进度环 显示 开关 隐藏 尺寸 大小 宽度 高度 线宽 位置 偏移 居中",
         "壁纸": "自定义壁纸 图片背景 背景 同步 模糊 静态壁纸",
         "歌词": "样式 逐字 翻译 注音 偏移 提前 同步 来源 amll qq 自定义 悬浮窗 实时活动 通知 外观 内容 交互 动画 字号 字重 刷新率 跟随 对唱 长按 辉光 间奏 melisma",
         "系统歌词显示": "锁屏 灵动岛 控制中心 实时活动 歌词通知 系统歌词 格式 收藏 沉浸封面 动态封面 动态效果 低分辨率",

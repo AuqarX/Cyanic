@@ -1391,6 +1391,8 @@ struct TrackListView: View {
         var modeUsesCustom: Bool
         var isLoggedIn: Bool
         var vipType: Int
+        var qqLoggedIn: Bool
+        var qqVIP: Bool
         var registersAlbumZoomSources: Bool
         var groupsByDisc: Bool
         var isAlbumTrackStyle: Bool
@@ -1506,6 +1508,8 @@ struct TrackListView: View {
             modeUsesCustom: flags.modeUsesCustom,
             isLoggedIn: flags.isLoggedIn,
             vipType: flags.vipType,
+            qqLoggedIn: flags.qqLoggedIn,
+            qqVIP: flags.qqVIP,
             registersAlbumZoomSources: registersAlbumZoomSources,
             groupsByDisc: groupsByDisc,
             isAlbumTrackStyle: style == .albumTrack)
@@ -1981,6 +1985,8 @@ struct TrackListView: View {
         var modeUsesCustom = false
         var isLoggedIn = false
         var vipType = 0
+        var qqLoggedIn = false
+        var qqVIP = false
     }
 
     private var playabilityFlags: PlayabilityFlags {
@@ -1991,6 +1997,9 @@ struct TrackListView: View {
         flags.modeUsesCustom = SettingsManager.shared.playbackSourceMode.usesCustom
         flags.isLoggedIn = account.isLoggedIn
         flags.vipType = account.vipType
+        let qq = QQMusicSessionStore.shared
+        flags.qqLoggedIn = qq.isLoggedIn
+        flags.qqVIP = qq.isVIP == true
         return flags
     }
 
@@ -2000,6 +2009,12 @@ struct TrackListView: View {
         // only when the source mode actually asks the custom
         // sources (Coda's mode-aware playability).
         if flags.lxSelected, flags.modeUsesCustom { return .playable }
+        if track.isQQMusicTrack {
+            return track.playability(
+                isLoggedIn: flags.qqLoggedIn,
+                vipType: flags.qqVIP ? 1 : 0
+            )
+        }
         return track.playability(
             isLoggedIn: flags.isLoggedIn,
             vipType: flags.vipType

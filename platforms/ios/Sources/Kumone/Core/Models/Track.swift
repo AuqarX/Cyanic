@@ -463,6 +463,16 @@ enum TrackPlayability: Hashable {
 }
 
 extension Track {
+    /// 是否 QQ 音乐曲目：LX 归一化后的 `tx`，以及旧数据里原样保留的
+    /// `qq` / `qqmusic` / `qq-music` 写法。可播判定据此改读 QQ 会话的
+    /// 登录/会员态（网易云账号态不适用于 QQ 曲目）。
+    var isQQMusicTrack: Bool {
+        let raw = (source ?? sourceMetadata["source"])?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return raw == "tx" || raw == "qq" || raw == "qqmusic" || raw == "qq-music"
+    }
+
     /// Mirrors YesPlayMusic's `isTrackPlayable` decision chain,
     /// with the VIP check widened to cover 黑胶 SVIP (vipType 110 etc).
     /// Stage 4: the parallel `privileges` arrays are gone with

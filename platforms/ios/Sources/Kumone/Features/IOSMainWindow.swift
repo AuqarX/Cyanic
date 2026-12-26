@@ -330,7 +330,6 @@ public struct IOSMainWindow: View {
         }
 
         let account = AccountStore.shared
-        let settings = SettingsManager.shared
 
         Task { @MainActor in
             // 首帧先出：JSContext 构建与会话恢复链不与首帧
@@ -364,11 +363,27 @@ public struct IOSMainWindow: View {
             // 两轮（键翻转触发的第二轮曾与会话恢复链抢
             // 同一条 JS 队列）。account.isLoggedIn 在
             // bootstrap 后读取，首轮即为最终键。
-            await HomeViewModel.shared.load(
-                loggedIn: account.isLoggedIn,
-                mode: settings.homeRecommendationMode,
-                platform: settings.homeRecommendationPlatform
-            )
+            // 推荐页双平台分区（wy/tx 各一个模型）：预载只喂对应模型
+            // 自己的请求键与登录门，不再把全局 homeRecommendationPlatform
+            // 塞进 HomeViewModel.shared（那已是网易云分区专用模型），
+            // 避免把 QQ 的请求/快照串到网易云分区。
+            let loggedIn = account.isLoggedIn
+            let qqLoggedIn = QQMusicSessionStore.shared.isLoggedIn
+            let wyHome = HomeViewModel.forPlatform(.wy)
+            let txHome = HomeViewModel.forPlatform(.tx)
+            // 与推荐页可见平台同口径：网易云已登录，或两侧都没登录时兜底加载网易云。
+            let preloadWY = loggedIn || !qqLoggedIn
+            if preloadWY, qqLoggedIn {
+                async let wyLoad: Void = wyHome.load(
+                    loggedIn: loggedIn, mode: .netease, platform: .wy)
+                async let txLoad: Void = txHome.load(
+                    loggedIn: loggedIn, mode: .lx, platform: .tx)
+                _ = await (wyLoad, txLoad)
+            } else if preloadWY {
+                await wyHome.load(loggedIn: loggedIn, mode: .netease, platform: .wy)
+            } else if qqLoggedIn {
+                await txHome.load(loggedIn: loggedIn, mode: .lx, platform: .tx)
+            }
         }
 
         Task { @MainActor in
@@ -436,7 +451,7 @@ public struct IOSMainWindow: View {
     /// 读 clock.isPlaying，只在正在播放时显示，暂停隐藏）。
     @ViewBuilder
     private var dynamicIslandRingOverlay: some View {
-        if player.currentTrack != nil, player.duration > 0, !player.showNowPlaying {
+        if AppSettings.shared.islandRingEnabled, player.currentTrack != nil, player.duration > 0, !player.showNowPlaying {
             // GeometryReader 不加 ignoresSafeArea：加了之后
             // safeAreaInsets 归零、灵动岛判定失效。改为读
             // insets 后用安全区相对坐标定位（环中心在安全区

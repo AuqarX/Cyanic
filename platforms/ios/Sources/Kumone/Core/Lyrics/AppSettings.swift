@@ -125,6 +125,7 @@ final class AppSettings {
     static let defaultPlayerBackgroundSaturation = 1.0
     static let playerBackgroundSaturationRange = 0.4...1.2
     static let defaultShrinksPausedArtwork = true
+    static let defaultIslandRingEnabled = true
     static let defaultIslandRingCustomEnabled = false
     static let defaultIslandRingWidth = 129.0
     static let islandRingWidthRange = 90.0...220.0
@@ -285,6 +286,7 @@ final class AppSettings {
         static let playerBackgroundStyle = "cyanic.playerBackgroundStyle"
         static let playerScreenAwakeMode = "playerScreenAwakeMode"
         static let shrinksPausedArtwork = "cyanic.shrinksPausedArtwork"
+        static let islandRingEnabled = "cyanic.islandRingEnabled"
         static let islandRingCustomEnabled = "cyanic.islandRingCustomEnabled"
         static let islandRingWidth = "cyanic.islandRingWidth"
         static let islandRingHeight = "cyanic.islandRingHeight"
@@ -1137,6 +1139,10 @@ final class AppSettings {
         }
     }
 
+    var islandRingEnabled: Bool {
+        didSet { defaults.set(islandRingEnabled, forKey: Key.islandRingEnabled) }
+    }
+
     var islandRingCustomEnabled: Bool {
         didSet { defaults.set(islandRingCustomEnabled, forKey: Key.islandRingCustomEnabled) }
     }
@@ -1712,6 +1718,9 @@ final class AppSettings {
         shrinksPausedArtwork = defaults.object(
             forKey: Key.shrinksPausedArtwork
         ) as? Bool ?? Self.defaultShrinksPausedArtwork
+        islandRingEnabled = defaults.object(
+            forKey: Key.islandRingEnabled
+        ) as? Bool ?? Self.defaultIslandRingEnabled
         islandRingCustomEnabled = defaults.object(
             forKey: Key.islandRingCustomEnabled
         ) as? Bool ?? Self.defaultIslandRingCustomEnabled
@@ -1753,6 +1762,7 @@ final class AppSettings {
     }
 
     func resetIslandRing() {
+        islandRingEnabled = Self.defaultIslandRingEnabled
         islandRingCustomEnabled = Self.defaultIslandRingCustomEnabled
         islandRingWidth = Self.defaultIslandRingWidth
         islandRingHeight = Self.defaultIslandRingHeight

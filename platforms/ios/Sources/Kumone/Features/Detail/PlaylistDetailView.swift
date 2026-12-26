@@ -699,9 +699,16 @@ struct PlaylistDetailView: View {
             return model.tracks
         }
         #endif
-        return model.tracks.filter {
-            $0.playability(isLoggedIn: account.isLoggedIn,
-                           vipType: account.vipType) == .playable
+        let qq = QQMusicSessionStore.shared
+        return model.tracks.filter { track in
+            if track.isQQMusicTrack {
+                return track.playability(
+                    isLoggedIn: qq.isLoggedIn,
+                    vipType: qq.isVIP == true ? 1 : 0
+                ) == .playable
+            }
+            return track.playability(isLoggedIn: account.isLoggedIn,
+                                     vipType: account.vipType) == .playable
         }
     }
 

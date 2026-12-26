@@ -156,8 +156,8 @@ enum Destination: Hashable {
     /// 列表，卡上播放键直接起播不进详情。
     case qqSingerMix
     case listeningReport
-    case homePlaylistsAll
-    case likedSimilarAll
+    case homePlaylistsAll(LXCatalogPlatform)
+    case likedSimilarAll(LXCatalogPlatform)
     case followedArtistsAll(LXCatalogPlatform)
     case artistAllSongs(artistID: Int, artistName: String, tracks: [Track], totalCount: Int?, backgroundURL: URL?)
     case artistAlbums(artistID: Int, title: String, albums: [AlbumSummary], totalCount: Int?, seedRawOffset: Int, epOnly: Bool, backgroundURL: URL?)
@@ -509,10 +509,10 @@ struct AppDestinationsView<Content: View>: View {
         case .qqSingerMix:
             QQSingerMixView()
                 .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)
-        case .homePlaylistsAll:
-            HomePlaylistsAllView()
-        case .likedSimilarAll:
-            LikedSimilarAllView()
+        case .homePlaylistsAll(let platform):
+            HomePlaylistsAllView(platform: platform)
+        case .likedSimilarAll(let platform):
+            LikedSimilarAllView(platform: platform)
         case .followedArtistsAll(let platform):
             FollowedArtistsAllView(platform: platform)
         case .artistAllSongs(let artistID, let artistName, let tracks, let totalCount, let backgroundURL):

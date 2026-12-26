@@ -464,7 +464,14 @@ struct MyProfileView: View {
         login: @escaping () -> Void
     ) -> some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.page) {
-            HStack(alignment: .center, spacing: Theme.Spacing.lg) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                HStack {
+                    Spacer(minLength: Theme.Spacing.none)
+                    Text("点击头像切换平台")
+                        .font(AppFont.font(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                HStack(alignment: .center, spacing: Theme.Spacing.lg) {
                 dualPlatformAvatar(activePlatform: platform, avatarAction: avatarAction)
 
                 VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
@@ -515,6 +522,7 @@ struct MyProfileView: View {
                     }
                     .buttonStyle(.pressable)
                     .accessibilityLabel("登录\(title)")
+                }
                 }
             }
 
