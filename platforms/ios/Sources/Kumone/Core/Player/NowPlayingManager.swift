@@ -640,11 +640,14 @@ final class NowPlayingManager {
                     await self?.applyAnimatedArtwork(image: image, track: track, generation: generation)
                 }
             }
-            // Dynamic generation failed outright: keep the
-            // immersive presentation via the static immersive
-            // cover when its switch is on, rather than dropping
-            // to the plain static face until the next play.
-            if settings.lockScreenImmersiveArtwork {
+            // Dynamic generation failed outright or missed the
+            // background cache: keep the immersive presentation
+            // via the lightweight static immersive cover when
+            // its switch is on, or in the background (outside
+            // Low Power Mode) so lock-screen playback does not
+            // drop to a small square cover.
+            if settings.lockScreenImmersiveArtwork
+                || (!foregroundNow && !ProcessInfo.processInfo.isLowPowerModeEnabled) {
                 await applyStaticImmersiveFallback(image: image, track: track,
                                                    generation: generation, keys: keys)
             } else {
@@ -1002,13 +1005,23 @@ final class NowPlayingManager {
             // 靠它先行发布）；动态解析段仍挂动态开关。
             guard dynamicEnabled else { return }
             // F1: the prefetch runs the real-cover resolve
-            // here (utility priority, generation-cancelled)
-            // instead of deferring every uncached next
-            // track to synthetic fill at the switch.
+            // here (utility priority, generation-cancelled);
+            // when in foreground and not in Low Power Mode,
+            // also allow pre-rendering the synthetic fallback
+            // so a subsequent background switch hits cache.
+            let allowSyntheticPrefetch: Bool = {
+                guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { return false }
+                #if os(iOS)
+                return UIApplication.shared.applicationState == .active
+                #else
+                return true
+                #endif
+            }()
             DynamicCoverResolver.prefetch(for: next,
                                           fallbackImage: fetched ?? Self.placeholderArtwork(for: next),
                                           lowResolution: lowResolution,
-                                          cacheOnly: false)
+                                          cacheOnly: false,
+                                          allowSynthetic: allowSyntheticPrefetch)
         }
     }
 

@@ -106,9 +106,9 @@ enum DynamicCoverResolver {
     /// synthetic loops get separate file-count quotas so a run of
     /// synthetic renders can never evict real covers (which cost a
     /// network round trip to rebuild), under one shared byte cap.
-    private static let maxRealCacheFiles = 24
-    private static let maxSyntheticCacheFiles = 16
-    private static let maxCacheBytes: Int64 = 96 * 1024 * 1024
+    private static let maxRealCacheFiles = 80
+    private static let maxSyntheticCacheFiles = 60
+    private static let maxCacheBytes: Int64 = 256 * 1024 * 1024
     /// Synthetic loop identity version: bump when the rendered
     /// framing changes so stale loops get fresh artwork IDs.
     /// Kept at the pre-resolver value: the framing is byte-identical
@@ -366,9 +366,9 @@ enum DynamicCoverResolver {
     /// the newest prefetch runs — starting one cancels the previous
     /// — and a prefetch never publishes anything by itself.
     static func prefetch(for track: Track, fallbackImage: UIImage, lowResolution: Bool,
-                         cacheOnly: Bool = false) {
+                         cacheOnly: Bool = false, allowSynthetic: Bool = false) {
         ensureStoresLoaded()
-        let key = "\(track.playbackKey)|\(lowResolution)"
+        let key = "\(track.playbackKey)|\(lowResolution)|\(allowSynthetic)"
         let box = PreviewBox(image: fallbackImage)
         Task {
             await prefetchCoordinator.start(key: key) {
@@ -377,11 +377,15 @@ enum DynamicCoverResolver {
                 // is known (fix170: no artificial delay; the
                 // resolve runs at utility priority so it
                 // does not stack a full cover generation on
-                // the track-change burst, F1).
+                // the track-change burst, F1). When the app
+                // is in the foreground and not in Low Power
+                // Mode, allowSynthetic lets the prefetch
+                // pre-render the synthetic loop too so a
+                // subsequent background switch hits cache.
                 let resolution = await artworks(for: track, fallbackImage: box.image,
                                    lowResolution: lowResolution,
                                    cacheOnly: cacheOnly,
-                                   deferSynthetic: true)
+                                   deferSynthetic: !allowSynthetic)
                 if !Task.isCancelled {
                     let ms = Int(Date().timeIntervalSince(started) * 1000)
                     logDiag("动态封面预取完成", detail: "歌曲：\(track.name)，耗时 \(ms)ms（\(resolution.timingText)），切换时直接交付缓存")
