@@ -3054,6 +3054,30 @@ struct HomeView: View {
             // 隔离），本页 body 不随滚动帧重算。
             .tabRootHeader(title: "推荐")
         }
+        .task(id: visiblePlatforms) {
+            await StartupTiming.waitForFirstFrame()
+            await PluginManager.shared.bootstrap()
+            if !AccountStore.shared.isBootstrapped {
+                await AccountStore.shared.bootstrap()
+            }
+            let loggedIn = account.isLoggedIn
+            let targets = visiblePlatforms.map { platform in
+                (model: HomeViewModel.forPlatform(platform),
+                 mode: platform == .wy ? HomeRecommendationMode.netease : .lx,
+                 platform: platform)
+            }
+            await withTaskGroup(of: Void.self) { group in
+                for target in targets {
+                    group.addTask {
+                        await target.model.load(
+                            loggedIn: loggedIn,
+                            mode: target.mode,
+                            platform: target.platform
+                        )
+                    }
+                }
+            }
+        }
         .refreshable {
             // 转圈与分区完成解耦：核心分区齐或 2s 预算
             // 即停，慢分区后台落地逐区替换等高占位，

@@ -416,8 +416,8 @@ struct LyricsTranslationToggleButton: View {
                         .renderingMode(.template)
                         .scaledToFit()
                         .foregroundStyle(enabled ? Color.black.opacity(0.85) : .white.opacity(0.95))
-                        .frame(width: 21, height: 21)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 29, height: 29)
+                        .frame(width: 38, height: 38)
                         .background(
                             enabled ? Color.white : Color.white.opacity(0.14),
                             in: Circle()

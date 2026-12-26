@@ -1064,6 +1064,14 @@ struct CompactTrackHeader: View {
 
                     Section {
                         MeloXLyricsSourceMenu()
+#if os(iOS)
+                        Button {
+                            PlayerService.shared.floatingLyricsController.toggle()
+                        } label: {
+                            let active = PlayerService.shared.floatingLyricsController.isActive
+                            Label(active ? "关闭悬浮歌词" : "悬浮歌词", systemImage: active ? "pip.exit" : "pip.enter")
+                        }
+#endif
                         Button {
                             activeSheet = .lyricsOptions
                         } label: {
