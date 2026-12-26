@@ -1,5 +1,6 @@
 #if os(iOS)
 import SwiftUI
+import Observation
 import UniformTypeIdentifiers
 
 // Ported from Coda 0.1.7 `CustomSourcesSection.swift`
@@ -118,18 +119,34 @@ final class CodaChainCustomSourcesPresentation: ObservableObject {
 
 /// 自定义源管理：scripts the user imports in the LX Music
 /// custom-source format. Cyanic ships none. Enabled scripts
-/// are listed first, disabled ones after them; the order is
-/// kept automatically and cannot be changed by hand.
+/// are listed first, disabled ones after them; users drag the
+/// grip at the end of a row to reorder within each group.
 struct CodaChainCustomSourcesSection: View {
     @ObservedObject private var store = CodaChainCustomSourceStore.shared
     @ObservedObject var presentation: CodaChainCustomSourcesPresentation
     @EnvironmentObject private var fileImporter: CodaChainFilePicker
     @Environment(\.openURL) private var openURL
+    @State private var dragState = CustomSourceDragState()
 
     var body: some View {
         Section {
             ForEach(store.sources) { source in
-                row(source)
+                HStack(spacing: Theme.Spacing.sm) {
+                    row(source)
+                    if store.sources.count > 1 {
+                        dragHandle(source)
+                    }
+                }
+                .opacity(dragState.draggingID == source.id ? 0.55 : 1)
+                .onDrop(of: [UTType.text], delegate: CustomSourceDropDelegate(
+                    targetID: source.id,
+                    dragState: dragState,
+                    onMove: { fromID, toID in
+                        withAnimation(.snappy) {
+                            store.moveSource(fromID, to: toID)
+                        }
+                    }
+                ))
             }
             .onDelete { offsets in
                 offsets.map { store.sources[$0] }.forEach { store.remove($0.id) }
@@ -168,6 +185,24 @@ struct CodaChainCustomSourcesSection: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .foregroundStyle(Theme.accent)
+    }
+
+    /// 拖动手柄：`.onDrag` 挂在这里而不是 `row(source)` 上——
+    /// 长按菜单和拖拽都以长按起手，挂在同一视图上二者会互抢
+    /// 长按、必有一方失效；行保留长按菜单，拖动走行尾手柄。
+    private func dragHandle(_ source: CodaChainCustomSource) -> some View {
+        Image(systemName: "line.3.horizontal")
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(.tertiary)
+            .frame(width: 32, height: 44)
+            .contentShape(Rectangle())
+            .accessibilityLabel("长按拖动排序：\(source.name)")
+            .onDrag {
+                let dragState = dragState
+                let sourceID = source.id
+                Task { @MainActor in dragState.beginDrag(sourceID) }
+                return NSItemProvider(object: source.id as NSString)
+            }
     }
 
     @ViewBuilder
@@ -448,6 +483,70 @@ struct CodaChainCustomSourcesView: View {
         }
         .modifier(CodaChainCustomSourcesPresenter(presentation: presentation))
         .codaChainFilePickerHost(fileImporter)
+    }
+}
+
+@MainActor
+@Observable
+private final class CustomSourceDragState {
+    private(set) var draggingID: String?
+    @ObservationIgnored private(set) var hoverCount = 0
+
+    func beginDrag(_ id: String) {
+        draggingID = id
+        hoverCount = 0
+    }
+
+    func enterTarget() {
+        hoverCount += 1
+    }
+
+    func exitTarget() {
+        hoverCount = max(hoverCount - 1, 0)
+        guard hoverCount == 0 else { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self, self.hoverCount == 0 else { return }
+            self.draggingID = nil
+        }
+    }
+
+    func clear() {
+        draggingID = nil
+        hoverCount = 0
+    }
+}
+
+private struct CustomSourceDropDelegate: DropDelegate {
+    let targetID: String
+    let dragState: CustomSourceDragState
+    let onMove: @MainActor (String, String) -> Void
+
+    func dropEntered(info: DropInfo) {
+        let dragState = dragState
+        let targetID = targetID
+        let onMove = onMove
+        Task { @MainActor in
+            dragState.enterTarget()
+            guard let draggingID = dragState.draggingID,
+                  draggingID != targetID else { return }
+            onMove(draggingID, targetID)
+        }
+    }
+
+    func dropExited(info: DropInfo) {
+        let dragState = dragState
+        Task { @MainActor in dragState.exitTarget() }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let dragState = dragState
+        Task { @MainActor in dragState.clear() }
+        return true
     }
 }
 #endif

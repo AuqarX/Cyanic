@@ -339,6 +339,21 @@ final class CodaChainCustomSourceStore: ObservableObject {
         save()
     }
 
+    /// Reorders sources via drag-and-drop while keeping enabled
+    /// sources grouped before disabled ones.
+    func moveSource(_ id: String, to targetID: String) {
+        guard id != targetID,
+              let fromIndex = sources.firstIndex(where: { $0.id == id }),
+              let toIndex = sources.firstIndex(where: { $0.id == targetID }) else { return }
+        var reordered = sources
+        let item = reordered.remove(at: fromIndex)
+        reordered.insert(item, at: toIndex)
+        let normalized = Self.enabledFirst(reordered)
+        guard normalized.map(\.id) != sources.map(\.id) else { return }
+        sources = normalized
+        save()
+    }
+
     func remove(_ id: String) {
         if let source = sources.first(where: { $0.id == id }) {
             DiagnosticLogStore.shared.append(
