@@ -854,7 +854,7 @@ struct IOSImmersiveLyricsColumn: View {
 enum ImmersiveArtworkTransition {
     /// A time-based ease-out curve stays fluid at the display's native refresh rate.
     static let animation = Theme.Animation.springStandard
-    static let compactArtworkDimension: CGFloat = 62
+    static let compactArtworkDimension: CGFloat = 68
     static let compactHeaderSpacing: CGFloat = 13
 }
 

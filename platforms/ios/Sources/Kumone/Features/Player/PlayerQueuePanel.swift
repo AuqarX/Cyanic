@@ -398,19 +398,22 @@ private struct CompactQueueRow: View, Equatable {
             guard !isCurrent, let position else { return }
             PlayerService.shared.jumpToQueuePosition(position)
         } label: {
-            HStack(spacing: 11) {
-                // 当前行声波占行首槽位（与单曲行同口径），
-                // 槽位恒定宽，非当前行留空。
-                ZStack {
-                    if isCurrent {
-                        PlayingIndicator(animating: isPlayingCurrent)
-                    }
-                }
-                .frame(width: SpectrumBarsView.width)
-
+            HStack(spacing: 12) {
                 CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(120), animated: false)
                     .frame(width: 46, height: 46)
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+                    .overlay(alignment: .bottomTrailing) {
+                        if isCurrent {
+                            PlayingIndicator(animating: isPlayingCurrent)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(Color.black.opacity(0.45))
+                                )
+                                .padding(3)
+                        }
+                    }
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
@@ -427,18 +430,24 @@ private struct CompactQueueRow: View, Equatable {
                 }
 
                 Spacer(minLength: Theme.Spacing.xs)
-
-                // F4-18：已收藏红心，与全软件单曲行
-                // ••• 左红心同口径（红心在尾随簇最左；
-                // 当前行声波在行首槽位）。
+            }
+            .padding(.leading, 18)
+            .padding(.vertical, Theme.Spacing.xs + 1)
+            .overlay(alignment: .leading) {
                 if isFavorite {
-                    Image(systemName: "heart.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.red)
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .padding(.leading, 3)
                         .accessibilityLabel("已收藏")
                 }
             }
-            .padding(.vertical, Theme.Spacing.xs)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.1))
+                    .frame(height: 0.5)
+                    .padding(.leading, 18 + 46 + 12)
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

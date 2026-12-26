@@ -412,8 +412,17 @@ struct LyricsTranslationToggleButton: View {
                 // 画布内占比 0.86，故图框 37pt（裸字形后尺寸不变）。
                 PlayerBareGlyph {
                     Image(systemName: enabled ? "character.bubble.fill" : "character.bubble")
-                        .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(enabled ? .white : .white.opacity(0.65))
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(enabled ? .white : .white.opacity(0.75))
+                        .frame(width: 36, height: 36)
+                        .background(
+                            Color.white.opacity(enabled ? 0.26 : 0.14),
+                            in: Circle()
+                        )
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
+                        )
                 }
             }
             .buttonStyle(.pressable)
@@ -603,8 +612,8 @@ struct CompactTransportControls: View {
                 }
             } label: {
                 Image(systemName: player.isFMMode ? "trash" : "backward.fill")
-                    .font(.system(size: 34, weight: .semibold))
-                    .frame(width: 56, height: 64)
+                    .font(.system(size: 28, weight: .semibold))
+                    .frame(width: 48, height: 52)
             }
             .accessibilityLabel(player.isFMMode ? "不喜欢" : "上一首")
 
@@ -613,9 +622,9 @@ struct CompactTransportControls: View {
                 PlayerService.shared.togglePlayPause()
             } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 54, weight: .bold))
+                    .font(.system(size: 42, weight: .bold))
                     .contentTransition(.opacity)
-                    .frame(width: 72, height: 72)
+                    .frame(width: 56, height: 56)
             }
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
@@ -624,8 +633,8 @@ struct CompactTransportControls: View {
                 PlayerService.shared.next()
             } label: {
                 Image(systemName: "forward.fill")
-                    .font(.system(size: 34, weight: .semibold))
-                    .frame(width: 56, height: 64)
+                    .font(.system(size: 28, weight: .semibold))
+                    .frame(width: 48, height: 52)
             }
             .accessibilityLabel("下一首")
         }
@@ -974,8 +983,10 @@ struct CompactSecondaryControls: View {
             action()
         } label: {
             Image(systemName: icon)
-                .font(.system(size: isActive ? 21.5 : 20, weight: .medium))
-                .foregroundStyle(isActive ? Theme.accent : .white.opacity(0.65))
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(isActive ? Color.black.opacity(0.85) : .white.opacity(0.65))
+                .frame(width: 36, height: 36)
+                .background(isActive ? Color.white : Color.clear, in: Circle())
                 .frame(maxWidth: .infinity, minHeight: 44)
                 .contentShape(Rectangle())
         }

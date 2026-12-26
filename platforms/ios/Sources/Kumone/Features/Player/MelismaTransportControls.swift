@@ -126,8 +126,8 @@ struct MelismaTransportControls: View {
                     PlayerService.shared.fmTrash()
                 } label: {
                     Image(systemName: "trash")
-                        .font(.system(size: 34, weight: .semibold))
-                        .frame(width: 56, height: 64)
+                        .font(.system(size: 28, weight: .semibold))
+                        .frame(width: 52, height: 56)
                 }
                 .buttonStyle(.pressable)
                 .accessibilityLabel("不喜欢")
@@ -139,7 +139,7 @@ struct MelismaTransportControls: View {
                     onInteraction?()
                     PlayerService.shared.previous()
                 }
-                .frame(width: 56, height: 64)
+                .frame(width: 52, height: 56)
             }
 
             PlayPauseButton(
@@ -149,7 +149,7 @@ struct MelismaTransportControls: View {
                 onInteraction?()
                 PlayerService.shared.togglePlayPause()
             }
-            .frame(width: 56, height: 64)
+            .frame(width: 52, height: 56)
 
             SkipButton(
                 direction: .next,
@@ -158,7 +158,7 @@ struct MelismaTransportControls: View {
                 onInteraction?()
                 PlayerService.shared.next()
             }
-            .frame(width: 56, height: 64)
+            .frame(width: 52, height: 56)
         }
         .frame(maxWidth: .infinity)
         .foregroundStyle(.white)
@@ -168,23 +168,20 @@ struct MelismaTransportControls: View {
         MelismaTransport.configuration(
             settings: settings,
             tint: .white,
-            hitSize: 64,
-            playSymbolSize: 54,
-            skipSymbolSize: 54,
+            hitSize: 56,
+            playSymbolSize: 42,
+            skipSymbolSize: 42,
             spacing: 48
         )
     }
 
     private var skipConfiguration: ControlConfiguration {
-        // 命中方框取外框长边 64：56×64 命中口径上下
-        // 不缩水（横向溢出 4pt 落入 48 间距内，字形
-        // 舞台 54 不变）。
         MelismaTransport.configuration(
             settings: settings,
             tint: .white,
-            hitSize: 64,
-            playSymbolSize: 54,
-            skipSymbolSize: 54,
+            hitSize: 56,
+            playSymbolSize: 42,
+            skipSymbolSize: 42,
             spacing: 48
         )
     }
