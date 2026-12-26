@@ -428,18 +428,8 @@ struct DetailActionRow: View {
     }
 
     private var compactRow: some View {
-        Group {
-            if #available(iOS 26.0, macOS 26.0, *) {
-                GlassEffectContainer(spacing: Theme.Spacing.page) {
-                    nativeRow
-                }
-            } else {
-                legacyRow
-            }
-        }
-        .frame(maxWidth: 430)
-        .padding(.horizontal, Theme.Spacing.section)
-        .frame(maxWidth: .infinity, alignment: .center)
+        legacyRow
+            .frame(maxWidth: .infinity, alignment: .center)
     }
 
     /// iPad regular 播放行（2026-12-25 Apple Music 真机图
@@ -576,12 +566,12 @@ struct DetailActionRow: View {
     }
 
     private var legacyRow: some View {
-        HStack(spacing: Theme.Spacing.page) {
+        HStack(spacing: 16) {
             Button(action: onShuffle) {
                 Image(systemName: "shuffle")
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(ink)
-                    .frame(width: 48, height: 48)
+                    .frame(width: 44, height: 44)
                     .artistGlass(interactive: true, in: Circle())
                     .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
                     .contentShape(Circle())
@@ -592,17 +582,15 @@ struct DetailActionRow: View {
             .accessibilityLabel("随机播放")
 
             Button(action: onPlay) {
-                HStack(spacing: Theme.Spacing.md) {
+                HStack(spacing: Theme.Spacing.sm) {
                     Image(systemName: "play.fill")
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.system(size: 14, weight: .bold))
                     Text("播放")
                         .font(AppFont.font(size: 15, weight: .bold))
                 }
                 .foregroundColor(onInk)
-                .frame(maxWidth: .infinity)
-                .frame(height: 48)
+                .frame(width: 156, height: 44)
                 .background(ink, in: Capsule())
-                .shadow(color: .black.opacity(0.22), radius: 12, y: 6)
                 .contentShape(Capsule())
             }
             .buttonStyle(.pressable)
@@ -613,9 +601,9 @@ struct DetailActionRow: View {
             if let shareContent {
                 OfficialShareLink(content: shareContent) {
                     Image(systemName: "square.and.arrow.up")
-                        .font(.system(size: 18, weight: .semibold))
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(ink)
-                        .frame(width: 48, height: 48)
+                        .frame(width: 44, height: 44)
                         .artistGlass(interactive: true, in: Circle())
                         .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
                         .contentShape(Circle())
@@ -625,9 +613,9 @@ struct DetailActionRow: View {
             } else {
                 Button(action: onToggleFavorite) {
                     Image(systemName: isFavorite ? favoriteFilledSystemImage : favoriteSystemImage)
-                        .font(.system(size: 18, weight: .semibold))
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(ink)
-                        .frame(width: 48, height: 48)
+                        .frame(width: 44, height: 44)
                         .artistGlass(interactive: true, in: Circle())
                         .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
                         .contentShape(Circle())
