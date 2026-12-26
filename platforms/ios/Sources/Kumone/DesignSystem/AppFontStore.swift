@@ -8,8 +8,7 @@ import UIKit
 /// 用户导入的第三方字体。导入后经 AppFont 统一解析
 /// 覆盖全软件文字（build126 真全局）；系统菜单、分享
 /// 面板、键盘与锁屏 Live Activity 属系统渲染，不在
-/// 覆盖面内。单曲行序号数字固定 OPPO Sans，不随导入
-/// 字体变化。
+/// 覆盖面内。
 @MainActor
 final class AppFontStore {
     static let shared = AppFontStore()
@@ -17,7 +16,6 @@ final class AppFontStore {
     private let fileName = "custom-font.dat"
 
     private init() {
-        RankNumeralFont.registerIfNeeded()
         registerSavedFont()
     }
 

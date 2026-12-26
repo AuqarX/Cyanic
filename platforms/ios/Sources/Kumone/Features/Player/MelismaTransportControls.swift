@@ -149,7 +149,7 @@ struct MelismaTransportControls: View {
                 onInteraction?()
                 PlayerService.shared.togglePlayPause()
             }
-            .frame(width: 72, height: 72)
+            .frame(width: 56, height: 64)
 
             SkipButton(
                 direction: .next,
@@ -168,7 +168,7 @@ struct MelismaTransportControls: View {
         MelismaTransport.configuration(
             settings: settings,
             tint: .white,
-            hitSize: 72,
+            hitSize: 64,
             playSymbolSize: 54,
             skipSymbolSize: 54,
             spacing: 48

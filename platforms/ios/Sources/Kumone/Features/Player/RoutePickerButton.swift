@@ -11,7 +11,7 @@ struct RoutePickerButton: View {
     var request = 0
     /// White-on-glass (now-playing) vs. accent-aware (player bar).
     var tint: Color = .white.opacity(0.8)
-    var background: Color = .white.opacity(0.1)
+    var background: Color = .clear
     /// 点按回调（播放页重置控件收起计时；系统选路
     /// 弹窗锚点在本按钮上，收起移除会带走弹窗）。
     var onInteraction: (() -> Void)? = nil

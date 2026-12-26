@@ -110,7 +110,6 @@ struct SettingsView: View {
     private enum WallpaperScheme { case light, dark }
     private var logStore = DiagnosticLogStore.shared
     @Bindable private var highRefresh = HighRefreshController.shared
-    @AppStorage(AppAppearanceKeys.accent) private var accentRaw = AppAccent.red.rawValue
     @AppStorage(AppAppearanceKeys.disableLiquid) private var disableLiquid = false
     @AppStorage(AppAppearanceKeys.floatingEffects) private var floatingEffects = false
     @AppStorage(AppAppearanceKeys.customFont) private var customFontName = ""
@@ -1364,38 +1363,6 @@ struct SettingsView: View {
             }
 #if os(iOS)
             SettingsItemDivider()
-            VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
-                Text("强调色").font(AppFont.font(.subheadline, weight: .semibold))
-                HStack(spacing: Theme.Spacing.xl) {
-                    ForEach(AppAccent.allCases) { accent in
-                        Button {
-                            let changed = accentRaw != accent.rawValue
-                            accentRaw = accent.rawValue
-                            settings.accentRawValue = accent.rawValue
-                            if changed {
-                                FeedbackCenter.shared.show("强调色已切换为\(accent.displayName)", kind: .success)
-                            }
-                        } label: {
-                            Circle()
-                                .fill(accent.color)
-                                .frame(width: 30, height: 30)
-                                .overlay {
-                                    if accentRaw == accent.rawValue {
-                                        Image(systemName: "checkmark")
-                                            .font(.caption.weight(.bold))
-                                            .foregroundStyle(.white)
-                                    }
-                                }
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(Text(verbatim: accent.displayName))
-                    }
-                }
-                Text("部分界面需重新打开页面后才会应用新颜色。")
-                    .font(AppFont.font(.caption))
-                    .foregroundStyle(.secondary)
-            }
-            SettingsItemDivider()
             HStack {
                 Text("系统语言")
                 Spacer()
@@ -1479,12 +1446,7 @@ struct SettingsView: View {
                     }
                     .ignoresSafeArea()
                 }
-                Text("支持导入 ttf 或 otf。导入后全软件文字立即生效（Apple Music 歌词样式除外）；四个标签页的大标题保持系统字体、单曲行序号数字保持 OPPO Sans，不随导入字体变化。")
-                    .font(AppFont.font(.caption))
-                    .foregroundStyle(.secondary)
-                // OPPO Sans 授权要求显著声明（build126）：
-                // 序号数字使用 OPPO Sans 4.0，授权文本随包。
-                Text("单曲行序号数字使用 OPPO Sans 字体（© Guangdong OPPO Mobile Telecommunications Corp., Ltd.）。")
+                Text("支持导入 ttf 或 otf。导入后全软件文字立即生效（Apple Music 歌词样式除外）；四个标签页的大标题保持系统字体，不随导入字体变化。")
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
@@ -1568,8 +1530,7 @@ struct SettingsView: View {
         backupStore.automaticICloudBackup = true
 
 #if os(iOS)
-        accentRaw = AppAccent.red.rawValue
-        settings.accentRawValue = AppAccent.red.rawValue
+        settings.accentRawValue = AppAccent.blue.rawValue
         disableLiquid = false
         floatingEffects = false
         AppFontStore.shared.clear()
@@ -1646,7 +1607,7 @@ struct SettingsView: View {
         "存储管理": "缓存 清理 下载 空间",
         "数据备份与恢复": "备份 导入 导出 恢复 icloud",
         "页面与标签栏": "底栏 液态 玻璃 漂浮 特效 触摸 震动 120hz 刷新率 帧率 性能 我的页 沉浸 背景 封面",
-        "通用": "主题 深色 浅色 外观 强调色 颜色 语言 字体 性能 发热 耗电 电池 壁纸",
+        "通用": "主题 深色 浅色 外观 语言 字体 性能 发热 耗电 电池 壁纸",
         "关于 Cyanic": "Cyanic Echo Music 版本 崩溃 卡死 免责声明 运行环境 诊断 日志",
         "电池用量": "耗电 电池 能耗 归因 用量 后台 封面 js 网络 内存 报告"
     ]

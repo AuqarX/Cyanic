@@ -111,7 +111,6 @@ struct LoopMarqueeText: View {
             // the mini-player/player/queue instances.
             TimelineView(
                 .animation(
-                    minimumInterval: 0.85 / 20.0,
                     paused: frozen || scenePhase != .active
                 )
             ) { timeline in

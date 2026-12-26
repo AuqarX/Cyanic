@@ -255,7 +255,7 @@ private struct MiniPlayerBarContent: View, Equatable {
     }
 
     private var artistFont: Font {
-        AppFont.font(size: artistFontSize, weight: .semibold)
+        AppFont.font(size: artistFontSize, weight: .regular)
     }
 
     /// Measurement fonts for the marquee, matching the
@@ -265,7 +265,7 @@ private struct MiniPlayerBarContent: View, Equatable {
     }
 
     private var artistUIFont: UIFont {
-        AppFont.uiFont(size: artistFontSize, weight: .semibold)
+        AppFont.uiFont(size: artistFontSize, weight: .regular)
     }
 
     /// Control glyphs are 18 pt in every form (#119),
@@ -981,7 +981,8 @@ private struct MiniSwipePanInstaller: UIViewRepresentable {
 
         @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
             guard let installerView else { return }
-            let translation = pan.translation(in: installerView)
+            let referenceView = installerView.window ?? installerView
+            let translation = pan.translation(in: referenceView)
             let size = CGSize(width: translation.x, height: translation.y)
             switch pan.state {
             case .began, .changed:
@@ -1021,23 +1022,7 @@ private struct MiniSwipePanInstaller: UIViewRepresentable {
             }
             let point = touch.location(in: window)
             let frame = installerView.convert(installerView.bounds, to: window)
-            guard frame.contains(point) else { return false }
-            // 播放页/sheet 盖住迷你栏时，栏帧区域的触摸
-            // 命中呈现层：顶层祖先不同即拒绝，避免在
-            // 播放页底部误触发迷你栏横滑切歌。
-            guard let hit = window.hitTest(point, with: nil) else {
-                return false
-            }
-            return topAncestor(of: hit, in: window)
-                === topAncestor(of: installerView, in: window)
-        }
-
-        private func topAncestor(of view: UIView, in window: UIWindow) -> UIView {
-            var current = view
-            while let superview = current.superview, superview !== window {
-                current = superview
-            }
-            return current
+            return frame.contains(point)
         }
 
         func gestureRecognizer(

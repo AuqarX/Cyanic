@@ -56,6 +56,14 @@ struct NowPlayingMoreMenuContent: View {
 
         Section {
             MeloXLyricsSourceMenu()
+#if os(iOS)
+            Button {
+                PlayerService.shared.floatingLyricsController.toggle()
+            } label: {
+                let active = PlayerService.shared.floatingLyricsController.isActive
+                Label(active ? "关闭悬浮歌词" : "悬浮歌词", systemImage: active ? "pip.exit" : "pip.enter")
+            }
+#endif
             Button {
                 onSheet(.lyricsOptions)
             } label: {
@@ -403,11 +411,9 @@ struct LyricsTranslationToggleButton: View {
                 // 描边），字形宽占原圆径 0.72（图5 量测），
                 // 画布内占比 0.86，故图框 37pt（裸字形后尺寸不变）。
                 PlayerBareGlyph {
-                    Image(enabled ? "TranslateGlyphFilled" : "TranslateGlyphOutline")
-                        .resizable()
-                        .scaledToFit()
-                        .foregroundStyle(.white)
-                        .frame(width: 37, height: 37)
+                    Image(systemName: enabled ? "character.bubble.fill" : "character.bubble")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(enabled ? .white : .white.opacity(0.65))
                 }
             }
             .buttonStyle(.pressable)
@@ -634,9 +640,9 @@ struct CompactVolumeControl: View {
     var onInteraction: (() -> Void)? = nil
     /// AirPlay 是否挂音量行右端：iPad 竖屏版式把
     /// AirPlay 移到底部三键中间，此处关掉。
-    var showsRoutePicker = true
+    var showsRoutePicker = false
 
-    init(onInteraction: (() -> Void)? = nil, showsRoutePicker: Bool = true) {
+    init(onInteraction: (() -> Void)? = nil, showsRoutePicker: Bool = false) {
         self.onInteraction = onInteraction
         self.showsRoutePicker = showsRoutePicker
     }
@@ -917,13 +923,14 @@ struct CompactSecondaryControls: View {
             }
 
             #if os(iOS)
-            // 悬浮歌词开关直读 @Observable 控制器：
-            // 翻转只失效本功能行。
-            secondaryButton(
-                icon: PlayerService.shared.floatingLyricsController.isActive ? "pip.exit" : "pip.enter",
-                label: "悬浮歌词",
-                isActive: PlayerService.shared.floatingLyricsController.isActive
-            ) { PlayerService.shared.floatingLyricsController.toggle() }
+            RoutePickerButton(
+                diameter: 44,
+                glyphSize: 20,
+                tint: .white.opacity(0.65),
+                background: .clear,
+                onInteraction: onInteraction
+            )
+            .frame(maxWidth: .infinity, minHeight: 44)
             #endif
 
             Button {
@@ -967,7 +974,7 @@ struct CompactSecondaryControls: View {
             action()
         } label: {
             Image(systemName: icon)
-                .font(.system(size: 20, weight: .medium))
+                .font(.system(size: isActive ? 21.5 : 20, weight: .medium))
                 .foregroundStyle(isActive ? Theme.accent : .white.opacity(0.65))
                 .frame(maxWidth: .infinity, minHeight: 44)
                 .contentShape(Rectangle())

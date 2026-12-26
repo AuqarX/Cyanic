@@ -15,7 +15,7 @@ enum AppAccent: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 
     static var current: AppAccent {
-        AppAccent(rawValue: UserDefaults.standard.string(forKey: AppAppearanceKeys.accent) ?? "") ?? .red
+        .blue
     }
 
     var displayName: String {

@@ -153,7 +153,7 @@ public struct IOSMainWindow: View {
             .environment(player.meloPlayerStore)
             .environment(player.lyricsNotificationController)
             .environment(player.floatingLyricsController)
-            .tint((AppAccent(rawValue: appearanceMirror.accentRawValue) ?? .red).color)
+            .tint(AppAccent.blue.color)
             .overlay {
                 if floatingEffects { FloatingEffectOverlay().allowsHitTesting(false) }
             }

@@ -313,6 +313,10 @@ struct VIPBadge: View {
             .foregroundStyle(tint)
             .padding(.horizontal, Theme.Spacing.xs)
             .padding(.vertical, Theme.Spacing.micro)
+            .background(
+                RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
+                    .fill(tint.opacity(0.14))
+            )
             .overlay(
                 RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
                     .stroke(tint.opacity(isSVIP ? 1 : 0.8), lineWidth: 1)

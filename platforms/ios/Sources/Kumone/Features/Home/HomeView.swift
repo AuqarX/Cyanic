@@ -6334,16 +6334,12 @@ struct RankedTrackRow: View, Equatable {
                     CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(256), maxPixelSize: 256)
                         .frame(width: coverSize, height: coverSize)
                         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
-                    // 序号数字用 OPPO Sans 4.0 粗体子集
-                    // （build126，与详情页序号同口径），
-                    // 字高约歌名的 0.84 倍；正在播放时
-                    // 声波替换序号（同槽位）。
                     ZStack {
                         if isCurrent {
                             PlayingIndicator(animating: isPlayingCurrent)
                         } else {
                             Text("\(rank)")
-                                .font(RankNumeralFont.font(size: 16))
+                                .font(AppFont.font(size: 16, weight: .bold).monospacedDigit())
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.8)

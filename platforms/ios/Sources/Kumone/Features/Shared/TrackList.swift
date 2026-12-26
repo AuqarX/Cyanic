@@ -209,20 +209,6 @@ struct TrackRow: View, Equatable {
         style == .search && track.sourceMetadata["previewOnly"] == "1"
     }
 
-    private var hidesLeadingIndex: Bool {
-        if style == .artist { return true }
-        if style == .search { return true }
-        if style == .playlist { return false }
-        // 列表型详情页（云盘/本地等 .compact 行，build126）：
-        // 与歌单/专辑详情同口径显示序号，不再因紧凑隐藏。
-        if style == .compact { return false }
-        #if os(iOS)
-        return isCompact && showsArtwork
-        #else
-        return false
-        #endif
-    }
-
     private var isCompact: Bool {
         #if os(iOS)
         return UIDevice.current.userInterfaceIdiom == .phone || horizontalSizeClass == .compact
@@ -321,37 +307,15 @@ struct TrackRow: View, Equatable {
     }
 
     private var rowContent: some View {
-        HStack(spacing: isPadRegular ? 14 : Theme.Spacing.xl) {
-            if style == .artist {
-                // 歌手排行行（build126）：左侧名次序号与发现
-                // 页榜单同口径（SF 粗体窄体），正在播放时
-                // 序号让位声波（封面不压徽标）。
-                ZStack {
-                    if isCurrent {
-                        PlayingIndicator(animating: isPlayingCurrent)
-                    } else {
-                        Text(String(index))
-                            .font(RankNumeralFont.font(size: 15))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.65)
-                    }
-                }
-                .frame(width: isPadRegular ? 28 : 36)
-            } else if !hidesLeadingIndex {
-                leadingIndicator
-            } else if style != .search {
-                // 无序号行（紧凑）：声波占行首槽位，
-                // 槽位恒定宽，非当前行留空，行高与对齐不变。
-                // 搜索行不设行首槽位（2026-12-19 用户定版）：
-                // 封面贴回页面标准左边缘，正在播放声波改
-                // 叠在封面右下角（见 artwork）。
-                ZStack {
-                    if isCurrent {
-                        PlayingIndicator(animating: isPlayingCurrent)
-                    }
-                }
-                .frame(width: 36)
+        let isFavorite = isLocallyFavorite || isCloudFavorite
+        return HStack(spacing: isPadRegular ? 14 : Theme.Spacing.xl) {
+            if isFavorite {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .accessibilityLabel("已收藏")
+            } else if !showsArtwork, isCurrent {
+                PlayingIndicator(animating: isPlayingCurrent)
             }
 
             if showsArtwork {
@@ -421,19 +385,6 @@ struct TrackRow: View, Equatable {
                 }
                 if isPadRegular {
                     Spacer(minLength: 12)
-                    // iPad 详情行红心在时长前（2026-12-25
-                    // 定版：专辑列 … 红心 时长 •••），
-                    // 无红心行恒占同宽槽位，专辑列与
-                    // 时长列不因爱心增减错位。
-                    ZStack {
-                        if isLocallyFavorite || isCloudFavorite {
-                            Image(systemName: "heart.fill")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.red)
-                                .accessibilityLabel("已收藏")
-                        }
-                    }
-                    .frame(width: 20)
                 }
                 Text(durationText)
                     .font(AppFont.font(size: isPadRegular ? 13.5 : 12).monospacedDigit())
@@ -451,20 +402,8 @@ struct TrackRow: View, Equatable {
                     .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous))
             }
 
-            // 右侧簇：红心（已收藏才出现）→ 尾随文本（如
-            // 听歌排行「N 次」）→ •••；红心增减只影响
-            // 歌名可用宽，••• 位置恒定。
+            // 右侧簇：尾随文本（如听歌排行「N 次」）→ •••，位置恒定。
             HStack(spacing: Theme.Spacing.lg) {
-                // iPad 宽屏列行红心已移时长前槽位，
-                // 右侧簇不再重复；其余形态保持原位。
-                if (isLocallyFavorite || isCloudFavorite)
-                    && !(isPadRegular && (style == .full || style == .playlist || style == .artist || style == .albumTrack)) {
-                    Image(systemName: "heart.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.red)
-                        .accessibilityLabel("已收藏")
-                }
-
                 if let trailingText {
                     Text(trailingText)
                         .font(AppFont.font(size: 11).monospacedDigit())
@@ -518,10 +457,7 @@ struct TrackRow: View, Equatable {
     }
 
     private var rowBackground: Color {
-        if style == .artist || style == .playlist, isCurrent {
-            return Theme.accent.opacity(0.16)
-        }
-        return isHovering ? Color.primary.opacity(0.06) : .clear
+        isHovering ? Color.primary.opacity(0.06) : .clear
     }
 
     private var artistMenuButton: some View {
@@ -540,33 +476,27 @@ struct TrackRow: View, Equatable {
 
     @ViewBuilder
     private var artwork: some View {
-        if style == .search {
-            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false, maxPixelSize: 160)
-                .frame(width: 50, height: 50)
-                .compositingGroup()
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
-                // 搜索行正在播放指示（2026-12-19 用户定版）：
-                // 声波叠封面右下角，深色半透明衬底保亮色
-                // 封面下可读；播放动画/暂停静态/减少动态
-                // 效果口径与行首槽位版一致（同一
-                // PlayingIndicator）。非当前行无叠加。
-                .overlay(alignment: .bottomTrailing) {
-                    if isCurrent {
-                        PlayingIndicator(animating: isPlayingCurrent)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 3)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Color.black.opacity(0.45)))
-                            .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
-                            .padding(3)
-                            .accessibilityLabel(isPlayingCurrent ? "正在播放" : "当前歌曲已暂停")
-                    }
+        artworkImage
+            .overlay(alignment: .bottomTrailing) {
+                if isCurrent {
+                    PlayingIndicator(animating: isPlayingCurrent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.black.opacity(0.45)))
+                        .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+                        .padding(3)
+                        .accessibilityLabel(isPlayingCurrent ? "正在播放" : "当前歌曲已暂停")
                 }
-        } else if style == .artist || style == .playlist {
+            }
+    }
+
+    @ViewBuilder
+    private var artworkImage: some View {
+        if style == .search || style == .artist || style == .playlist {
             CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false, maxPixelSize: 160)
                 .frame(width: 50, height: 50)
-                // 正在播放指示统一在行首槽位，封面不压徽标。
                 .compositingGroup()
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
         } else if isCompact {
@@ -592,32 +522,6 @@ struct TrackRow: View, Equatable {
             return isCompact ? compactAlbumRowHeight : 46
         }
         return isCompact ? compactRowHeight : 52
-    }
-
-    @ViewBuilder
-    private var leadingIndicator: some View {
-        ZStack {
-            if isCurrent {
-                PlayingIndicator(animating: isPlayingCurrent)
-            } else if isHovering, isPlayable {
-                Button(action: onPlay) {
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.primary)
-                }
-                .buttonStyle(.pressable)
-            } else {
-                // 详情页序号（build126）：与发现页排行榜同
-                // 口径（SF 粗体窄体、行首定宽），三位数靠
-                // 缩放不挤压封面；正在播放时声波替换序号。
-                Text(String(index))
-                    .font(RankNumeralFont.font(size: 15))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.65)
-            }
-        }
-        .frame(width: isPadRegular ? 28 : 36)
     }
 
     /// 单曲统一菜单（#120 长按菜单统一轮）：长按与 •••

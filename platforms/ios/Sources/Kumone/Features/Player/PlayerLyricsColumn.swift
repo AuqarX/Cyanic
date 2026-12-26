@@ -152,7 +152,7 @@ extension NowPlayingView {
                                 marqueeFrozen: marqueeMorphFrozen
                             )
                             .contentShape(Rectangle())
-                            .padding(.top, 18)
+                            .padding(.top, 12)
                         }
                         .modifier(measureHeight(.appleMusicGroup))
                         Spacer(minLength: Theme.Spacing.none)
@@ -256,7 +256,7 @@ extension NowPlayingView {
     /// 底部控件簇（官方顺序）：进度条、播放控件、音量条、
     /// 功能行（歌词、评论、AirPlay、队列）。
     private var appleMusicControls: some View {
-        VStack(spacing: Theme.Spacing.xxl) {
+        VStack(spacing: Theme.Spacing.lg) {
             // 评论态播放控件渐隐消失（fix239），
             // 下方四功能键不动；渐隐与评论区淡入
             // 同一 withAnimation 事务。
@@ -297,8 +297,8 @@ extension NowPlayingView {
         // 顶距保持 10：歌手→轨道 = 10 + 轨道顶距 7 =
         // 17pt（参考图 16–18），收紧全靠轨道在命中框内
         // 上移，簇高不变，音质胶囊绝对位置不变。
-        .padding(.top, Theme.Spacing.lg)
-        .padding(.bottom, Theme.Spacing.section)
+        .padding(.top, Theme.Spacing.md)
+        .padding(.bottom, Theme.Spacing.lg)
         .modifier(measureHeight(.appleMusicControls))
         .accessibilityIdentifier("immersiveControls")
     }
@@ -647,7 +647,6 @@ extension NowPlayingView {
         .scaleEffect(!fullBleed && isExpanded && !player.isPlaying && appSettings.shrinksPausedArtwork ? 0.733 : 1)
         .animation(Theme.Animation.springGentle, value: player.isPlaying)
         .animation(Theme.Animation.springGentle, value: appSettings.shrinksPausedArtwork)
-        .animation(ImmersiveArtworkTransition.animation, value: isExpanded)
     }
 
     private func shadowOpacity(isExpanded: Bool) -> Double {
@@ -1102,7 +1101,6 @@ struct CompactTrackHeader: View {
                 .accessibilityIdentifier("immersiveMoreMenu")
             }
             }
-            .animation(ImmersiveArtworkTransition.animation, value: showsExpandedArtwork)
         }
         .frame(height: compactArtworkDimension)
         .modifier(HeaderMorphModifier(namespace: morphNamespace))

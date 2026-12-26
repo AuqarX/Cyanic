@@ -1001,11 +1001,9 @@ struct ListeningReportPage: View {
         }
     }
 
-    /// 行首序号（OPPO Sans 4.0 Bold 15pt、定宽 36，
-    /// 与详情页单曲行序号同口径）。
     private func topRankNumeral(_ rank: Int) -> some View {
         Text(String(rank))
-            .font(RankNumeralFont.font(size: 15))
+            .font(AppFont.font(size: 15, weight: .bold).monospacedDigit())
             .foregroundStyle(.primary)
             .lineLimit(1)
             .minimumScaleFactor(0.65)

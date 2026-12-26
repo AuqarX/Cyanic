@@ -1229,7 +1229,7 @@ struct PlayerTitleRow: View {
             HStack(spacing: Theme.Spacing.sm) {
                 if centered, isVIP { VIPBadge(level: vipLevel).hidden() }
                 Text(name)
-                    .font(AppFont.font(size: titleSize, weight: .bold))
+                    .font(AppFont.font(size: titleSize, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
@@ -1243,8 +1243,8 @@ struct PlayerTitleRow: View {
                 }
                 LoopMarqueeText(
                     text: name,
-                    font: AppFont.font(size: titleSize, weight: .bold),
-                    uiFont: AppFont.uiFont(size: titleSize, weight: .bold),
+                    font: AppFont.font(size: titleSize, weight: .semibold),
+                    uiFont: AppFont.uiFont(size: titleSize, weight: .semibold),
                     color: .white,
                     frozen: marqueeFrozen,
                     resetToken: resetToken

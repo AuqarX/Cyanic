@@ -701,7 +701,7 @@ final class SettingsManager {
         playbackSourceMode = defaults.string(forKey: Keys.playbackSourceMode)
             .flatMap(PlaybackSourceMode.init(rawValue:)) ?? .automatic
         appearance = defaults.string(forKey: Keys.appearance).flatMap(AppAppearance.init) ?? .auto
-        accentRawValue = defaults.string(forKey: AppAppearanceKeys.accent) ?? AppAccent.red.rawValue
+        accentRawValue = AppAccent.blue.rawValue
         #if os(iOS)
         // 已删除样式（classic / minimal / lyrics / amll /
         // vinyl / shelf）的存量一律迁移到 Apple Music/AMLL，
@@ -822,7 +822,7 @@ final class SettingsManager {
             .flatMap(PlaybackSourceMode.init(rawValue:)) ?? .automatic
         appearance = defaults.string(forKey: Keys.appearance)
             .flatMap(AppAppearance.init) ?? .auto
-        accentRawValue = defaults.string(forKey: AppAppearanceKeys.accent) ?? AppAccent.red.rawValue
+        accentRawValue = AppAccent.blue.rawValue
 #if os(iOS)
         // 备份恢复带回的旧样式同样迁移到 Apple Music/AMLL
         // （赋值触发 didSet，迁移结果随即写回）。
