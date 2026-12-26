@@ -1246,8 +1246,17 @@ struct TrackListView: View {
     var cloudFavoriteKeys: Set<String>? = nil
 
     #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var showBatchDownload = false
     #endif
+
+    private var isPadRegular: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular
+        #else
+        return false
+        #endif
+    }
     @State private var visibleCount = 0
     /// 滚动是否静止（fix176 详情滚动治理）：渐进
     /// 生长在滚动中暂停，倍增重算与预取不与滚动
