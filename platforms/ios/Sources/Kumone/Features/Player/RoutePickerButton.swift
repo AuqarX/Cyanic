@@ -56,9 +56,12 @@ private struct RoutePickerRepresentable: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let view = AVRoutePickerView()
         view.backgroundColor = .clear
+        view.clipsToBounds = false
         view.tintColor = tint
         view.activeTintColor = UIColor(Theme.accent)
         view.prioritizesVideoDevices = false // audio routing, not screen mirroring
+        let scale = max(glyphSize / 18.0, 0.5)
+        view.transform = CGAffineTransform(scaleX: scale, y: scale)
         // 只观察不取消的点按识别器：重置收起计时，
         // 不干扰内部按钮的 touchUpInside 选路。
         let tap = UITapGestureRecognizer(
@@ -74,6 +77,8 @@ private struct RoutePickerRepresentable: UIViewRepresentable {
 
     func updateUIView(_ view: AVRoutePickerView, context: Context) {
         view.tintColor = tint
+        let scale = max(glyphSize / 18.0, 0.5)
+        view.transform = CGAffineTransform(scaleX: scale, y: scale)
         context.coordinator.onInteraction = onInteraction
         guard request != context.coordinator.request else { return }
         context.coordinator.request = request

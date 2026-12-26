@@ -314,7 +314,6 @@ struct TrackRow: View, Equatable {
         let artworkWidth: CGFloat = (style == .search || style == .artist || style == .playlist)
             ? 50
             : (isCompact ? compactArtworkSize : 42)
-        let dividerLeading = leadingPad + (showsArtwork ? artworkWidth + hSpacing : 0)
 
         return HStack(spacing: hSpacing) {
             if !showsArtwork, isCurrent {
@@ -435,13 +434,6 @@ struct TrackRow: View, Equatable {
                     .padding(.leading, isPadRegular ? 12 : 6)
                     .accessibilityLabel("已收藏")
             }
-        }
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(Color.primary.opacity(0.08))
-                .frame(height: 0.5)
-                .padding(.leading, dividerLeading)
-                .padding(.trailing, trailingPad)
         }
         .opacity(isPlayable ? 1 : 0.45)
         .background(
@@ -1729,14 +1721,15 @@ struct TrackListView: View {
                 }
                 if style == .playlist || style == .search || style == .albumTrack,
                    index < visibleTracks.count - 1 {
-                    // 分隔线左缩进对齐歌名起始：行内距 10 +
-                    // 序号区 36 + 间距 12 = 58（专辑行无
-                    // 封面）；歌单行再加封面 50 + 间距 12；
-                    // 搜索行无序号区：行内距 10 + 封面 50 +
-                    // 间距 12 = 72，与歌名起始对齐。
+                    let dividerLeading: CGFloat = {
+                        let lead: CGFloat = isPadRegular ? (style == .search ? 10 : 32) : 22
+                        let spacing: CGFloat = isPadRegular ? 14 : 12
+                        return style == .albumTrack ? lead : lead + 50 + spacing
+                    }()
+                    let dividerTrailing: CGFloat = isPadRegular ? (style == .search ? 10 : 32) : 12
                     Divider()
-                        .padding(.leading, style == .search ? 72 : (style == .albumTrack ? 58 : 120))
-                        .padding(.trailing, Theme.Spacing.page)
+                        .padding(.leading, dividerLeading)
+                        .padding(.trailing, dividerTrailing)
                 }
             }
             if let progressiveBatchSize, visibleTracks.count < tracks.count {

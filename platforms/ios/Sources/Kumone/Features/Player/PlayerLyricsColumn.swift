@@ -298,7 +298,7 @@ extension NowPlayingView {
         // 17pt（参考图 16–18），收紧全靠轨道在命中框内
         // 上移，簇高不变，音质胶囊绝对位置不变。
         .padding(.top, Theme.Spacing.md)
-        .padding(.bottom, Theme.Spacing.lg)
+        .padding(.bottom, 28)
         .modifier(measureHeight(.appleMusicControls))
         .accessibilityIdentifier("immersiveControls")
     }
