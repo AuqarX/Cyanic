@@ -35,7 +35,29 @@ final class HomeViewModel {
         let coverURL: String?
     }
 
+    struct StarMixCardData {
+        var radio: LXCatalogService.LXRadioSummary
+        var tracks: [Track]
+        var mixPlaylistID: String? = nil
+        var mixName: String? = nil
+    }
+
+    struct ListeningCardData {
+        var chartID: String
+        var chartName: String
+        var tracks: [Track]
+    }
+
     var state: State = .idle
+    var roamCovers: [URL] = []
+    var heartbeatCovers: [URL] = []
+    var qqHeartbeatPreviewTrack: Track?
+    var similarArtistCard: LXCatalogService.LXSimilarArtistCardData?
+    var similarArtistSettled = false
+    var starMixCard: StarMixCardData?
+    var starMixSettled = false
+    var listeningCard: ListeningCardData?
+    var listeningSettled = false
     var recommendPlaylists: [PlaylistSummary] = []
     var radarPlaylists: [RadarPlaylist] = []
     var toplists: [ToplistItem] = []
@@ -2998,6 +3020,7 @@ struct HomeView: View {
                 // 单个 LazyVStack 直挂 ScrollView（审计 #6）：
                 // 不再 ScrollView > VStack > LazyVStack 嵌套打折。
                 LazyVStack(alignment: .leading, spacing: Theme.Spacing.none) {
+                    HomeMergedHeroView(platforms: visiblePlatforms, width: proxy.size.width)
                     ForEach(visiblePlatforms, id: \.self) { platform in
                         if platform != visiblePlatforms.first {
                             Divider()
@@ -3010,7 +3033,8 @@ struct HomeView: View {
                             platform: platform,
                             model: HomeViewModel.forPlatform(platform),
                             width: proxy.size.width,
-                            showMacPicker: platform == visiblePlatforms.first
+                            showMacPicker: platform == visiblePlatforms.first,
+                            displayMode: .shelvesOnly
                         )
                     }
                     PlayerClearanceSpacer()
@@ -3057,11 +3081,170 @@ struct HomeView: View {
     }
 }
 
+private struct HomeMergedHeroView: View {
+    let platforms: [LXCatalogPlatform]
+    let width: CGFloat
+
+    @Environment(AccountStore.self) private var account
+    /// 当前页的稳定 id（`HeroPageItem.id`），不用下标：第二页出现/
+    /// 消失时下标会整体错位，先显示的页不该被换掉。
+    @State private var heroPage: String?
+
+    private struct HeroPageItem: Identifiable, Hashable {
+        let platform: LXCatalogPlatform
+        let isPageTwo: Bool
+        var id: String { "\(platform.rawValue)-\(isPageTwo ? 2 : 1)" }
+    }
+
+    private func isPlatformLoaded(_ platform: LXCatalogPlatform) -> Bool {
+        HomeViewModel.forPlatform(platform).state == .loaded
+    }
+
+    private func hasPageTwo(_ platform: LXCatalogPlatform) -> Bool {
+        let model = HomeViewModel.forPlatform(platform)
+        guard model.state == .loaded else { return false }
+        switch platform {
+        case .wy:
+            guard account.isLoggedIn else { return false }
+            let pool = model.recommendTracks.isEmpty
+                ? model.likedSimilarTracks : model.recommendTracks
+            // 与卡片区 similarSongsTracks 同口径（减少建议过滤后为空
+            // 就不算有相似歌曲），不给出空白第二页。
+            let hasSimilarSongs = !NotInterestedStore.shared.filterTracks(pool).isEmpty
+            return !(model.similarArtistSettled && model.similarArtistCard == nil && !hasSimilarSongs)
+        case .tx:
+            guard QQMusicSessionStore.shared.isLoggedIn else { return false }
+            return !(model.starMixSettled && model.starMixCard == nil
+                     && model.listeningSettled && model.listeningCard == nil)
+        default:
+            return false
+        }
+    }
+
+    private var phonePages: [HeroPageItem] {
+        var result: [HeroPageItem] = []
+        for platform in platforms where isPlatformLoaded(platform) {
+            result.append(HeroPageItem(platform: platform, isPageTwo: false))
+            if hasPageTwo(platform) {
+                result.append(HeroPageItem(platform: platform, isPageTwo: true))
+            }
+        }
+        return result
+    }
+
+    var body: some View {
+        let anyLoaded = platforms.contains(where: isPlatformLoaded)
+        if !anyLoaded {
+            let primaryState = platforms.first.map { HomeViewModel.forPlatform($0).state }
+            if primaryState == .idle || primaryState == .loading {
+                phoneHeroSkeleton(width: width)
+            }
+        } else if UIDevice.current.userInterfaceIdiom == .pad {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 14) {
+                    ForEach(platforms, id: \.self) { platform in
+                        if isPlatformLoaded(platform) {
+                            HomePlatformSectionView(
+                                platform: platform,
+                                model: HomeViewModel.forPlatform(platform),
+                                width: width,
+                                showMacPicker: false,
+                                displayMode: .padHeroItems
+                            )
+                        }
+                    }
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.vertical, Theme.Spacing.sm)
+            }
+        } else {
+            let gap: CGFloat = 10
+            let contentWidth = max(width - Theme.Layout.contentInset * 2, 0)
+            let rowWidth = max(contentWidth - gap, 0)
+            let rowHeight = min(max(rowWidth * 0.40, 136), 156)
+            let dailyHeight = rowHeight + 40
+            let pageHeight = dailyHeight + gap + rowHeight
+            let pages = phonePages
+            let activeIndex = heroPage.flatMap { id in
+                pages.firstIndex(where: { $0.id == id })
+            } ?? 0
+            VStack(spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 0) {
+                        ForEach(pages, id: \.id) { item in
+                            HomePlatformSectionView(
+                                platform: item.platform,
+                                model: HomeViewModel.forPlatform(item.platform),
+                                width: width,
+                                showMacPicker: false,
+                                displayMode: item.isPageTwo ? .phoneHeroPageTwo : .phoneHeroPageOne
+                            )
+                            .containerRelativeFrame(.horizontal)
+                            .id(item.id)
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+                .scrollTargetBehavior(.paging)
+                .scrollPosition(id: $heroPage)
+                .frame(height: pageHeight)
+                if pages.count > 1 {
+                    HStack(spacing: 6) {
+                        ForEach(pages.indices, id: \.self) { index in
+                            Circle()
+                                .fill(activeIndex == index
+                                      ? Color.primary : Color.primary.opacity(0.25))
+                                .frame(width: 6, height: 6)
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, Theme.Spacing.sm)
+            .onChange(of: pages.map(\.id)) { _, ids in
+                if let current = heroPage, !ids.contains(current) {
+                    heroPage = ids.first
+                }
+            }
+        }
+    }
+
+    private func phoneHeroSkeleton(width: CGFloat) -> some View {
+        let gap: CGFloat = 10
+        let contentWidth = max(width - Theme.Layout.contentInset * 2, 0)
+        let rowWidth = max(contentWidth - gap, 0)
+        let heartbeatWidth = min(max(rowWidth * 0.42, 136), 164)
+        let rowHeight = min(max(rowWidth * 0.40, 136), 156)
+        return SkeletonTimelineScope {
+            VStack(spacing: gap) {
+                SkeletonView(cornerRadius: Theme.Radius.large)
+                    .frame(height: rowHeight + 40)
+                HStack(spacing: gap) {
+                    SkeletonView(cornerRadius: Theme.Radius.large)
+                        .frame(width: heartbeatWidth, height: rowHeight)
+                    SkeletonView(cornerRadius: Theme.Radius.large)
+                        .frame(width: max(rowWidth - heartbeatWidth, 0), height: rowHeight)
+                }
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.vertical, Theme.Spacing.sm)
+        }
+    }
+}
+
 private struct HomePlatformSectionView: View {
+    enum DisplayMode: Equatable {
+        case full
+        case shelvesOnly
+        case padHeroItems
+        case phoneHeroPageOne
+        case phoneHeroPageTwo
+    }
+
     let platform: LXCatalogPlatform
     @Bindable var model: HomeViewModel
     let width: CGFloat
     let showMacPicker: Bool
+    var displayMode: DisplayMode = .full
 
     @Environment(AccountStore.self) private var account
     @Environment(SettingsManager.self) private var settings
@@ -3077,12 +3260,18 @@ private struct HomePlatformSectionView: View {
     /// 过滤在 HomeViewModel 落地处，展示层再过滤一层
     /// 覆盖快照恢复与即时标记）。
     private var notInterested = NotInterestedStore.shared
-    @State private var roamCovers: [URL] = []
-    @State private var heartbeatCovers: [URL] = []
-    /// QQ 心动卡预拉首曲（fix217）：心动流 id=99 主路
-    /// 首批第一首，卡面封面与左下歌名取它；心动播放
-    /// 中改跟正在播曲目（qqHeartbeatDisplayTrack）。
-    @State private var qqHeartbeatPreviewTrack: Track?
+    private var roamCovers: [URL] {
+        get { model.roamCovers }
+        nonmutating set { model.roamCovers = newValue }
+    }
+    private var heartbeatCovers: [URL] {
+        get { model.heartbeatCovers }
+        nonmutating set { model.heartbeatCovers = newValue }
+    }
+    private var qqHeartbeatPreviewTrack: Track? {
+        get { model.qqHeartbeatPreviewTrack }
+        nonmutating set { model.qqHeartbeatPreviewTrack = newValue }
+    }
     @State private var qqHeartbeatPreviewToken = UUID()
     @State private var coverToken = UUID()
     /// 上次功能卡封面加载的输入签名：切 tab 回来输入没变时
@@ -3101,12 +3290,32 @@ private struct HomePlatformSectionView: View {
     /// 心动/漫游），第二页随登录平台两卡（网易云
     /// 相似艺人+相似歌曲、QQ 歌手漫游+在听）。
     @State private var heroPage: Int? = 0
-    @State private var similarArtistCard: LXCatalogService.LXSimilarArtistCardData?
-    @State private var similarArtistSettled = false
-    @State private var starMixCard: StarMixCardData?
-    @State private var starMixSettled = false
-    @State private var listeningCard: ListeningCardData?
-    @State private var listeningSettled = false
+    private typealias StarMixCardData = HomeViewModel.StarMixCardData
+    private typealias ListeningCardData = HomeViewModel.ListeningCardData
+    private var similarArtistCard: LXCatalogService.LXSimilarArtistCardData? {
+        get { model.similarArtistCard }
+        nonmutating set { model.similarArtistCard = newValue }
+    }
+    private var similarArtistSettled: Bool {
+        get { model.similarArtistSettled }
+        nonmutating set { model.similarArtistSettled = newValue }
+    }
+    private var starMixCard: StarMixCardData? {
+        get { model.starMixCard }
+        nonmutating set { model.starMixCard = newValue }
+    }
+    private var starMixSettled: Bool {
+        get { model.starMixSettled }
+        nonmutating set { model.starMixSettled = newValue }
+    }
+    private var listeningCard: ListeningCardData? {
+        get { model.listeningCard }
+        nonmutating set { model.listeningCard = newValue }
+    }
+    private var listeningSettled: Bool {
+        get { model.listeningSettled }
+        nonmutating set { model.listeningSettled = newValue }
+    }
 
     private var player: PlayerService { PlayerService.shared }
 
@@ -3118,16 +3327,45 @@ private struct HomePlatformSectionView: View {
         platform
     }
 
+    @ViewBuilder
     var body: some View {
-        standardHomeBody(width: width)
-            .task(id: homeTaskID) {
-                await loadCurrentHome()
-            }
-            .onAppear {
-                StartupTiming.markFirstFrame()
-            }
-            .onChange(of: lxShelfCacheKey) { _, _ in refreshLXShelfPlaylists() }
-            .onChange(of: notInterested.playlistKeys) { _, _ in refreshLXShelfPlaylists() }
+        switch displayMode {
+        case .full, .shelvesOnly:
+            standardHomeBody(width: width)
+                .task(id: homeTaskID) {
+                    await loadCurrentHome()
+                }
+                .task(id: pageTwoKey) {
+                    await loadPageTwoCards()
+                }
+                .task(id: listeningChartKey) {
+                    await loadListeningCard()
+                }
+                .onAppear {
+                    StartupTiming.markFirstFrame()
+                }
+                .onChange(of: lxShelfCacheKey) { _, _ in refreshLXShelfPlaylists() }
+                .onChange(of: notInterested.playlistKeys) { _, _ in refreshLXShelfPlaylists() }
+        case .padHeroItems:
+            padHeroCardItems
+        case .phoneHeroPageOne:
+            let gap: CGFloat = 10
+            let contentWidth = max(width - Theme.Layout.contentInset * 2, 0)
+            let rowWidth = max(contentWidth - gap, 0)
+            let heartbeatWidth = min(max(rowWidth * 0.42, 136), 164)
+            let rowHeight = min(max(rowWidth * 0.40, 136), 156)
+            let dailyHeight = rowHeight + 40
+            heroPageOne(gap: gap, heartbeatWidth: heartbeatWidth,
+                        rowHeight: rowHeight, dailyHeight: dailyHeight)
+        case .phoneHeroPageTwo:
+            let gap: CGFloat = 10
+            let contentWidth = max(width - Theme.Layout.contentInset * 2, 0)
+            let rowWidth = max(contentWidth - gap, 0)
+            let rowHeight = min(max(rowWidth * 0.40, 136), 156)
+            let dailyHeight = rowHeight + 40
+            let pageHeight = dailyHeight + gap + rowHeight
+            heroPageTwo(height: pageHeight, gap: gap)
+        }
     }
 
     private var homeTaskID: String {
@@ -3324,7 +3562,9 @@ private struct HomePlatformSectionView: View {
             .padding(.top, Theme.Spacing.sm)
         }
 
-        heroCards(width: width)
+        if displayMode == .full {
+            heroCards(width: width)
+        }
 
         // 板块逐区落地但布局全程稳定（#123）：未落地的
         // 板块以等高占位顶住位置，数据到了原地替换，
@@ -3351,9 +3591,15 @@ private struct HomePlatformSectionView: View {
                 .padding(.top, Theme.Spacing.xxl)
         }
 
+        // 重温曾经你最爱听的歌板块（perf fix 2.14 子视图拆分）：
+        // 紧跟在「根据你喜爱的歌曲推荐」下方。
+        HomeRevisitFavoritesSection(
+            emptyAndSettled: $revisitEmptyAndSettled,
+            platform: model.activePlatform,
+            homeLoaded: model.state == .loaded)
+
         // 「你的专属推荐歌单」（fix170）：账号个性化
-        // 歌单，位于喜爱推荐与推荐歌单之间；与下方
-        // 货架重复的歌单在展示层剔除，不双卡。
+        // 歌单；与下方货架重复的歌单在展示层剔除，不双卡。
         if !personalDisplayPlaylists.isEmpty {
             personalPlaylistsSection
                 .padding(.top, Theme.Spacing.xxl)
@@ -3369,13 +3615,6 @@ private struct HomePlatformSectionView: View {
             playlistsSectionPlaceholder
                 .padding(.top, Theme.Spacing.xxl)
         }
-
-        // 重温曾经你最爱听的歌板块（perf fix 2.14 子视图拆分）：
-        // 网易云 / QQ 官方听歌排行数据流拉取与占位判定在子视图内完成。
-        HomeRevisitFavoritesSection(
-            emptyAndSettled: $revisitEmptyAndSettled,
-            platform: model.activePlatform,
-            homeLoaded: model.state == .loaded)
 
         // 整页空态只在全页落定后出现（fix170）：冷启动
         // bootstrap 与首轮加载窗口内只显示占位，不闪
@@ -3642,45 +3881,44 @@ private struct HomePlatformSectionView: View {
         }
     }
 
-    private var padHeroCardsRail: some View {
+    @ViewBuilder
+    private var padHeroCardItems: some View {
         let cardWidth: CGFloat = 224
         let cardHeight: CGFloat = 288
-        return ScrollView(.horizontal, showsIndicators: false) {
+        dailyHeroCard(height: cardHeight)
+            .frame(width: cardWidth)
+        heartbeatHeroCard(height: cardHeight)
+            .frame(width: cardWidth)
+        roamHeroCard(height: cardHeight)
+            .frame(width: cardWidth)
+        if pageTwoPlatform == .wy {
+            if similarArtistCard != nil || !similarArtistSettled {
+                similarArtistCardView(height: cardHeight)
+                    .frame(width: cardWidth)
+            }
+            if !similarSongsTracks.isEmpty {
+                similarSongsCardView(height: cardHeight)
+                    .frame(width: cardWidth)
+            }
+        } else if pageTwoPlatform == .tx {
+            if starMixCard != nil || !starMixSettled {
+                starMixCardView(height: cardHeight)
+                    .frame(width: cardWidth)
+            }
+            if listeningCard != nil || !listeningSettled {
+                listeningCardView(height: cardHeight)
+                    .frame(width: cardWidth)
+            }
+        }
+    }
+
+    private var padHeroCardsRail: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
             HStack(alignment: .top, spacing: 14) {
-                dailyHeroCard(height: cardHeight)
-                    .frame(width: cardWidth)
-                heartbeatHeroCard(height: cardHeight)
-                    .frame(width: cardWidth)
-                roamHeroCard(height: cardHeight)
-                    .frame(width: cardWidth)
-                if pageTwoPlatform == .wy {
-                    if similarArtistCard != nil || !similarArtistSettled {
-                        similarArtistCardView(height: cardHeight)
-                            .frame(width: cardWidth)
-                    }
-                    if !similarSongsTracks.isEmpty {
-                        similarSongsCardView(height: cardHeight)
-                            .frame(width: cardWidth)
-                    }
-                } else if pageTwoPlatform == .tx {
-                    if starMixCard != nil || !starMixSettled {
-                        starMixCardView(height: cardHeight)
-                            .frame(width: cardWidth)
-                    }
-                    if listeningCard != nil || !listeningSettled {
-                        listeningCardView(height: cardHeight)
-                            .frame(width: cardWidth)
-                    }
-                }
+                padHeroCardItems
             }
             .padding(.horizontal, Theme.Layout.contentInset)
             .padding(.vertical, Theme.Spacing.sm)
-        }
-        .task(id: pageTwoKey) {
-            await loadPageTwoCards()
-        }
-        .task(id: listeningChartKey) {
-            await loadListeningCard()
         }
     }
 
@@ -3731,12 +3969,8 @@ private struct HomePlatformSectionView: View {
             }
         }
         .padding(.vertical, Theme.Spacing.sm)
-        .task(id: pageTwoKey) {
-            await loadPageTwoCards()
-        }
-        .task(id: listeningChartKey) {
-            await loadListeningCard()
-        }
+        // 第二页/在听卡加载任务已统一挂在 body（full/shelvesOnly 分支），
+        // 这里不再重复挂，避免 .full 模式双份请求。
         .onChange(of: model.activePlatform) { _, _ in
             heroPage = 0
         }
@@ -3762,22 +3996,6 @@ private struct HomePlatformSectionView: View {
     }
 
     // MARK: - 第二页模式卡（fix171）
-
-    private struct StarMixCardData {
-        var radio: LXCatalogService.LXRadioSummary
-        var tracks: [Track]
-        /// 官方 Mix 歌单 id（fix265）：非空时卡面曲目为
-        /// 官方 AI Mix 有限歌单，起播走歌单上下文、不走
-        /// 猜你喜欢电台续拉；为空时为猜你喜欢流回退。
-        var mixPlaylistID: String? = nil
-        var mixName: String? = nil
-    }
-
-    private struct ListeningCardData {
-        var chartID: String
-        var chartName: String
-        var tracks: [Track]
-    }
 
     /// 第二页归属平台：随当前登录平台（网易云登录
     /// → 相似艺人+相似歌曲；QQ 登录 → 歌手漫游+
@@ -4640,23 +4858,28 @@ private struct HomePlatformSectionView: View {
         let rowHeight = min(max(rowWidth * 0.40, 136), 156)
         return SkeletonTimelineScope {
         VStack(alignment: .leading, spacing: Theme.Spacing.none) {
-            VStack(spacing: gap) {
-                SkeletonView(cornerRadius: Theme.Radius.large)
-                    .frame(height: rowHeight + 40)
-                HStack(spacing: gap) {
+            if displayMode == .full {
+                VStack(spacing: gap) {
                     SkeletonView(cornerRadius: Theme.Radius.large)
-                        .frame(width: heartbeatWidth, height: rowHeight)
-                    SkeletonView(cornerRadius: Theme.Radius.large)
-                        .frame(width: max(rowWidth - heartbeatWidth, 0), height: rowHeight)
+                        .frame(height: rowHeight + 40)
+                    HStack(spacing: gap) {
+                        SkeletonView(cornerRadius: Theme.Radius.large)
+                            .frame(width: heartbeatWidth, height: rowHeight)
+                        SkeletonView(cornerRadius: Theme.Radius.large)
+                            .frame(width: max(rowWidth - heartbeatWidth, 0), height: rowHeight)
+                    }
                 }
+                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.vertical, Theme.Spacing.sm)
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
-            .padding(.vertical, Theme.Spacing.sm)
 
             if likedSectionApplicable {
                 likedSectionPlaceholder
                     .padding(.top, Theme.Spacing.xxl)
             }
+
+            revisitSectionPlaceholder
+                .padding(.top, Theme.Spacing.xxl)
 
             if model.personalApplicable {
                 personalSectionPlaceholder
@@ -4664,9 +4887,6 @@ private struct HomePlatformSectionView: View {
             }
 
             playlistsSectionPlaceholder
-                .padding(.top, Theme.Spacing.xxl)
-
-            revisitSectionPlaceholder
                 .padding(.top, Theme.Spacing.xxl)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
