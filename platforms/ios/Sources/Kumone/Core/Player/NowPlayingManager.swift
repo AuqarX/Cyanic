@@ -150,7 +150,8 @@ final class NowPlayingManager {
 
         center.likeCommand.localizedTitle = "收藏"
         center.likeCommand.addTarget { [weak self] event in
-            guard let self, let track = self.currentTrack,
+            guard AppSettings.shared.systemFavoriteCommandEnabled,
+                  let self, let track = self.currentTrack,
                   let event = event as? MPFeedbackCommandEvent else { return .noActionableNowPlayingItem }
             // MPFeedbackCommandEvent reports whether this request negates the like.
             let target = !event.isNegative
@@ -167,8 +168,9 @@ final class NowPlayingManager {
     /// Reflects the current track's hearted state on the like command.
     func refreshLikeState() {
         let command = MPRemoteCommandCenter.shared().likeCommand
-        command.isEnabled = currentTrack != nil
-        command.isActive = currentTrack.map { likedState(for: $0) } ?? false
+        let enabled = AppSettings.shared.systemFavoriteCommandEnabled
+        command.isEnabled = enabled && currentTrack != nil
+        command.isActive = enabled ? (currentTrack.map { likedState(for: $0) } ?? false) : false
     }
 
     func updateMetadata(for track: Track, duration: TimeInterval) {

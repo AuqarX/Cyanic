@@ -54,6 +54,9 @@ struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
                         of: settings.systemFavoriteCommandEnabled,
                         name: L10n.string("ui.settings.system_favorite.enabled")
                     )
+                    .onChange(of: settings.systemFavoriteCommandEnabled) { _, _ in
+                        NowPlayingManager.shared.refreshLikeState()
+                    }
             }
             }
 

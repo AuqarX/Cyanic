@@ -166,7 +166,10 @@ extension NowPlayingView {
                     try? await Task.sleep(for: .milliseconds(500))
                     continue
                 }
-                let remaining = 4 - Date().timeIntervalSince(lastControlsInteraction)
+                let delay = appSettings.lyricsStyle == .appleMusic
+                    ? max(appSettings.appleMusicLyricsInterfaceAutoHideDelay, 1)
+                    : 4
+                let remaining = delay - Date().timeIntervalSince(lastControlsInteraction)
                 if remaining > 0 {
                     try? await Task.sleep(for: .seconds(remaining))
                     continue
