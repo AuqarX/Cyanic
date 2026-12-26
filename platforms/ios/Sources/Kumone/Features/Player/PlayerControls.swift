@@ -411,21 +411,24 @@ struct LyricsTranslationToggleButton: View {
                 // 描边），字形宽占原圆径 0.72（图5 量测），
                 // 画布内占比 0.86，故图框 37pt（裸字形后尺寸不变）。
                 PlayerBareGlyph {
-                    AppleMusicTranslateGlyph(
-                        foreground: enabled ? Color.black.opacity(0.85) : .white.opacity(0.95)
-                    )
-                    .frame(width: 36, height: 36)
-                    .background(
-                        enabled ? Color.white : Color.white.opacity(0.14),
-                        in: Circle()
-                    )
-                    .overlay(
-                        Circle()
-                            .strokeBorder(
-                                enabled ? Color.clear : Color.white.opacity(0.28),
-                                lineWidth: 0.6
-                            )
-                    )
+                    Image("TranslateGlyphFilled")
+                        .resizable()
+                        .renderingMode(.template)
+                        .scaledToFit()
+                        .foregroundStyle(enabled ? Color.black.opacity(0.85) : .white.opacity(0.95))
+                        .frame(width: 21, height: 21)
+                        .frame(width: 36, height: 36)
+                        .background(
+                            enabled ? Color.white : Color.white.opacity(0.14),
+                            in: Circle()
+                        )
+                        .overlay(
+                            Circle()
+                                .strokeBorder(
+                                    enabled ? Color.clear : Color.white.opacity(0.28),
+                                    lineWidth: 0.6
+                                )
+                        )
                 }
             }
             .buttonStyle(.pressable)
@@ -437,69 +440,6 @@ struct LyricsTranslationToggleButton: View {
         }
     }
 
-}
-
-/// Apple Music 同款「A / 文」双气泡翻译字形：
-/// 左上实心气泡镂空 A + 右下描边气泡配 文。
-private struct AppleMusicTranslateGlyph: View {
-    let foreground: Color
-
-    var body: some View {
-        ZStack {
-            // 左上实心气泡（镂空 A）
-            ZStack {
-                TranslateBubbleShape(tailOnRight: false)
-                    .fill(foreground)
-                Text("A")
-                    .font(.system(size: 7.5, weight: .bold, design: .rounded))
-                    .offset(y: -0.7)
-                    .blendMode(.destinationOut)
-            }
-            .frame(width: 12.5, height: 11.5)
-            .compositingGroup()
-            .offset(x: -3.2, y: -2.4)
-
-            // 右下描边气泡（先用 destinationOut 留出交叠缝隙，再描边 + 填「文」）
-            ZStack {
-                TranslateBubbleShape(tailOnRight: true)
-                    .fill(.black)
-                    .overlay(
-                        TranslateBubbleShape(tailOnRight: true)
-                            .stroke(.black, lineWidth: 2.0)
-                    )
-                    .blendMode(.destinationOut)
-
-                TranslateBubbleShape(tailOnRight: true)
-                    .stroke(foreground, lineWidth: 1.3)
-
-                Text("文")
-                    .font(.system(size: 7.2, weight: .bold))
-                    .foregroundStyle(foreground)
-                    .offset(y: -0.7)
-            }
-            .frame(width: 12.5, height: 11.5)
-            .offset(x: 3.2, y: 2.5)
-        }
-        .compositingGroup()
-        .frame(width: 20, height: 18)
-    }
-}
-
-private struct TranslateBubbleShape: Shape {
-    let tailOnRight: Bool
-
-    func path(in rect: CGRect) -> Path {
-        let bodyHeight = rect.height - 2.0
-        let bodyRect = CGRect(x: 0, y: 0, width: rect.width, height: bodyHeight)
-        var path = RoundedRectangle(cornerRadius: 2.8, style: .continuous).path(in: bodyRect)
-        let tailBaseX = tailOnRight ? rect.maxX - 3.6 : rect.minX + 3.6
-        let tailTipX = tailOnRight ? rect.maxX - 1.4 : rect.minX + 1.4
-        path.move(to: CGPoint(x: tailBaseX - 1.5, y: bodyHeight - 0.5))
-        path.addLine(to: CGPoint(x: tailTipX, y: rect.maxY))
-        path.addLine(to: CGPoint(x: tailBaseX + 1.5, y: bodyHeight - 0.5))
-        path.closeSubpath()
-        return path
-    }
 }
 
 /// 播放页裸字形共享组件：星星 / ••• / 翻译开关只保留
