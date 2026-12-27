@@ -506,7 +506,6 @@ public struct IOSMainWindow: View {
                 nowPlayingPresentation()
                     .scrollIndicators(.hidden)
                     .presentationBackground(.clear)
-                    .presentationContentInteraction(.resizes)
                     .navigationTransition(
                         .zoom(
                             sourceID: playerTransitionID,
@@ -804,22 +803,20 @@ public struct IOSMainWindow: View {
     private var tabViewWithMiniPlayer: some View {
         if UIDevice.current.userInterfaceIdiom == .pad {
             tabs
+        } else if #available(iOS 26.1, *) {
+            tabs
+                .tabViewBottomAccessory(
+                    isEnabled: player.hasCurrentTrack && miniPlayerAccessoryEnabled
+                ) {
+                    miniPlayerBar()
+                }
         } else if player.hasCurrentTrack {
-            if #available(iOS 26.1, *) {
-                tabs
-                    .tabViewBottomAccessory(
-                        isEnabled: miniPlayerAccessoryEnabled
-                    ) {
+            tabs
+                .tabViewBottomAccessory {
+                    if miniPlayerAccessoryEnabled {
                         miniPlayerBar()
                     }
-            } else {
-                tabs
-                    .tabViewBottomAccessory {
-                        if miniPlayerAccessoryEnabled {
-                            miniPlayerBar()
-                        }
-                    }
-            }
+                }
         } else {
             tabs
         }
