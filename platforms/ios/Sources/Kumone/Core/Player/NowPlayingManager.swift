@@ -84,6 +84,7 @@ final class NowPlayingManager {
         // combineLatest 的首发（两发布者订阅即发当前值）。
         refreshLikeState()
         observeFavorites()
+        observePlatformSwitch()
     }
 
     private func observeFavorites() {
@@ -95,6 +96,36 @@ final class NowPlayingManager {
                 guard let self else { return }
                 self.refreshLikeState()
                 self.observeFavorites()
+            }
+        }
+    }
+
+    /// 切平台刷新收藏态（第 5 项补充）：收藏判定按当前
+    /// 平台取数（播放页星星已随 d8f2af1 修），但切平台
+    /// 本身不改收藏存储，observeFavorites 不触发，锁屏/
+    /// 控制中心/灵动岛 likeCommand 的 isActive 与小组件
+    /// 星星会停在旧平台口径。故单独追踪
+    /// homeRecommendationMode/Platform：任一变化即按新
+    /// 平台重算 isActive，并经 PlayerService 重发 Live
+    /// Activity 与小组件状态（publish 内重算 isFavorite，
+    /// 签名含收藏态、变化即硬 flush + reload；两平台
+    /// 收藏态相同则签名守卫吞掉、不多刷）。切平台连写
+    /// mode + platform 两步：首步消费追踪并排 Task，
+    /// 次步同轮完成，Task 执行时读到的已是终态，只
+    /// 重发一次。player 为 attach 注入的弱引用，未
+    /// attach 时无当前曲系统面、只刷 likeCommand。
+    private func observePlatformSwitch() {
+        withObservationTracking {
+            _ = SettingsManager.shared.homeRecommendationMode
+            _ = SettingsManager.shared.homeRecommendationPlatform
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshLikeState()
+                #if os(iOS)
+                self.player?.refreshSystemLyricSurfaces()
+                #endif
+                self.observePlatformSwitch()
             }
         }
     }

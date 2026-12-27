@@ -1,6 +1,7 @@
 #if os(iOS)
 import AVFoundation
 import Foundation
+import Observation
 import Security
 import WidgetKit
 
@@ -127,6 +128,34 @@ final class HomeWidgetStatePublisher {
                     self?.republishCached()
                 }
             }
+        observePlatformSwitch()
+    }
+
+    /// 切平台刷新收藏态（第 5 项补充）：收藏判定按当前
+    /// 平台取数（播放页星星已随 d8f2af1 修），但切平台
+    /// 本身不改收藏存储、不触发任何既有发布点，小组件
+    /// 星星（payload isFavorite）与心跳缓存分量会停在
+    /// 旧平台口径。故与路由/音量观察同口径追踪
+    /// homeRecommendationMode/Platform，变化即用最近
+    /// 一次发布参数重发：publish 内按新平台重算
+    /// isFavorite 并刷新 lastSignatureParts（心跳随之
+    /// 用新值），签名含收藏态、变化即硬 flush +
+    /// reloadTimelines，两平台收藏态相同则签名守卫
+    /// 吞掉。切平台连写 mode + platform 两步：首步
+    /// 消费追踪并排 Task，次步同轮完成，Task 执行时
+    /// 已是终态，只重发一次。与 NowPlayingManager
+    /// 侧经 PlayerService 的重发重复时，签名守卫去重。
+    private func observePlatformSwitch() {
+        withObservationTracking {
+            _ = SettingsManager.shared.homeRecommendationMode
+            _ = SettingsManager.shared.homeRecommendationPlatform
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.republishCached()
+                self.observePlatformSwitch()
+            }
+        }
     }
 
     /// 当前音频输出路由（fix192 输出胶囊数据源）：AirPlay 显示
