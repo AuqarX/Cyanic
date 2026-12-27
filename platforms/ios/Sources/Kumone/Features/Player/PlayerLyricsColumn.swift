@@ -77,15 +77,18 @@ extension NowPlayingView {
     /// 下滑/左边缘侧滑收回、控件静置自动收起、点歌手名进
     /// 歌手页均沿用原机制。
     func appleMusicCompactLayout(size: CGSize) -> some View {
-        let contentWidth = max(size.width - 48, 0)
+        // 左右边距对齐 Apple Music 参考图约 28pt（原
+        // 24）：歌名/歌手/星星/···、进度条、音量条与
+        // 功能行随内容宽整体缩短 8pt。
+        let contentWidth = max(size.width - 56, 0)
         // 官方量测：播放态封面宽 = 屏宽×0.853（440pt 屏 375pt），
         // 暂停态为其 0.733 倍绕中心缩放（暂停缩小关闭时不缩，
         // #131）；屏高不足时按
         // 「封面底边→歌名块顶边 42pt」等比收（歌名以下锚定）。
         let topInsetForArtwork = NowPlayingPresentationMetrics.immersiveHeaderTopInset
-        let controlsHeightForArtwork = measuredHeight(.appleMusicControls, fallback: 270)
+        let controlsHeightForArtwork = measuredHeight(.appleMusicControls, fallback: 282)
         let heightCap = size.height - topInsetForArtwork - controlsHeightForArtwork - 88
-        let artworkDimension = max(120, min(size.width * 0.853, heightCap))
+        let artworkDimension = max(120, min(size.width * 0.853, heightCap, contentWidth))
         let showsExpandedArtwork = !showLyricsOnMobile && !showQueueOnMobile && !showCommentsOnMobile
 
         return VStack(spacing: Theme.Spacing.none) {
@@ -108,7 +111,7 @@ extension NowPlayingView {
                         .appleMusicGroup,
                         fallback: artworkDimension + 18 + 62
                     )
-                    let controlsHeight = measuredHeight(.appleMusicControls, fallback: 270)
+                    let controlsHeight = measuredHeight(.appleMusicControls, fallback: 282)
                     let shownTopSpace = max(
                         8,
                         size.height - topInset - controlsHeight - groupHeight
@@ -226,7 +229,7 @@ extension NowPlayingView {
             }
         }
         .frame(width: contentWidth)
-        .padding(.horizontal, Theme.Spacing.wide)
+        .padding(.horizontal, 28)
         .onPreferenceChange(PlayerHeightPreferenceKey.self) { values in
             absorbMeasuredHeights(values)
         }
@@ -294,11 +297,13 @@ extension NowPlayingView {
                 onInteraction: { noteControlsInteraction() }
             )
         }
-        // 顶距保持 10：歌手→轨道 = 10 + 轨道顶距 7 =
-        // 17pt（参考图 16–18），收紧全靠轨道在命中框内
-        // 上移，簇高不变，音质胶囊绝对位置不变。
+        // 顶距保持 8：歌手→轨道 = 8 + 轨道顶距 7 =
+        // 15pt。底距 28→40，控件簇（音量条及以上含
+        // 歌名/封面组，经实测簇高回扣 topSpace）整体
+        // 上移 12pt 对齐 Apple 参考图；评论态四功能
+        // 键同底距，开合仍零位移。
         .padding(.top, Theme.Spacing.md)
-        .padding(.bottom, 28)
+        .padding(.bottom, 40)
         .modifier(measureHeight(.appleMusicControls))
         .accessibilityIdentifier("immersiveControls")
     }

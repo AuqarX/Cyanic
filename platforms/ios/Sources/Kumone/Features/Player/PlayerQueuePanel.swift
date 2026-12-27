@@ -107,6 +107,18 @@ struct CompactQueueContent: View {
                     .scrollContentBackground(.hidden)
                     .scrollIndicators(.hidden)
                     .scrollDisabled(dragState.draggingPosition != nil)
+                    // 单曲行向两边延伸（照 Apple 图4）：
+                    // 列表吃掉父容器左右 padding 的一部
+                    // 分。左 -18 恰抵行内封面 leading
+                    // 18，封面与四胶囊/头部封面左缘对齐
+                    // （父边距 24 时封面 x=24、收藏星
+                    // x=9 在其左侧边距内）；右 -8 使拖
+                    // 动手柄右缘边距 24→16，不贴屏边。
+                    // 胶囊与「继续播放」行不随之移动。
+                    // 横屏/iPad 列间距与右 padding 均
+                    // ≥ 此延伸量，星/手柄不溢出列外。
+                    .padding(.leading, -18)
+                    .padding(.trailing, -8)
                     // 渐隐停靠点收在末端（F4-03）：旧三色
                     // 等距渐变自 50% 高度起线性淡出，队尾
                     // 行长期半透明；改 0/0.92/1.0 后仅末端
@@ -152,7 +164,10 @@ struct CompactQueueContent: View {
                 }
             }
         }
-        .padding(.top, Theme.Spacing.sm)
+        // 四胶囊上移（照 Apple 图4）：去掉原顶部
+        // Theme.Spacing.sm padding，胶囊直接贴父
+        // 容器给定的头部间距，不再额外下沉一档；
+        // 与「继续播放」的 15pt 栈间距不变。
         // 模式说明走统一反馈条（#138 G9）：原队列内官方深色
         // 横幅已迁 FeedbackCenter，全软件反馈样式收一。
     }
@@ -421,7 +436,6 @@ private struct CompactQueueRow: View, Equatable {
                             .font(AppFont.font(.subheadline, weight: .semibold))
                             .foregroundStyle(isCurrent ? Theme.accent : .white.opacity(0.9))
                             .lineLimit(1)
-                        if track.isVIP { VIPBadge(level: track.vipLevel) }
                     }
                     Text(track.artistNames)
                         .font(AppFont.font(.caption))

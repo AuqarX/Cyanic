@@ -5,9 +5,11 @@ import MelismaControls
 /// 物理弹簧播放控件——播放/暂停矢量形变、上一曲/下一曲
 /// 三箭头接力，弹簧与形变由 Core Animation 渲染服务器
 /// 执行。几何口径与现行传输三键逐项对齐（#103 基准）：
-/// iOS 播放页三键间距 48、上一首/下一首命中框 56×64、
-/// 播放命中框 72×72；字形舞台按现行字形量测换算
-/// （播放字形 54、跳曲单箭头约占舞台 60% 故舞台 54）。
+/// iOS 播放页三键间距 48、上一首/下一首框 48×52、
+/// 播放框 56×56（与经典版 CompactTransportControls
+/// 逐项一致）；字形舞台按现行字形量测换算（播放舞台
+/// =经典播放字形 42、跳曲单箭头约占舞台 60% 故舞台
+/// =经典跳曲字形 28÷0.6≈47）。
 /// 触觉与弹簧参数跟随设置；减少动态效果由控件内部按
 /// 系统环境降级（reduceMotionBehavior = .system）。
 enum MelismaTransport {
@@ -99,7 +101,7 @@ enum MelismaTransport {
 
 /// iOS 播放页传输三键（Melisma 版）：与现行
 /// CompactTransportControls 同几何（间距 48、跳曲
-/// 56×64、播放 72×72），FM 模式上一曲位保留垃圾桶
+/// 48×52、播放 56×56），FM 模式上一曲位保留垃圾桶
 /// （Melisma 无此字形，沿用现行按钮）。
 #if os(iOS)
 struct MelismaTransportControls: View {
@@ -127,7 +129,7 @@ struct MelismaTransportControls: View {
                 } label: {
                     Image(systemName: "trash")
                         .font(.system(size: 28, weight: .semibold))
-                        .frame(width: 52, height: 56)
+                        .frame(width: 48, height: 52)
                 }
                 .buttonStyle(.pressable)
                 .accessibilityLabel("不喜欢")
@@ -139,7 +141,7 @@ struct MelismaTransportControls: View {
                     onInteraction?()
                     PlayerService.shared.previous()
                 }
-                .frame(width: 52, height: 56)
+                .frame(width: 48, height: 52)
             }
 
             PlayPauseButton(
@@ -149,7 +151,7 @@ struct MelismaTransportControls: View {
                 onInteraction?()
                 PlayerService.shared.togglePlayPause()
             }
-            .frame(width: 52, height: 56)
+            .frame(width: 56, height: 56)
 
             SkipButton(
                 direction: .next,
@@ -158,7 +160,7 @@ struct MelismaTransportControls: View {
                 onInteraction?()
                 PlayerService.shared.next()
             }
-            .frame(width: 52, height: 56)
+            .frame(width: 48, height: 52)
         }
         .frame(maxWidth: .infinity)
         .foregroundStyle(.white)
@@ -170,19 +172,21 @@ struct MelismaTransportControls: View {
             tint: .white,
             hitSize: 56,
             playSymbolSize: 42,
-            skipSymbolSize: 42,
-            spacing: 48
+            skipSymbolSize: 47,
+            spacing: keySpacing
         )
     }
 
     private var skipConfiguration: ControlConfiguration {
+        // 命中方框取外框长边 52（经典跳曲框 48×52，
+        // 横向溢出 2pt 落入键间距内，字形舞台 47）。
         MelismaTransport.configuration(
             settings: settings,
             tint: .white,
-            hitSize: 56,
+            hitSize: 52,
             playSymbolSize: 42,
-            skipSymbolSize: 42,
-            spacing: 48
+            skipSymbolSize: 47,
+            spacing: keySpacing
         )
     }
 }

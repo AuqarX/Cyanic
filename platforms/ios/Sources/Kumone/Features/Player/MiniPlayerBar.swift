@@ -530,7 +530,7 @@ private struct MiniPlayerBarContent: View, Equatable {
             tint: ink,
             hitSize: max(playButtonWidth, controlButtonHeight),
             playSymbolSize: isPadWideLayout ? 26 : 18,
-            skipSymbolSize: 30,
+            skipSymbolSize: isPadWideLayout ? 35 : 30,
             playAccessibilityLabel: isBuffering
                 ? L10n.string("ui.common.play") + "，正在缓冲"
                 : nil,
@@ -547,8 +547,8 @@ private struct MiniPlayerBarContent: View, Equatable {
             springBounce: melismaControls.springBounce,
             tint: ink,
             hitSize: max(nextButtonWidth, controlButtonHeight),
-            playSymbolSize: 18,
-            skipSymbolSize: isPadWideLayout ? 34 : 30
+            playSymbolSize: isPadWideLayout ? 26 : 18,
+            skipSymbolSize: isPadWideLayout ? 35 : 30
         )
     }
 
@@ -559,8 +559,8 @@ private struct MiniPlayerBarContent: View, Equatable {
             springBounce: melismaControls.springBounce,
             tint: ink,
             hitSize: max(nextButtonWidth, controlButtonHeight),
-            playSymbolSize: 18,
-            skipSymbolSize: isPadWideLayout ? 34 : 30
+            playSymbolSize: isPadWideLayout ? 26 : 18,
+            skipSymbolSize: isPadWideLayout ? 35 : 30
         )
     }
 

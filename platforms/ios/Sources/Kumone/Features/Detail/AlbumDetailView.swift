@@ -177,9 +177,12 @@ struct AlbumDetailView: View {
                 )
                 .frame(minHeight: 220)
             } else {
-                // 专辑行（#138 C5）：无封面、序号为碟内
-                // 曲序（trackNo，OPPO Sans 4.0 Bold
-                // 15pt），多碟按碟分组插「碟 N」标题；
+                // 专辑行（#138 C5，照 Apple 图10）：
+                // 无封面、行首序号为碟内曲序（trackNo，
+                // OPPO Sans 4.0 Bold 15pt），收藏星
+                // 在序号前（星位恒定预留、序号对齐
+                // 不随收藏态漂移），不显示当前歌手名
+                // 副标题；多碟按碟分组插「碟 N」标题，
                 // 碟号来自模型 disc 字段（网易云 cd），
                 // 无碟号时按曲序回绕推断。
                 TrackListView(
@@ -190,7 +193,9 @@ struct AlbumDetailView: View {
                     context: .album(id: albumID, name: album.name),
                     groupsByDisc: true,
                     showsSummary: false,
-                    showsBatchDownload: false
+                    showsBatchDownload: false,
+                    showsLeadingIndex: true,
+                    hidesRowSubtitle: true
                 )
                 .padding(.horizontal, Theme.Spacing.sm)
             }

@@ -19,7 +19,7 @@ enum TrackRowStyle: Equatable {
     /// Search result rows (Apple Music search shape): 50pt artwork
     /// at the page leading edge (no leading indicator slot; the
     /// playing waveform overlays the artwork's bottom-trailing
-    /// corner), title with VIP/SVIP badge, artist below,
+    /// corner), title, artist below,
     /// trailing … menu, hairline divider between rows.
     case search
 }
@@ -81,6 +81,21 @@ struct TrackRow: View, Equatable {
     /// 模式的关闭接线在 LibraryView 侧）。macOS 无
     /// 滑动呈现，开关不生效。
     var allowsSwipeActions = true
+    /// 副标题覆盖（歌手详情传入「专辑名 · 年份」）：
+    /// nil（默认）走原口径（.artist 专辑名、其余
+    /// 歌手名）；非 nil 时以它为准。进 == 比较，
+    /// 年份等后到数据补齐时行会重渲染。
+    var subtitleOverride: String? = nil
+    /// 行首序号（专辑详情传入，照 Apple 图10）：
+    /// 默认关；开启时行首为 [收藏星位][序号] 簇，
+    /// 星位恒定预留（未收藏留空）使序号与歌名
+    /// 对齐不随收藏态漂移，当前行序号位换声波
+    /// 指示；收藏星不再走左缘 overlay。
+    var showsLeadingIndex = false
+    /// 隐藏副标题行（专辑详情传入：不显示当前
+    /// 歌手名）：默认关；开启时只剩歌名一行
+    /// 居中，优先级高于 subtitleOverride。
+    var hidesSubtitle = false
     var onToggleFavorite: () -> Void = {}
     /// Font version at init: part of equality so a font
     /// import re-renders rows instead of reusing them.
@@ -104,6 +119,9 @@ struct TrackRow: View, Equatable {
          zoomSourceID: String? = nil,
          showsDestinationEntries: Bool = false,
          allowsSwipeActions: Bool = true,
+         subtitleOverride: String? = nil,
+         showsLeadingIndex: Bool = false,
+         hidesSubtitle: Bool = false,
          onToggleFavorite: @escaping () -> Void = {},
          onPlay: @escaping () -> Void) {
         self.track = track
@@ -123,6 +141,9 @@ struct TrackRow: View, Equatable {
         self.zoomSourceID = zoomSourceID
         self.showsDestinationEntries = showsDestinationEntries
         self.allowsSwipeActions = allowsSwipeActions
+        self.subtitleOverride = subtitleOverride
+        self.showsLeadingIndex = showsLeadingIndex
+        self.hidesSubtitle = hidesSubtitle
         self.onToggleFavorite = onToggleFavorite
         self.onPlay = onPlay
         self.fontVersion = AppFont.version
@@ -172,12 +193,15 @@ struct TrackRow: View, Equatable {
             && lhs.zoomSourceID == rhs.zoomSourceID
             && lhs.showsDestinationEntries == rhs.showsDestinationEntries
             && lhs.allowsSwipeActions == rhs.allowsSwipeActions
+            && lhs.subtitleOverride == rhs.subtitleOverride
+            && lhs.showsLeadingIndex == rhs.showsLeadingIndex
+            && lhs.hidesSubtitle == rhs.hidesSubtitle
     }
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ScaledMetric(relativeTo: .body) private var compactArtworkSize: CGFloat = 48
     @ScaledMetric(relativeTo: .body) private var compactRowHeight: CGFloat = 64
-    @ScaledMetric(relativeTo: .body) private var compactAlbumRowHeight: CGFloat = 50
+    @ScaledMetric(relativeTo: .body) private var compactAlbumRowHeight: CGFloat = 46
     @State private var isHovering = false
     @State private var showCredits = false
     @State private var showAddToPlaylist = false
@@ -191,9 +215,6 @@ struct TrackRow: View, Equatable {
         return String(format: "%d:%02d", totalSeconds / 60, totalSeconds % 60)
     }
     private var showsArtwork: Bool { style != .albumTrack }
-    private var showsVIPBadge: Bool {
-        track.isVIP
-    }
 
     /// Search rows label their source platform (build131
     /// aggregate results mix platforms in one list) and
@@ -308,7 +329,21 @@ struct TrackRow: View, Equatable {
 
     private var rowContent: some View {
         let isFavorite = isLocallyFavorite || isCloudFavorite
-        let leadingPad: CGFloat = isPadRegular ? (style == .search ? 10 : 32) : 22
+        // 序号行（专辑详情）紧凑态行内距收至 10：
+        // 10 + 序号簇 36 + 间距 12 = 歌名始于 58，
+        // 与碟标题/分隔线缩进同口径（discHeader
+        // 注释的原几何）；iPad regular 保持 32。
+        let leadingPad: CGFloat = showsLeadingIndex && !isPadRegular
+            ? 10
+            : (isPadRegular ? (style == .search ? 10 : 32) : 22)
+        // 副标题定版：hidesSubtitle 最高优先，其次
+        // subtitleOverride，最后原口径；空串不渲染
+        // 空行（歌名在固定行高内居中）。
+        let subtitleText: String? = hidesSubtitle
+            ? nil
+            : (subtitleOverride
+                ?? (style == .artist && !track.album.name.isEmpty
+                    ? track.album.name : track.artistNames))
         let trailingPad: CGFloat = isPadRegular ? (style == .search ? 10 : 32) : 12
         let hSpacing: CGFloat = isPadRegular ? 14 : 12
         let artworkWidth: CGFloat = (style == .search || style == .artist || style == .playlist)
@@ -316,7 +351,39 @@ struct TrackRow: View, Equatable {
             : (isCompact ? compactArtworkSize : 42)
 
         return HStack(spacing: hSpacing) {
-            if !showsArtwork, isCurrent {
+            if showsLeadingIndex {
+                // [收藏星位 12][序号 20] 簇宽恒 36
+                // （含簇内距 4）：星在序号前（图10），
+                // 未收藏星位留空、序号右对齐，歌名
+                // 起始不随收藏态漂移；当前行序号位
+                // 换声波指示，同样不挤歌名。
+                HStack(spacing: 4) {
+                    Group {
+                        if isFavorite {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .accessibilityLabel("已收藏")
+                        } else {
+                            Color.clear
+                        }
+                    }
+                    .frame(width: 12, height: 12)
+
+                    Group {
+                        if isCurrent {
+                            PlayingIndicator(animating: isPlayingCurrent)
+                        } else {
+                            Text("\(index)")
+                                .font(AppFont.font(size: 15, weight: .bold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(width: 20, alignment: .trailing)
+                }
+                .frame(width: 36, alignment: .leading)
+            } else if !showsArtwork, isCurrent {
                 PlayingIndicator(animating: isPlayingCurrent)
             }
 
@@ -340,9 +407,6 @@ struct TrackRow: View, Equatable {
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
                     }
-                    if showsVIPBadge {
-                        VIPBadge(level: track.vipLevel)
-                    }
                     if showsPreviewBadge {
                         Text("试听")
                             .font(AppFont.font(size: 8.5, weight: .bold))
@@ -360,11 +424,13 @@ struct TrackRow: View, Equatable {
                             .accessibilityLabel(Text(verbatim: searchSourcePlatform.displayName))
                     }
                 }
-                Text(style == .artist && !track.album.name.isEmpty ? track.album.name : track.artistNames)
-                    .font(isPadRegular ? AppFont.font(size: 13)
-                          : (isCompact ? AppFont.font(.footnote) : AppFont.font(size: 11.5)))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if let subtitleText, !subtitleText.isEmpty {
+                    Text(subtitleText)
+                        .font(isPadRegular ? AppFont.font(size: 13)
+                              : (isCompact ? AppFont.font(.footnote) : AppFont.font(size: 11.5)))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
             // 搜索行标题弹性占满（iPad 竖屏量测）：限宽
             // 400 时整行按内容宽居中、左右大留白；占满
@@ -395,7 +461,9 @@ struct TrackRow: View, Equatable {
                     .frame(width: isPadRegular ? 44 : nil, alignment: .trailing)
             }
 
-            if let reason = playability.reason {
+            // 灰色「VIP 专属」提示已删：未登录/VIP 行只保留
+            // 下方 opacity 变灰；付费专辑/无版权/已下架提示保留。
+            if let reason = playability.reason, playability != .vipOnly {
                 Text(reason)
                     .font(AppFont.font(size: 10, weight: .medium))
                     .foregroundStyle(.tertiary)
@@ -422,12 +490,14 @@ struct TrackRow: View, Equatable {
         }
         .padding(.leading, leadingPad)
         .padding(.trailing, trailingPad)
-        .padding(.vertical, isCompact ? 6 : 5)
+        .padding(.vertical, isDetailRowStyle ? 4 : (isCompact ? 6 : 5))
         // Fixed row height keeps lazy-stack height estimation exact,
         // preventing scroll-offset jumps in long lists (#3).
         .frame(height: rowHeight)
         .overlay(alignment: .leading) {
-            if isFavorite {
+            // 序号行收藏星已在序号前（showsLeadingIndex
+            // 簇内），此处 overlay 只服务其余行样式。
+            if isFavorite, !showsLeadingIndex {
                 Image(systemName: "star.fill")
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(.secondary)
@@ -518,11 +588,21 @@ struct TrackRow: View, Equatable {
         }
     }
 
+    /// 详情页单曲行（歌单/歌手/专辑）：行高与上下
+    /// padding 按 Apple Music 详情图收紧（见 rowHeight）。
+    private var isDetailRowStyle: Bool {
+        style == .playlist || style == .artist || style == .albumTrack
+    }
+
     private var rowHeight: CGFloat {
         if isPadRegular && (style == .artist || style == .playlist) {
             return 60
         }
-        if style == .artist || style == .playlist || style == .search {
+        if style == .artist || style == .playlist {
+            // 50pt 封面 + 上下各 4pt（原 64）。
+            return 58
+        }
+        if style == .search {
             return 64
         }
         if style == .albumTrack {
@@ -1244,6 +1324,12 @@ struct TrackListView: View {
     /// 其他页面行为不变。
     var localFavoriteKeys: Set<String>? = nil
     var cloudFavoriteKeys: Set<String>? = nil
+    /// 专辑详情传入（照 Apple 图10）：行首序号
+    /// （收藏星在序号前）+ 隐藏歌手名副标题，
+    /// 转发 TrackRow 同名可选参数。默认全关，
+    /// 其他列表行为不变。
+    var showsLeadingIndex: Bool = false
+    var hidesRowSubtitle: Bool = false
 
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -1563,7 +1649,9 @@ struct TrackListView: View {
         registersAlbumZoomSources: Bool = false,
         showsDestinationEntries: Bool = false,
         localFavoriteKeys: Set<String>? = nil,
-        cloudFavoriteKeys: Set<String>? = nil
+        cloudFavoriteKeys: Set<String>? = nil,
+        showsLeadingIndex: Bool = false,
+        hidesRowSubtitle: Bool = false
     ) {
         self.tracks = tracks
         self.queueTracks = queueTracks
@@ -1583,6 +1671,8 @@ struct TrackListView: View {
         self.showsDestinationEntries = showsDestinationEntries
         self.localFavoriteKeys = localFavoriteKeys
         self.cloudFavoriteKeys = cloudFavoriteKeys
+        self.showsLeadingIndex = showsLeadingIndex
+        self.hidesRowSubtitle = hidesRowSubtitle
     }
 
     var body: some View {
@@ -1597,7 +1687,10 @@ struct TrackListView: View {
         }
         // 根容器改 LazyVStack 直挂（审计 #6）：汇总行与歌曲
         // 行同栈懒加载，不再 VStack 包 LazyVStack 打折。
-        LazyVStack(spacing: Theme.Spacing.micro) {
+        // 详情行（歌单/专辑）栈间距归零，与歌手页
+        // LazyVStack(spacing: .none) 同口径，只剩分隔线。
+        LazyVStack(spacing: (style == .playlist || style == .albumTrack)
+                   ? Theme.Spacing.none : Theme.Spacing.micro) {
             #if os(iOS)
             if tracks.count > 1, showsSummary || showsBatchDownload {
                 HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.md) {
@@ -1708,6 +1801,8 @@ struct TrackListView: View {
                             ? Self.albumZoomID(for: track) : nil,
                         showsDestinationEntries: showsDestinationEntries,
                         allowsSwipeActions: allowsSwipeActions && selectedTrackKeys == nil,
+                        showsLeadingIndex: showsLeadingIndex,
+                        hidesSubtitle: hidesRowSubtitle,
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {
                         player.play(tracks: derived.playableQueue, source: source,
@@ -1731,6 +1826,13 @@ struct TrackListView: View {
                 if style == .playlist || style == .search || style == .albumTrack,
                    index < visibleTracks.count - 1 {
                     let dividerLeading: CGFloat = {
+                        // 序号行分隔线始于歌名（行内距
+                        // + 序号簇 36 + 间距），与碟
+                        // 标题同缩进；其余行原口径。
+                        if showsLeadingIndex {
+                            return (isPadRegular ? 32 : 10) + 36
+                                + (isPadRegular ? 14 : 12)
+                        }
                         let lead: CGFloat = isPadRegular ? (style == .search ? 10 : 32) : 22
                         let spacing: CGFloat = isPadRegular ? 14 : 12
                         return style == .albumTrack ? lead : lead + 50 + spacing
@@ -1805,13 +1907,14 @@ struct TrackListView: View {
     }
 
     /// 碟标题行（#138 C5）：左缩进对齐歌名起始
-    /// （行内距 10 + 序号区 36 + 间距 12 = 58），
-    /// 与专辑行分隔线同缩进。
+    /// （紧凑态行内距 10 + 序号区 36 + 间距 12
+    /// = 58；iPad regular 行内距 32 + 36 + 14
+    /// = 82），与专辑行分隔线同缩进。
     private func discHeader(_ disc: Int) -> some View {
         Text("碟 \(disc)")
             .font(AppFont.font(.subheadline, weight: .semibold))
             .foregroundStyle(.secondary)
-            .padding(.leading, 58)
+            .padding(.leading, showsLeadingIndex && isPadRegular ? 82 : 58)
             .padding(.top, Theme.Spacing.xl)
             .padding(.bottom, Theme.Spacing.xs)
             .frame(maxWidth: .infinity, alignment: .leading)

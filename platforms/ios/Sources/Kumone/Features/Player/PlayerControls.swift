@@ -297,7 +297,7 @@ extension NowPlayingView {
                         settings: appSettings,
                         tint: .white.opacity(0.8),
                         hitSize: 40,
-                        playSymbolSize: 30,
+                        playSymbolSize: 25,
                         skipSymbolSize: 34
                     )
                 ) {
@@ -322,7 +322,7 @@ extension NowPlayingView {
                         settings: appSettings,
                         tint: .white.opacity(0.8),
                         hitSize: 40,
-                        playSymbolSize: 30,
+                        playSymbolSize: 25,
                         skipSymbolSize: 34
                     )
                 ) {
@@ -352,7 +352,7 @@ extension NowPlayingView {
                         settings: appSettings,
                         tint: .black.opacity(0.85),
                         hitSize: 68,
-                        playSymbolSize: 30,
+                        playSymbolSize: 25,
                         skipSymbolSize: 34
                     )
                 ) {
@@ -607,7 +607,7 @@ struct CompactTransportControls: View {
 
     private var classicTransportControls: some View {
         // 官方同款：三键居中成簇（间距 48），上一首/下
-        // 一首字形 34、播放字形 54。
+        // 一首字形 28（框 48×52）、播放字形 42（框 56×56）。
         HStack(spacing: keySpacing) {
             Button {
                 onInteraction?()

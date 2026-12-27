@@ -527,14 +527,22 @@ struct ArtistDetailView: View {
         }
     }
 
-    /// 排行行副标题：专辑名 + 年份。曲目本身不带年份，
-    /// 按专辑 id/名在已加载专辑里匹配 publishYear，
-    /// 匹配不到只显示专辑名，不编年份。
+    /// 排行行副标题（iPad 横滑与手机单曲行共用）：
+    /// 专辑名 · 年份。曲目本身不带年份，按专辑
+    /// id（优先）/名在已加载专辑里匹配
+    /// AlbumSummary.publishYear，匹配不到只显示
+    /// 专辑名，不编年份；专辑分页渐进到达后
+    /// subtitleOverride 进 TrackRow == 比较，
+    /// 年份随之补上不滞后。
     private func rankingSubtitle(for track: Track) -> String {
         let albumName = track.album.name
-        let matched = (albums + epsAndSingles).first {
-            $0.id == track.album.id || $0.name == albumName
-        }
+        let loadedAlbums = albums + epsAndSingles
+        let matched = (track.album.id > 0
+            ? loadedAlbums.first { $0.id == track.album.id }
+            : nil)
+            ?? (albumName.isEmpty
+                ? nil
+                : loadedAlbums.first { $0.name == albumName })
         if let year = matched?.publishYear, !year.isEmpty {
             return albumName.isEmpty ? "\(year)年" : "\(albumName) · \(year)年"
         }
@@ -572,6 +580,7 @@ struct ArtistDetailView: View {
                     let rowOrdinal = rowOrdinals[index]
                     let isCurrent = rowKey == currentKey
                         && rowOrdinal == currentOrdinal
+                    let rowSubtitle = rankingSubtitle(for: track)
                     TrackRow(
                         track: track, playbackKey: rowKey, index: index + 1, style: .artist,
                         isCurrent: isCurrent,
@@ -579,6 +588,11 @@ struct ArtistDetailView: View {
                         servedQuality: isCurrent ? player.servedQuality : nil,
                         isLocallyFavorite: favorites.contains(key: rowKey),
                         isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
+                        // 单曲行副标题：专辑名 · 年份（照
+                        // Apple 图，iPad 排行同口径）；
+                        // 专辑名为空时传 nil 回退歌手名，
+                        // 年份取不到只显示专辑名。
+                        subtitleOverride: rowSubtitle.isEmpty ? nil : rowSubtitle,
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {
                         // 队列恒为分区完整列表（搜索态为全部
