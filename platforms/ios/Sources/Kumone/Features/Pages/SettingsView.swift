@@ -149,6 +149,7 @@ struct SettingsView: View {
         settingsPresentation
     }
 
+    @ViewBuilder
     private var settingsContent: some View {
 #if os(iOS)
         if let directPage {
