@@ -1791,7 +1791,7 @@ private struct MiniPlayerAccessoryView: View {
             } else if phoneFloatingCapsule {
                 bar
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 96)
+                    .padding(.bottom, 64)
             } else {
                 bar
             }

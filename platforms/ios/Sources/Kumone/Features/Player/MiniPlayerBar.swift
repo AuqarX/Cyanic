@@ -858,20 +858,11 @@ private struct FloatingCapsuleSurfaceModifier: ViewModifier {
             if #available(iOS 26.0, *) {
                 content
                     .frame(height: 56)
-                    .background { Capsule().fill(.ultraThinMaterial) }
                     .glassEffect(.regular.interactive(), in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
-                    }
             } else {
                 content
                     .frame(height: 56)
                     .background(.ultraThinMaterial, in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
-                    }
             }
         } else {
             content
