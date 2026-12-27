@@ -69,14 +69,12 @@ struct MiniPlayerBar: View {
     /// artwork in dark mode; `.primary` keeps the system
     /// scheme-adaptive behaviour everywhere else.
     var ink: Color = .primary
-    var floatingCapsule: Bool = false
     let onExpand: () -> Void
 
     var body: some View {
         if let track = player.currentTrack {
             MiniPlayerBarContent(
                 ink: ink,
-                floatingCapsule: floatingCapsule,
                 title: track.name,
                 artist: track.artistNames,
                 artworkURL: track.album.picUrl?.resizedImageURL(128),
@@ -118,7 +116,6 @@ struct MelismaMiniControlsConfig: Equatable {
 private struct MiniPlayerBarContent: View, Equatable {
     var fontVersion: Int = AppFont.version
     let ink: Color
-    let floatingCapsule: Bool
     let title: String
     let artist: String
     let artworkURL: URL?
@@ -219,7 +216,7 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// same 3/5 proportions at slightly smaller sizes; the
     /// phone accessory forms use the sizes below.
     private var isSidebarForm: Bool {
-        placement == nil && !floatingCapsule
+        placement == nil
     }
 
     /// Artwork height is about 3/5 of the bar height
@@ -360,7 +357,6 @@ private struct MiniPlayerBarContent: View, Equatable {
         // 栏内不自绘底。
         .offset(x: dragOffset)
         .frame(maxWidth: .infinity)
-        .modifier(FloatingCapsuleSurfaceModifier(enabled: floatingCapsule))
         .contentShape(.rect)
         .matchedTransitionSource(
             id: artworkTransitionID,
@@ -845,27 +841,6 @@ private struct MiniPlayerBarContent: View, Equatable {
             withAnimation(.spring(response: 0.4, dampingFraction: 0.65)) {
                 dragOffset = 0
             }
-        }
-    }
-}
-
-private struct FloatingCapsuleSurfaceModifier: ViewModifier {
-    let enabled: Bool
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if enabled {
-            if #available(iOS 26.0, *) {
-                content
-                    .frame(height: 48)
-                    .glassEffect(.regular.interactive(), in: Capsule())
-            } else {
-                content
-                    .frame(height: 48)
-                    .background(.ultraThinMaterial, in: Capsule())
-            }
-        } else {
-            content
         }
     }
 }

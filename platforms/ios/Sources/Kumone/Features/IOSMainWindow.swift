@@ -494,25 +494,22 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private var zoomNowPlayingRoot: some View {
-        // 展开/收回走 iOS 系统 zoom 呈现：迷你栏封面
-        // 为 matchedTransitionSource，播放页以
-        // fullScreenCover + navigationTransition(.zoom)
-        // 自封面缩放长成全屏，.resizes 提供下滑跟手收
-        // 回；背景透明让 zoom 形变透出下层页面。播放
-        // 页真全屏、隐藏状态栏（#103 布局基准口径）。
-        // iPad 双栏嵌入不经此呈现（常驻播放页）。
-        appContent
-            .fullScreenCover(isPresented: showNowPlayingBinding) {
+        let presenting = showNowPlayingAnchor
+        ZStack {
+            appContent
+                .allowsHitTesting(!presenting)
+                .accessibilityHidden(presenting)
+            if presenting {
                 nowPlayingPresentation()
                     .scrollIndicators(.hidden)
-                    .presentationBackground(.clear)
-                    .navigationTransition(
-                        .zoom(
-                            sourceID: playerTransitionID,
-                            in: playerTransitionNamespace
-                        )
-                    )
+                    .transition(.move(edge: .bottom))
+                    .zIndex(1)
             }
+        }
+        .animation(
+            reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.90),
+            value: presenting
+        )
     }
 
     @ViewBuilder
@@ -803,13 +800,22 @@ public struct IOSMainWindow: View {
     private var tabViewWithMiniPlayer: some View {
         if UIDevice.current.userInterfaceIdiom == .pad {
             tabs
-        } else {
+        } else if #available(iOS 26.1, *) {
             tabs
-                .overlay(alignment: .bottom) {
-                    if player.hasCurrentTrack, miniPlayerAccessoryEnabled {
-                        miniPlayerBar(phoneFloatingCapsule: true)
+                .tabViewBottomAccessory(
+                    isEnabled: player.hasCurrentTrack && miniPlayerAccessoryEnabled
+                ) {
+                    miniPlayerBar()
+                }
+        } else if player.hasCurrentTrack {
+            tabs
+                .tabViewBottomAccessory {
+                    if miniPlayerAccessoryEnabled {
+                        miniPlayerBar()
                     }
                 }
+        } else {
+            tabs
         }
     }
 
@@ -820,10 +826,7 @@ public struct IOSMainWindow: View {
     }
 
     @ViewBuilder
-    private func miniPlayerBar(
-        padGlassCapsule: Bool = false,
-        phoneFloatingCapsule: Bool = false
-    ) -> some View {
+    private func miniPlayerBar(padGlassCapsule: Bool = false) -> some View {
         // 墨色信号观察下沉到 accessory 子视图
         // （#138 P7）：详情/我的沉浸明暗变化只重算
         // 迷你栏，不再触发根 body 重算。
@@ -832,8 +835,7 @@ public struct IOSMainWindow: View {
             resolvedColorScheme: resolvedColorScheme,
             transitionNamespace: playerTransitionNamespace,
             transitionID: playerTransitionID,
-            padGlassCapsule: padGlassCapsule,
-            phoneFloatingCapsule: phoneFloatingCapsule
+            padGlassCapsule: padGlassCapsule
         ) {
             player.showNowPlaying = true
         }
@@ -1685,7 +1687,6 @@ private struct MiniPlayerAccessoryView: View {
     /// 施加，详情明暗注入套其外层（见 body）。
     /// iPhone accessory 由系统容器供胶囊，恒 false。
     let padGlassCapsule: Bool
-    let phoneFloatingCapsule: Bool
     let onExpand: () -> Void
 
     /// 当前可见详情页沉浸背景明暗（G6）：详情页在
@@ -1754,7 +1755,6 @@ private struct MiniPlayerAccessoryView: View {
         transitionNamespace: Namespace.ID,
         transitionID: String,
         padGlassCapsule: Bool = false,
-        phoneFloatingCapsule: Bool = false,
         onExpand: @escaping () -> Void
     ) {
         self.selectedTab = selectedTab
@@ -1762,7 +1762,6 @@ private struct MiniPlayerAccessoryView: View {
         self.transitionNamespace = transitionNamespace
         self.transitionID = transitionID
         self.padGlassCapsule = padGlassCapsule
-        self.phoneFloatingCapsule = phoneFloatingCapsule
         self.onExpand = onExpand
     }
 
@@ -1771,8 +1770,7 @@ private struct MiniPlayerAccessoryView: View {
         MiniPlayerBar(
             artworkTransitionID: transitionID,
             artworkTransitionNamespace: transitionNamespace,
-            ink: miniPlayerInk,
-            floatingCapsule: phoneFloatingCapsule
+            ink: miniPlayerInk
         ) {
             onExpand()
         }
@@ -1788,10 +1786,6 @@ private struct MiniPlayerAccessoryView: View {
                     .shadow(color: .black.opacity(0.16), radius: 18, y: 6)
                     .padding(.horizontal, 24)
                     .padding(.bottom, 18)
-            } else if phoneFloatingCapsule {
-                bar
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 64)
             } else {
                 bar
             }
