@@ -857,11 +857,11 @@ private struct FloatingCapsuleSurfaceModifier: ViewModifier {
         if enabled {
             if #available(iOS 26.0, *) {
                 content
-                    .frame(height: 56)
+                    .frame(height: 48)
                     .glassEffect(.regular.interactive(), in: Capsule())
             } else {
                 content
-                    .frame(height: 56)
+                    .frame(height: 48)
                     .background(.ultraThinMaterial, in: Capsule())
             }
         } else {
