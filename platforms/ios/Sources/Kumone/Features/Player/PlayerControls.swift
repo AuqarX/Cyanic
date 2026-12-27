@@ -525,7 +525,18 @@ struct TrackFavoriteStarButton: View {
     private var account = AccountStore.shared
     private var cloudFavorites = CloudFavoriteStore.shared
     private var pendingSync = PendingFavoriteSyncStore.shared
+    private var settings = SettingsManager.shared
     @State private var isToggling = false
+
+    /// 当前活跃平台（与「我的」页 activeProfilePlatform、
+    /// IOSMainWindow padHomePlatform 同口径）。body 读它
+    /// 登记 @Observable 追踪：点头像轮换平台写
+    /// homeRecommendationMode/Platform 后星星立即失效
+    /// 重算、按新平台重查当前曲收藏态。此前星星不读
+    /// settings，切平台不触发重绘、收藏态滞后。
+    private var activeProfilePlatform: LXCatalogPlatform {
+        settings.homeRecommendationMode == .netease ? .wy : settings.homeRecommendationPlatform
+    }
 
     var onControlsInteraction: (() -> Void)? = nil
 
@@ -538,6 +549,7 @@ struct TrackFavoriteStarButton: View {
         // 渐隐后星星始终可见可点，点按直接收藏/取消并
         // 顺带重置渐隐计时。
         if let track = player.currentTrack {
+            let activePlatform = activeProfilePlatform
             let liked = TrackFavoriteAction.isLiked(track)
             Button {
                 onControlsInteraction?()
@@ -557,11 +569,16 @@ struct TrackFavoriteStarButton: View {
             .accessibilityLabel(liked ? "取消收藏" : "收藏歌曲")
             .accessibilityAddTraits(liked ? .isSelected : [])
             .accessibilityIdentifier("trackFavoriteStar")
-            // 官方喜欢索引未回读过的平台，切歌时补回读一次，
-            // 星星随后按官方状态亮/灭（回读失败保持本地镜像）。
-            .task(id: track.playbackKey) {
+            // 官方喜欢索引未回读过的平台，切歌或切平台时
+            // 补回读一次，星星随后按该平台官方状态亮/灭
+            // （回读失败保持本地镜像）。task id 纳入活跃
+            // 平台：播放中点头像切到当前曲所属平台时重跑
+            // 本任务重查。网易云分片平日由资料库刷新喂数、
+            // 切歌不单独回读（防限流，原口径），仅当活跃
+            // 平台即网易云时放行补回读。
+            .task(id: "\(track.playbackKey)|\(activePlatform.rawValue)") {
                 guard let platform = OfficialCollectionsService.trackPlatform(track),
-                      platform != .wy,
+                      platform != .wy || platform == activePlatform,
                       OfficialCollectionsService.isLoggedIn(platform),
                       !CloudFavoriteStore.shared.hasLoaded(platform) else { return }
                 try? await CloudFavoriteStore.shared.refreshPlatform(platform)
