@@ -167,12 +167,6 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipShape(
-                RoundedRectangle(
-                    cornerRadius: dragOffset > 0 ? min(48, dragOffset * 0.35) : 0,
-                    style: .continuous
-                )
-            )
             .offset(y: dragOffset)
             .onChange(of: isPresented) { _, presented in
                 if !presented { dragOffset = 0 }
@@ -278,7 +272,16 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                 let predicted = value.predictedEndTranslation.height
                 if dy > 110 || predicted > 190 {
                     onGestureLog("顶部拖动收回 dy=\(Int(dy))")
-                    dismiss()
+                    let totalHeight = UIScreen.main.bounds.height
+                    withAnimation(.easeOut(duration: 0.20)) {
+                        dragOffset = totalHeight
+                    } completion: {
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) {
+                            isPresented = false
+                        }
+                    }
                 } else {
                     withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                         dragOffset = 0

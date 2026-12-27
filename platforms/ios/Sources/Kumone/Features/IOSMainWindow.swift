@@ -494,22 +494,12 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private var zoomNowPlayingRoot: some View {
-        let presenting = showNowPlayingAnchor
-        ZStack {
-            appContent
-                .allowsHitTesting(!presenting)
-                .accessibilityHidden(presenting)
-            if presenting {
+        appContent
+            .fullScreenCover(isPresented: showNowPlayingBinding) {
                 nowPlayingPresentation()
                     .scrollIndicators(.hidden)
-                    .transition(.move(edge: .bottom))
-                    .zIndex(1)
+                    .presentationBackground(.clear)
             }
-        }
-        .animation(
-            reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.90),
-            value: presenting
-        )
     }
 
     @ViewBuilder
