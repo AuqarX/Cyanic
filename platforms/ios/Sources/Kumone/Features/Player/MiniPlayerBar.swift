@@ -440,6 +440,8 @@ private struct MiniPlayerBarContent: View, Equatable {
                 )
             case .lyricsOptions:
                 LyricPresentationSheet()
+            case .playbackSettings:
+                PlaybackSettingsSheet()
             case .downloads:
                 DownloadOptionsSheet(tracks: [track])
             }

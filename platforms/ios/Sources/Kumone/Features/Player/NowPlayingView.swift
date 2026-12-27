@@ -51,6 +51,7 @@ struct NowPlayingView: View {
 
     enum ActiveSheet: String, Identifiable {
         case lyricsOptions
+        case playbackSettings
         case downloads
         case addToPlaylist
         case lyricPoster
@@ -520,6 +521,8 @@ struct NowPlayingView: View {
                 #endif
             case .lyricsOptions:
                 LyricPresentationSheet()
+            case .playbackSettings:
+                PlaybackSettingsSheet()
             case .downloads:
                 #if os(iOS)
                 if let track = player.currentTrack {

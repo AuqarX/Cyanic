@@ -817,6 +817,37 @@ struct LyricPresentationSheet: View {
     }
 }
 
+/// 播放页 ··· 菜单「播放设置」半页弹窗：复用「设置 → 播放」页内容。
+struct PlaybackSettingsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            SettingsView(directPage: .playerInterface)
+                .navigationTitle("播放设置")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { dismiss() }
+                    }
+                }
+        }
+        .environment(SettingsManager.shared)
+        .environment(AppSettings.shared)
+        .environment(PlayerService.shared)
+        .environment(PlayerService.shared.meloPlayerStore)
+        #if os(iOS)
+        .environment(QQMusicSessionStore.shared)
+        .environment(PlayerService.shared.lyricsNotificationController)
+        .environment(PlayerService.shared.floatingLyricsController)
+        #endif
+        .preferredColorScheme(.dark)
+        .presentationDetents([.medium, .large])
+    }
+}
+
 #if os(iOS)
 struct IOSImmersiveLyricsColumn: View {
     var isInterfaceHidden = false
@@ -936,6 +967,7 @@ struct CompactTrackHeader: View {
     private enum ActiveSheet: String, Identifiable {
         case addToPlaylist
         case lyricsOptions
+        case playbackSettings
         case downloads
         case lyricPoster
         var id: String { rawValue }
@@ -1082,6 +1114,11 @@ struct CompactTrackHeader: View {
                         } label: {
                             Label("歌词设置", systemImage: "slider.horizontal.3")
                         }
+                        Button {
+                            activeSheet = .playbackSettings
+                        } label: {
+                            Label("播放设置", systemImage: "play.circle")
+                        }
                     }
 
                     Section {
@@ -1153,6 +1190,8 @@ struct CompactTrackHeader: View {
                 #endif
             case .lyricsOptions:
                 LyricPresentationSheet()
+            case .playbackSettings:
+                PlaybackSettingsSheet()
             case .downloads:
                 #if os(iOS)
                 if let track = player.currentTrack {

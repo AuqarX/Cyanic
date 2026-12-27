@@ -85,9 +85,11 @@ struct SettingsView: View {
     /// openPluginManager 宿主以 .pluginManager 构造，
     /// 页面出现即推入该页）；nil 为常规设置主页。
     let initialPage: SettingsPage?
+    let directPage: SettingsPage?
 
-    init(initialPage: SettingsPage? = nil) {
+    init(initialPage: SettingsPage? = nil, directPage: SettingsPage? = nil) {
         self.initialPage = initialPage
+        self.directPage = directPage
     }
 
     @Environment(SettingsManager.self) private var settings
@@ -149,18 +151,22 @@ struct SettingsView: View {
 
     private var settingsContent: some View {
 #if os(iOS)
-        settingsHome
-            .navigationDestination(for: SettingsPage.self) { page in
-                settingsDetailPage(page)
-            }
-            .navigationDestination(isPresented: $showInitialPage) {
-                if let initialPage {
-                    settingsDetailPage(initialPage)
+        if let directPage {
+            settingsDetailPage(directPage)
+        } else {
+            settingsHome
+                .navigationDestination(for: SettingsPage.self) { page in
+                    settingsDetailPage(page)
                 }
-            }
-            .onAppear {
-                if initialPage != nil { showInitialPage = true }
-            }
+                .navigationDestination(isPresented: $showInitialPage) {
+                    if let initialPage {
+                        settingsDetailPage(initialPage)
+                    }
+                }
+                .onAppear {
+                    if initialPage != nil { showInitialPage = true }
+                }
+        }
 #else
         settingsMacContent
 #endif

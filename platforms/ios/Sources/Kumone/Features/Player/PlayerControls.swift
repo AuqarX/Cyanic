@@ -17,6 +17,7 @@ struct NowPlayingMoreMenuContent: View {
         case addToPlaylist
         case lyricPoster
         case lyricsOptions
+        case playbackSettings
         case downloads
         var id: String { rawValue }
     }
@@ -68,6 +69,11 @@ struct NowPlayingMoreMenuContent: View {
                 onSheet(.lyricsOptions)
             } label: {
                 Label("歌词设置", systemImage: "slider.horizontal.3")
+            }
+            Button {
+                onSheet(.playbackSettings)
+            } label: {
+                Label("播放设置", systemImage: "play.circle")
             }
         }
 
@@ -249,6 +255,7 @@ extension NowPlayingView {
             case .addToPlaylist: activeSheet = .addToPlaylist
             case .lyricPoster: activeSheet = .lyricPoster
             case .lyricsOptions: activeSheet = .lyricsOptions
+            case .playbackSettings: activeSheet = .playbackSettings
             case .downloads: activeSheet = .downloads
             }
         }
