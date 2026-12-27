@@ -246,7 +246,9 @@ struct LXAlbumDetailView: View {
                         context: .lxAlbum(platform: source, id: albumID, name: albumName, artistName: artistName),
                         groupsByDisc: true,
                         showsSummary: false,
-                        showsBatchDownload: false
+                        showsBatchDownload: false,
+                        showsLeadingIndex: true,
+                        hidesRowSubtitle: true
                     )
                     .padding(.horizontal, Theme.Spacing.sm)
                 }

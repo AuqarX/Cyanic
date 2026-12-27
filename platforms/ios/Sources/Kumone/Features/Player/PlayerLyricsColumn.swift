@@ -77,10 +77,10 @@ extension NowPlayingView {
     /// 下滑/左边缘侧滑收回、控件静置自动收起、点歌手名进
     /// 歌手页均沿用原机制。
     func appleMusicCompactLayout(size: CGSize) -> some View {
-        // 左右边距对齐 Apple Music 参考图约 28pt（原
-        // 24）：歌名/歌手/星星/···、进度条、音量条与
-        // 功能行随内容宽整体缩短 8pt。
-        let contentWidth = max(size.width - 56, 0)
+        // 左右边距对齐 Apple Music 参考图约 32pt：
+        // 歌名/歌手/星星/···、进度条、音量条与功能行
+        // 整体缩短并与封面左右缘齐平。
+        let contentWidth = max(size.width - 64, 0)
         // 官方量测：播放态封面宽 = 屏宽×0.853（440pt 屏 375pt），
         // 暂停态为其 0.733 倍绕中心缩放（暂停缩小关闭时不缩，
         // #131）；屏高不足时按
@@ -229,7 +229,7 @@ extension NowPlayingView {
             }
         }
         .frame(width: contentWidth)
-        .padding(.horizontal, 28)
+        .padding(.horizontal, 32)
         .onPreferenceChange(PlayerHeightPreferenceKey.self) { values in
             absorbMeasuredHeights(values)
         }
@@ -303,7 +303,7 @@ extension NowPlayingView {
         // 上移 12pt 对齐 Apple 参考图；评论态四功能
         // 键同底距，开合仍零位移。
         .padding(.top, Theme.Spacing.md)
-        .padding(.bottom, 40)
+        .padding(.bottom, 44)
         .modifier(measureHeight(.appleMusicControls))
         .accessibilityIdentifier("immersiveControls")
     }

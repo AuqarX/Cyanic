@@ -360,13 +360,10 @@ private struct QueueRow: View, Equatable {
                     .frame(width: 36, height: 36)
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
                 VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                    HStack(spacing: Theme.Spacing.sm) {
-                        Text(track.name)
-                            .font(AppFont.font(size: 12.5, weight: .medium))
-                            .foregroundStyle(isCurrent ? Theme.accent : .primary)
-                            .lineLimit(1)
-                        if track.isVIP { VIPBadge(level: track.vipLevel) }
-                    }
+                    Text(track.name)
+                        .font(AppFont.font(size: 12.5, weight: .medium))
+                        .foregroundStyle(isCurrent ? Theme.accent : .primary)
+                        .lineLimit(1)
                     Text(track.artistNames)
                         .font(AppFont.font(size: 11))
                         .foregroundStyle(.secondary)

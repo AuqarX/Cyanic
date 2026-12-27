@@ -15,6 +15,7 @@ import UIKit
 /// 去重，不新写平台请求。
 /// 播放统一归一化到 LX 音源；队列与三功能键作用于当前段。
 struct DailySongsView: View {
+    var targetPlatform: LXCatalogPlatform? = nil
     @State private var segment: DailySegment = .default
     @State private var defaultTracks: [Track] = []
     @State private var styleTracks: [Track] = []
@@ -129,7 +130,8 @@ struct DailySongsView: View {
     /// QQ 平台拉 QQ 每日 30 首，风格推荐（私人
     /// 雷达）为网易云专属段，QQ 下不出现。
     private var platform: LXCatalogPlatform {
-        SettingsManager.shared.homeRecommendationMode == .netease
+        if let targetPlatform { return targetPlatform }
+        return SettingsManager.shared.homeRecommendationMode == .netease
             ? .wy
             : SettingsManager.shared.homeRecommendationPlatform
     }

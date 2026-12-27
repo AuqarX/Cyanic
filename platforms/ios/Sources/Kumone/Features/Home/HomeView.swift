@@ -3372,6 +3372,12 @@ private struct HomePlatformSectionView: View {
                 .onChange(of: notInterested.playlistKeys) { _, _ in refreshLXShelfPlaylists() }
         case .padHeroItems:
             padHeroCardItems
+                .task(id: pageTwoKey) {
+                    await loadPageTwoCards()
+                }
+                .task(id: listeningChartKey) {
+                    await loadListeningCard()
+                }
         case .phoneHeroPageOne:
             let gap: CGFloat = 10
             let contentWidth = max(width - Theme.Layout.contentInset * 2, 0)
@@ -3381,6 +3387,12 @@ private struct HomePlatformSectionView: View {
             let dailyHeight = rowHeight + 40
             heroPageOne(gap: gap, heartbeatWidth: heartbeatWidth,
                         rowHeight: rowHeight, dailyHeight: dailyHeight)
+                .task(id: pageTwoKey) {
+                    await loadPageTwoCards()
+                }
+                .task(id: listeningChartKey) {
+                    await loadListeningCard()
+                }
         case .phoneHeroPageTwo:
             let gap: CGFloat = 10
             let contentWidth = max(width - Theme.Layout.contentInset * 2, 0)
@@ -3389,6 +3401,12 @@ private struct HomePlatformSectionView: View {
             let dailyHeight = rowHeight + 40
             let pageHeight = dailyHeight + gap + rowHeight
             heroPageTwo(height: pageHeight, gap: gap)
+                .task(id: pageTwoKey) {
+                    await loadPageTwoCards()
+                }
+                .task(id: listeningChartKey) {
+                    await loadListeningCard()
+                }
         }
     }
 
@@ -4388,7 +4406,6 @@ private struct HomePlatformSectionView: View {
                 .libraryZoomSource(Destination.qqSingerMix.zoomSourceID)
             }
             .buttonStyle(.interactiveCard)
-            .disabled(starMixCard == nil)
 
             Button {
                 playStarMix()
@@ -4449,7 +4466,6 @@ private struct HomePlatformSectionView: View {
             .libraryZoomSource(Destination.qqListeningHeat.zoomSourceID)
         }
         .buttonStyle(.interactiveCard)
-        .disabled(listeningCard == nil)
         .frame(maxWidth: .infinity)
         .frame(height: height)
     }
@@ -4516,8 +4532,9 @@ private struct HomePlatformSectionView: View {
     }
 
     private func dailyHeroCard(height: CGFloat) -> some View {
-        ZStack(alignment: .bottomTrailing) {
-            NavigationLink(value: Destination.daily) {
+        let dailyDest = Destination.daily(platform: model.activePlatform)
+        return ZStack(alignment: .bottomTrailing) {
+            NavigationLink(value: dailyDest) {
                 HeroPlayCard(
                     eyebrow: nil,
                     title: "Daily 30",
@@ -4530,7 +4547,7 @@ private struct HomePlatformSectionView: View {
                     height: height,
                     showsPlayGlyph: showsDailyPlayButton
                 )
-                .libraryZoomSource(Destination.daily.zoomSourceID)
+                .libraryZoomSource(dailyDest.zoomSourceID)
             }
             .buttonStyle(.plain)
             if showsDailyPlayButton {

@@ -76,18 +76,9 @@ struct FMView: View {
                 .animation(AppAnimation.bouncy, value: player.isPlaying && player.isFMMode)
 
             VStack(spacing: Theme.Spacing.sm) {
-                HStack(spacing: Theme.Spacing.md) {
-                    // 左侧等宽占位让歌名文字本身居中，VIP 只跟在文字后面。
-                    if track?.isVIP == true {
-                        VIPBadge(level: track?.vipLevel ?? 1).hidden()
-                    }
-                    Text(track?.name ?? String(localized: "私人漫游"))
-                        .font(AppFont.font(size: 22, weight: .bold))
-                        .lineLimit(1)
-                    if track?.isVIP == true {
-                        VIPBadge(level: track?.vipLevel ?? 1)
-                    }
-                }
+                Text(track?.name ?? String(localized: "私人漫游"))
+                    .font(AppFont.font(size: 22, weight: .bold))
+                    .lineLimit(1)
                 Text(track?.artistNames ?? String(localized: "根据你的口味漫游好音乐"))
                     .font(AppFont.font(size: 14))
                     .foregroundStyle(.secondary)

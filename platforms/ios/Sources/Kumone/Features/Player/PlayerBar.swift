@@ -33,13 +33,8 @@ struct PlayerBar: View {
         HStack(spacing: Theme.Spacing.lg) {
             artworkButton
             VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                HStack(spacing: Theme.Spacing.sm) {
-                    MarqueeText(text: player.currentTrack?.name ?? String(localized: "未在播放"))
-                        .frame(height: 17)
-                    if player.currentTrack?.isVIP == true {
-                        VIPBadge(level: player.currentTrack?.vipLevel ?? 1)
-                    }
-                }
+                MarqueeText(text: player.currentTrack?.name ?? String(localized: "未在播放"))
+                    .frame(height: 17)
                 Text(player.currentTrack?.artistNames ?? "Kumone")
                     .font(AppFont.font(size: 11))
                     .foregroundStyle(.secondary)

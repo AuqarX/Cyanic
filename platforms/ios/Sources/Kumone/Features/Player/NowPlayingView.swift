@@ -1219,42 +1219,21 @@ struct PlayerTitleRow: View {
     /// 形变期冻结跑马灯（F4-16）。
     var marqueeFrozen: Bool = false
 
-    private var isVIP: Bool { vipLevel > 0 }
-
     var body: some View {
-        // 短歌名只占文字宽度，VIP 跟在字后面。拉成整行会把徽章顶到右侧按钮旁。
-        // 长歌名仍占满剩余宽度并滚动，徽章固定在行尾。
-        // 居中模式下左侧留一个等宽占位，让文字本身居中，VIP 只跟在文字后面，不参与居中。
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: Theme.Spacing.sm) {
-                if centered, isVIP { VIPBadge(level: vipLevel).hidden() }
-                Text(name)
-                    .font(AppFont.font(size: titleSize, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                if isVIP { VIPBadge(level: vipLevel) }
-            }
-            HStack(spacing: Theme.Spacing.sm) {
-                if centered, isVIP {
-                    VIPBadge(level: vipLevel)
-                        .hidden()
-                        .layoutPriority(1)
-                }
-                LoopMarqueeText(
-                    text: name,
-                    font: AppFont.font(size: titleSize, weight: .semibold),
-                    uiFont: AppFont.uiFont(size: titleSize, weight: .semibold),
-                    color: .white,
-                    frozen: marqueeFrozen,
-                    resetToken: resetToken
-                )
-                .layoutPriority(0)
-                if isVIP {
-                    VIPBadge(level: vipLevel)
-                        .layoutPriority(1)
-                }
-            }
+            Text(name)
+                .font(AppFont.font(size: titleSize, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            LoopMarqueeText(
+                text: name,
+                font: AppFont.font(size: titleSize, weight: .semibold),
+                uiFont: AppFont.uiFont(size: titleSize, weight: .semibold),
+                color: .white,
+                frozen: marqueeFrozen,
+                resetToken: resetToken
+            )
         }
         .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
         .clipped()

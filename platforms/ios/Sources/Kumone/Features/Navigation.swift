@@ -128,7 +128,7 @@ enum Destination: Hashable {
     /// 态。zoom 源 ID 只认 id，种子不影响转场登记。
     case artist(Int, seedName: String?, seedAvatarURL: URL?)
     case lxArtist(source: LXCatalogPlatform, name: String, avatarURL: String?, artistID: String?)
-    case daily
+    case daily(platform: LXCatalogPlatform? = nil)
     case accountSync
     case toplists
     case recents
@@ -186,8 +186,8 @@ enum Destination: Hashable {
             return "likedSongs"
         case .recents:
             return "recents"
-        case .daily:
-            return "daily"
+        case .daily(let platform):
+            return "daily|\(platform?.rawValue ?? "default")"
         case .accountPlaylist(let route):
             return "playlist|\(route.platform.rawValue)|\(route.id)"
         // 我的页听歌排行入口与听歌报告卡同歌单入口走
@@ -444,9 +444,9 @@ struct AppDestinationsView<Content: View>: View {
             LXArtistDetailView(source: source, artistName: name, avatarURL: avatarURL,
                                artistID: artistID)
                 .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)
-        case .daily:
+        case .daily(let platform):
             // zoom 源是首页每日推荐卡。
-            DailySongsView()
+            DailySongsView(targetPlatform: platform)
                 .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)
         case .accountSync:
             AccountSyncView()
