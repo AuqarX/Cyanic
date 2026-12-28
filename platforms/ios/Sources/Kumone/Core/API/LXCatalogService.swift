@@ -4042,7 +4042,7 @@ extension LXCatalogService {
     }
 
     /// 官方榜单（页面现行 ToplistItem 口径）。插件路只拉榜单列表：
-    /// 预览行（前三歌名/歌手）改由 toplistPreviews 按需并行补齐，
+    /// 预览行（前五歌曲，列表页取前三行小字）改由 toplistPreviews 按需并行补齐，
     /// 不再对全部榜单串行逐张 invoke（66 张 × 单次往返曾达 11s）。
     static func toplists(bypassCache: Bool = false) async throws -> [ToplistItem] {
         guard let plugin = await pluginPlatform(for: .wy) else {
@@ -4063,8 +4063,9 @@ extension LXCatalogService {
 
     /// 官方榜预览批量拉取：有界并发（上限 4，JS 队列串行执行 CPU
     /// 切片、网络等待重叠），单张 4s 超时丢弃不拖整批；返回
-    /// id → 真实曲目（调用方取前 3 做分页预览、同步回填
-    /// ToplistItem.tracks 字符串行）。插件无 getToplistPreview
+    /// id → 真实曲目（最多 10 首；发现页卡片取前 5、榜单
+    /// 列表取前 3 做预览并同步回填 ToplistItem.tracks
+    /// 字符串行）。插件无 getToplistPreview
     /// 能力时返回空字典，调用方回退 playlistPreview 全量详情路。
     static func toplistPreviews(ids: [Int]) async -> [Int: [Track]] {
         guard let plugin = await pluginPlatform(for: .wy), !ids.isEmpty else { return [:] }

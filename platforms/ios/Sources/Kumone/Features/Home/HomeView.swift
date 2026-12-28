@@ -749,8 +749,8 @@ final class HomeViewModel {
         ImageCache.prefetch(urls: artistURLs, maxPixelSize: 256)
 
         var chartURLs: [URL] = []
-        chartURLs += chartPreviews.values.flatMap { $0 }.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(128) }
-        chartURLs += lxChartPreviews.values.flatMap { $0 }.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(128) }
+        chartURLs += chartPreviews.values.flatMap { $0 }.prefix(20).compactMap { $0.album.picUrl?.resizedImageURL(128) }
+        chartURLs += lxChartPreviews.values.flatMap { $0 }.prefix(25).compactMap { $0.album.picUrl?.resizedImageURL(128) }
         ImageCache.prefetch(urls: chartURLs, maxPixelSize: 128)
 
         if let dailyFirstCover, let url = dailyFirstCover.resizedImageURL(1024) {
@@ -2366,8 +2366,9 @@ final class HomeViewModel {
 
     /// 官方排行榜预览 + 新歌速递：取前 5 个官方榜，并确保
     /// 「新歌」榜在拉取集合里（新歌速递靠它供数，榜单排序
-    /// 不保证它在前 6）。预览取前 3 首；新歌速递刷新时在
-    /// 新歌榜内窗口轮换，避免永远是榜首那 8 首。
+    /// 不保证它在前 6）。预览取前 5 首（发现页榜单卡展示
+    /// 5 行）；新歌速递刷新时在新歌榜内窗口轮换，避免
+    /// 永远是榜首那 8 首。
     /// 返回失败计数（0/1），供整页分区失败提示汇总。
     private func loadLXChartExtras(platform: LXCatalogPlatform, rotation: Int,
                                    generation: Int) async -> Int {
@@ -2422,10 +2423,10 @@ final class HomeViewModel {
         }
         // 预览逐榜合并：本轮缺失的榜保留旧预览，不整区消失。
         lxChartPreviews = lxChartPreviews.merging(
-            fetched.mapValues { Array($0.prefix(3)) }) { _, new in new }
+            fetched.mapValues { Array($0.prefix(Self.chartPreviewCount)) }) { _, new in new }
         LXCatalogService.logSection(platform, page: "推荐", section: "排行榜预览",
             endpoint: "musicToplist.ToplistInfoServer/GetDetail",
-            count: fetched.values.reduce(0) { $0 + min($1.count, 3) })
+            count: fetched.values.reduce(0) { $0 + min($1.count, Self.chartPreviewCount) })
         if let newSongChart = charts.first(where: { $0.name.contains("新歌") }),
            let tracks = fetched[newSongChart.id], !tracks.isEmpty {
             lxNewSongs = LXCatalogService.rotatedWindow(
@@ -2569,8 +2570,10 @@ final class HomeViewModel {
         return result
     }
 
-    /// 官方四榜各拉前 3 首真实歌曲（ToplistItem 自带的预览
+    /// 官方四榜各拉前 5 首真实歌曲（ToplistItem 自带的预览
     /// 只有歌名/歌手字符串，没有封面也不能播）。
+    static let chartPreviewCount = 5
+
     private func loadChartPreviews(generation: Int) async {
         defer { removePending(.chartPreviews, generation: generation) }
         // 四榜 ID 为常量，预览与榜单列表无数据依赖：与
@@ -2578,14 +2581,17 @@ final class HomeViewModel {
         // 过滤 toplists.contains 使预览起点被最慢核心
         // 分区挡住）。
         let ids = Self.officialChartIDs
+        let need = Self.chartPreviewCount
         var fetched = await LXCatalogService.toplistPreviews(ids: ids)
-        if fetched.isEmpty {
-            // 插件无 getToplistPreview 能力：回退全量
-            // 详情截取路（原 TaskGroup 代码保留作回退）。
-            fetched = await withTaskGroup(of: (Int, [Track]).self) { group in
-                for id in ids {
+        // 插件无 getToplistPreview 能力或某榜返回不足 5 首：
+        // 回退全量详情截取路逐榜补齐（原 TaskGroup 代码
+        // 保留作回退）。
+        let incompleteIDs = ids.filter { (fetched[$0]?.count ?? 0) < need }
+        if !incompleteIDs.isEmpty {
+            let filled = await withTaskGroup(of: (Int, [Track]).self) { group in
+                for id in incompleteIDs {
                     group.addTask {
-                        (id, (try? await LXCatalogService.playlistPreview(platform: .wy, id: id, limit: 3)) ?? [])
+                        (id, (try? await LXCatalogService.playlistPreview(platform: .wy, id: id, limit: need)) ?? [])
                     }
                 }
                 var byID: [Int: [Track]] = [:]
@@ -2594,9 +2600,12 @@ final class HomeViewModel {
                 }
                 return byID
             }
+            for (id, tracks) in filled where tracks.count > (fetched[id]?.count ?? 0) {
+                fetched[id] = tracks
+            }
         }
         guard generation == loadGeneration else { return }
-        let previews = fetched.mapValues { Array($0.prefix(3)) }
+        let previews = fetched.mapValues { Array($0.prefix(need)) }
         if previews.isEmpty, !chartPreviews.isEmpty {
             refreshPartialFailure = true
         } else {

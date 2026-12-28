@@ -1894,6 +1894,13 @@ struct SearchView: View {
             .sheet(item: $infoArtist) { artist in
                 SearchArtistInfoSheet(artist: artist)
             }
+            .onAppear {
+                // 从详情页返回搜索结果页（已有非空结果）或激活空
+                // 查询态：确保键盘不会按旧焦点状态自动重新弹起。
+                if searchBarActivated || !trimmedQuery.isEmpty {
+                    dismissSearchKeyboard()
+                }
+            }
     }
 
     // MARK: - Scroll container
@@ -2174,14 +2181,28 @@ struct SearchView: View {
     }
 
     /// 激活空查询态的最近搜索（fix220）：结构化卡片行，
-    /// 无最近搜索时回落热搜区，不留空白页。
+    /// 下方照常渲染热搜三态（2026-12-28 修复：此前有最近
+    /// 搜索时只显示卡片，下方整片空白、不显示热搜）。
     @ViewBuilder
     private var recentSearchContent: some View {
-        if recent.items.isEmpty {
-            hotSection
-        } else {
-            historySection
+        VStack(alignment: .leading, spacing: Theme.Spacing.wide) {
+            if !recent.items.isEmpty {
+                historySection
+            }
+            if !model.hotKeywords.isEmpty {
+                hotSection
+            } else if model.hotKeywordsLoading {
+                hotLoadingSection
+            } else if model.hotKeywordsFailed {
+                hotFailedSection
+            }
+            if recent.items.isEmpty, model.hotKeywords.isEmpty,
+               !model.hotKeywordsLoading, !model.hotKeywordsFailed {
+                EmptyStateView(icon: "magnifyingglass", title: "搜索歌曲、歌手、专辑或歌单")
+                    .frame(minHeight: 300)
+            }
         }
+        .padding(.top, isTabRoot ? Theme.Spacing.none : Theme.Spacing.xxl)
     }
 
     /// 最近搜索：横向可滑小卡片（图 2 样式），内容为搜索
@@ -2201,7 +2222,7 @@ struct SearchView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: Theme.Spacing.md) {
                     ForEach(recent.items) { item in
-                        RecentSearchCard(item: item) {
+                        RecentSearchCard(item: item, onOpen: { dismissSearchKeyboard() }) {
                             playRecentTrack(item)
                         }
                         .contextMenu {
@@ -2320,10 +2341,7 @@ struct SearchView: View {
                     .contentShape(Rectangle())
                 }
                 .accessibilityLabel("切换热搜平台，当前\(model.hotPlatform.displayName)")
-                Spacer()
-                Text(model.hotPlatform.displayName)
-                    .font(AppFont.font(.caption))
-                    .foregroundStyle(.secondary)
+                Spacer(minLength: Theme.Spacing.none)
         }
     }
 
@@ -2592,7 +2610,10 @@ struct SearchView: View {
                                   showsBatchDownload: false,
                                   registersAlbumZoomSources: true,
                                   showsDestinationEntries: true,
-                                  onTrackPlayed: { recordRecentTrack($0) })
+                                  onTrackPlayed: {
+                                      dismissSearchKeyboard()
+                                      recordRecentTrack($0)
+                                  })
                         .padding(.horizontal, Theme.Layout.contentInset - 10)
                 }
             }
@@ -2656,7 +2677,10 @@ struct SearchView: View {
                               progressiveBatchSize: 80,
                               registersAlbumZoomSources: true,
                               showsDestinationEntries: true,
-                              onTrackPlayed: { recordRecentTrack($0) })
+                              onTrackPlayed: {
+                                  dismissSearchKeyboard()
+                                  recordRecentTrack($0)
+                              })
                     .padding(.horizontal, Theme.Layout.contentInset - 10)
                 loadMoreSentinel(isLoading: model.isLoadingMoreSongs,
                                  exhausted: model.songsExhausted) {
@@ -2764,7 +2788,10 @@ struct SearchView: View {
                 artist: artist,
                 destination: artistDestination(artist),
                 isFollowed: isArtistFollowed(artist),
-                onOpen: { recordRecentArtist(artist) }
+                onOpen: {
+                    dismissSearchKeyboard()
+                    recordRecentArtist(artist)
+                }
             ) {
                 artistMenuItems(artist)
             }
@@ -2815,7 +2842,10 @@ struct SearchView: View {
                 album: album,
                 destination: albumDestination(album),
                 isCollected: isAlbumCollected(album),
-                onOpen: { recordRecentAlbum(album) }
+                onOpen: {
+                    dismissSearchKeyboard()
+                    recordRecentAlbum(album)
+                }
             ) {
                 albumMenuItems(album)
             }
@@ -2840,7 +2870,10 @@ struct SearchView: View {
                 playlist: playlist,
                 destination: .lxPlaylist(source: playlist.source, id: playlist.id),
                 isCollected: isPlaylistCollected(playlist),
-                onOpen: { recordRecentPlaylist(playlist) }
+                onOpen: {
+                    dismissSearchKeyboard()
+                    recordRecentPlaylist(playlist)
+                }
             ) {
                 playlistMenuItems(playlist)
             }
@@ -2858,7 +2891,10 @@ struct SearchView: View {
                     artist: artist,
                     destination: artistDestination(artist),
                     isFollowed: isArtistFollowed(artist),
-                    onOpen: { recordRecentArtist(artist) }
+                    onOpen: {
+                        dismissSearchKeyboard()
+                        recordRecentArtist(artist)
+                    }
                 ) {
                     artistMenuItems(artist)
                 }
@@ -2878,7 +2914,10 @@ struct SearchView: View {
                     album: album,
                     destination: albumDestination(album),
                     isCollected: isAlbumCollected(album),
-                    onOpen: { recordRecentAlbum(album) }
+                    onOpen: {
+                        dismissSearchKeyboard()
+                        recordRecentAlbum(album)
+                    }
                 ) {
                     albumMenuItems(album)
                 }
@@ -2898,7 +2937,10 @@ struct SearchView: View {
                     playlist: playlist,
                     destination: .lxPlaylist(source: playlist.source, id: playlist.id),
                     isCollected: isPlaylistCollected(playlist),
-                    onOpen: { recordRecentPlaylist(playlist) }
+                    onOpen: {
+                        dismissSearchKeyboard()
+                        recordRecentPlaylist(playlist)
+                    }
                 ) {
                     playlistMenuItems(playlist)
                 }
@@ -3190,6 +3232,19 @@ struct SearchView: View {
         withAnimation(searchActivationAnimation) {
             searchBarActivated = false
         }
+    }
+
+    /// 收起搜索键盘（点结果进详情/点播单曲前调用）：清
+    /// FocusState 并让 UIKit 当前第一响应者 resign，防止
+    /// 从详情页返回时 TextField 按旧焦点状态自动重新弹起
+    /// 键盘（滚动收键盘未回写焦点状态时也兜得住）。
+    private func dismissSearchKeyboard() {
+        searchFieldFocused = false
+        #if os(iOS)
+        _ = UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil, from: nil, for: nil)
+        #endif
     }
 
     private func performSearch(_ submittedText: String? = nil) {
@@ -3822,6 +3877,9 @@ private struct SearchFlowLayout: Layout {
 /// 直达对应详情页。
 private struct RecentSearchCard: View {
     let item: RecentSearchItem
+    /// 点开歌手/专辑/歌单卡片（NavigationLink 跳转）时
+    /// 回调：搜索页借此收起键盘焦点。
+    var onOpen: () -> Void = {}
     let onPlayTrack: () -> Void
 
     private var coverShape: AnyShape {
@@ -3843,6 +3901,7 @@ private struct RecentSearchCard: View {
                     cardBody
                 }
                 .buttonStyle(.plain)
+                .simultaneousGesture(TapGesture().onEnded { onOpen() })
                 .accessibilityLabel(Text(verbatim: "打开\(item.kind.label) \(item.title)"))
             } else {
                 cardBody
