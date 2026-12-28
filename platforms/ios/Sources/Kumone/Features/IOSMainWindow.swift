@@ -494,11 +494,24 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private var zoomNowPlayingRoot: some View {
+        // 展开/收回走 iOS 系统 zoom 呈现：迷你栏封面
+        // 为 matchedTransitionSource，播放页以
+        // fullScreenCover + navigationTransition(.zoom)
+        // 自封面缩放长成全屏，.resizes 提供下滑跟手收
+        // 回；背景透明让 zoom 形变透出下层页面。播放
+        // 页真全屏、隐藏状态栏（#103 布局基准口径）。
+        // iPad 双栏嵌入不经此呈现（常驻播放页）。
         appContent
             .fullScreenCover(isPresented: showNowPlayingBinding) {
                 nowPlayingPresentation()
                     .scrollIndicators(.hidden)
                     .presentationBackground(.clear)
+                    .navigationTransition(
+                        .zoom(
+                            sourceID: playerTransitionID,
+                            in: playerTransitionNamespace
+                        )
+                    )
             }
     }
 
@@ -1767,6 +1780,16 @@ private struct MiniPlayerAccessoryView: View {
     }
 
     var body: some View {
+        // 栏体为系统原生迷你栏（见
+        // Features/Player/MiniPlayerBar.swift）。
+        // accessory 在 TabView 子树内，会吃到
+        // TabView 的底栏蓝 tint 与系统外观；迷你栏
+        // 恢复品牌强调色与 App 内外观，我的页沉浸
+        // 时改随封面明暗（#125）。iPad 的系统玻璃
+        // 胶囊在此施加、明暗注入套在 glassEffect
+        // 外层，玻璃与墨色同吃详情明暗、无自绘层；
+        // 几何与原 overlay 处一致（660×60、底距
+        // 18、横距 24）。
         Group {
             if padGlassCapsule, #available(iOS 26.0, *) {
                 bar

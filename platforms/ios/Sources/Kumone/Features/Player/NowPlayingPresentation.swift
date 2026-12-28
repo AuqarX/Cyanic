@@ -114,7 +114,6 @@ struct IOSNowPlayingPresentation<Content: View>: View {
     /// 放行系统 .resizes 交互式缩放，阈值 dismiss
     /// 作系统未接管时的兜底，收起动画与原收起相同。
     @State private var topDragDirectionLocked = false
-    @State private var dragOffset: CGFloat = 0
 
     init(
         isPresented: Binding<Bool>,
@@ -167,10 +166,6 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .offset(y: dragOffset)
-            .onChange(of: isPresented) { _, presented in
-                if !presented { dragOffset = 0 }
-            }
             .background {
                 if showsDismissalHandle {
                     NowPlayingEdgeDismissInstaller(
@@ -262,31 +257,14 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                     topDragDirectionLocked = true
                     signalDismissalDrag()
                 }
-                dragOffset = max(0, translation.height)
             }
             .onEnded { value in
                 let wasLocked = topDragDirectionLocked
                 topDragDirectionLocked = false
                 guard wasLocked else { return }
-                let dy = value.translation.height
-                let predicted = value.predictedEndTranslation.height
-                if dy > 110 || predicted > 190 {
-                    onGestureLog("顶部拖动收回 dy=\(Int(dy))")
-                    let totalHeight = UIScreen.main.bounds.height
-                    withAnimation(.easeOut(duration: 0.20)) {
-                        dragOffset = totalHeight
-                    } completion: {
-                        var tx = Transaction()
-                        tx.disablesAnimations = true
-                        withTransaction(tx) {
-                            isPresented = false
-                        }
-                    }
-                } else {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                        dragOffset = 0
-                    }
-                }
+                onGestureLog(
+                    "顶部拖动结束(系统zoom接管) dy=\(Int(value.translation.height))"
+                )
             }
     }
 
