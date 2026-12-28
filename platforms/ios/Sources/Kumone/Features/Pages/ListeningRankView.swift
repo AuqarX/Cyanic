@@ -11,13 +11,17 @@ import SwiftUI
 ///   listeningRank 填列表，否则显示诚实空态，
 ///   不用本地记录冒充官方排行。
 ///
-/// 平台跟随「我的」页平台球（进入时传入），页内也可切换。
-/// 2026-12-19 自听歌报告页迁回独立页：周/总两榜缓存、
-/// 账号切换清缓存与重试代次守卫沿用迁入报告页时的实现，
-/// 接口调用与行口径原样。
+/// 2026-12-28 重构：改为与歌单详情页同款视觉架构——
+/// ArtistFusedBackground + 沉浸式封面 Hero（首曲高清
+/// 封面）+ 顶栏（返回/搜索/•••，不显分享键）+ 三功能
+/// 一排（随机播放/播放/切换音乐平台；••• 菜单不含收藏）
+/// + 紧凑分隔线单曲行（行尾保留播放次数）；周期选择器
+/// 放在列表上方。
 struct ListeningRankView: View {
     @Environment(AccountStore.self) private var account
     @Environment(\.openLogin) private var openLogin
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     private var player = PlayerService.shared
     private var favorites = FavoritesStore.shared
     private var cloudFavorites = CloudFavoriteStore.shared
@@ -37,6 +41,12 @@ struct ListeningRankView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var loadGeneration = 0
+
+    // 2026-12-28 详情页同架构状态
+    @State private var filter = ""
+    @State private var searchExpanded = false
+    @State private var immersiveIsLight = false
+    @State private var scrollTopInset: CGFloat = 0
 
     init(platform: LXCatalogPlatform = .wy) {
         _platform = State(initialValue: platform == .aggregate ? .wy : platform)
@@ -64,117 +74,179 @@ struct ListeningRankView: View {
         )
     }
 
-    private var tracks: [Track] {
-        records.map { $0.song.normalizedForLXPlayback() }
+    private struct RankEntry: Identifiable {
+        let id: Int
+        let track: Track
+        let playCount: Int
+    }
+
+    private var allEntries: [RankEntry] {
+        records.enumerated().map { index, item in
+            RankEntry(id: index,
+                      track: item.song.normalizedForLXPlayback(),
+                      playCount: item.playCount)
+        }
+    }
+
+    private var allTracks: [Track] {
+        allEntries.map(\.track)
+    }
+
+    private var trimmedFilter: String {
+        filter.trimmingCharacters(in: .whitespaces)
+    }
+
+    private var displayedEntries: [RankEntry] {
+        let query = trimmedFilter.lowercased()
+        guard !query.isEmpty else { return allEntries }
+        return allEntries.filter {
+            $0.track.name.lowercased().contains(query)
+                || $0.track.artistNames.lowercased().contains(query)
+                || $0.track.album.name.lowercased().contains(query)
+        }
+    }
+
+    private var heroCoverURL: URL? {
+        allTracks.first?.album.picUrl?.resizedImageURL(1024)
+    }
+
+    private var metadataLine: String {
+        var parts = [platform.displayName]
+        if platform == .wy {
+            parts.append(week ? "最近一周" : "全部")
+        } else if platform == .tx, let txPeriod,
+                  let period = txPeriods.first(where: { $0.value == txPeriod }) {
+            parts.append(period.title)
+        }
+        if !records.isEmpty {
+            parts.append("\(records.count) 首")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var isPadRegularLayout: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular
     }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: Theme.Spacing.page) {
-                header
-                content
-                PlayerClearanceSpacer()
+        GeometryReader { geometry in
+            let topBarMenuItems = menuItems
+            ZStack(alignment: .top) {
+                ArtistFusedBackground(imageURL: heroCoverURL, isLight: $immersiveIsLight)
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
+                        ImmersiveCoverHero(
+                            coverURL: heroCoverURL,
+                            pageWidth: geometry.size.width,
+                            title: "听歌排行",
+                            metadataLine: metadataLine,
+                            padActionRow: DetailActionRow(
+                                isPlayEnabled: !allTracks.isEmpty,
+                                isFavorite: false,
+                                onShuffle: { playAll(shuffled: true) },
+                                onPlay: { playAll(shuffled: false) },
+                                onToggleFavorite: {},
+                                switchPlatformCurrent: platform,
+                                onSwitchPlatform: { switchPlatform(to: $0) },
+                                padInline: true
+                            )
+                        )
+                        // iPad regular：播放行已收进 Hero 右栏，
+                        // 此处不再重复渲染。
+                        if !DetailPadLayout.isRegular(pageWidth: geometry.size.width) {
+                            DetailActionRow(
+                                isPlayEnabled: !allTracks.isEmpty,
+                                isFavorite: false,
+                                onShuffle: { playAll(shuffled: true) },
+                                onPlay: { playAll(shuffled: false) },
+                                onToggleFavorite: {},
+                                switchPlatformCurrent: platform,
+                                onSwitchPlatform: { switchPlatform(to: $0) }
+                            )
+                        }
+                        content
+                        PlayerClearanceSpacer()
+                    }
+                    .frame(width: geometry.size.width)
+                    .padding(.top, -scrollTopInset)
+                }
+                .detailFullBleedScroll(topInset: $scrollTopInset)
+                .refreshable {
+                    allLoaded = false
+                    txRecordsByPeriod = [:]
+                    loadGeneration += 1
+                }
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top) { progress in
+                    ArtistTopBar(
+                        searchQuery: $filter,
+                        searchExpanded: $searchExpanded,
+                        pageWidth: geometry.size.width,
+                        title: "听歌排行",
+                        collapseProgress: progress,
+                        showsActions: true,
+                        shareContent: nil,
+                        menuItems: topBarMenuItems,
+                        onBack: { dismiss() },
+                        searchPlaceholder: "在听歌排行中搜索",
+                        searchAccessibilityLabel: "搜索排行歌曲"
+                    )
+                }
             }
-            .padding(.top, Theme.Spacing.xl)
         }
-        .detailSoftTopScrollEdge()
-        .navigationTitle("听歌排行")
-        .navigationBarTitleDisplayMode(.inline)
+        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
+        .environment(\.detailInk, immersiveIsLight ? .black : .white)
+        .publishDetailBackdrop(isLight: immersiveIsLight)
+        .detailScrollAuraHost()
+        .artistNavigationChromeHidden()
         .task(id: "\(platform.rawValue)-\(week)-\(txPeriod ?? -1)-\(account.profile?.userId ?? 0)-\(loadGeneration)-\(LXCatalogPlatform.wy.isPluginAvailable)-\(LXCatalogPlatform.tx.isPluginAvailable)") {
             await loadCurrentRank()
         }
-        .refreshable {
-            allLoaded = false
-            txRecordsByPeriod = [:]
-            loadGeneration += 1
-        }
     }
 
-    // MARK: - Header
+    // MARK: - ••• menu（去掉收藏/分享，仅保留播放与刷新类操作）
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
-            HStack(spacing: Theme.Spacing.lg) {
-                Menu {
-                    ForEach(LXCatalogPlatform.switcherCases) { candidate in
-                        Button {
-                            platform = candidate
-                        } label: {
-                            if platform == candidate {
-                                Label {
-                                    Text(candidate.displayName).fontWeight(.semibold)
-                                } icon: {
-                                    PlatformGlyph(platform: candidate, size: 18)
-                                }
-                            } else {
-                                Label {
-                                    Text(candidate.displayName)
-                                } icon: {
-                                    PlatformGlyph(platform: candidate, size: 18)
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: Theme.Spacing.sm) {
-                        PlatformGlyph(platform: platform, size: 20)
-                            .foregroundStyle(.primary)
-                        Text(platform.displayName)
-                            .font(AppFont.font(size: 17, weight: .bold))
-                            .foregroundStyle(.primary)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .contentShape(Rectangle())
+    private var menuItems: [ArtistMenuItem] {
+        [
+            ArtistMenuItem(id: "playAll", title: "播放全部", systemImage: "play.fill") {
+                playAll(shuffled: false)
+            },
+            ArtistMenuItem(id: "shuffle", title: "随机播放", systemImage: "shuffle") {
+                playAll(shuffled: true)
+            },
+            ArtistMenuItem(id: "playNext", title: "下一首播放",
+                           systemImage: "text.line.first.and.arrowtriangle.forward") {
+                guard !allTracks.isEmpty else {
+                    FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
+                    return
                 }
-                .accessibilityLabel(Text(verbatim: "切换排行平台，当前\(platform.displayName)"))
-
-                Spacer(minLength: Theme.Spacing.md)
-
-                if !records.isEmpty {
-                    Button {
-                        player.play(tracks: tracks, source: .none, startAtIndex: nil)
-                    } label: {
-                        Label("播放全部", systemImage: "play.fill")
-                            .font(AppFont.font(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, Theme.Spacing.xxl)
-                            .padding(.vertical, Theme.Spacing.md)
-                            .background(Theme.accentGradient, in: Capsule())
-                    }
-                    .buttonStyle(.pressable)
-
-                    Button {
-                        player.play(tracks: tracks, source: .none, startAtIndex: nil, shuffleOrder: true)
-                    } label: {
-                        Label("随机播放", systemImage: "shuffle")
-                            .font(AppFont.font(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, Theme.Spacing.xxl)
-                            .padding(.vertical, Theme.Spacing.md)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
-                    }
-                    .buttonStyle(.pressable)
-                }
+                player.playNext(allTracks, source: .none, context: nil,
+                                collectionTitle: "听歌排行")
+            },
+            ArtistMenuItem(id: "refresh", title: "刷新",
+                           systemImage: "arrow.clockwise",
+                           showsDividerBefore: true) {
+                allLoaded = false
+                txRecordsByPeriod = [:]
+                loadGeneration += 1
             }
+        ]
+    }
 
-            if platform == .wy, platform.isPluginAvailable {
-                Picker("排行范围", selection: $week) {
-                    Text("最近一周").tag(true)
-                    Text("全部").tag(false)
-                }
-                .pickerStyle(.segmented)
-            } else if platform == .tx, txPeriods.count > 1 {
-                Picker("排行范围", selection: txPeriodBinding) {
-                    ForEach(txPeriods, id: \.value) { period in
-                        Text(period.title).tag(period.value)
-                    }
-                }
-                .pickerStyle(.segmented)
-            }
+    private func playAll(shuffled: Bool) {
+        guard !allTracks.isEmpty else {
+            FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
+            return
         }
-        .padding(.horizontal, Theme.Layout.contentInset)
+        player.play(tracks: allTracks, source: .none, startAtIndex: nil,
+                    context: nil, shuffleOrder: shuffled)
+    }
+
+    private func switchPlatform(to newPlatform: LXCatalogPlatform) {
+        guard newPlatform != platform else { return }
+        FeedbackCenter.shared.show("已切换到\(newPlatform.displayName)", kind: .info)
+        platform = newPlatform
+        filter = ""
     }
 
     // MARK: - Content
@@ -185,16 +257,14 @@ struct ListeningRankView: View {
             // 无插件与未登录分开（阶段4）：先判
             // 插件在场，再判登录。
             PlatformUnavailableView(platformName: platform.displayName)
-                .frame(minHeight: 260)
+                .frame(maxWidth: .infinity, minHeight: 260)
                 .padding(.horizontal, Theme.Layout.contentInset)
         } else if platform != .wy, platform != .tx {
-            VStack(spacing: Theme.Spacing.page) {
-                EmptyStateView(icon: "chart.bar",
-                               title: "该平台暂无听歌排行数据",
-                               subtitle: "\(platform.displayName)没有账号听歌排行数据，网易云/QQ 插件登录后可查看")
-                    .frame(maxWidth: .infinity, minHeight: 220)
-            }
-            .padding(.horizontal, Theme.Layout.contentInset)
+            EmptyStateView(icon: "chart.bar",
+                           title: "该平台暂无听歌排行数据",
+                           subtitle: "\(platform.displayName)没有账号听歌排行数据，网易云/QQ 插件登录后可查看")
+                .frame(maxWidth: .infinity, minHeight: 220)
+                .padding(.horizontal, Theme.Layout.contentInset)
         } else if !OfficialCollectionsService.isLoggedIn(platform) {
             VStack(spacing: Theme.Spacing.page) {
                 EmptyStateView(icon: "chart.bar",
@@ -205,7 +275,39 @@ struct ListeningRankView: View {
                     .buttonStyle(.borderedProminent)
             }
             .padding(.horizontal, Theme.Layout.contentInset)
-        } else if platform == .tx, !txRankAvailable, !isLoading {
+        } else {
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                periodPicker
+                rankContent
+            }
+        }
+    }
+
+    /// 排行周期选择器：放在列表上方（网易云最近一周/全部，
+    /// QQ 插件声明的周期）。
+    @ViewBuilder
+    private var periodPicker: some View {
+        if platform == .wy {
+            Picker("排行范围", selection: $week) {
+                Text("最近一周").tag(true)
+                Text("全部").tag(false)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, Theme.Spacing.page)
+        } else if platform == .tx, txPeriods.count > 1 {
+            Picker("排行范围", selection: txPeriodBinding) {
+                ForEach(txPeriods, id: \.value) { period in
+                    Text(period.title).tag(period.value)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, Theme.Spacing.page)
+        }
+    }
+
+    @ViewBuilder
+    private var rankContent: some View {
+        if platform == .tx, !txRankAvailable, !isLoading {
             VStack(spacing: Theme.Spacing.page) {
                 EmptyStateView(icon: "chart.bar",
                                title: "该平台暂无听歌排行数据",
@@ -226,24 +328,36 @@ struct ListeningRankView: View {
                 .frame(maxWidth: .infinity, minHeight: 260)
                 .padding(.horizontal, Theme.Layout.contentInset)
         } else {
-            rankList
-                .padding(.horizontal, Theme.Layout.contentInset - 10)
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                DetailTracksHeader(count: displayedEntries.count)
+                if displayedEntries.isEmpty {
+                    EmptyStateView(icon: "magnifyingglass", title: "没有找到相关歌曲")
+                        .frame(maxWidth: .infinity, minHeight: 200)
+                } else {
+                    rankList
+                        .padding(.horizontal, Theme.Spacing.sm)
+                }
+            }
         }
     }
 
+    /// 紧凑单曲行（与歌单详情页同款 .playlist 行：50pt 封面、
+    /// 行尾 ••• 菜单键、行尾保留播放次数），行间细分割线
+    /// 对齐文字左缘（封面 50 + 行内距 + 间距）。
     private var rankList: some View {
-        LazyVStack(spacing: Theme.Spacing.micro) {
+        LazyVStack(spacing: Theme.Spacing.none) {
             let currentKey = player.currentTrack?.playbackKey
-            ForEach(Array(records.enumerated()), id: \.offset) { index, item in
-                let track = item.song.normalizedForLXPlayback()
+            let lastEntryID = displayedEntries.last?.id
+            ForEach(displayedEntries) { entry in
+                let track = entry.track
                 let rowKey = track.playbackKey
                 let isCurrent = rowKey == currentKey
                 TrackRow(
                     track: track,
                     playbackKey: rowKey,
-                    index: index + 1,
-                    style: .compact,
-                    trailingText: item.playCount > 0 ? "\(item.playCount) 次" : nil,
+                    index: entry.id + 1,
+                    style: .playlist,
+                    trailingText: entry.playCount > 0 ? "\(entry.playCount) 次" : nil,
                     isCurrent: isCurrent,
                     isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
                     servedQuality: isCurrent ? player.servedQuality : nil,
@@ -253,9 +367,14 @@ struct ListeningRankView: View {
                 ) {
                     // 队列=排行完整曲目，位置落在被点行（重复歌
                     // 按行号落位，与详情内搜索点播同口径）。
-                    player.play(tracks: tracks, source: .none, startAtIndex: index)
+                    player.play(tracks: allTracks, source: .none, startAtIndex: entry.id)
                 }
                 .equatable()
+                if entry.id != lastEntryID {
+                    Divider()
+                        .padding(.leading, isPadRegularLayout ? 96 : 84)
+                        .padding(.trailing, isPadRegularLayout ? 32 : 12)
+                }
             }
         }
     }

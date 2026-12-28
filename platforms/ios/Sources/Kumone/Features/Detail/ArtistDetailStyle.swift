@@ -841,7 +841,7 @@ struct ArtistHeroView: View {
     /// 让大名与顶栏图标在照片上也可读，且底部与背景同调融合。
     private var scrim: Color { colorScheme == .light ? .white : .black }
 
-    private var photoHeight: CGFloat { isCompact ? 580 : 560 }
+    private var photoHeight: CGFloat { isCompact ? 530 : 520 }
 
     var body: some View {
         if isCompact {
@@ -1577,7 +1577,9 @@ struct ArtistTopBar: View {
     var collapseProgress: CGFloat = 0
     var showsActions: Bool = true
     /// 分享内容：官方链接 + 富预览标题/封面，无链接时文本回退。
-    let shareContent: OfficialShareContent
+    /// nil 时顶栏不渲染分享键（听歌排行/推荐详情等无分享
+    /// 内容的页面，2026-12-28）。
+    var shareContent: OfficialShareContent? = nil
     let menuItems: [ArtistMenuItem]
     let onBack: () -> Void
     /// 搜索框占位文字与无障碍标签（歌单/专辑页复用同一顶栏时替换）。
@@ -1742,7 +1744,9 @@ struct ArtistTopBar: View {
     private var nativeActionCapsule: some View {
         HStack(spacing: Theme.Spacing.none) {
             nativeSearchButton
-            nativeShareButton
+            if shareContent != nil {
+                nativeShareButton
+            }
             Menu {
                 nativeMenuContent
             } label: {
@@ -1754,7 +1758,7 @@ struct ArtistTopBar: View {
             }
             .accessibilityLabel("更多操作")
         }
-        .frame(width: 132, height: 44)
+        .frame(width: shareContent == nil ? 88 : 132, height: 44)
         .glassEffect(.regular.interactive(), in: Capsule())
         .glassEffectID("detailSearch", in: glassNamespace)
     }
@@ -1822,16 +1826,19 @@ struct ArtistTopBar: View {
     }
 
     @available(iOS 26.0, macOS 26.0, *)
+    @ViewBuilder
     private var nativeShareButton: some View {
-        OfficialShareLink(content: shareContent) {
-            Image(systemName: "square.and.arrow.up")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(ink)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+        if let shareContent {
+            OfficialShareLink(content: shareContent) {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(ink)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(shareAccessibilityLabel)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(shareAccessibilityLabel)
     }
 
     /// 系统 Menu 内容：红色图标 + 白色文字（详情页深色背景），
@@ -1949,7 +1956,9 @@ struct ArtistTopBar: View {
     private var actionCapsule: some View {
         HStack(spacing: Theme.Spacing.none) {
             searchButton
-            shareButton
+            if shareContent != nil {
+                shareButton
+            }
             Button {
                 withAnimation(Theme.Animation.springStandard) {
                     showMenu.toggle()
@@ -1964,7 +1973,7 @@ struct ArtistTopBar: View {
             .buttonStyle(.plain)
             .accessibilityLabel("更多操作")
         }
-        .frame(width: 132, height: 44)
+        .frame(width: shareContent == nil ? 88 : 132, height: 44)
         .artistGlass(interactive: true, in: Capsule())
         .overlay(Capsule().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
     }
@@ -2017,29 +2026,31 @@ struct ArtistTopBar: View {
 
     @ViewBuilder
     private var shareButton: some View {
-        if #available(iOS 16.0, macOS 13.0, *) {
-            OfficialShareLink(content: shareContent) {
-                Image(systemName: "square.and.arrow.up")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+        if let shareContent {
+            if #available(iOS 16.0, macOS 13.0, *) {
+                OfficialShareLink(content: shareContent) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(ink)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(shareAccessibilityLabel)
+            } else {
+                Button {
+                    Platform.copyToPasteboard(string: shareContent.copyText)
+                    FeedbackCenter.shared.show(shareContent.hasOfficialLink ? "链接已复制" : shareCopiedToast, kind: .success)
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(ink)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(shareAccessibilityLabel)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(shareAccessibilityLabel)
-        } else {
-            Button {
-                Platform.copyToPasteboard(string: shareContent.copyText)
-                FeedbackCenter.shared.show(shareContent.hasOfficialLink ? "链接已复制" : shareCopiedToast, kind: .success)
-            } label: {
-                Image(systemName: "square.and.arrow.up")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(shareAccessibilityLabel)
         }
     }
 

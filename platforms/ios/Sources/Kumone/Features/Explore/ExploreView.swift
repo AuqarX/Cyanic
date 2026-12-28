@@ -2342,7 +2342,8 @@ struct DiscoverView: View {
             }
             // 参考图布局（#121 定版）：每榜占屏宽约 86%，
             // 下一榜在右侧露边；无卡片/玻璃背景，榜名与
-            // 前三名直接排在页面背景上。
+            // 前五名直接排在页面背景上（2026-12-28 预览
+            // 由 3 首增至 5 首，去序号、紧凑行 + 分割线）。
             GeometryReader { geometry in
                 let isPad = UIDevice.current.userInterfaceIdiom == .pad
                 let columnWidth = isPad
@@ -2362,7 +2363,7 @@ struct DiscoverView: View {
                     .compatScrollClipDisabled()
                 }
             }
-            .frame(height: 248)
+            .frame(height: 360)
         }
     }
 
@@ -2381,13 +2382,15 @@ struct DiscoverView: View {
             }
             Color.clear.frame(width: max(0, Theme.Layout.contentInset - 12), height: 1)
         }
-        .frame(height: 248)
+        .frame(height: 352)
         .padding(.vertical, Theme.Spacing.xs)
     }
 
     @MainActor
     private func netEaseChartCard(_ chart: ToplistItem, width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+        let previews = Array((wyHome.chartPreviews[chart.id] ?? []).prefix(5))
+        let currentKey = player.currentTrack?.playbackKey
+        return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             NavigationLink(value: Destination.toplist(chart.id)) {
                 HStack(spacing: Theme.Spacing.xs) {
                     Text(chart.name)
@@ -2403,17 +2406,20 @@ struct DiscoverView: View {
             }
             .buttonStyle(.plain)
             .collectionContextMenu(.toplist(chart))
-            let currentKey = player.currentTrack?.playbackKey
-            ForEach(Array((wyHome.chartPreviews[chart.id] ?? []).prefix(3).enumerated()),
-                    id: \.offset) { index, track in
-                RankedTrackRow(
-                    track: track, rank: index + 1, coverSize: 48,
-                    isCurrent: track.playbackKey == currentKey,
-                    isPlayingCurrent: track.playbackKey == currentKey && player.isPlaying
-                ) {
-                    playNetEaseChartTrack(chart: chart, track: track)
+            VStack(spacing: Theme.Spacing.none) {
+                ForEach(Array(previews.enumerated()), id: \.offset) { index, track in
+                    RankedTrackRow(
+                        track: track, coverSize: 48,
+                        isCurrent: track.playbackKey == currentKey,
+                        isPlayingCurrent: track.playbackKey == currentKey && player.isPlaying
+                    ) {
+                        playNetEaseChartTrack(chart: chart, track: track)
+                    }
+                    .equatable()
+                    if index < previews.count - 1 {
+                        Divider().padding(.leading, 58)
+                    }
                 }
-                .equatable()
             }
         }
         .padding(.horizontal, Theme.Spacing.xl)
@@ -2422,7 +2428,9 @@ struct DiscoverView: View {
     }
 
     private func lxChartCard(_ chart: LXPlaylistSummary, width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+        let previews = Array((txHome.lxChartPreviews[chart.id] ?? []).prefix(5))
+        let currentKey = player.currentTrack?.playbackKey
+        return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             NavigationLink(value: Destination.lxPlaylist(source: chart.source, id: chart.id)) {
                 HStack(spacing: Theme.Spacing.xs) {
                     Text(chart.name)
@@ -2438,17 +2446,20 @@ struct DiscoverView: View {
             }
             .buttonStyle(.plain)
             .collectionContextMenu(.lxPlaylist(chart))
-            let currentKey = player.currentTrack?.playbackKey
-            ForEach(Array((txHome.lxChartPreviews[chart.id] ?? []).prefix(3).enumerated()),
-                    id: \.offset) { index, track in
-                RankedTrackRow(
-                    track: track, rank: index + 1, coverSize: 48,
-                    isCurrent: track.playbackKey == currentKey,
-                    isPlayingCurrent: track.playbackKey == currentKey && player.isPlaying
-                ) {
-                    playLXChartTrack(chart: chart, track: track)
+            VStack(spacing: Theme.Spacing.none) {
+                ForEach(Array(previews.enumerated()), id: \.offset) { index, track in
+                    RankedTrackRow(
+                        track: track, coverSize: 48,
+                        isCurrent: track.playbackKey == currentKey,
+                        isPlayingCurrent: track.playbackKey == currentKey && player.isPlaying
+                    ) {
+                        playLXChartTrack(chart: chart, track: track)
+                    }
+                    .equatable()
+                    if index < previews.count - 1 {
+                        Divider().padding(.leading, 58)
+                    }
                 }
-                .equatable()
             }
         }
         .padding(.horizontal, Theme.Spacing.xl)
@@ -2469,8 +2480,8 @@ struct DiscoverView: View {
 
     private func prefetchChartCovers() {
         var rowURLs: [URL] = []
-        rowURLs += wyHome.chartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(256) }
-        rowURLs += txHome.lxChartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(256) }
+        rowURLs += wyHome.chartPreviews.values.flatMap { $0 }.prefix(15).compactMap { $0.album.picUrl?.resizedImageURL(256) }
+        rowURLs += txHome.lxChartPreviews.values.flatMap { $0 }.prefix(15).compactMap { $0.album.picUrl?.resizedImageURL(256) }
         ImageCache.prefetch(urls: rowURLs, maxPixelSize: 256)
     }
 

@@ -63,6 +63,107 @@ final class SearchHistoryStore {
     }
 }
 
+/// 「最近搜索」小卡片的结构化条目：记录在搜索结果里
+/// 点播的单曲、点开的歌手/歌单/专辑详情页（2026-12-28
+/// 改版：原历史词条胶囊改为一排可横滑小卡片）。
+struct RecentSearchItem: Codable, Hashable, Identifiable {
+    enum Kind: String, Codable {
+        case track, artist, playlist, album
+
+        var label: String {
+            switch self {
+            case .track: return "歌曲"
+            case .artist: return "歌手"
+            case .playlist: return "歌单"
+            case .album: return "专辑"
+            }
+        }
+    }
+
+    let id: String
+    let kind: Kind
+    var title: String
+    /// 封面/头像原始 URL（卡片显示与重建 Destination 共用）。
+    var artworkURL: String?
+    /// 来源平台 rawValue（LXCatalogPlatform）。
+    var platform: String
+    /// 单曲快照（Track 已 Codable）。
+    var track: Track?
+    /// 网易云数字 ID（歌手/专辑）。
+    var neteaseID: Int?
+    /// 平台原生字符串 ID：歌单 id、LX 歌手 providerID、
+    /// LX 专辑 sourceID。
+    var providerID: String?
+    /// 专辑的歌手名。
+    var artistName: String?
+
+    /// 重建详情页导航目标（单曲卡片直接播放，无 Destination）。
+    var destination: Destination? {
+        let source = LXCatalogPlatform(rawValue: platform) ?? .wy
+        switch kind {
+        case .track:
+            return nil
+        case .artist:
+            if let neteaseID {
+                return .artist(neteaseID, seedName: title,
+                               seedAvatarURL: artworkURL?.resizedImageURL(512))
+            }
+            return .lxArtist(source: source, name: title,
+                             avatarURL: artworkURL, artistID: providerID)
+        case .playlist:
+            guard let playlistID = providerID, !playlistID.isEmpty else { return nil }
+            return .lxPlaylist(source: source, id: playlistID)
+        case .album:
+            if let neteaseID { return .album(neteaseID) }
+            return .lxAlbum(source: source, id: providerID, name: title,
+                            artistName: artistName ?? "", coverURL: artworkURL)
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class RecentSearchStore {
+    static let shared = RecentSearchStore()
+
+    private(set) var items: [RecentSearchItem]
+
+    private static let storeKey = "moumusic.recentSearchItems.v1"
+    @ObservationIgnored private let limit = 12
+
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: Self.storeKey),
+           let decoded = try? JSONDecoder().decode([RecentSearchItem].self, from: data) {
+            items = decoded
+        } else {
+            items = []
+        }
+    }
+
+    /// 同类型同 ID 去重顶置，保留最近 12 条。
+    func record(_ item: RecentSearchItem) {
+        var next = items.filter { $0.id != item.id }
+        next.insert(item, at: 0)
+        items = Array(next.prefix(limit))
+        persist()
+    }
+
+    func remove(_ item: RecentSearchItem) {
+        items.removeAll { $0.id == item.id }
+        persist()
+    }
+
+    func clear() {
+        items.removeAll()
+        UserDefaults.standard.removeObject(forKey: Self.storeKey)
+    }
+
+    private func persist() {
+        guard let data = try? JSONEncoder().encode(items) else { return }
+        UserDefaults.standard.set(data, forKey: Self.storeKey)
+    }
+}
+
 /// One combined-page section's failure, carried out of the
 /// task group as a value so sibling sections can still land
 /// (build126). The message is the original error's wording,
@@ -1609,6 +1710,7 @@ extension EnvironmentValues {
 struct SearchView: View {
     @State private var model: SearchViewModel
     @State private var history = SearchHistoryStore.shared
+    @State private var recent = RecentSearchStore.shared
     private var favorites = FavoritesStore.shared
     private var player: PlayerService { PlayerService.shared }
     @Environment(\.dismiss) private var dismiss
@@ -2006,28 +2108,6 @@ struct SearchView: View {
         FeedbackCenter.shared.show("已切换到\(platform.displayName)", kind: .info)
     }
 
-    /// 当前搜索源提示行（根页顶部）：聚合时说明默认
-    /// 聚合口径，单平台时只报当前来源；切换走右上角
-    /// 平台胶囊。聚合无字形，与胶囊口径一致不显示
-    /// 图标。
-    private var platformHint: some View {
-        HStack(spacing: Theme.Spacing.sm) {
-            if model.platform != .aggregate {
-                PlatformGlyph(platform: model.platform, size: 14)
-                    .foregroundStyle(.secondary)
-            }
-            Text(model.platform == .aggregate
-                 ? "默认聚合：四平台合并搜索，原唱优先，结果标注来源平台"
-                 : "当前搜索源：\(model.platform.displayName)")
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-            Spacer(minLength: Theme.Spacing.none)
-        }
-        .padding(.horizontal, Theme.Layout.contentInset)
-        .accessibilityElement(children: .combine)
-    }
-
     /// 被 push 形态的顶部自绘搜索条（系统搜索条只在搜索
     /// tab 根页与盖层形态使用）。
     private var inlineSearchBar: some View {
@@ -2066,11 +2146,10 @@ struct SearchView: View {
 
     @ViewBuilder
     private var rootContent: some View {
-        // 两区域整体下移：与上方大标题/搜索条的间距由滚动
-        // 容器的 8pt 增至 22pt（8 + 14），区域间距 22→24。
         VStack(alignment: .leading, spacing: Theme.Spacing.wide) {
-            platformHint
-            if !history.entries.isEmpty {
+            // 2026-12-28：去掉顶部「当前搜索源」提示行，下方
+            // 内容自动上移补位（搜索源切换走右上角平台胶囊）。
+            if !recent.items.isEmpty {
                 historySection
             }
             // 热搜区三态（#137 B5）：有词显示词表，
@@ -2083,7 +2162,7 @@ struct SearchView: View {
             } else if model.hotKeywordsFailed {
                 hotFailedSection
             }
-            if history.entries.isEmpty, model.hotKeywords.isEmpty,
+            if recent.items.isEmpty, model.hotKeywords.isEmpty,
                !model.hotKeywordsLoading, !model.hotKeywordsFailed {
                 EmptyStateView(icon: "magnifyingglass", title: "搜索歌曲、歌手、专辑或歌单")
                     .frame(minHeight: 300)
@@ -2094,91 +2173,110 @@ struct SearchView: View {
         .padding(.top, isTabRoot ? Theme.Spacing.none : Theme.Spacing.xxl)
     }
 
-    /// 激活空查询态的最近搜索（fix220）：词条行
-    /// （放大镜+词+右箭头），点按即搜；无历史时回
-    /// 热搜区，不留空白页。
+    /// 激活空查询态的最近搜索（fix220）：结构化卡片行，
+    /// 无最近搜索时回落热搜区，不留空白页。
     @ViewBuilder
     private var recentSearchContent: some View {
-        if history.entries.isEmpty {
+        if recent.items.isEmpty {
             hotSection
         } else {
-            VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("最近搜索")
-                        .font(AppFont.font(.title3, weight: .semibold))
-                    Spacer()
-                    Button("清空") { history.clear() }
-                        .font(AppFont.font(.subheadline))
-                        .foregroundStyle(.secondary)
-                }
-                VStack(spacing: Theme.Spacing.none) {
-                    ForEach(Array(history.entries.prefix(8).enumerated()), id: \.element) { index, item in
-                        Button {
-                            performSearch(item)
-                        } label: {
-                            HStack(spacing: Theme.Spacing.xl) {
-                                Image(systemName: "magnifyingglass")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 24, alignment: .leading)
-                                Text(item)
-                                    .font(AppFont.font(size: 16))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Spacer(minLength: Theme.Spacing.none)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        if index < min(history.entries.count, 8) - 1 {
-                            Divider().padding(.leading, 36)
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, Theme.Layout.contentInset)
+            historySection
         }
     }
 
+    /// 最近搜索：横向可滑小卡片（图 2 样式），内容为搜索
+    /// 结果里点过的单曲/歌手/歌单/专辑。
     private var historySection: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
             HStack(alignment: .firstTextBaseline) {
-                Text("搜索历史")
+                Text("最近搜索")
                     .font(AppFont.font(.title3, weight: .semibold))
                 Spacer()
-                Button("清空") { history.clear() }
+                Button("清空") { recent.clear() }
                     .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
             }
+            .padding(.horizontal, Theme.Layout.contentInset)
 
-            // 最多两排：流式胶囊排满两排后更早的历史不再
-            // 显示（存储仍保留最近 12 条）。
-            SearchFlowLayout(maxRows: 2, spacing: Theme.Spacing.md) {
-                ForEach(history.entries, id: \.self) { item in
-                    Button {
-                        performSearch(item)
-                    } label: {
-                        Text(item)
-                            .font(AppFont.font(size: 16))
-                            .lineLimit(1)
-                            .padding(.horizontal, Theme.Spacing.page)
-                            .frame(minHeight: 38)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        Button("删除这条历史", role: .destructive) {
-                            history.remove(item)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: Theme.Spacing.md) {
+                    ForEach(recent.items) { item in
+                        RecentSearchCard(item: item) {
+                            playRecentTrack(item)
+                        }
+                        .contextMenu {
+                            Button("删除这条历史", role: .destructive) {
+                                recent.remove(item)
+                            }
                         }
                     }
                 }
+                .padding(.horizontal, Theme.Layout.contentInset)
             }
         }
-        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    private func playRecentTrack(_ item: RecentSearchItem) {
+        guard let track = item.track else { return }
+        player.play(tracks: [track], source: .none, startAt: track, context: nil)
+    }
+
+    /// 记录搜索里点播的单曲（TrackListView.onTrackPlayed 回调）。
+    private func recordRecentTrack(_ track: Track) {
+        let source = (track.source ?? track.sourceMetadata["source"] ?? "wy").lowercased()
+        recent.record(RecentSearchItem(
+            id: "track|\(track.playbackKey)",
+            kind: .track,
+            title: track.name,
+            artworkURL: track.album.picUrl,
+            platform: source,
+            track: track,
+            neteaseID: nil,
+            providerID: nil,
+            artistName: track.artistNames))
+    }
+
+    private func recordRecentArtist(_ artist: SearchViewModel.ArtistResult) {
+        let source = artist.source.rawValue
+        let identity = artist.neteaseID.map { String($0) } ?? artist.providerID ?? artist.name
+        recent.record(RecentSearchItem(
+            id: "artist|\(source)|\(identity)",
+            kind: .artist,
+            title: artist.name,
+            artworkURL: artist.avatarURL,
+            platform: source,
+            track: nil,
+            neteaseID: artist.neteaseID,
+            providerID: artist.providerID,
+            artistName: nil))
+    }
+
+    private func recordRecentPlaylist(_ playlist: LXPlaylistSummary) {
+        recent.record(RecentSearchItem(
+            id: "playlist|\(playlist.source.rawValue)|\(playlist.id)",
+            kind: .playlist,
+            title: playlist.name,
+            artworkURL: playlist.coverURL,
+            platform: playlist.source.rawValue,
+            track: nil,
+            neteaseID: nil,
+            providerID: playlist.id,
+            artistName: nil))
+    }
+
+    private func recordRecentAlbum(_ album: SearchViewModel.AlbumResult) {
+        let source = album.source.rawValue
+        let identity = album.collectID ?? album.name
+        recent.record(RecentSearchItem(
+            id: "album|\(source)|\(identity)",
+            kind: .album,
+            title: album.name,
+            artworkURL: album.coverURL,
+            platform: source,
+            track: nil,
+            neteaseID: album.neteaseID,
+            providerID: album.sourceID,
+            artistName: album.artistName))
     }
 
     /// 热搜区标题行（平台切换菜单 + 热搜词）：词表、
@@ -2212,7 +2310,7 @@ struct SearchView: View {
                     HStack(spacing: Theme.Spacing.sm) {
                         PlatformGlyph(platform: model.hotPlatform, size: 21)
                             .foregroundStyle(.primary)
-                        Text("热搜词")
+                        Text("热搜")
                             .font(AppFont.font(.title3, weight: .semibold))
                             .foregroundStyle(.primary)
                         Image(systemName: "chevron.up.chevron.down")
@@ -2305,7 +2403,7 @@ struct SearchView: View {
                 HStack(spacing: Theme.Spacing.lg) {
                     Image(systemName: "puzzlepiece.extension")
                         .foregroundStyle(.secondary)
-                    Text("\(model.hotPlatform.displayName)插件未启用，启用后显示热搜词")
+                    Text("\(model.hotPlatform.displayName)插件未启用，启用后显示热搜")
                         .font(AppFont.font(.footnote))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -2320,7 +2418,7 @@ struct SearchView: View {
                             in: RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
                 .padding(.horizontal, Theme.Layout.contentInset)
             } else {
-                sectionRetryBar(message: "热搜词加载失败，请检查网络后重试") {
+                sectionRetryBar(message: "热搜加载失败，请检查网络后重试") {
                     model.retryHotKeywords()
                 }
             }
@@ -2493,7 +2591,8 @@ struct SearchView: View {
                                   showsSummary: false,
                                   showsBatchDownload: false,
                                   registersAlbumZoomSources: true,
-                                  showsDestinationEntries: true)
+                                  showsDestinationEntries: true,
+                                  onTrackPlayed: { recordRecentTrack($0) })
                         .padding(.horizontal, Theme.Layout.contentInset - 10)
                 }
             }
@@ -2556,7 +2655,8 @@ struct SearchView: View {
                               // uses the full song list.
                               progressiveBatchSize: 80,
                               registersAlbumZoomSources: true,
-                              showsDestinationEntries: true)
+                              showsDestinationEntries: true,
+                              onTrackPlayed: { recordRecentTrack($0) })
                     .padding(.horizontal, Theme.Layout.contentInset - 10)
                 loadMoreSentinel(isLoading: model.isLoadingMoreSongs,
                                  exhausted: model.songsExhausted) {
@@ -2663,7 +2763,8 @@ struct SearchView: View {
             SearchArtistCard(
                 artist: artist,
                 destination: artistDestination(artist),
-                isFollowed: isArtistFollowed(artist)
+                isFollowed: isArtistFollowed(artist),
+                onOpen: { recordRecentArtist(artist) }
             ) {
                 artistMenuItems(artist)
             }
@@ -2713,7 +2814,8 @@ struct SearchView: View {
             SearchAlbumCard(
                 album: album,
                 destination: albumDestination(album),
-                isCollected: isAlbumCollected(album)
+                isCollected: isAlbumCollected(album),
+                onOpen: { recordRecentAlbum(album) }
             ) {
                 albumMenuItems(album)
             }
@@ -2737,7 +2839,8 @@ struct SearchView: View {
             SearchPlaylistCard(
                 playlist: playlist,
                 destination: .lxPlaylist(source: playlist.source, id: playlist.id),
-                isCollected: isPlaylistCollected(playlist)
+                isCollected: isPlaylistCollected(playlist),
+                onOpen: { recordRecentPlaylist(playlist) }
             ) {
                 playlistMenuItems(playlist)
             }
@@ -2754,7 +2857,8 @@ struct SearchView: View {
                 SearchArtistRow(
                     artist: artist,
                     destination: artistDestination(artist),
-                    isFollowed: isArtistFollowed(artist)
+                    isFollowed: isArtistFollowed(artist),
+                    onOpen: { recordRecentArtist(artist) }
                 ) {
                     artistMenuItems(artist)
                 }
@@ -2773,7 +2877,8 @@ struct SearchView: View {
                 SearchAlbumRow(
                     album: album,
                     destination: albumDestination(album),
-                    isCollected: isAlbumCollected(album)
+                    isCollected: isAlbumCollected(album),
+                    onOpen: { recordRecentAlbum(album) }
                 ) {
                     albumMenuItems(album)
                 }
@@ -2792,7 +2897,8 @@ struct SearchView: View {
                 SearchPlaylistRow(
                     playlist: playlist,
                     destination: .lxPlaylist(source: playlist.source, id: playlist.id),
-                    isCollected: isPlaylistCollected(playlist)
+                    isCollected: isPlaylistCollected(playlist),
+                    onOpen: { recordRecentPlaylist(playlist) }
                 ) {
                     playlistMenuItems(playlist)
                 }
@@ -3710,6 +3816,71 @@ private struct SearchFlowLayout: Layout {
 
 // MARK: - Search result rows & cards (Equatable value views)
 
+/// 「最近搜索」横滑小卡片（图 2 样式）：左侧 44×44 封面
+/// （歌手圆形头像，其余圆角方形），右侧主标题 + 类型副标题。
+/// 单曲卡点按直接播放；歌手/歌单/专辑卡为 NavigationLink
+/// 直达对应详情页。
+private struct RecentSearchCard: View {
+    let item: RecentSearchItem
+    let onPlayTrack: () -> Void
+
+    private var coverShape: AnyShape {
+        item.kind == .artist
+            ? AnyShape(Circle())
+            : AnyShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    var body: some View {
+        Group {
+            if item.kind == .track {
+                Button(action: onPlayTrack) {
+                    cardBody
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(verbatim: "播放 \(item.title)"))
+            } else if let destination = item.destination {
+                NavigationLink(value: destination) {
+                    cardBody
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(verbatim: "打开\(item.kind.label) \(item.title)"))
+            } else {
+                cardBody
+            }
+        }
+    }
+
+    private var cardBody: some View {
+        HStack(spacing: 10) {
+            CachedAsyncImage(url: item.artworkURL?.resizedImageURL(160), maxPixelSize: 160) {
+                Rectangle()
+                    .fill(.quaternary.opacity(0.35))
+            }
+            .frame(width: 44, height: 44)
+            .clipShape(coverShape)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title)
+                    .font(AppFont.font(size: 13, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(item.kind.label)
+                    .font(AppFont.font(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: Theme.Spacing.none)
+        }
+        .padding(.horizontal, 10)
+        .frame(width: 168, height: 60, alignment: .leading)
+        .background(
+            Color.primary.opacity(0.08),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
 /// 搜索结果行/卡抽成 Equatable 值视图（性能治理，审计
 /// #7）：父级重算时未变化的行跳过重绘。== 只比展示与
 /// 菜单状态字段；菜单闭包不参与比较（菜单内容在呈现时
@@ -3719,6 +3890,8 @@ private struct SearchArtistCard<Menu: View>: View, Equatable {
     let artist: SearchViewModel.ArtistResult
     let destination: Destination
     let isFollowed: Bool
+    /// 点开详情页时回调（搜索页记入「最近搜索」）。
+    var onOpen: () -> Void = {}
     @ViewBuilder var menu: () -> Menu
 
     static func == (lhs: SearchArtistCard, rhs: SearchArtistCard) -> Bool {
@@ -3769,6 +3942,7 @@ private struct SearchArtistCard<Menu: View>: View, Equatable {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .simultaneousGesture(TapGesture().onEnded { onOpen() })
         .contextMenu { menu() } preview: {
             EntityPreviewHeader(
                 coverURL: artist.avatarURL?.resizedImageURL(256),
@@ -3785,6 +3959,7 @@ private struct SearchAlbumCard<Menu: View>: View, Equatable {
     let album: SearchViewModel.AlbumResult
     let destination: Destination
     let isCollected: Bool
+    var onOpen: () -> Void = {}
     @ViewBuilder var menu: () -> Menu
 
     static func == (lhs: SearchAlbumCard, rhs: SearchAlbumCard) -> Bool {
@@ -3814,6 +3989,7 @@ private struct SearchAlbumCard<Menu: View>: View, Equatable {
             }
         }
         .buttonStyle(.plain)
+        .simultaneousGesture(TapGesture().onEnded { onOpen() })
         .contextMenu { menu() } preview: {
             EntityPreviewHeader(
                 coverURL: album.coverURL?.resizedImageURL(256),
@@ -3829,6 +4005,7 @@ private struct SearchPlaylistCard<Menu: View>: View, Equatable {
     let playlist: LXPlaylistSummary
     let destination: Destination
     let isCollected: Bool
+    var onOpen: () -> Void = {}
     @ViewBuilder var menu: () -> Menu
 
     static func == (lhs: SearchPlaylistCard, rhs: SearchPlaylistCard) -> Bool {
@@ -3850,6 +4027,7 @@ private struct SearchPlaylistCard<Menu: View>: View, Equatable {
             )
         }
         .buttonStyle(.plain)
+        .simultaneousGesture(TapGesture().onEnded { onOpen() })
         .contextMenu { menu() } preview: {
             EntityPreviewHeader(
                 coverURL: playlist.coverURL?.resizedImageURL(256),
@@ -3865,6 +4043,7 @@ private struct SearchArtistRow<Menu: View>: View, Equatable {
     let artist: SearchViewModel.ArtistResult
     let destination: Destination
     let isFollowed: Bool
+    var onOpen: () -> Void = {}
     @ViewBuilder var menu: () -> Menu
 
     static func == (lhs: SearchArtistRow, rhs: SearchArtistRow) -> Bool {
@@ -3907,6 +4086,7 @@ private struct SearchArtistRow<Menu: View>: View, Equatable {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .simultaneousGesture(TapGesture().onEnded { onOpen() })
         .contextMenu { menu() } preview: {
             EntityPreviewHeader(
                 coverURL: artist.avatarURL?.resizedImageURL(256),
@@ -3923,6 +4103,7 @@ private struct SearchAlbumRow<Menu: View>: View, Equatable {
     let album: SearchViewModel.AlbumResult
     let destination: Destination
     let isCollected: Bool
+    var onOpen: () -> Void = {}
     @ViewBuilder var menu: () -> Menu
 
     static func == (lhs: SearchAlbumRow, rhs: SearchAlbumRow) -> Bool {
@@ -3961,6 +4142,7 @@ private struct SearchAlbumRow<Menu: View>: View, Equatable {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .simultaneousGesture(TapGesture().onEnded { onOpen() })
         .contextMenu { menu() } preview: {
             EntityPreviewHeader(
                 coverURL: album.coverURL?.resizedImageURL(256),
@@ -3976,6 +4158,7 @@ private struct SearchPlaylistRow<Menu: View>: View, Equatable {
     let playlist: LXPlaylistSummary
     let destination: Destination
     let isCollected: Bool
+    var onOpen: () -> Void = {}
     @ViewBuilder var menu: () -> Menu
 
     static func == (lhs: SearchPlaylistRow, rhs: SearchPlaylistRow) -> Bool {
@@ -4018,6 +4201,7 @@ private struct SearchPlaylistRow<Menu: View>: View, Equatable {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .simultaneousGesture(TapGesture().onEnded { onOpen() })
         .contextMenu { menu() } preview: {
             EntityPreviewHeader(
                 coverURL: playlist.coverURL?.resizedImageURL(256),

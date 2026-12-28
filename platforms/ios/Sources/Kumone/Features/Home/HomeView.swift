@@ -3790,7 +3790,7 @@ private struct HomePlatformSectionView: View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "根据你喜爱的歌曲推荐", platforms: [model.activePlatform])
             SkeletonView(cornerRadius: Theme.Radius.standard)
-                .frame(height: 196)
+                .frame(height: 168)
                 .padding(.horizontal, Theme.Layout.contentInset)
             Color.clear.frame(height: 8)
         }
@@ -3814,7 +3814,7 @@ private struct HomePlatformSectionView: View {
                 .font(AppFont.font(.subheadline, weight: .semibold))
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 196)
+            .frame(height: 168)
             .cyanStaticSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
             .padding(.horizontal, Theme.Layout.contentInset)
             Color.clear.frame(height: 8)
@@ -5020,17 +5020,6 @@ private struct HomeRevisitFavoritesSection: View {
                 .accessibilityLabel(Text(verbatim: "查看全部听歌排行"))
             }
             pager
-            if displayPages.count > 1 {
-                HStack(spacing: Theme.Spacing.sm) {
-                    ForEach(displayPages.indices, id: \.self) { index in
-                        Circle()
-                            .fill(index == (currentPage ?? 0) ? Color.primary : Color.secondary.opacity(0.35))
-                            .frame(width: 6, height: 6)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.top, Theme.Spacing.micro)
-            }
         }
     }
 
@@ -5053,7 +5042,7 @@ private struct HomeRevisitFavoritesSection: View {
                 }
             }
         }
-        .frame(height: 196)
+        .frame(height: 168)
     }
 
     private func pageStack(pageWidth: CGFloat, spacing: CGFloat) -> some View {
@@ -5075,6 +5064,9 @@ private struct HomeRevisitFavoritesSection: View {
                                 startAt: track, context: nil)
                         }
                         .equatable()
+                        if track.playbackKey != pageTracks.last?.playbackKey {
+                            Divider().padding(.leading, 54)
+                        }
                     }
                 }
                 .frame(width: pageWidth)
@@ -5122,7 +5114,7 @@ private struct HomeRevisitFavoritesSection: View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "重温曾经你最爱听的歌", platforms: [platform])
             SkeletonView(cornerRadius: Theme.Radius.standard)
-                .frame(height: 196)
+                .frame(height: 168)
                 .padding(.horizontal, Theme.Layout.contentInset)
             Color.clear.frame(height: 8)
         }
@@ -5596,37 +5588,35 @@ struct LikedSimilarTrackRow: View, Equatable {
     }
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: Theme.Spacing.lg) {
-                // 当前行声波占行首槽位（与单曲行同口径），
-                // 槽位恒定宽，非当前行留空。
-                ZStack {
-                    if isCurrent {
-                        PlayingIndicator(animating: isPlayingCurrent)
+        // 2026-12-28 紧凑改版：去掉行首空白声波槽位（正在
+        // 播放时仍保持歌名主题色高亮），行尾补 ••• 菜单键；
+        // 行间细分割线由宿主按列补（对齐文字左缘）。
+        HStack(spacing: Theme.Spacing.sm) {
+            Button(action: action) {
+                HStack(spacing: Theme.Spacing.lg) {
+                    CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160))
+                        .frame(width: 44, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(track.name)
+                            .font(AppFont.font(size: 15, weight: .medium))
+                            .foregroundStyle(isCurrent ? Theme.accent : .primary)
+                            .lineLimit(1)
+                        Text(reason ?? track.artistNames)
+                            .font(AppFont.font(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
+                    Spacer(minLength: Theme.Spacing.none)
                 }
-                .frame(width: SpectrumBarsView.width)
-                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160))
-                    .frame(width: 52, height: 52)
-                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
-                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                    Text(track.name)
-                        .font(AppFont.font(size: 15, weight: .medium))
-                        .foregroundStyle(isCurrent ? Theme.accent : .primary)
-                        .lineLimit(1)
-                    Text(reason ?? track.artistNames)
-                        .font(AppFont.font(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: Theme.Spacing.none)
+                .contentShape(Rectangle())
             }
-            .frame(height: 64)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: "播放 \(track.name)"))
+            TrackEllipsisMenuButton(track: track)
         }
-        .buttonStyle(.plain)
+        .frame(height: 52)
         .trackContextMenu(track: track)
-        .accessibilityLabel(Text(verbatim: "播放 \(track.name)"))
     }
 }
 
@@ -5678,17 +5668,6 @@ struct LikedSimilarPagerSection: View {
                 .accessibilityLabel(Text(verbatim: "查看全部推荐歌曲"))
             }
             pager
-            if displayPages.count > 1 {
-                HStack(spacing: Theme.Spacing.sm) {
-                    ForEach(displayPages.indices, id: \.self) { index in
-                        Circle()
-                            .fill(index == (currentPage ?? 0) ? Color.primary : Color.secondary.opacity(0.35))
-                            .frame(width: 6, height: 6)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.top, Theme.Spacing.micro)
-            }
         }
         .task(id: tracks.map(\.playbackKey)) {
             reconcilePages()
@@ -5744,7 +5723,7 @@ struct LikedSimilarPagerSection: View {
                 }
             }
         }
-        .frame(height: 196)
+        .frame(height: 168)
     }
 
     private func pageStack(pageWidth: CGFloat, spacing: CGFloat) -> some View {
@@ -5761,6 +5740,9 @@ struct LikedSimilarPagerSection: View {
                             onPlay(track)
                         }
                         .equatable()
+                        if track.playbackKey != pageTracks.last?.playbackKey {
+                            Divider().padding(.leading, 54)
+                        }
                     }
                 }
                 .frame(width: pageWidth)
@@ -5773,16 +5755,28 @@ struct LikedSimilarPagerSection: View {
 }
 
 /// 「根据你喜爱的歌曲推荐」全部列表（圆箭头入口）。
+/// 2026-12-28 重构：改成与歌单详情页同视觉架构——
+/// ArtistFusedBackground + 沉浸式封面 Hero + 顶栏（返回/
+/// 搜索/•••，不显分享键）+ 三功能一排（随机播放/播放/
+/// 切换音乐平台，••• 菜单不含收藏）+ 紧凑分隔线单曲行。
 struct LikedSimilarAllView: View {
-    let platform: LXCatalogPlatform
+    @State private var platform: LXCatalogPlatform
     @State private var model: HomeViewModel
     private var player = PlayerService.shared
     private var notInterested = NotInterestedStore.shared
     @Environment(AccountStore.self) private var account
     @Environment(SettingsManager.self) private var settings
+    @Environment(\.dismiss) private var dismiss
+    @State private var filter = ""
+    @State private var searchExpanded = false
+    @State private var immersiveIsLight = false
+    @State private var scrollTopInset: CGFloat = 0
+    #if os(iOS)
+    @State private var showBatchDownload = false
+    #endif
 
     init(platform: LXCatalogPlatform = .wy) {
-        self.platform = platform
+        _platform = State(initialValue: platform)
         _model = State(initialValue: HomeViewModel.forPlatform(platform))
     }
 
@@ -5799,6 +5793,24 @@ struct LikedSimilarAllView: View {
                 : model.likedSimilarTracks)
     }
 
+    private var allTracks: [Track] {
+        HomeTrackDedupe.unique(tracks)
+    }
+
+    private var trimmedFilter: String {
+        filter.trimmingCharacters(in: .whitespaces)
+    }
+
+    private var filteredTracks: [Track] {
+        let query = trimmedFilter.lowercased()
+        guard !query.isEmpty else { return allTracks }
+        return allTracks.filter {
+            $0.name.lowercased().contains(query)
+                || $0.artistNames.lowercased().contains(query)
+                || $0.album.name.lowercased().contains(query)
+        }
+    }
+
     /// 相似推荐属补充区：核心区或补充区任一未落地
     /// 都算加载中，不先闪空态（#137 A4）。idle 为
     /// 首页尚未启动加载，同样按加载中呈现。
@@ -5812,70 +5824,217 @@ struct LikedSimilarAllView: View {
         return model.lxSectionError
     }
 
+    private var heroCoverURL: URL? {
+        allTracks.first?.album.picUrl?.resizedImageURL(1024)
+    }
+
+    private var metadataLine: String {
+        let count = allTracks.count
+        return count > 0 ? "\(platform.displayName) · \(count) 首" : platform.displayName
+    }
+
     var body: some View {
-        ScrollView {
-            LazyVStack(spacing: Theme.Spacing.none) {
-                if !tracks.isEmpty {
-                    let currentKey = player.currentTrack?.playbackKey
-                    ForEach(HomeTrackDedupe.unique(tracks), id: \.playbackKey) { track in
-                        LikedSimilarTrackRow(
-                            track: track,
-                            reason: model.likedSimilarSeedNames[track.playbackKey],
-                            isCurrent: track.playbackKey == currentKey,
-                            isPlayingCurrent: track.playbackKey == currentKey && player.isPlaying
-                        ) {
-                            PlayerService.shared.play(tracks: tracks, source: .none,
-                                                      startAt: track, context: nil)
+        GeometryReader { geometry in
+            let topBarMenuItems = menuItems
+            ZStack(alignment: .top) {
+                ArtistFusedBackground(imageURL: heroCoverURL, isLight: $immersiveIsLight)
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
+                        ImmersiveCoverHero(
+                            coverURL: heroCoverURL,
+                            pageWidth: geometry.size.width,
+                            title: "根据你喜爱的歌曲推荐",
+                            metadataLine: metadataLine,
+                            padActionRow: DetailActionRow(
+                                isPlayEnabled: !allTracks.isEmpty,
+                                isFavorite: false,
+                                onShuffle: { playAll(shuffled: true) },
+                                onPlay: { playAll(shuffled: false) },
+                                onToggleFavorite: {},
+                                switchPlatformCurrent: platform,
+                                onSwitchPlatform: { switchPlatform(to: $0) },
+                                padInline: true
+                            )
+                        )
+                        // iPad regular：播放行已收进 Hero 右栏，
+                        // 此处不再重复渲染。
+                        if !DetailPadLayout.isRegular(pageWidth: geometry.size.width) {
+                            DetailActionRow(
+                                isPlayEnabled: !allTracks.isEmpty,
+                                isFavorite: false,
+                                onShuffle: { playAll(shuffled: true) },
+                                onPlay: { playAll(shuffled: false) },
+                                onToggleFavorite: {},
+                                switchPlatformCurrent: platform,
+                                onSwitchPlatform: { switchPlatform(to: $0) }
+                            )
                         }
-                        .equatable()
+                        listSection
+                        PlayerClearanceSpacer()
                     }
-                    if isNetEaseLikedSimilar, !model.likedSimilarExhausted {
-                        Button {
-                            Task { await model.loadMoreLikedSimilar() }
-                        } label: {
-                            HStack(spacing: Theme.Spacing.sm) {
-                                if model.likedSimilarLoadingMore {
-                                    ProgressView()
-                                }
-                                Text("加载更多")
-                                    .font(AppFont.font(.subheadline))
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(model.likedSimilarLoadingMore)
-                    }
-                } else if model.state == .pluginUnavailable {
-                    PlatformUnavailableView(
-                        platformName: model.pluginUnavailablePlatformName ?? "网易云音乐")
-                        .frame(minHeight: 300)
-                } else if isLoading {
-                    VStack(spacing: Theme.Spacing.xl) {
-                        ProgressView()
-                        Text("正在为你挑选歌曲…")
-                            .font(AppFont.font(.subheadline))
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 300)
-                } else if let errorMessage {
-                    ErrorStateView(message: errorMessage) {
-                        Task { await reloadHome() }
-                    }
-                    .frame(minHeight: 300)
-                } else {
-                    EmptyStateView(icon: "heart.text.square",
-                                   title: "暂无推荐歌曲",
-                                   subtitle: "多听几首喜欢的歌，这里会根据你的喜好推荐相似歌曲")
-                        .frame(minHeight: 300)
+                    .frame(width: geometry.size.width)
+                    .padding(.top, -scrollTopInset)
                 }
-                PlayerClearanceSpacer()
+                .detailFullBleedScroll(topInset: $scrollTopInset)
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top) { progress in
+                    ArtistTopBar(
+                        searchQuery: $filter,
+                        searchExpanded: $searchExpanded,
+                        pageWidth: geometry.size.width,
+                        title: "根据你喜爱的歌曲推荐",
+                        collapseProgress: progress,
+                        showsActions: true,
+                        shareContent: nil,
+                        menuItems: topBarMenuItems,
+                        onBack: { dismiss() },
+                        searchPlaceholder: "搜索推荐歌曲",
+                        searchAccessibilityLabel: "搜索推荐歌曲"
+                    )
+                }
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
-            .padding(.vertical, Theme.Spacing.md)
         }
-        .navigationTitle("根据你喜爱的歌曲推荐")
-        .navigationBarTitleDisplayMode(.inline)
-        .refreshable { await reloadHome() }
+        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
+        .environment(\.detailInk, immersiveIsLight ? .black : .white)
+        .publishDetailBackdrop(isLight: immersiveIsLight)
+        .detailScrollAuraHost()
+        .artistNavigationChromeHidden()
+        // 切平台后若目标模型尚未加载（idle）由这里补拉；
+        // 首次进入时共享模型通常已加载，不重复请求。
+        .task(id: platform) {
+            if model.state == .idle {
+                await reloadHome()
+            }
+        }
+        #if os(iOS)
+        .sheet(isPresented: $showBatchDownload) {
+            DownloadOptionsSheet(tracks: filteredTracks)
+        }
+        #endif
+    }
+
+    @ViewBuilder
+    private var listSection: some View {
+        if !allTracks.isEmpty {
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                DetailTracksHeader(count: filteredTracks.count)
+                if filteredTracks.isEmpty {
+                    EmptyStateView(icon: "magnifyingglass", title: "没有找到相关歌曲")
+                        .frame(maxWidth: .infinity, minHeight: 220)
+                } else {
+                    TrackListView(
+                        tracks: filteredTracks,
+                        queueTracks: allTracks,
+                        style: .playlist,
+                        source: .none,
+                        showsSummary: false,
+                        showsBatchDownload: false,
+                        progressiveBatchSize: 80,
+                        subtitleProvider: { model.likedSimilarSeedNames[$0.playbackKey] }
+                    )
+                    .padding(.horizontal, Theme.Spacing.sm)
+                }
+                if trimmedFilter.isEmpty, isNetEaseLikedSimilar, !model.likedSimilarExhausted {
+                    Button {
+                        Task { await model.loadMoreLikedSimilar() }
+                    } label: {
+                        HStack(spacing: Theme.Spacing.sm) {
+                            if model.likedSimilarLoadingMore {
+                                ProgressView()
+                            }
+                            Text("加载更多")
+                                .font(AppFont.font(.subheadline))
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.likedSimilarLoadingMore)
+                }
+            }
+        } else if model.state == .pluginUnavailable {
+            PlatformUnavailableView(
+                platformName: model.pluginUnavailablePlatformName ?? "网易云音乐")
+                .frame(maxWidth: .infinity, minHeight: 300)
+        } else if isLoading {
+            VStack(spacing: Theme.Spacing.xl) {
+                ProgressView()
+                Text("正在为你挑选歌曲…")
+                    .font(AppFont.font(.subheadline))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, minHeight: 300)
+        } else if let errorMessage {
+            ErrorStateView(message: errorMessage) {
+                Task { await reloadHome() }
+            }
+            .frame(maxWidth: .infinity, minHeight: 300)
+        } else {
+            EmptyStateView(icon: "heart.text.square",
+                           title: "暂无推荐歌曲",
+                           subtitle: "多听几首喜欢的歌，这里会根据你的喜好推荐相似歌曲")
+                .frame(maxWidth: .infinity, minHeight: 300)
+        }
+    }
+
+    /// ••• 菜单（2026-12-28）：去掉收藏/分享，保留
+    /// 播放全部、随机播放、下一首播放、批量下载与刷新。
+    private var menuItems: [ArtistMenuItem] {
+        var items: [ArtistMenuItem] = [
+            ArtistMenuItem(id: "playAll", title: "播放全部", systemImage: "play.fill") {
+                playAll(shuffled: false)
+            },
+            ArtistMenuItem(id: "shuffle", title: "随机播放", systemImage: "shuffle") {
+                playAll(shuffled: true)
+            },
+            ArtistMenuItem(id: "playNext", title: "下一首播放",
+                           systemImage: "text.line.first.and.arrowtriangle.forward") {
+                guard !allTracks.isEmpty else {
+                    FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
+                    return
+                }
+                player.playNext(allTracks, source: .none, context: nil,
+                                collectionTitle: "根据你喜爱的歌曲推荐")
+            }
+        ]
+        #if os(iOS)
+        items.append(ArtistMenuItem(id: "batchDownload", title: "批量下载",
+                                    systemImage: "arrow.down.circle") {
+            if filteredTracks.isEmpty {
+                FeedbackCenter.shared.show(String(localized: "暂无可下载歌曲"), kind: .failure)
+            } else {
+                showBatchDownload = true
+            }
+        })
+        #endif
+        items.append(ArtistMenuItem(id: "refresh", title: "刷新",
+                                    systemImage: "arrow.clockwise",
+                                    showsDividerBefore: true) {
+            Task {
+                await reloadHome()
+                FeedbackCenter.shared.show("已刷新", kind: .success)
+            }
+        })
+        return items
+    }
+
+    private func playAll(shuffled: Bool) {
+        guard !allTracks.isEmpty else {
+            FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
+            return
+        }
+        player.play(tracks: allTracks, source: .none, startAtIndex: nil,
+                    context: nil, shuffleOrder: shuffled)
+    }
+
+    private func switchPlatform(to newPlatform: LXCatalogPlatform) {
+        guard newPlatform != platform else { return }
+        FeedbackCenter.shared.show("已切换到\(newPlatform.displayName)", kind: .info)
+        platform = newPlatform
+        model = HomeViewModel.forPlatform(newPlatform)
+        filter = ""
+        if model.state != .idle {
+            Task { await reloadHome() }
+        }
     }
 
     @MainActor
@@ -6341,13 +6500,15 @@ struct ArtistCircleCell: View, Equatable {
     }
 }
 
-// MARK: - 带名次的歌曲行（发现页榜单卡共用）
+// MARK: - 榜单预览单曲行（发现页榜单卡共用）
 
+/// 2026-12-28 改版（图 2 样式）：去名次序号，封面 + 歌名/
+/// 歌手两行 + 行尾 ••• 菜单键；点整行主体直接播放
+/// 该榜歌曲，行间分割线由宿主按行补（对齐文字左缘）。
 struct RankedTrackRow: View, Equatable {
     var fontVersion: Int = AppFont.version
     let track: Track
-    let rank: Int
-    var coverSize: CGFloat = 36
+    var coverSize: CGFloat = 48
     var isCurrent = false
     var isPlayingCurrent = false
     let action: () -> Void
@@ -6359,41 +6520,25 @@ struct RankedTrackRow: View, Equatable {
             && lhs.track.artistNames == rhs.track.artistNames
             && lhs.track.album == rhs.track.album
             && lhs.track.artists == rhs.track.artists
-            && lhs.rank == rhs.rank
             && lhs.coverSize == rhs.coverSize
             && lhs.isCurrent == rhs.isCurrent
             && lhs.isPlayingCurrent == rhs.isPlayingCurrent
     }
 
     var body: some View {
-        // 参考图行布局（#121 定版）：封面 → 名次 → 歌名/
-        // 歌手两行 → 行尾播放键。行主体与播放键同为播放
-        // 该行歌曲（队列为该榜曲目），长按菜单挂整行。
-        HStack(spacing: Theme.Spacing.lg) {
+        HStack(spacing: Theme.Spacing.sm) {
             Button(action: action) {
                 HStack(spacing: Theme.Spacing.lg) {
-                    CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(256), maxPixelSize: 256)
+                    CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), maxPixelSize: 160)
                         .frame(width: coverSize, height: coverSize)
-                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
-                    ZStack {
-                        if isCurrent {
-                            PlayingIndicator(animating: isPlayingCurrent)
-                        } else {
-                            Text("\(rank)")
-                                .font(AppFont.font(size: 16, weight: .bold).monospacedDigit())
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                        }
-                    }
-                    .frame(width: 28)
-                    VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    VStack(alignment: .leading, spacing: 1) {
                         Text(track.name)
-                            .font(AppFont.font(size: 16, weight: .medium))
+                            .font(AppFont.font(size: 15, weight: .medium))
                             .foregroundStyle(isCurrent ? Theme.accent : .primary)
                             .lineLimit(1)
                         Text(track.artistNames)
-                            .font(AppFont.font(size: 13))
+                            .font(AppFont.font(size: 12))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
@@ -6403,19 +6548,9 @@ struct RankedTrackRow: View, Equatable {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(Text(verbatim: "播放 \(track.name)"))
-            Button(action: action) {
-                // 当前行声波已在名次槽位，行尾键只表达
-                // 播放/暂停态：播放中显示暂停字形。
-                Image(systemName: isCurrent && isPlayingCurrent ? "pause.fill" : "play.fill")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(isCurrent ? Theme.accent : .secondary)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(Text(verbatim: "播放 \(track.name)"))
+            TrackEllipsisMenuButton(track: track)
         }
-        .frame(height: coverSize + 12)
+        .frame(height: 54)
         .trackContextMenu(track: track)
     }
 }

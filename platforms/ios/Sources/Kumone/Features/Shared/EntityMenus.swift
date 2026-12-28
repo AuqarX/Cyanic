@@ -578,6 +578,59 @@ extension View {
     }
 }
 
+// MARK: - 紧凑单曲行行尾 ••• 菜单键
+
+/// 行尾 ••• 菜单键（自带制作人员名单/下载 sheet 承载）：
+/// 供不整行走 TrackRow 的紧凑单曲行使用（发现页榜单卡、
+/// 推荐页横滑列等）。菜单内容与长按完全同源 TrackMenuContent。
+struct TrackEllipsisMenuButton: View {
+    let track: Track
+    var accessibilityLabel: String = "更多操作"
+    @State private var showCredits = false
+    #if os(iOS)
+    @State private var showDownloadOptions = false
+    #endif
+
+    var body: some View {
+        Menu {
+            TrackMenuContent(
+                track: track,
+                isFavorite: { TrackFavoriteAction.isLiked(track) },
+                onToggleFavorite: { toggleTrackFavoriteWithToast(track) },
+                onAddToPlaylist: { PlayerService.shared.addToQueue([track]) },
+                onShowCredits: { showCredits = true },
+                onDownload: downloadAction
+            ) {
+                EmptyView()
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 40, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
+        .sheet(isPresented: $showCredits) {
+            TrackCreditsSheet(track: track)
+        }
+        #if os(iOS)
+        .sheet(isPresented: $showDownloadOptions) {
+            DownloadOptionsSheet(tracks: [track])
+        }
+        #endif
+    }
+
+    private var downloadAction: (@MainActor () -> Void)? {
+        #if os(iOS)
+        return { showDownloadOptions = true }
+        #else
+        return nil
+        #endif
+    }
+}
+
 // MARK: 专辑/歌单菜单
 
 /// 专辑/歌单统一菜单的实体模型。各页用工厂方法或

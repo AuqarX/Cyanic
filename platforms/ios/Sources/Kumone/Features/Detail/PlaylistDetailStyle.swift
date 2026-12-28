@@ -77,7 +77,9 @@ struct ImmersiveCoverHero: View {
 
     /// 封面方形区高度：方形封面按屏宽铺满，宽屏时
     /// 封顶，保证下方的标题区不被推出首屏太多。
-    private var coverHeight: CGFloat { min(pageWidth, 560) }
+    /// 2026-12-28 详情页主内容整体上移：高度适当收小
+    /// （屏宽 0.9 倍、封顶 520）。
+    private var coverHeight: CGFloat { min(pageWidth * 0.9, 520) }
 
     /// 顶部压罩颜色：与背景明暗反着来，只为让状态栏与
     /// 顶栏图标在封面顶部也可读；浅色封面罩白、深色罩黑。
@@ -139,7 +141,7 @@ struct ImmersiveCoverHero: View {
                    alignment: .topLeading)
         }
         .padding(.horizontal, DetailPadLayout.pageMargin)
-        .padding(.top, 96)
+        .padding(.top, 72)
         .frame(width: pageWidth)
         .foregroundStyle(ink)
     }
@@ -175,7 +177,11 @@ struct ImmersiveCoverHero: View {
                 }
             }
             .frame(width: max(0, min(620, pageWidth) - 48))
-            .padding(.top, Theme.Spacing.micro)
+            // 2026-12-28 主内容上移：标题区向上叠入封面
+            // 下半部渐隐过渡区（该处封面 alpha 已很淡，
+            // 不遮挡封面主体），标题/创建者/元数据及下方
+            // 按钮排、简介、列表整体跟着上移。
+            .padding(.top, -coverHeight * 0.12)
         }
         .frame(width: pageWidth)
         .foregroundStyle(ink)
@@ -368,7 +374,7 @@ struct LikedHeartHeroMark: View {
         Image(systemName: "heart.fill")
             .font(.system(size: 84, weight: .semibold))
             .foregroundStyle(.white.opacity(0.9))
-            .padding(.top, min(pageWidth, 560) * 0.34)
+            .padding(.top, min(pageWidth * 0.9, 520) * 0.34)
             .accessibilityHidden(true)
     }
 }
@@ -398,6 +404,11 @@ struct DetailActionRow: View {
     let onShuffle: () -> Void
     let onPlay: () -> Void
     let onToggleFavorite: () -> Void
+    /// 非 nil 时第三钮换成「切换音乐平台」菜单（圆钮内显当前
+    /// 平台字形，点按展开网易云/QQ 平台菜单）：听歌排行与
+    /// 推荐详情页用，收藏/分享钮不出现。
+    var switchPlatformCurrent: LXCatalogPlatform? = nil
+    var onSwitchPlatform: ((LXCatalogPlatform) -> Void)? = nil
     /// 已收进 Hero 右栏时为 true：不再加右栏左缘内缩。
     var padInline: Bool = false
     /// 实测页宽：侧栏展开时内容宽小于屏宽，右栏左缘
@@ -469,7 +480,9 @@ struct DetailActionRow: View {
             .opacity(isPlayEnabled ? 1 : 0.45)
             .accessibilityLabel("播放全部")
 
-            if let shareContent {
+            if switchPlatformCurrent != nil {
+                platformSwitchButton(size: 46)
+            } else if let shareContent {
                 OfficialShareLink(content: shareContent) {
                     Image(systemName: "square.and.arrow.up")
                         .font(.system(size: 17, weight: .semibold))
@@ -494,6 +507,44 @@ struct DetailActionRow: View {
                 .buttonStyle(.pressable)
                 .accessibilityLabel(isFavorite ? "取消\(favoriteLabel)" : favoriteLabel)
             }
+        }
+    }
+
+    /// 「切换音乐平台」圆钮：与收藏/分享同尺寸的玻璃圆钮，
+    /// 内显当前平台字形，点按展开平台菜单。
+    @ViewBuilder
+    private func platformSwitchButton(size: CGFloat) -> some View {
+        if let current = switchPlatformCurrent, let onSwitchPlatform {
+            Menu {
+                ForEach(LXCatalogPlatform.switcherCases) { candidate in
+                    Button {
+                        onSwitchPlatform(candidate)
+                    } label: {
+                        if candidate == current {
+                            Label {
+                                Text(candidate.displayName).fontWeight(.semibold)
+                            } icon: {
+                                PlatformGlyph(platform: candidate, size: 18)
+                            }
+                        } else {
+                            Label {
+                                Text(candidate.displayName)
+                            } icon: {
+                                PlatformGlyph(platform: candidate, size: 18)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                PlatformGlyph(platform: current, size: 18)
+                    .foregroundColor(ink)
+                    .frame(width: size, height: size)
+                    .artistGlass(interactive: true, in: Circle())
+                    .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
+                    .contentShape(Circle())
+            }
+            .accessibilityLabel(Text(verbatim: "切换音乐平台，当前\(current.displayName)"))
+            .accessibilityHint("点按展开平台菜单")
         }
     }
 
@@ -598,7 +649,9 @@ struct DetailActionRow: View {
             .opacity(isPlayEnabled ? 1 : 0.45)
             .accessibilityLabel("播放全部")
 
-            if let shareContent {
+            if switchPlatformCurrent != nil {
+                platformSwitchButton(size: 44)
+            } else if let shareContent {
                 OfficialShareLink(content: shareContent) {
                     Image(systemName: "square.and.arrow.up")
                         .font(.system(size: 16, weight: .semibold))

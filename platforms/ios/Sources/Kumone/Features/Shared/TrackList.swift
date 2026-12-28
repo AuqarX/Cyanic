@@ -1330,6 +1330,12 @@ struct TrackListView: View {
     /// 其他列表行为不变。
     var showsLeadingIndex: Bool = false
     var hidesRowSubtitle: Bool = false
+    /// 搜索结果列表传入：用户点播某行时回调（搜索页把被点
+    /// 单曲记入「最近搜索」卡片）。nil 时行为不变。
+    var onTrackPlayed: ((Track) -> Void)? = nil
+    /// 推荐详情页传入：逐行副标题覆盖（推荐理由），nil 时
+    /// 保持 TrackRow 原口径（歌手名）。
+    var subtitleProvider: ((Track) -> String?)? = nil
 
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -1651,7 +1657,9 @@ struct TrackListView: View {
         localFavoriteKeys: Set<String>? = nil,
         cloudFavoriteKeys: Set<String>? = nil,
         showsLeadingIndex: Bool = false,
-        hidesRowSubtitle: Bool = false
+        hidesRowSubtitle: Bool = false,
+        onTrackPlayed: ((Track) -> Void)? = nil,
+        subtitleProvider: ((Track) -> String?)? = nil
     ) {
         self.tracks = tracks
         self.queueTracks = queueTracks
@@ -1673,6 +1681,8 @@ struct TrackListView: View {
         self.cloudFavoriteKeys = cloudFavoriteKeys
         self.showsLeadingIndex = showsLeadingIndex
         self.hidesRowSubtitle = hidesRowSubtitle
+        self.onTrackPlayed = onTrackPlayed
+        self.subtitleProvider = subtitleProvider
     }
 
     var body: some View {
@@ -1801,10 +1811,12 @@ struct TrackListView: View {
                             ? Self.albumZoomID(for: track) : nil,
                         showsDestinationEntries: showsDestinationEntries,
                         allowsSwipeActions: allowsSwipeActions && selectedTrackKeys == nil,
+                        subtitleOverride: subtitleProvider?(track),
                         showsLeadingIndex: showsLeadingIndex,
                         hidesSubtitle: hidesRowSubtitle,
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {
+                        onTrackPlayed?(track)
                         player.play(tracks: derived.playableQueue, source: source,
                                     startAtIndex: queueStartIndex(
                                         forDisplayIndex: index, derived: derived),

@@ -238,14 +238,18 @@ enum Destination: Hashable {
     /// PadAlignedBackButton 收进悬浮栏同行。
     var hasOwnTopBar: Bool {
         switch self {
+        // 2026-12-28 听歌排行 / 推荐详情改成歌单详情同架构
+        // 后自画 ArtistTopBar（含返回键），iPad 不再叠系统
+        // 悬浮返回钮。
         case .playlist, .toplist, .lxPlaylist, .album, .lxAlbum,
-             .artist, .lxArtist, .localPlaylist, .accountPlaylist:
+             .artist, .lxArtist, .localPlaylist, .accountPlaylist,
+             .listeningRank, .likedSimilarAll:
             return true
         case .daily, .accountSync, .toplists, .recents, .collections,
              .cloud, .search, .localPlaylists, .likedSongs,
              .pluginManager, .accountPlaylists, .platformPlaylistsAll,
-             .listeningRank, .qqListeningHeat, .qqSingerMix,
-             .listeningReport, .homePlaylistsAll, .likedSimilarAll,
+             .qqListeningHeat, .qqSingerMix,
+             .listeningReport, .homePlaylistsAll,
              .followedArtistsAll, .artistAllSongs, .artistAlbums,
              .lxArtistAllSongs, .lxArtistAlbums:
             return false
