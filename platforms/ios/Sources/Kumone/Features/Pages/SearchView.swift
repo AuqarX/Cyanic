@@ -1724,20 +1724,17 @@ struct SearchView: View {
     /// 同步后的值做数据层工作，不再有第二份查询状态。
     @State private var searchText: String = ""
     @FocusState private var searchFieldFocused: Bool
-    /// fix220：页内搜索条激活态（条上移顶部行、平台
-    /// 胶囊形变 × 球、分段条出现）。与键盘焦点分离：
+    /// fix220：页内搜索条激活态（条上移顶部行、顶部
+    /// 玻璃位形变 × 球）。与键盘焦点分离：
     /// 滚动收键盘只失焦、激活态保留，点 × 才回落。
     @State private var searchBarActivated = false
-    /// 头部区高度（fix220，头部区经 preference 上报）：
-    /// 分类吸顶条据此让位，初值展开态 103。
-    @State private var headerZoneHeight: CGFloat = 103
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// 搜索条形变动画（量测 0.22s，Reduce Motion 时
-    /// 降级近瞬时）。
+    /// 搜索条形变动画（0.42s，放缓以配合上移、玻璃形变
+    /// 与键盘弹出节奏；Reduce Motion 时降级近瞬时）。
     private var searchActivationAnimation: Animation {
         Theme.Animation.gated(
-            .spring(response: 0.22, dampingFraction: 0.85),
+            .spring(response: 0.42, dampingFraction: 0.88),
             reduceMotion: reduceMotion)
     }
 
@@ -1883,11 +1880,6 @@ struct SearchView: View {
                     await model.load(tab: model.tab)
                 }
             }
-            .onPreferenceChange(SearchHeaderZoneHeightKey.self) { height in
-                if height > 0, abs(height - headerZoneHeight) > 0.5 {
-                    headerZoneHeight = height
-                }
-            }
             .sheet(isPresented: $showDownloadSheet) {
                 DownloadOptionsSheet(tracks: downloadSheetTracks)
             }
@@ -1914,39 +1906,45 @@ struct SearchView: View {
         let scroll = ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
+                    // 顶部锚点贴滚动内容最顶端（不随内容上边距下移）：
+                    // 切分类 scrollTo(anchor: .top) 才能精确回到与
+                    // 初始位置一致的滚动偏移，不会把分类条多顶 8pt
+                    // 越过吸顶阈值而误触发浮动条。
                     Color.clear
                         .frame(height: 0)
                         // 抵消 LazyVStack spacing（section=20，
                         // #138 由 22 归一、抵消值同步）：零高
                         // 锚点不应把内容整体下移（build130
                         // 复核 P3-11）。
-                        .padding(.bottom, -20)
+                        .padding(.bottom, -Theme.Spacing.section)
                         .id(Self.resultsTopAnchor)
-                    if trimmedQuery.isEmpty {
-                        // 激活空态只剩「最近搜索」是 iPhone
-                        // 页内条形变的一部分（配分段条与
-                        // × 回落球）；iPad 无此形态，空查询
-                        // 恒显根页三板块（见 isPadLayout）。
-                        if usesHeaderZone && searchBarActivated && !isPadLayout {
-                            recentSearchContent
+                    Group {
+                        if trimmedQuery.isEmpty {
+                            // 激活空态只剩「最近搜索」是 iPhone
+                            // 页内条形变的一部分（配 × 回落球）；
+                            // iPad 无此形态，空查询恒显根页三板块
+                            // （见 isPadLayout）。
+                            if usesHeaderZone && searchBarActivated && !isPadLayout {
+                                recentSearchContent
+                            } else {
+                                rootContent
+                            }
                         } else {
-                            rootContent
+                            resultsContent
                         }
-                    } else {
-                        resultsContent
                     }
+                    // 顶部留白从 LazyVStack 外层移到内容自身：
+                    // 锚点留在滚动内容顶端，初始视觉间距不变。
+                    .padding(.top, Theme.Spacing.md)
                     PlayerClearanceSpacer()
                 }
-                .padding(.top, Theme.Spacing.md)
                 .padding(.bottom, Theme.Spacing.wide)
             }
             // 分类滑块吸顶（#138 B1）：悬浮玻璃条在
             // 折叠小标题栏下方钉住，判定状态在修饰符
             // 子树内、本页 body 不随滚动帧重算；挂在
             // tabRootHeader 内侧，与广场吸顶同序。
-            .modifier(SearchCategoryStickyModifier(
-                topBarHeight: usesHeaderZone ? headerZoneHeight : 44
-            ) {
+            .modifier(SearchCategoryStickyModifier {
                 categoryRowFloating
             })
             .onChange(of: model.tab) { _, _ in
@@ -2497,6 +2495,10 @@ struct SearchView: View {
 
     private var categoryRowContent: some View {
         HStack(spacing: Theme.Spacing.lg) {
+            // 平台切换球：与右侧格状/列表球同尺寸同材质，
+            // 点击展开原生 Menu（iOS 26 液态玻璃弹层）。
+            platformSwitchBall
+
             Picker("搜索分类", selection: $model.tab) {
                 ForEach(SearchViewModel.Tab.allCases) { tab in
                     Text(tab.rawValue).tag(tab)
@@ -2522,6 +2524,36 @@ struct SearchView: View {
                 .accessibilityLabel(resultLayoutIsList ? "切换为格状" : "切换为列表")
             }
         }
+    }
+
+    /// 搜索结果分类条左侧的平台切换球：聚合时显示系统
+    /// 堆叠图标，选中具体平台时显示该平台字形；外观与
+    /// 右侧格状/列表切换球一致（36pt 圆底、同材质）。
+    private var platformSwitchBall: some View {
+        Menu {
+            Picker("搜索平台", selection: platformBinding) {
+                ForEach(LXCatalogPlatform.searchCases) { platform in
+                    platformMenuLabel(platform)
+                        .tag(platform)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Group {
+                if model.platform == .aggregate {
+                    Image(systemName: "square.stack.3d.up")
+                        .font(.system(size: 15, weight: .medium))
+                } else {
+                    PlatformGlyph(platform: model.platform, size: 16)
+                }
+            }
+            .foregroundStyle(.primary)
+            .frame(width: 36, height: 36)
+            .background(.quaternary.opacity(0.4), in: Circle())
+            .contentShape(Circle())
+        }
+        .accessibilityLabel("切换搜索平台，当前\(model.platform.displayName)")
+        .accessibilityHint("点按展开平台菜单")
     }
 
     /// 分页哨兵：滚到列表底部触发下一页；加载中显示
@@ -3291,37 +3323,35 @@ private struct SearchCategoryBarFrameKey: PreferenceKey {
 
 /// 搜索分类滑块吸顶（#138 B1，悬浮玻璃条路线，
 /// 参照歌单广场 PlazaStickyBarModifier）：内嵌条
-/// 滚到折叠标题栏下沿时，同款玻璃条在栏下方浮现
-/// 钉住；滚回顶部（内嵌条重新露出）时浮动条
-/// 消失。不用系统吸顶 Section，避免与自绘折叠
-/// 标题栏叠放打架；钉住位置按 TabRootHeader 同款
-/// statusTop/phantom 推导，折叠栏位于状态栏下方
-/// 一行、天然避开灵动岛。push 形态无自绘折叠栏，
-/// 同式推导落点为系统导航栏下沿 + 间距。
+/// 滚到头部区下沿时，同款玻璃条在下方浮现钉住；
+/// 滚回顶部（内嵌条重新露出）时浮动条消失。
+/// 不用系统吸顶 Section，避免与自绘折叠标题栏
+/// 叠放打架；钉住位置直接由滚动内容顶边的安全区
+/// 推导，页内搜索条头部区与系统导航栏两种形态
+/// 都落在头部区下沿 + 间距。
 private struct SearchCategoryStickyModifier<Bar: View>: ViewModifier {
     @ViewBuilder var bar: () -> Bar
     @State private var inlineBarFrame: CGRect = .zero
-    @Environment(\.detailTopBarInset) private var statusBarInset
 
-    /// 顶部栏高（fix220）：页内搜索条头部区高随激活
-    /// 变化由页面传入；其余形态为折叠标题栏行高
-    /// 44（与 TabRootHeader 同值）。浮动条钉在其
-    /// 下沿 + 间距。
-    let topBarHeight: CGFloat
-
-    private var collapsedBarHeight: CGFloat { topBarHeight }
-
-    init(topBarHeight: CGFloat = 44, @ViewBuilder bar: @escaping () -> Bar) {
-        self.topBarHeight = topBarHeight
+    init(@ViewBuilder bar: @escaping () -> Bar) {
         self.bar = bar
     }
 
     func body(content: Content) -> some View {
         GeometryReader { proxy in
-            let statusTop = statusBarInset ?? proxy.safeAreaInsets.top
-            let phantom = max(0, proxy.safeAreaInsets.top - statusTop)
-            let pinTop = collapsedBarHeight - phantom + Theme.Spacing.md
-            let pinned = inlineBarFrame != .zero && inlineBarFrame.minY < pinTop
+            // 吸顶条钉在头部区（搜索条）下沿 + 间距。
+            // proxy.safeAreaInsets.top 是滚动内容顶边的全局纵坐标
+            // （页内搜索头部区经 .safeAreaInset 撑出的头部整高
+            // 已算在内；push 形态则是系统导航栏下沿）；减去本
+            // GeometryReader 的全局顶，得到滚动内容顶在本坐标
+            // 系里的局部位置。这样不再用 safeAreaInsets 差推
+            // phantom（在头部区 safeAreaInset 内侧会把 pinTop
+            // 减成 8 贴进搜索框，切分类回顶时误触吸顶）。
+            let contentTop = proxy.safeAreaInsets.top - proxy.frame(in: .global).minY
+            let pinTop = contentTop + Theme.Spacing.md
+            // 留 0.5pt 容差：静止时内嵌条恰在 pinTop 处，
+            // 真正滚上去被头部区盖住才浮现浮动条。
+            let pinned = inlineBarFrame != .zero && inlineBarFrame.minY < pinTop - 0.5
             ZStack(alignment: .top) {
                 content
                 bar()
@@ -3343,25 +3373,18 @@ private struct SearchCategoryStickyModifier<Bar: View>: ViewModifier {
     }
 }
 
-/// 头部区高度上报（fix220）：分类吸顶条据此把钉住
-/// 位置让到搜索条区下沿，区高随激活/分段条变化。
-private struct SearchHeaderZoneHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
 #if os(iOS)
 /// 搜索 tab 根页头部区（fix220）：大标题行 + 页内搜索
-/// 条 + 激活态平台分段条。未激活时搜索条在标题下
-/// （实色胶囊）；点按激活后标题行收起、搜索条上移
-/// 53pt 至顶部行并转玻璃，右上平台胶囊同事务形变
-/// 成 × 玻璃球（同 glassEffectID，GlassEffectContainer
-/// 插值形状与材质）；× 回落反向形变、查询词保留。
+/// 条。未激活时搜索条在标题下（实色胶囊），标题行
+/// 右侧不再放平台胶囊（iPhone）；点按激活后标题行
+/// 收起、搜索条上移 53pt 至顶部行并转玻璃，顶部
+/// 玻璃位同事务形变成 × 玻璃球（同 glassEffectID，
+/// GlassEffectContainer 插值形状与材质）；× 回落
+/// 反向形变、查询词保留。平台切换入口改到结果分类
+/// 条左侧的平台球。
 /// 滚动时大标题折叠为居中小标题（与 TabRootHeader
-/// 同口径），搜索条钉在区内不随滚动。区高经
-/// preference 上报给分类吸顶条。
+/// 同口径），搜索条钉在区内不随滚动。头部区整高经
+/// safeAreaInset 撑给滚动内容，分类吸顶条据此让位。
 private struct SearchHeaderZoneModifier: ViewModifier {
     @Binding var searchText: String
     var focused: FocusState<Bool>.Binding
@@ -3396,14 +3419,11 @@ private struct SearchHeaderZoneModifier: ViewModifier {
                 - (expandedTitleHeight - collapsedTitleHeight) * collapseProgress
     }
 
-    private var segmentVisible: Bool { !isPad && activated && queryIsEmpty }
-
     /// 区高（状态栏下沿起算）：标题行 + 条上间距 +
-    /// 搜索条 + 分段条 + 底距。展开 103、激活 50、
-    /// 激活空查询 94。
+    /// 搜索条 + 底距。展开 103、激活 50（激活空态
+    /// 无平台分段条，下方内容直接向上补位）。
     private var zoneHeight: CGFloat {
-        titleRowHeight + (activated ? 5 : 4) + barHeight
-            + (segmentVisible ? 44 : 0) + 4
+        titleRowHeight + (activated ? 5 : 4) + barHeight + 4
     }
 
     private func smoothstep(_ edge0: CGFloat, _ edge1: CGFloat, _ x: CGFloat) -> Double {
@@ -3439,7 +3459,6 @@ private struct SearchHeaderZoneModifier: ViewModifier {
                 headerZone(statusTop: statusTop)
                     .offset(y: -phantom)
             }
-            .preference(key: SearchHeaderZoneHeightKey.self, value: zoneHeight)
         }
         .navigationTitle("搜索")
         .navigationBarTitleDisplayMode(.inline)
@@ -3447,17 +3466,11 @@ private struct SearchHeaderZoneModifier: ViewModifier {
     }
 
     private func headerZone(statusTop: CGFloat) -> some View {
-        VStack(spacing: Theme.Spacing.none) {
-            zoneRows
-            if segmentVisible {
-                platformSegmentBar
-            }
-        }
-        .padding(.bottom, 4)
-        .frame(maxWidth: .infinity)
-        .background(alignment: .top) { backdrop(statusTop: statusTop) }
-        .animation(activationAnimation, value: activated)
-        .animation(activationAnimation, value: segmentVisible)
+        zoneRows
+            .padding(.bottom, 4)
+            .frame(maxWidth: .infinity)
+            .background(alignment: .top) { backdrop(statusTop: statusTop) }
+            .animation(activationAnimation, value: activated)
     }
 
     /// 标题行 + 搜索条行：iOS 26 放进同一
@@ -3517,9 +3530,6 @@ private struct SearchHeaderZoneModifier: ViewModifier {
                 .accessibilityAddTraits(.isHeader)
                 .opacity(largeTitleOpacity)
             Spacer(minLength: Theme.Spacing.xl)
-            if !activated {
-                platformCapsule
-            }
         }
         .padding(.horizontal, 20)
         .frame(height: titleRowHeight)
@@ -3685,31 +3695,6 @@ private struct SearchHeaderZoneModifier: ViewModifier {
         }
     }
 
-    /// 平台五段分段条（资料库同款系统液态玻璃横条：
-    /// 系统 segmented Picker 自带玻璃滑块，可点选
-    /// 也可滑动切换，参数与资料库 segmentBar 一致）。
-    private var platformSegmentBar: some View {
-        Picker("搜索平台", selection: $platform) {
-            ForEach(LXCatalogPlatform.searchCases) { item in
-                Text(segmentTitle(item)).tag(item)
-            }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.top, Theme.Spacing.xl)
-        .transition(.opacity.combined(with: .move(edge: .top)))
-    }
-
-    private func segmentTitle(_ item: LXCatalogPlatform) -> String {
-        switch item {
-        case .aggregate: return "聚合"
-        case .wy: return "网易云"
-        case .tx: return "QQ"
-        case .kg: return "酷狗"
-        case .kw: return "酷我"
-        }
-    }
 }
 
 /// 页内搜索条表面（fix220）：未激活实色胶囊（浅
