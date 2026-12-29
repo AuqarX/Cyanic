@@ -1657,6 +1657,9 @@ struct DiscoverView: View {
     /// 占位，下一帧再挂载重板块（榜单卡/广场网格），
     /// 切 tab 不再等整页层级构建完才换页、两页不叠影。
     @State private var sectionsMounted = false
+    /// 排行榜板块实际内容宽度（onGeometryChange 量取）：
+    /// 榜单卡不再包在定高 GeometryReader 里，用它算列宽。
+    @State private var chartRailWidth: CGFloat = 0
     /// 广场回顶触发（build130）：「换一批」点按时递增，
     /// ScrollViewReader 子树据此滚回广场顶部（切分类/
     /// 切排序由模型状态变化直接触发）。
@@ -1718,12 +1721,18 @@ struct DiscoverView: View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "排行榜", platforms: visiblePlatforms)
             SkeletonView(cornerRadius: Theme.Radius.standard)
-                .frame(height: 240)
+                .frame(height: Self.chartRailEstimatedHeight - Theme.Spacing.xs * 2)
                 .padding(.horizontal, Theme.Layout.contentInset)
                 .padding(.vertical, Theme.Spacing.xs)
         }
         }
     }
+
+    /// 榜单卡内容估算高度（仅用于加载骨架占位）：榜名行（约
+    /// 26）+ 标题下间距(6) + 5 行×54 + 4 条 Divider(约 2) +
+    /// 卡内上下内边距(8) + 轨道上下留白(8)。真实卡片由内容
+    /// 自适应高度，不再写死 360/352。
+    private static let chartRailEstimatedHeight: CGFloat = 318
 
     private var plazaPlaceholder: some View {
         SkeletonTimelineScope {
@@ -1976,8 +1985,19 @@ struct DiscoverView: View {
         }
     }
 
+    /// 「音乐动态」竖卡尺寸：iPhone 与首页 Hero 同款竖卡
+    /// （HeroRailMetrics）；iPad 保持 240×300。加载占位与
+    /// 真实卡片同尺寸，避免加载前后跳动。
+    private var dynamicsCardSize: CGSize {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            return CGSize(width: 240, height: 300)
+        }
+        return HeroRailMetrics.cardSize(for: UIScreen.main.bounds.width)
+    }
+
     private var dynamicsSection: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+        let cardSize = dynamicsCardSize
+        return VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "音乐动态", platforms: visiblePlatforms)
             if !dynamicsLoaded {
                 HStack(spacing: Theme.Spacing.md) {
@@ -1986,11 +2006,7 @@ struct DiscoverView: View {
                         .font(AppFont.font(size: 13))
                         .foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .aspectRatio(1.77, contentMode: .fit)
-                .containerRelativeFrame(.horizontal) { length, _ in
-                    min(max(length - Theme.Layout.contentInset * 2 - 44, 0), 560)
-                }
+                .frame(width: cardSize.width, height: cardSize.height)
                 .padding(.leading, Theme.Layout.contentInset)
                 .padding(.vertical, Theme.Spacing.xs)
             } else if filteredDynamics.isEmpty {
@@ -1999,11 +2015,7 @@ struct DiscoverView: View {
                     : "暂时没有获取到新歌与新专辑动态")
                     .font(AppFont.font(size: 13))
                     .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .aspectRatio(1.77, contentMode: .fit)
-                    .containerRelativeFrame(.horizontal) { length, _ in
-                        min(max(length - Theme.Layout.contentInset * 2 - 44, 0), 560)
-                    }
+                    .frame(width: cardSize.width, height: cardSize.height)
                     .padding(.leading, Theme.Layout.contentInset)
                     .padding(.vertical, Theme.Spacing.xs)
             } else {
@@ -2012,13 +2024,13 @@ struct DiscoverView: View {
         }
     }
 
-    /// 动态横幅轨（#122）：一卡近一屏宽、下一卡露边，
-    /// 横滑吸附对齐；卡高由卡面 1.77:1 宽高比决定。
+    /// 动态竖卡轨（2026-12-29 改版）：与首页 Hero 同款竖卡，
+    /// 横滑吸附对齐；卡宽卡高由卡面 HeroRailMetrics 定死。
     /// 边距走 contentMargins：每卡吸附后左距恒为 contentInset。
     private var dynamicsRail: some View {
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
         return ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(alignment: .top, spacing: isPad ? 14 : Theme.Spacing.xl) {
+            LazyHStack(alignment: .top, spacing: isPad ? 14 : HeroRailMetrics.spacing) {
                 ForEach(Array(filteredDynamics.enumerated()), id: \.element.id) { index, item in
                     dynamicCard(item)
                         .onAppear { prefetchDynamicsWindow(from: index) }
@@ -2157,11 +2169,9 @@ struct DiscoverView: View {
             if UIDevice.current.userInterfaceIdiom == .pad {
                 content.frame(width: 240, height: 300)
             } else {
-                content
-                    .aspectRatio(1.77, contentMode: .fit)
-                    .containerRelativeFrame(.horizontal) { length, _ in
-                        min(max(length - 44, 0), 560)
-                    }
+                // 2026-12-29：与首页 Hero 同款竖卡尺寸。
+                let size = HeroRailMetrics.cardSize(for: UIScreen.main.bounds.width)
+                content.frame(width: size.width, height: size.height)
             }
         }
     }
@@ -2329,7 +2339,10 @@ struct DiscoverView: View {
     }
 
     private var chartsSection: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let columnWidth = chartColumnWidth(
+            containerWidth: chartRailWidth > 0 ? chartRailWidth : UIScreen.main.bounds.width)
+        return VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "排行榜", platforms: visiblePlatforms) {
                 if showsNetEase {
                     NavigationLink(value: Destination.toplists) {
@@ -2344,46 +2357,48 @@ struct DiscoverView: View {
             // 下一榜在右侧露边；无卡片/玻璃背景，榜名与
             // 前五名直接排在页面背景上（2026-12-28 预览
             // 由 3 首增至 5 首，去序号、紧凑行 + 分割线）。
-            GeometryReader { geometry in
-                let isPad = UIDevice.current.userInterfaceIdiom == .pad
-                let columnWidth = isPad
-                    ? min(geometry.size.width * 0.86, max(260, (geometry.size.width - Theme.Layout.contentInset * 2 - 28) / 3))
-                    : geometry.size.width * 0.86
-                if #available(iOS 17.0, macOS 14.0, *) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        chartCardStack(columnWidth: columnWidth, spacing: isPad ? 14 : Theme.Spacing.xl)
-                            .scrollTargetLayout()
+            // 2026-12-29 改版：与 dynamicsRail 完全同口径的
+            // contentMargins + scrollTargetLayout + viewAligned，
+            // 去掉首尾假占位与卡内水平外边距，使每一张榜
+            // 单滑停时左缘（榜名与封面）都与上方「排行榜」
+            // 小标题左缘严格对齐；同时不再用定高 GeometryReader，
+            // 轴内卡片高度由内容自适应，消掉下方多余空白。
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: isPad ? 14 : HeroRailMetrics.spacing) {
+                    if showsNetEase {
+                        ForEach(netEaseCharts) { chart in
+                            netEaseChartCard(chart, width: columnWidth)
+                        }
                     }
-                    .scrollTargetBehavior(.viewAligned)
-                    .compatScrollClipDisabled()
-                } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        chartCardStack(columnWidth: columnWidth, spacing: isPad ? 14 : Theme.Spacing.xl)
+                    if showsQQ {
+                        ForEach(lxCharts, id: \.compositeKey) { chart in
+                            lxChartCard(chart, width: columnWidth)
+                        }
                     }
-                    .compatScrollClipDisabled()
                 }
+                .scrollTargetLayout()
+                .padding(.vertical, Theme.Spacing.xs)
             }
-            .frame(height: 360)
+            .scrollTargetBehavior(.viewAligned)
+            .contentMargins(.horizontal, Theme.Layout.contentInset, for: .scrollContent)
+            .compatScrollClipDisabled()
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            chartRailWidth = newWidth
         }
     }
 
-    private func chartCardStack(columnWidth: CGFloat, spacing: CGFloat) -> some View {
-        LazyHStack(alignment: .top, spacing: spacing) {
-            Color.clear.frame(width: max(0, Theme.Layout.contentInset - 12), height: 1)
-            if showsNetEase {
-                ForEach(netEaseCharts) { chart in
-                    netEaseChartCard(chart, width: columnWidth)
-                }
-            }
-            if showsQQ {
-                ForEach(lxCharts, id: \.compositeKey) { chart in
-                    lxChartCard(chart, width: columnWidth)
-                }
-            }
-            Color.clear.frame(width: max(0, Theme.Layout.contentInset - 12), height: 1)
-        }
-        .frame(height: 352)
-        .padding(.vertical, Theme.Spacing.xs)
+    /// 单张榜单卡宽度：卡内容直接贴齐 ScrollView 的 contentMargins
+    /// （与「排行榜」小标题左缘严格对齐），卡内不再带水平内边距，
+    /// 因此从原 0.86 屏宽里扣掉两侧卡内边距 12×2。
+    private func chartColumnWidth(containerWidth: CGFloat) -> CGFloat {
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let raw = isPad
+            ? min(containerWidth * 0.86, max(260, (containerWidth - Theme.Layout.contentInset * 2 - 28) / 3))
+            : containerWidth * 0.86
+        return max(raw - Theme.Spacing.xl * 2, 0)
     }
 
     @MainActor
@@ -2422,8 +2437,8 @@ struct DiscoverView: View {
                 }
             }
         }
-        .padding(.horizontal, Theme.Spacing.xl)
-        .padding(.vertical, Theme.Spacing.md)
+        .padding(.horizontal, Theme.Spacing.none)
+        .padding(.vertical, Theme.Spacing.xs)
         .frame(width: width, alignment: .topLeading)
     }
 
@@ -2462,8 +2477,8 @@ struct DiscoverView: View {
                 }
             }
         }
-        .padding(.horizontal, Theme.Spacing.xl)
-        .padding(.vertical, Theme.Spacing.md)
+        .padding(.horizontal, Theme.Spacing.none)
+        .padding(.vertical, Theme.Spacing.xs)
         .frame(width: width, alignment: .topLeading)
     }
 

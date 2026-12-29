@@ -1,6 +1,8 @@
 /* Kumone — English localization. Keys are the Simplified Chinese source strings. */
 
 /* Sidebar & navigation */
+"首页" = "Home";
+"专属精选推荐" = "Featured for You";
 "推荐" = "Home";
 "精选" = "Explore";
 "漫游" = "Radio";

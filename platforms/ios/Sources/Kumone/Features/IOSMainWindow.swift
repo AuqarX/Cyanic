@@ -952,7 +952,7 @@ public struct IOSMainWindow: View {
     @available(iOS 26.0, *)
     @TabContentBuilder<IOSTab>
     private var coreTabs: some TabContent<IOSTab> {
-        Tab("推荐", systemImage: "house", value: .home) {
+        Tab("首页", systemImage: "house", value: .home) {
             tabStack(.home) {
                 HomeView()
             }
@@ -1921,7 +1921,7 @@ struct BarItem: Identifiable {
 
 extension IOSMainWindow {
     static let tabItems: [BarItem] = [
-        .init(tab: .home, title: "推荐", icon: "house"),
+        .init(tab: .home, title: "首页", icon: "house"),
         .init(tab: .explore, title: "发现", icon: "dot.radiowaves.left.and.right"),
         .init(tab: .playlists, title: "资料库", icon: "music.note.square.stack.fill"),
         .init(tab: .profile, title: "我的", icon: "person.crop.circle"),

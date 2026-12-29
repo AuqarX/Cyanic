@@ -13,7 +13,7 @@ struct SidebarView: View {
     var body: some View {
         List {
             Section {
-                row(.home, title: "推荐", icon: "house.fill")
+                row(.home, title: "首页", icon: "house.fill")
                 row(.explore, title: "发现", icon: "dot.radiowaves.left.and.right")
                 row(.fm, title: "漫游", icon: "wave.3.right.circle.fill")
             }

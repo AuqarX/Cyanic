@@ -3011,6 +3011,18 @@ private func recommendShelfItems(radar: [HomeViewModel.RadarPlaylist],
     return radar.map(RecommendShelfItem.radar) + capped.map(RecommendShelfItem.playlist)
 }
 
+/// iPhone 首页 Hero 横滑竖卡与发现页「音乐动态」竖卡共用尺寸
+/// （2026-12-29 改版，对齐 Apple Music 首页大卡）：卡宽约屏宽
+/// 65%（240~280pt 之间夹取），卡高为卡宽 1.32 倍，卡间距 12pt。
+enum HeroRailMetrics {
+    static let spacing: CGFloat = 12
+
+    static func cardSize(for containerWidth: CGFloat) -> CGSize {
+        let width = min(max(containerWidth * 0.65, 240), 280)
+        return CGSize(width: width, height: (width * 1.32).rounded())
+    }
+}
+
 struct HomeView: View {
     @Environment(AccountStore.self) private var account
     private var qqMusic: QQMusicSessionStore { QQMusicSessionStore.shared }
@@ -3061,7 +3073,7 @@ struct HomeView: View {
             // 头像入口（平台切换保留在搜索页与「我的」页）。
             // 折叠进度状态在 TabRootHeaderModifier 内部（子树
             // 隔离），本页 body 不随滚动帧重算。
-            .tabRootHeader(title: "推荐")
+            .tabRootHeader(title: "首页")
         }
         .task(id: visiblePlatforms) {
             await StartupTiming.waitForFirstFrame()
@@ -3118,54 +3130,26 @@ private struct HomeMergedHeroView: View {
     let platforms: [LXCatalogPlatform]
     let width: CGFloat
 
-    @Environment(AccountStore.self) private var account
-    /// 当前页的稳定 id（`HeroPageItem.id`），不用下标：第二页出现/
-    /// 消失时下标会整体错位，先显示的页不该被换掉。
-    @State private var heroPage: String?
-
-    private struct HeroPageItem: Identifiable, Hashable {
-        let platform: LXCatalogPlatform
-        let isPageTwo: Bool
-        var id: String { "\(platform.rawValue)-\(isPageTwo ? 2 : 1)" }
-    }
-
     private func isPlatformLoaded(_ platform: LXCatalogPlatform) -> Bool {
         HomeViewModel.forPlatform(platform).state == .loaded
     }
 
-    private func hasPageTwo(_ platform: LXCatalogPlatform) -> Bool {
-        let model = HomeViewModel.forPlatform(platform)
-        guard model.state == .loaded else { return false }
-        switch platform {
-        case .wy:
-            guard account.isLoggedIn else { return false }
-            let pool = model.recommendTracks.isEmpty
-                ? model.likedSimilarTracks : model.recommendTracks
-            // 与卡片区 similarSongsTracks 同口径（减少建议过滤后为空
-            // 就不算有相似歌曲），不给出空白第二页。
-            let hasSimilarSongs = !NotInterestedStore.shared.filterTracks(pool).isEmpty
-            return !(model.similarArtistSettled && model.similarArtistCard == nil && !hasSimilarSongs)
-        case .tx:
-            guard QQMusicSessionStore.shared.isLoggedIn else { return false }
-            return !(model.starMixSettled && model.starMixCard == nil
-                     && model.listeningSettled && model.listeningCard == nil)
-        default:
-            return false
-        }
-    }
-
-    private var phonePages: [HeroPageItem] {
-        var result: [HeroPageItem] = []
-        for platform in platforms where isPlatformLoaded(platform) {
-            result.append(HeroPageItem(platform: platform, isPageTwo: false))
-            if hasPageTwo(platform) {
-                result.append(HeroPageItem(platform: platform, isPageTwo: true))
-            }
-        }
-        return result
-    }
-
     var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            // 次标题（2026-12-29，对齐 Apple Music 首页）：整组
+            // Hero 共用一枚，只显示一次；双平台分区共用同一条
+            // 横滑轨道。
+            Text("专属精选推荐")
+                .font(AppFont.font(.title2, weight: .semibold))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.top, Theme.Spacing.xs)
+            heroContent
+        }
+    }
+
+    @ViewBuilder
+    private var heroContent: some View {
         let anyLoaded = platforms.contains(where: isPlatformLoaded)
         if !anyLoaded {
             let primaryState = platforms.first.map { HomeViewModel.forPlatform($0).state }
@@ -3191,74 +3175,46 @@ private struct HomeMergedHeroView: View {
                 .padding(.vertical, Theme.Spacing.sm)
             }
         } else {
-            let gap: CGFloat = 10
-            let contentWidth = max(width - Theme.Layout.contentInset * 2, 0)
-            let rowWidth = max(contentWidth - gap, 0)
-            let rowHeight = min(max(rowWidth * 0.40, 136), 156)
-            let dailyHeight = rowHeight + 40
-            let pageHeight = dailyHeight + gap + rowHeight
-            let pages = phonePages
-            let activeIndex = heroPage.flatMap { id in
-                pages.firstIndex(where: { $0.id == id })
-            } ?? 0
-            VStack(spacing: 8) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(alignment: .top, spacing: 0) {
-                        ForEach(pages, id: \.id) { item in
+            // iPhone 单行横滑竖卡轨道（2026-12-29 改版）：取消
+            // 原两行分页与底部圆点，第一页三卡与第二页平台卡
+            // 平铺为同一条 viewAligned 轨道，每张卡独立吸附。
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: HeroRailMetrics.spacing) {
+                    ForEach(platforms, id: \.self) { platform in
+                        if isPlatformLoaded(platform) {
                             HomePlatformSectionView(
-                                platform: item.platform,
-                                model: HomeViewModel.forPlatform(item.platform),
+                                platform: platform,
+                                model: HomeViewModel.forPlatform(platform),
                                 width: width,
                                 showMacPicker: false,
-                                displayMode: item.isPageTwo ? .phoneHeroPageTwo : .phoneHeroPageOne
+                                displayMode: .phoneHeroRail
                             )
-                            .containerRelativeFrame(.horizontal)
-                            .id(item.id)
-                        }
-                    }
-                    .scrollTargetLayout()
-                }
-                .scrollTargetBehavior(.paging)
-                .scrollPosition(id: $heroPage)
-                .frame(height: pageHeight)
-                if pages.count > 1 {
-                    HStack(spacing: 6) {
-                        ForEach(pages.indices, id: \.self) { index in
-                            Circle()
-                                .fill(activeIndex == index
-                                      ? Color.primary : Color.primary.opacity(0.25))
-                                .frame(width: 6, height: 6)
                         }
                     }
                 }
+                .scrollTargetLayout()
             }
+            .scrollTargetBehavior(.viewAligned)
+            .contentMargins(.horizontal, Theme.Layout.contentInset, for: .scrollContent)
+            .compatScrollClipDisabled()
             .padding(.vertical, Theme.Spacing.sm)
-            .onChange(of: pages.map(\.id)) { _, ids in
-                if let current = heroPage, !ids.contains(current) {
-                    heroPage = ids.first
-                }
-            }
         }
     }
 
     private func phoneHeroSkeleton(width: CGFloat) -> some View {
-        let gap: CGFloat = 10
-        let contentWidth = max(width - Theme.Layout.contentInset * 2, 0)
-        let rowWidth = max(contentWidth - gap, 0)
-        let heartbeatWidth = min(max(rowWidth * 0.42, 136), 164)
-        let rowHeight = min(max(rowWidth * 0.40, 136), 156)
+        // 与落地后的横滑竖卡同尺寸同间距，首屏骨架→内容不跳动。
+        let cardSize = HeroRailMetrics.cardSize(for: width)
         return SkeletonTimelineScope {
-            VStack(spacing: gap) {
-                SkeletonView(cornerRadius: Theme.Radius.large)
-                    .frame(height: rowHeight + 40)
-                HStack(spacing: gap) {
-                    SkeletonView(cornerRadius: Theme.Radius.large)
-                        .frame(width: heartbeatWidth, height: rowHeight)
-                    SkeletonView(cornerRadius: Theme.Radius.large)
-                        .frame(width: max(rowWidth - heartbeatWidth, 0), height: rowHeight)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: HeroRailMetrics.spacing) {
+                    ForEach(0..<3, id: \.self) { _ in
+                        SkeletonView(cornerRadius: Theme.Radius.large)
+                            .frame(width: cardSize.width, height: cardSize.height)
+                    }
                 }
+                .padding(.horizontal, Theme.Layout.contentInset)
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
+            .scrollDisabled(true)
             .padding(.vertical, Theme.Spacing.sm)
         }
     }
@@ -3269,8 +3225,8 @@ private struct HomePlatformSectionView: View {
         case full
         case shelvesOnly
         case padHeroItems
-        case phoneHeroPageOne
-        case phoneHeroPageTwo
+        /// 2026-12-29 改版：首页 Hero 单行横滑竖卡轨道。
+        case phoneHeroRail
     }
 
     let platform: LXCatalogPlatform
@@ -3319,10 +3275,8 @@ private struct HomePlatformSectionView: View {
     @State private var lxShelfPlaylists: [LXPlaylistSummary] = []
     /// 上次心动种子：心动播放中再点心动卡换种子时避开同一颗。
     @State private var lastHeartbeatSeed: Int?
-    /// 顶部模式卡分页（fix171）：第一页三卡（每日/
-    /// 心动/漫游），第二页随登录平台两卡（网易云
-    /// 相似艺人+相似歌曲、QQ 歌手漫游+在听）。
-    @State private var heroPage: Int? = 0
+    /// 顶部模式卡（2026-12-29 起 Hero 改单行横滑竖卡，
+    /// 原两行分页页码状态已随分页容器移除）。
     private typealias StarMixCardData = HomeViewModel.StarMixCardData
     private typealias ListeningCardData = HomeViewModel.ListeningCardData
     private var similarArtistCard: LXCatalogService.LXSimilarArtistCardData? {
@@ -3387,29 +3341,8 @@ private struct HomePlatformSectionView: View {
                 .task(id: listeningChartKey) {
                     await loadListeningCard()
                 }
-        case .phoneHeroPageOne:
-            let gap: CGFloat = 10
-            let contentWidth = max(width - Theme.Layout.contentInset * 2, 0)
-            let rowWidth = max(contentWidth - gap, 0)
-            let heartbeatWidth = min(max(rowWidth * 0.42, 136), 164)
-            let rowHeight = min(max(rowWidth * 0.40, 136), 156)
-            let dailyHeight = rowHeight + 40
-            heroPageOne(gap: gap, heartbeatWidth: heartbeatWidth,
-                        rowHeight: rowHeight, dailyHeight: dailyHeight)
-                .task(id: pageTwoKey) {
-                    await loadPageTwoCards()
-                }
-                .task(id: listeningChartKey) {
-                    await loadListeningCard()
-                }
-        case .phoneHeroPageTwo:
-            let gap: CGFloat = 10
-            let contentWidth = max(width - Theme.Layout.contentInset * 2, 0)
-            let rowWidth = max(contentWidth - gap, 0)
-            let rowHeight = min(max(rowWidth * 0.40, 136), 156)
-            let dailyHeight = rowHeight + 40
-            let pageHeight = dailyHeight + gap + rowHeight
-            heroPageTwo(height: pageHeight, gap: gap)
+        case .phoneHeroRail:
+            phoneHeroRailCards
                 .task(id: pageTwoKey) {
                     await loadPageTwoCards()
                 }
@@ -3928,7 +3861,16 @@ private struct HomePlatformSectionView: View {
         if UIDevice.current.userInterfaceIdiom == .pad {
             padHeroCardsRail
         } else {
-            phoneHeroCards(width: width)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: HeroRailMetrics.spacing) {
+                    phoneHeroRailCards
+                }
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.viewAligned)
+            .contentMargins(.horizontal, Theme.Layout.contentInset, for: .scrollContent)
+            .compatScrollClipDisabled()
+            .padding(.vertical, Theme.Spacing.sm)
         }
     }
 
@@ -3963,6 +3905,39 @@ private struct HomePlatformSectionView: View {
         }
     }
 
+    /// iPhone 首页 Hero 横滑竖卡（2026-12-29 改版）：原第一页
+    /// 三卡（Daily 30 / 心动 / 漫游）与第二页平台卡平铺进同一条
+    /// 轨道，每张卡统一竖卡尺寸（HeroRailMetrics）。
+    @ViewBuilder
+    private var phoneHeroRailCards: some View {
+        let size = HeroRailMetrics.cardSize(for: width)
+        dailyHeroCard(height: size.height)
+            .frame(width: size.width, height: size.height)
+        heartbeatHeroCard(height: size.height)
+            .frame(width: size.width, height: size.height)
+        roamHeroCard(height: size.height)
+            .frame(width: size.width, height: size.height)
+        if pageTwoPlatform == .wy {
+            if similarArtistCard != nil || !similarArtistSettled {
+                similarArtistCardView(height: size.height)
+                    .frame(width: size.width, height: size.height)
+            }
+            if !similarSongsTracks.isEmpty {
+                similarSongsCardView(height: size.height)
+                    .frame(width: size.width, height: size.height)
+            }
+        } else if pageTwoPlatform == .tx {
+            if starMixCard != nil || !starMixSettled {
+                starMixCardView(height: size.height)
+                    .frame(width: size.width, height: size.height)
+            }
+            if listeningCard != nil || !listeningSettled {
+                listeningCardView(height: size.height)
+                    .frame(width: size.width, height: size.height)
+            }
+        }
+    }
+
     private var padHeroCardsRail: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(alignment: .top, spacing: 14) {
@@ -3971,79 +3946,6 @@ private struct HomePlatformSectionView: View {
             .padding(.horizontal, Theme.Layout.contentInset)
             .padding(.vertical, Theme.Spacing.sm)
         }
-    }
-
-    private func phoneHeroCards(width: CGFloat) -> some View {
-        let gap: CGFloat = 10
-        let contentWidth = max(width - Theme.Layout.contentInset * 2, 0)
-        // 心动卡缩小为较窄卡、LX 漫游拉伸成长方形补齐
-        // 整行（#121 追加定版）：两卡同高，心动约占行宽
-        // 42%、LX 占剩余宽度，整行排满。
-        let rowWidth = max(contentWidth - gap, 0)
-        let heartbeatWidth = min(max(rowWidth * 0.42, 136), 164)
-        let rowHeight = min(max(rowWidth * 0.40, 136), 156)
-        // 每日卡加高（#122）：恒比心动/LX 行高 40pt，
-        // 全宽不变；三卡区在滚动内容内排版，加高只向下
-        // 延伸，不盖大标题、不压下方板块。
-        let dailyHeight = rowHeight + 40
-        let pageHeight = dailyHeight + gap + rowHeight
-        // 横向滑动分页（fix171）：第一页三卡，第二页
-        // 随登录平台两卡，带页指示；第二页不适用时
-        // 只有一页、无指示点。
-        return VStack(spacing: 8) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 0) {
-                    heroPageOne(gap: gap, heartbeatWidth: heartbeatWidth,
-                                rowHeight: rowHeight, dailyHeight: dailyHeight)
-                        .containerRelativeFrame(.horizontal)
-                        .id(0)
-                    if pageTwoAvailable {
-                        heroPageTwo(height: pageHeight, gap: gap)
-                            .containerRelativeFrame(.horizontal)
-                            .id(1)
-                    }
-                }
-                .scrollTargetLayout()
-            }
-            .scrollTargetBehavior(.paging)
-            .scrollPosition(id: $heroPage)
-            .frame(height: pageHeight)
-            if pageTwoAvailable {
-                HStack(spacing: 6) {
-                    ForEach(0..<2, id: \.self) { index in
-                        Circle()
-                            .fill((heroPage ?? 0) == index
-                                  ? Color.primary : Color.primary.opacity(0.25))
-                            .frame(width: 6, height: 6)
-                    }
-                }
-            }
-        }
-        .padding(.vertical, Theme.Spacing.sm)
-        // 第二页/在听卡加载任务已统一挂在 body（full/shelvesOnly 分支），
-        // 这里不再重复挂，避免 .full 模式双份请求。
-        .onChange(of: model.activePlatform) { _, _ in
-            heroPage = 0
-        }
-        .onChange(of: pageTwoAvailable) { _, available in
-            // 第二页消失时页码归零（fix171 复核 S2），
-            // 避免 scrollPosition 指向已消失的 id 后
-            // 再出现时跳页。
-            if !available { heroPage = 0 }
-        }
-    }
-
-    private func heroPageOne(gap: CGFloat, heartbeatWidth: CGFloat,
-                             rowHeight: CGFloat, dailyHeight: CGFloat) -> some View {
-        VStack(spacing: gap) {
-            dailyHeroCard(height: dailyHeight)
-            HStack(alignment: .top, spacing: gap) {
-                heartbeatHeroCard(height: rowHeight)
-                    .frame(width: heartbeatWidth)
-                roamHeroCard(height: rowHeight)
-            }
-        }
-        .padding(.horizontal, Theme.Layout.contentInset)
     }
 
     // MARK: - 第二页模式卡（fix171）
@@ -4059,20 +3961,6 @@ private struct HomePlatformSectionView: View {
             return .tx
         }
         return nil
-    }
-
-    private var pageTwoAvailable: Bool {
-        guard let platform = pageTwoPlatform else { return false }
-        switch platform {
-        case .wy:
-            return !(similarArtistSettled && similarArtistCard == nil
-                     && similarSongsTracks.isEmpty)
-        case .tx:
-            return !(starMixSettled && starMixCard == nil
-                     && listeningSettled && listeningCard == nil)
-        default:
-            return false
-        }
     }
 
     private var pageTwoKey: String {
@@ -4180,28 +4068,6 @@ private struct HomePlatformSectionView: View {
             ? nil : ListeningCardData(
                 chartID: chart.id, chartName: chart.name, tracks: tracks)
         listeningSettled = true
-    }
-
-    private func heroPageTwo(height: CGFloat, gap: CGFloat) -> some View {
-        HStack(alignment: .top, spacing: gap) {
-            if pageTwoPlatform == .wy {
-                if similarArtistCard != nil || !similarArtistSettled {
-                    similarArtistCardView(height: height)
-                }
-                if !similarSongsTracks.isEmpty {
-                    similarSongsCardView(height: height)
-                }
-            } else if pageTwoPlatform == .tx {
-                if starMixCard != nil || !starMixSettled {
-                    starMixCardView(height: height)
-                }
-                if listeningCard != nil || !listeningSettled {
-                    listeningCardView(height: height)
-                }
-            }
-        }
-        .padding(.horizontal, Theme.Layout.contentInset)
-        .frame(height: height)
     }
 
     // MARK: 第二页卡片视图
