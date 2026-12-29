@@ -1104,6 +1104,9 @@ public struct IOSMainWindow: View {
                 // glassEffect 外层、系统玻璃自己适配。
                 // 未播歌时同样常驻空态迷你栏（2026-12-29）。
                 miniPlayerBar(padGlassCapsule: true)
+                    // 键盘弹出时迷你栏留底部原位被键盘盖住，
+                    // 不随键盘安全区上移（2026-12-29 用户令）。
+                    .ignoresSafeArea(.keyboard, edges: .bottom)
             }
         }
     }
