@@ -100,7 +100,161 @@ struct MiniPlayerBar: View {
                 onCycleRepeat: { player.cycleRepeatMode() }
             )
             .equatable()
+        } else {
+            MiniPlayerEmptyBarContent(ink: ink)
         }
+    }
+}
+
+/// 空态迷你栏（2026-12-29 全局常驻）：没有当前
+/// 歌曲时底栏 accessory / iPad 悬浮胶囊 / 侧栏迷你
+/// 条同样在场，封面位置是圆角浅底 + 音符占位，
+/// 标题「未在播放」；播放/下一首与其余传输按钮按
+/// 原布局与尺寸置灰、不接收点击（无曲目可操
+/// 作）。整条不挂展开入口与缩放手势：空态没有
+/// 可展示的播放页，也不登记 zoom 源，点按不
+/// 展开，不会出现空播放页或缺失源的转场。
+private struct MiniPlayerEmptyBarContent: View {
+    let ink: Color
+
+    @Environment(\.tabViewBottomAccessoryPlacement) private var placement
+    @State private var measuredWidth: CGFloat = 0
+
+    /// 与 MiniPlayerBarContent 同口径的形态判定：
+    /// inline 只在系统报 inline 且容器确实窄时成立。
+    private var isInline: Bool {
+        placement == .inline && measuredWidth > 0 && measuredWidth < 300
+    }
+
+    private var isSidebarForm: Bool {
+        placement == nil
+    }
+
+    private var isPadWideLayout: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad && !isInline && measuredWidth >= 460
+    }
+
+    private var artworkSize: CGFloat {
+        if isPadWideLayout { return 44 }
+        if isInline { return 32 }
+        return isSidebarForm ? 32 : 34
+    }
+
+    private var titleFontSize: CGFloat {
+        if isPadWideLayout { return 15 }
+        if isInline { return 13 }
+        return isSidebarForm ? 13 : 14
+    }
+
+    private var playButtonWidth: CGFloat {
+        if isPadWideLayout { return 44 }
+        return isSidebarForm ? 32 : 34
+    }
+
+    private var nextButtonWidth: CGFloat {
+        if isPadWideLayout { return 40 }
+        return isSidebarForm ? 34 : 38
+    }
+
+    private var controlButtonHeight: CGFloat {
+        if isPadWideLayout { return 44 }
+        if isInline { return 32 }
+        return isSidebarForm ? 32 : 34
+    }
+
+    private var leadingInset: CGFloat {
+        if isPadWideLayout { return measuredWidth < 900 ? 24 : 40 }
+        if isInline { return 14 }
+        return isSidebarForm ? 12 : 17
+    }
+
+    /// 空态只需一个轻弱的说明，用中文源字符串
+    /// （en.lproj 已收录「未在播放」= Not Playing）。
+    private var emptyTitle: String {
+        String(localized: "未在播放")
+    }
+
+    var body: some View {
+        Group {
+            if isPadWideLayout {
+                HStack(alignment: .center, spacing: 16) {
+                    HStack(alignment: .center, spacing: 4) {
+                        disabledGlyph("shuffle", size: 13)
+                            .frame(width: 30, height: controlButtonHeight)
+                        disabledGlyph("backward.fill", size: 18)
+                            .frame(width: nextButtonWidth, height: controlButtonHeight)
+                        disabledGlyph("play.fill", size: 18)
+                            .frame(width: playButtonWidth, height: controlButtonHeight)
+                        disabledGlyph("forward.fill", size: 18)
+                            .frame(width: nextButtonWidth, height: controlButtonHeight)
+                        disabledGlyph("repeat", size: 13)
+                            .frame(width: 30, height: controlButtonHeight)
+                    }
+
+                    Spacer(minLength: 12)
+
+                    labelBlock
+                        .frame(maxWidth: 320, alignment: .leading)
+                        .layoutPriority(1)
+
+                    Spacer(minLength: 12)
+                }
+            } else {
+                HStack(alignment: .center, spacing: isInline ? 8 : 10) {
+                    labelBlock
+                    disabledGlyph("play.fill", size: 18)
+                        .frame(width: playButtonWidth, height: controlButtonHeight)
+                    if !isInline {
+                        disabledGlyph("forward.fill", size: 18)
+                            .frame(width: nextButtonWidth, height: controlButtonHeight)
+                    }
+                }
+            }
+        }
+        .padding(.leading, leadingInset)
+        .padding(.trailing, isPadWideLayout ? (measuredWidth < 900 ? 24 : 40) : (isInline ? 10 : (isSidebarForm ? 12 : 14)))
+        .padding(.vertical, isInline ? 4 : 6)
+        .frame(maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            measuredWidth = width
+        }
+        // 空态无操作：整条只读，不挂按钮/手势，
+        // 点击不展开播放页也不触发任何播放动作。
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: emptyTitle))
+    }
+
+    private var labelBlock: some View {
+        HStack(spacing: 10) {
+            artworkPlaceholder
+            Text(verbatim: emptyTitle)
+                .font(AppFont.font(size: titleFontSize, weight: .semibold))
+                .foregroundStyle(ink.opacity(0.55))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var artworkPlaceholder: some View {
+        RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous)
+            .fill(ink.opacity(0.1))
+            .frame(width: artworkSize, height: artworkSize)
+            .overlay {
+                Image(systemName: "music.note")
+                    .font(.system(size: artworkSize * 0.45, weight: .semibold))
+                    .foregroundStyle(ink.opacity(0.42))
+            }
+            .accessibilityHidden(true)
+    }
+
+    private func disabledGlyph(_ name: String, size: CGFloat) -> some View {
+        Image(systemName: name)
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(ink.opacity(0.28))
     }
 }
 

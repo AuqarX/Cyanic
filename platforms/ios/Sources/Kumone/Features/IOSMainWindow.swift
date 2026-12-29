@@ -9,10 +9,10 @@ import UIKit
 public struct IOSMainWindow: View {
     // 根视图直读 @Observable 的 PlayerService（#139
     // 批 4）：按读追踪，根 body 只读切歌/时长/呈现/
-    // 武装 token/待导航等低频属性，progress（约
+    // 待导航等低频属性，progress（约
     // 2Hz）与歌词高亮等未读属性变化不触发根 body
-    // 重算（TabView 结构+环 overlay+accessory 门控
-    // 不陪跑）；队列与最近播放变化同样不触发根重算。
+    // 重算（TabView 结构+环 overlay 不陪跑）；队列
+    // 与最近播放变化同样不触发根重算。
     // PlayerService 本体仍经 environment 注入子页，
     // 动作与稳定对象引用走计算属性直达单例。
     /// 根外观镜像（#138 P7）：根 body 只读外观与
@@ -103,11 +103,6 @@ public struct IOSMainWindow: View {
     @State private var homePath = NavigationPath()
     @State private var explorePath = NavigationPath()
     @State private var searchPath = NavigationPath()
-    /// 搜索内点播武装：搜索 tab 内（含结果页与其详情页）
-    /// 用户主动点播后置真，迷你栏才在搜索页出现；未武装
-    /// 时搜索页底部只有系统搜索条。离开搜索 tab 即解除，
-    /// 下次进搜索重新等点播武装（#117 搜索条口径）。
-    @State private var searchPlaybackArmed = false
     @State private var playlistsPath = NavigationPath()
     @State private var profilePath = NavigationPath()
     @State private var settingsPath = NavigationPath()
@@ -199,19 +194,6 @@ public struct IOSMainWindow: View {
                 CrashCatcher.mark("选中 tab \(String(describing: selectedTab))")
                 // 长时采样标注当前 tab（build130）。
                 DiagnosticLogStore.shared.currentTabName = String(describing: newTab)
-                // 离开搜索 tab 解除点播武装：下次进搜索页
-                // 底部先只有搜索条，点播后再出现迷你栏。
-                if newTab != .search {
-                    searchPlaybackArmed = false
-                }
-            }
-            // 搜索内点播武装：用户主动点播（自动切歌不递增
-            // token）且当前在搜索 tab 时武装，迷你栏随即在
-            // 搜索页出现；其余 tab 不受武装影响、恒显示。
-            .onChange(of: player.userPlayBeganToken) { _ in
-                if selectedTab == .search {
-                    searchPlaybackArmed = true
-                }
             }
             // MeloX floating lyrics: the PiP source layer lives at the app
             // root (96x32, hit-testing off); the controller's monitor task
@@ -781,21 +763,14 @@ public struct IOSMainWindow: View {
 
     /// 系统底栏 + 滚动收缩（设置里的「滚动时收起底栏」
     /// 开关控制）。迷你播放器挂 TabView 层的系统
-    /// tabViewBottomAccessory：有当前歌曲才挂 accessory
-    /// 修饰符。底栏与迷你栏在全部 tab 的任意深度页面
-    /// 常驻显示（#117），唯一例外是搜索 tab：未在搜索
-    /// 内点播武装前 accessory 不启用，搜索页底部只有
-    /// 系统搜索条；武装后迷你栏出现。容器上不挂任何
-    /// 显隐动画，落位帧由系统容器几何直接决定。
+    /// tabViewBottomAccessory：无条件挂载，全部 tab
+    /// （含搜索 tab）的任意深度页面常驻显示（#117），
+    /// 未播歌时同样常驻空态迷你栏（用户 2026-12-29
+    /// 拍板全局常驻）。容器上不挂任何显隐动画，落位帧
+    /// 由系统容器几何直接决定。
     @available(iOS 26.0, *)
     private var iOS26TabInterface: some View {
         tabViewWithMiniPlayer
-    }
-
-    /// 迷你栏 accessory 当前是否启用：非搜索 tab 恒启用；
-    /// 搜索 tab 仅点播武装后启用。
-    private var miniPlayerAccessoryEnabled: Bool {
-        selectedTab != .search || searchPlaybackArmed
     }
 
     @available(iOS 26.0, *)
@@ -803,22 +778,11 @@ public struct IOSMainWindow: View {
     private var tabViewWithMiniPlayer: some View {
         if UIDevice.current.userInterfaceIdiom == .pad {
             tabs
-        } else if #available(iOS 26.1, *) {
-            tabs
-                .tabViewBottomAccessory(
-                    isEnabled: player.hasCurrentTrack && miniPlayerAccessoryEnabled
-                ) {
-                    miniPlayerBar()
-                }
-        } else if player.hasCurrentTrack {
-            tabs
-                .tabViewBottomAccessory {
-                    if miniPlayerAccessoryEnabled {
-                        miniPlayerBar()
-                    }
-                }
         } else {
             tabs
+                .tabViewBottomAccessory {
+                    miniPlayerBar()
+                }
         }
     }
 
@@ -840,6 +804,9 @@ public struct IOSMainWindow: View {
             transitionID: playerTransitionID,
             padGlassCapsule: padGlassCapsule
         ) {
+            // 兜底：空态不展开播放页（空态栏无展开入口，
+            // 不登记 zoom 源；无曲目时不设 showNowPlaying）。
+            guard player.hasCurrentTrack else { return }
             player.showNowPlaying = true
         }
     }
@@ -1127,9 +1094,7 @@ public struct IOSMainWindow: View {
             AppWallpaperBackdropView(resolvedColorScheme: resolvedColorScheme)
         }
         .overlay(alignment: .bottom) {
-            if UIDevice.current.userInterfaceIdiom == .pad,
-               player.hasCurrentTrack,
-               miniPlayerAccessoryEnabled {
+            if UIDevice.current.userInterfaceIdiom == .pad {
                 // 系统原生液态玻璃胶囊（glassEffect）：
                 // iPad 无 tabViewBottomAccessory，底栏
                 // 迷你栏以 overlay 形态挂系统玻璃胶囊，
@@ -1137,6 +1102,7 @@ public struct IOSMainWindow: View {
                 // 子视图内施加（padGlassCapsule），使
                 // 详情明暗 colorScheme 注入能套在
                 // glassEffect 外层、系统玻璃自己适配。
+                // 未播歌时同样常驻空态迷你栏（2026-12-29）。
                 miniPlayerBar(padGlassCapsule: true)
             }
         }
@@ -1222,7 +1188,6 @@ private struct PadSidebarView: View {
     private var qqMusic = QQMusicSessionStore.shared
     private var favorites = FavoritesStore.shared
     private var localPlaylists = LocalPlaylistStore.shared
-    private var player = PlayerService.shared
     /// 当前平台（非网易云）的账号歌单，侧栏随平台切换。
     @State private var padPlatformPlaylists: [PadPlaylistItem] = []
 
@@ -1451,25 +1416,21 @@ private struct PadSidebarView: View {
                     showSettingsSheet = true
                 }
                 // iPad 分栏没有底部 dock，侧栏这条迷你播放器就是
-                // 迷你条本体：有当前歌曲时常驻显示。
-                if player.hasCurrentTrack {
-                    // 侧栏宽 232，用系统原生迷你栏（封面+歌
-                    // 名歌手+播放/下一首；侧栏不在 accessory
-                    // 内、placement 为 nil，恒展开布局）。
-                    // 双栏下播放页常驻右栏，点按即回到播放
-                    // 页；双栏不走 zoom 呈现，封面源登记
-                    // 无害。
-                    MiniPlayerBar(
-                        artworkTransitionID: transitionID,
-                        artworkTransitionNamespace: transitionNamespace,
-                        onExpand: { padPlayerActive = true }
-                    )
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-                }
+                // 迷你条本体：与底栏同口径常驻显示，未播歌时
+                // 也显示空态迷你栏（2026-12-29）。
+                // 侧栏宽 232，用系统原生迷你栏（封面+歌
+                // 名歌手+播放/下一首；侧栏不在 accessory
+                // 内、placement 为 nil，恒展开布局）。
+                // 双栏下播放页常驻右栏，点按即回到播放
+                // 页；双栏不走 zoom 呈现，封面源登记
+                // 无害。
+                MiniPlayerBar(
+                    artworkTransitionID: transitionID,
+                    artworkTransitionNamespace: transitionNamespace,
+                    onExpand: { padPlayerActive = true }
+                )
             }
             .padding(.bottom, Theme.Spacing.xl)
-            .animation(Theme.Animation.springStandard,
-                       value: player.hasCurrentTrack)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(PadSidebarPalette.panel,
