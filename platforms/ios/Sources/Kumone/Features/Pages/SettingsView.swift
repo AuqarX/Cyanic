@@ -498,6 +498,8 @@ struct SettingsView: View {
                 // fix204：电池用量详情页（入口行在设置列表，
                 // 分析内容点进二级页才展开）。
                 BatteryUsageView()
+            case .qishuiFingerprint:
+                QishuiFingerprintSettingsView()
             default:
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
@@ -617,6 +619,10 @@ struct SettingsView: View {
             wallpaperGroup
         case .about:
             aboutGroup
+        case .qishuiFingerprint:
+            settingsGroupCard("汽水指纹") {
+                QishuiFingerprintSettingsView()
+            }
         case .batteryUsage:
             // iOS 上由 settingsDetailPage 直接呈现
             // BatteryUsageView；此处仅 macOS 内联占位。
@@ -1631,7 +1637,7 @@ struct SettingsView: View {
     // 自定义源与插件并页、页面标签栏并入外观、电池用量移外观与性能）。
     private static let sections: [SettingsSection] = [
         SettingsSection(title: "播放", pages: [.playerInterface, .autoMix, .lyrics, .systemLyrics]),
-        SettingsSection(title: "音源与数据", pages: [.plugins, .storage]),
+        SettingsSection(title: "音源与数据", pages: [.plugins, .qishuiFingerprint, .storage]),
         SettingsSection(title: "外观与性能", pages: [.general, .batteryUsage]),
         SettingsSection(title: "关于", pages: [.about])
     ]
@@ -1645,6 +1651,7 @@ struct SettingsView: View {
         case floatingLyrics
         case plugins
         case pluginManager
+        case qishuiFingerprint
         case storage
         case pageAndTabBar
         case general
@@ -1663,6 +1670,7 @@ struct SettingsView: View {
             case .floatingLyrics: return "悬浮窗歌词"
             case .plugins: return "音源与插件"
             case .pluginManager: return "插件"
+            case .qishuiFingerprint: return "汽水指纹"
             case .storage: return "存储管理"
             case .pageAndTabBar: return "页面与标签栏"
             case .general: return "外观与界面"
@@ -1681,6 +1689,7 @@ struct SettingsView: View {
             case .floatingLyrics: return "pip"
             case .plugins: return "waveform.badge.plus"
             case .pluginManager: return "puzzlepiece.extension"
+            case .qishuiFingerprint: return "fingerprint"
             case .storage: return "internaldrive.fill"
             case .pageAndTabBar: return "rectangle.bottomthird.inset.filled"
             case .general: return "paintpalette.fill"
@@ -1699,6 +1708,7 @@ struct SettingsView: View {
             case .floatingLyrics: return "画中画悬浮歌词的显示与字号"
             case .plugins: return "自定义音源、插件源与平台插件"
             case .pluginManager: return "插件源、平台插件与权限管理"
+            case .qishuiFingerprint: return "真机 device_id / install_id，未填可能不入账"
             case .storage: return "缓存、下载与数据备份"
             case .pageAndTabBar: return "底栏、液态模式与刷新率"
             case .general: return "主题、底栏、字体与壁纸"
@@ -1717,6 +1727,7 @@ struct SettingsView: View {
             case .floatingLyrics: return ["悬浮窗歌词"]
             case .plugins: return ["音源与插件", "自定义源管理", "插件"]
             case .pluginManager: return ["插件"]
+            case .qishuiFingerprint: return ["汽水指纹"]
             case .storage: return ["存储管理", "数据备份与恢复"]
             case .pageAndTabBar: return ["页面与标签栏"]
             case .general: return ["页面与标签栏", "通用", "壁纸"]
