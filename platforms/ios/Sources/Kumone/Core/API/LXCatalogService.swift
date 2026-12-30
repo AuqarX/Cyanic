@@ -16,31 +16,35 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable, Sendable {
     /// removed in build132 after device testing.)
     case kg
     case kw
+    /// 汽水音乐：第三登录平台（插件唯一供数，id=qishui）。
+    /// 未装插件/未登录时落明确不可用空态，不假装可用；
+    /// 聚合搜索腿仅在插件在场时加入（activeLegs 裁剪）。
+    case qs
 
     /// Full catalogue platforms with account surfaces. The
     /// search-only sources stay out so home, explore, library
     /// and profile platform switching keeps its wy/tx scope.
     static var catalogueCases: [LXCatalogPlatform] {
-        [.tx, .wy]
+        [.tx, .wy, .qs]
     }
 
     /// Search-page sources in display order: aggregate first
     /// (the default), then the full platforms, then the
     /// search-only sources.
     static var searchCases: [LXCatalogPlatform] {
-        [.aggregate, .wy, .tx, .kg, .kw]
+        [.aggregate, .wy, .tx, .qs, .kg, .kw]
     }
 
     /// Sources the aggregate search fans out to.
     static var aggregateLegs: [LXCatalogPlatform] {
-        [.wy, .tx, .kg, .kw]
+        [.wy, .tx, .qs, .kg, .kw]
     }
 
     /// True for the search-only sources (no account surface).
     var isSearchOnly: Bool {
         switch self {
         case .kg, .kw: return true
-        case .aggregate, .tx, .wy: return false
+        case .aggregate, .tx, .wy, .qs: return false
         }
     }
 
@@ -50,7 +54,7 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable, Sendable {
     /// playable sources for the same recording.
     var isPlayableSource: Bool {
         switch self {
-        case .wy, .tx, .kg, .kw: return true
+        case .wy, .tx, .qs, .kg, .kw: return true
         case .aggregate: return false
         }
     }
@@ -63,6 +67,7 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .wy: return PluginManager.shared.platform(for: .netease) != nil
         case .tx: return PluginManager.shared.platform(for: .qq) != nil
+        case .qs: return PluginManager.shared.platform(for: .qishui) != nil
         case .kg, .kw, .aggregate: return true
         }
     }
@@ -75,6 +80,7 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable, Sendable {
         case .wy: return "网易云音乐"
         case .kg: return "酷狗音乐"
         case .kw: return "酷我音乐"
+        case .qs: return "汽水音乐"
         }
     }
     var sourceID: String? {
@@ -84,6 +90,7 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable, Sendable {
         case .wy: return "wy"
         case .kg: return "kg"
         case .kw: return "kw"
+        case .qs: return "qs"
         }
     }
 
@@ -98,6 +105,7 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable, Sendable {
         case "tx", "qq", "qqmusic", "qq-music": return "QQ 音乐"
         case "kg", "kugou": return "酷狗"
         case "kw", "kuwo": return "酷我"
+        case "qs", "qishui": return "汽水音乐"
         // Legacy names (build132): stored tracks from the
         // removed am/dz/ytm sources keep a readable label.
         case "am", "apple", "applemusic", "apple-music": return "Apple Music"
@@ -148,13 +156,14 @@ enum LXCatalogService {
 
     // MARK: - Plugin platform routing (stage 4: plugin single path)
 
-    /// LX catalogue platform → plugin provider. Only the two
-    /// account platforms can be plugin-served; kg/kw stay on
+    /// LX catalogue platform → plugin provider. The three
+    /// account platforms are plugin-served; kg/kw stay on
     /// their built-in search-only clients.
-    private static func pluginProvider(for platform: LXCatalogPlatform) -> MusicProvider? {
+    static func pluginProvider(for platform: LXCatalogPlatform) -> MusicProvider? {
         switch platform {
         case .wy: return .netease
         case .tx: return .qq
+        case .qs: return .qishui
         case .kg, .kw, .aggregate: return nil
         }
     }
@@ -441,7 +450,7 @@ enum LXCatalogService {
             return try await KuwoCatalogClient.searchSongs(
                 keyword: keyword, page: page, limit: limit)
         case .aggregate: throw LXCatalogError.unsupported
-        case .wy, .tx: break
+        case .wy, .tx, .qs: break
         }
         guard let plugin = await pluginPlatform(for: platform) else {
             throw LXCatalogError.platformUnavailable
@@ -614,7 +623,7 @@ enum LXCatalogService {
         var metadata: [String: String] = [
             "songmid": nativeID,
             "source": platform.sourceID ?? "",
-            "plugin_source": platform == .wy ? "netease" : "qq",
+            "plugin_source": pluginProvider(for: platform)?.rawValue ?? platform.rawValue,
         ]
         var resolvedArtists = artists(from: song.artists)
         var albumID = 0
@@ -685,7 +694,7 @@ enum LXCatalogService {
         // 官方接口抖动丢掉整页。
         if let albumID, !albumID.isEmpty {
             switch source {
-            case .wy, .tx:
+            case .wy, .tx, .qs:
                 if let plugin = await pluginPlatform(for: source) {
                     do {
                         let bridge = await pluginBridge(plugin)
@@ -757,7 +766,7 @@ enum LXCatalogService {
         let id = albumID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else { return nil }
         switch source {
-        case .wy, .tx:
+        case .wy, .tx, .qs:
             guard let plugin = await pluginPlatform(for: source) else { return nil }
             do {
                 let bridge = await pluginBridge(plugin)
@@ -781,7 +790,7 @@ enum LXCatalogService {
             switch source {
             case .kg: tracks = (try? await KugouCatalogClient.albumTracks(albumID: id)) ?? []
             case .kw: tracks = (try? await KuwoCatalogClient.albumTracks(albumID: id)) ?? []
-            case .aggregate, .tx, .wy: tracks = []
+            case .aggregate, .tx, .wy, .qs: tracks = []
             }
             guard !tracks.isEmpty else { return nil }
             await searchAlbumCountCache.store(source, id, tracks.count)
@@ -794,7 +803,7 @@ enum LXCatalogService {
     private static func sourceAlbumIdentifier(_ track: Track,
                                                source: LXCatalogPlatform) -> String? {
         switch source {
-        case .tx:
+        case .tx, .qs:
             return firstText(track.sourceMetadata["albumMid"], track.sourceMetadata["albumId"])
         case .kg, .kw:
             return track.sourceMetadata["albumId"]
@@ -887,6 +896,7 @@ enum LXCatalogService {
         case .tx: category = "QQ 音乐"
         case .kg: category = "酷狗"
         case .kw: category = "酷我"
+        case .qs: category = "汽水音乐"
         case .aggregate: category = "推荐"
         }
         Task { @MainActor in
@@ -908,6 +918,7 @@ enum LXCatalogService {
         case .tx: category = "QQ 音乐"
         case .kg: category = "酷狗"
         case .kw: category = "酷我"
+        case .qs: category = "汽水音乐"
         case .aggregate: category = "推荐"
         }
         let dataKeys = (root["data"] as? [String: Any])?.keys.sorted().joined(separator: ",")
@@ -1068,6 +1079,7 @@ enum LXCatalogService {
         switch platform {
         case .wy: return "插件 recommendations@1/getRecommendedCollections"
         case .tx: return "插件 coda.browse@1/getCategoryPlaylists(全部)"
+        case .qs: return "插件 recommendations@1/getRecommendedCollections"
         case .kg, .kw, .aggregate: return "-"
         }
     }
@@ -1099,6 +1111,8 @@ enum LXCatalogService {
             return try await nativePluginLyrics(for: track, provider: .qq, platform: .tx)
         case "wy", "netease", "163":
             return try await nativePluginLyrics(for: track, provider: .netease, platform: .wy)
+        case "qs", "qishui":
+            return try await nativePluginLyrics(for: track, provider: .qishui, platform: .qs)
         case "kg", "kugou":
             // KRC word-timed lyrics converted to the YRC
             // shape the lyric pipeline already parses.
@@ -1194,7 +1208,7 @@ enum LXCatalogService {
             // Search-only sources have no recommendation
             // surface; home/explore never select them.
             throw LXCatalogError.unsupported
-        case .wy, .tx: break
+        case .wy, .tx, .qs: break
         }
         guard let plugin = await pluginPlatform(for: platform) else {
             throw LXCatalogError.platformUnavailable
@@ -1202,7 +1216,7 @@ enum LXCatalogService {
         do {
             let bridge = await pluginBridge(plugin)
             switch platform {
-            case .wy:
+            case .wy, .qs:
                 let poolLimit = safePage > 1 ? 100 : limit
                 let items = try await plugin.recommendedPlaylists(limit: poolLimit)
                 let mapped = items.map { lxPlaylistSummary($0, bridge: bridge, platform: platform) }
@@ -1251,7 +1265,7 @@ enum LXCatalogService {
     static func personalRecommendedPlaylists(platform: LXCatalogPlatform,
                                              limit: Int = 30)
         async -> (playlists: [LXPlaylistSummary], hasSession: Bool) {
-        guard platform == .wy || platform == .tx,
+        guard platform == .wy || platform == .tx || platform == .qs,
               let plugin = await pluginPlatform(for: platform) else {
             return ([], false)
         }
@@ -1265,7 +1279,7 @@ enum LXCatalogService {
             case .wy:
                 items = try await plugin.dailyPlaylists()
                 endpoint = "插件 coda.browse@1/getDailyCollections"
-            case .tx:
+            case .tx, .qs:
                 items = try await plugin.recommendedPlaylists(limit: limit)
                 endpoint = "插件 recommendations@1/getRecommendedCollections"
             default:
@@ -1303,7 +1317,7 @@ enum LXCatalogService {
         let effectivePage = page
         switch platform {
         case .kg, .kw, .aggregate: throw LXCatalogError.unsupported
-        case .wy, .tx: break
+        case .wy, .tx, .qs: break
         }
         guard await pluginPlatform(for: platform) != nil else {
             throw LXCatalogError.platformUnavailable
@@ -1788,7 +1802,7 @@ enum LXCatalogService {
         do {
             let result: (playlists: [LXPlaylistSummary], total: Int?)
             switch platform {
-            case .wy, .tx:
+            case .wy, .tx, .qs:
                 result = try await pluginSearchSonglists(
                     keyword: keyword, page: page, limit: limit, platform: platform)
             case .kg:
@@ -2556,7 +2570,7 @@ enum LXCatalogService {
             // NetEase/QQ switcher scope.
             return []
         case .aggregate: throw LXCatalogError.unsupported
-        case .wy, .tx: break
+        case .wy, .tx, .qs: break
         }
         guard let plugin = await pluginPlatform(for: platform) else {
             throw LXCatalogError.platformUnavailable
@@ -2581,7 +2595,7 @@ enum LXCatalogService {
         case .kw:
             return try await KuwoCatalogClient.playlistTracks(id: id)
         case .aggregate: throw LXCatalogError.unsupported
-        case .wy, .tx: break
+        case .wy, .tx, .qs: break
         }
         guard let plugin = await pluginPlatform(for: source) else {
             throw LXCatalogError.platformUnavailable
@@ -2671,7 +2685,7 @@ extension LXCatalogService {
 
     private static func toplistEndpoint(_ platform: LXCatalogPlatform) -> String {
         switch platform {
-        case .wy, .tx: return "插件 coda.charts@1/getToplists"
+        case .wy, .tx, .qs: return "插件 coda.charts@1/getToplists"
         case .kg, .kw, .aggregate: return "-"
         }
     }
@@ -2820,7 +2834,7 @@ extension LXCatalogService {
         }
         let resolved: (id: String, route: String)?
         switch source {
-        case .tx, .wy:
+        case .tx, .wy, .qs:
             // 阶段4第二路：经歌曲搜索的歌手 ID 解析
             // （search() 插件单路后自动生效）。
             if let id = await songSearchArtistID(source: source, name: trimmed) {
@@ -2914,7 +2928,7 @@ extension LXCatalogService {
             } catch { return ([], false) }
         case .aggregate:
             return ([], true)
-        case .wy, .tx:
+        case .wy, .tx, .qs:
             break
         }
         guard let plugin = await pluginPlatform(for: platform) else { return ([], false) }
@@ -2986,7 +3000,7 @@ extension LXCatalogService {
             } catch { return ([], nil, false) }
         case .aggregate:
             return ([], nil, true)
-        case .wy, .tx:
+        case .wy, .tx, .qs:
             break
         }
         guard let plugin = await pluginPlatform(for: platform) else { return ([], nil, false) }
@@ -3023,7 +3037,7 @@ extension LXCatalogService {
                                          offset: 0, limit: limit).tracks
         case .aggregate:
             return []
-        case .wy, .tx:
+        case .wy, .tx, .qs:
             break
         }
         guard let plugin = await pluginPlatform(for: source) else { return [] }
@@ -3075,7 +3089,7 @@ extension LXCatalogService {
                     result.rawCount >= limit)
         case .aggregate:
             return ([], nil, 0, false)
-        case .wy, .tx:
+        case .wy, .tx, .qs:
             break
         }
         do {
@@ -3365,7 +3379,7 @@ extension LXCatalogService {
             return (result.albums, result.total, result.rawCount)
         case .aggregate:
             return ([], nil, 0)
-        case .wy, .tx:
+        case .wy, .tx, .qs:
             break
         }
         guard let plugin = await pluginPlatform(for: source) else { return ([], nil, 0) }
@@ -4342,16 +4356,16 @@ extension LXCatalogService {
         switch platform {
         case .wy:
             return try await dailySongs(afresh: afresh)
-        case .tx:
-            guard let plugin = await pluginPlatform(for: .tx) else {
+        case .tx, .qs:
+            guard let plugin = await pluginPlatform(for: platform) else {
                 throw LXCatalogError.platformUnavailable
             }
             do {
-                return pluginTracks(try await plugin.dailySongs(), platform: .tx)
+                return pluginTracks(try await plugin.dailySongs(), platform: platform)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                logPluginFailure(platform: .tx, surface: "dailySongs", error: error)
+                logPluginFailure(platform: platform, surface: "dailySongs", error: error)
                 throw error
             }
         case .kg, .kw, .aggregate:
@@ -4752,16 +4766,16 @@ extension LXCatalogService {
         switch platform {
         case .wy:
             return try await personalFM()
-        case .tx:
-            guard let plugin = await pluginPlatform(for: .tx) else {
+        case .tx, .qs:
+            guard let plugin = await pluginPlatform(for: platform) else {
                 throw LXCatalogError.platformUnavailable
             }
             do {
-                return pluginTracks(try await plugin.personalFM(), platform: .tx)
+                return pluginTracks(try await plugin.personalFM(), platform: platform)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                logPluginFailure(platform: .tx, surface: "personalFM", error: error)
+                logPluginFailure(platform: platform, surface: "personalFM", error: error)
                 throw error
             }
         case .kg, .kw, .aggregate:
@@ -4838,11 +4852,11 @@ extension LXCatalogService {
                 throw LXCatalogError.invalidResponse
             }
             return try await artistDetail(artistID: artistID).hotSongs
-        case .tx:
-            guard await pluginPlatform(for: .tx) != nil else {
+        case .tx, .qs:
+            guard await pluginPlatform(for: source) != nil else {
                 throw LXCatalogError.platformUnavailable
             }
-            return await artistHotSongs(source: .tx, artistID: id, limit: 100)
+            return await artistHotSongs(source: source, artistID: id, limit: 100)
         case .kg, .kw:
             return await artistSongsPage(source: source, artistID: id, offset: 0, limit: 100).tracks
         case .aggregate:
@@ -4896,6 +4910,7 @@ extension LXCatalogService {
         switch platform {
         case .wy: provider = .netease
         case .tx: provider = .qq
+        case .qs: provider = .qishui
         case .kg, .kw, .aggregate: provider = nil
         }
         guard let provider,
@@ -4917,6 +4932,7 @@ extension LXCatalogService {
         switch source {
         case "wy", "netease", "163": return .wy
         case "tx", "qq", "qqmusic": return .tx
+        case "qs", "qishui": return .qs
         default: return nil
         }
     }
