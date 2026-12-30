@@ -900,12 +900,43 @@ private struct MPSystemVolumeSlider: UIViewRepresentable {
         coordinator.styledSliderID = sliderID
         slider.minimumTrackTintColor = .white
         slider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.28)
+        // 去掉大椭圆滑块键、只要条（2026-12-30 用户令，
+        // 照 Apple Music 式）：thumb 换透明图，轨道换
+        // 7pt 圆角条（已填充白、未填充白 28%），拖动
+        // 命中仍走整条轨道、功能不变。
+        let clearThumb = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1))
+            .image { _ in }
+        slider.setThumbImage(clearThumb, for: .normal)
+        slider.setThumbImage(clearThumb, for: .highlighted)
+        slider.setMinimumTrackImage(
+            Self.trackImage(color: .white), for: .normal)
+        slider.setMaximumTrackImage(
+            Self.trackImage(color: UIColor.white.withAlphaComponent(0.28)),
+            for: .normal)
         slider.accessibilityLabel = "系统音量"
         slider.addTarget(
             coordinator,
             action: #selector(Coordinator.sliderTouched),
             for: [.touchDown, .valueChanged]
         )
+    }
+
+    /// 7pt 高圆角轨道图（左右 cap 拉伸）：无 thumb 时
+    /// 已填充段右端即当前音量位置，圆角收口。
+    private static func trackImage(color: UIColor) -> UIImage {
+        let height: CGFloat = 7
+        let image = UIGraphicsImageRenderer(
+            size: CGSize(width: height, height: height)
+        ).image { _ in
+            color.setFill()
+            UIBezierPath(
+                roundedRect: CGRect(x: 0, y: 0, width: height, height: height),
+                cornerRadius: height / 2
+            ).fill()
+        }
+        return image.resizableImage(
+            withCapInsets: UIEdgeInsets(
+                top: 0, left: height / 2, bottom: 0, right: height / 2))
     }
 }
 #endif
@@ -1149,6 +1180,11 @@ struct NowPlayingScrubber: View {
     /// 音源优选 sheet 开合回调：打开期间播放页阻断控件
     /// 自动收起（sheet 关闭时由播放页复位）。
     let onMenuOpenChange: ((Bool) -> Void)?
+    /// 音质胶囊视觉上移量（2026-12-30 用户令：胶囊与
+    /// 传输三键整体上移、居进度条与音量条中间）。只做
+    /// offset 不动布局：簇总高、进度条与音量条位置
+    /// 全不变，胶囊命中区随 offset 同移。
+    var qualityCapsuleOffsetY: CGFloat = 0
 
     @State private var isDragging = false
     @State private var dragProgress: Double = 0
@@ -1156,11 +1192,13 @@ struct NowPlayingScrubber: View {
     init(
         onShowQuality: (() -> Void)? = nil,
         onInteraction: (() -> Void)? = nil,
-        onMenuOpenChange: ((Bool) -> Void)? = nil
+        onMenuOpenChange: ((Bool) -> Void)? = nil,
+        qualityCapsuleOffsetY: CGFloat = 0
     ) {
         self.onShowQuality = onShowQuality
         self.onInteraction = onInteraction
         self.onMenuOpenChange = onMenuOpenChange
+        self.qualityCapsuleOffsetY = qualityCapsuleOffsetY
     }
 
     var body: some View {
@@ -1191,6 +1229,7 @@ struct NowPlayingScrubber: View {
                         onMenuOpenChange?(true)
                         onShowQuality?()
                     }
+                    .offset(y: qualityCapsuleOffsetY)
                 }
                 Spacer()
             }
