@@ -486,7 +486,8 @@ extension NowPlayingView {
                         moreMenuOpen = open
                         if !open { lastControlsInteraction = Date() }
                     },
-                    qualityCapsuleOffsetY: -24
+                    qualityCapsuleOffsetY: -24,
+                    trackHeight: 7
                 )
                 .transition(.opacity)
                 CompactTransportControls(
@@ -500,6 +501,10 @@ extension NowPlayingView {
                     onInteraction: { noteControlsInteraction() },
                     alignTrackToEdges: true
                 )
+                // AM 量测：竖屏音量轨道较进度条两侧各
+                // 内收约 26（喇叭图标落在进度条两端
+                // 竖线上），长度对齐图4。
+                .padding(.horizontal, 26)
                 // 音量条与底排整体上移 24，不贴底（2026-12-30）
                 .offset(y: -24)
                 .transition(.opacity)
