@@ -156,7 +156,7 @@ nonisolated enum CyanicLyricsFetchers {
                 candidateArtists: CyanicLyricMatching.artistNames(from: result.artists),
                 candidateAlbum: result.album,
                 candidateDurationSeconds: duration,
-                durationTolerance: 5
+                durationTolerance: 3
             ) else { continue }
             scored.append((result, match.score, "网易云搜索匹配：\(match.note)"))
         }
@@ -327,7 +327,7 @@ nonisolated enum CyanicLyricsFetchers {
                 candidateArtists: CyanicLyricMatching.artistNames(from: result.artists),
                 candidateAlbum: result.album,
                 candidateDurationSeconds: duration,
-                durationTolerance: 5
+                durationTolerance: 3
             ) else { continue }
             scored.append((result, match.score, "QQ 搜索匹配：\(match.note)"))
         }
@@ -443,7 +443,7 @@ nonisolated enum CyanicLyricsFetchers {
                 candidateArtists: track.artists.map(\.name),
                 candidateAlbum: track.album.name,
                 candidateDurationSeconds: duration,
-                durationTolerance: 5
+                durationTolerance: 3
             ) else { continue }
             scored.append((hash, match.score, "酷狗搜索匹配：\(match.note)", duration))
         }
@@ -814,17 +814,27 @@ nonisolated enum CyanicLyricsFetchers {
 /// known; accompaniment / piano / cover variants are
 /// rejected unless the playing track is itself such a
 /// variant. The score weights title 0.4, artist 0.3,
-/// duration 0.2 (linearly decaying with the difference),
-/// and album 0.1.
+/// duration 0.25 (linearly decaying with the difference),
+/// and album 0.05.
 nonisolated enum CyanicLyricMatching {
     struct Match: Sendable {
         let score: Double
         let note: String
     }
 
+    /// Variant markers rejected unless the playing track
+    /// is itself that variant. Latin markers carry a
+    /// boundary prefix so titles merely containing the
+    /// letters ("Alive", "Deliver") are not rejected.
     private static let variantMarkers = [
         "伴奏", "钢琴版", "钢琴演奏", "演奏版", "翻唱",
         "instrumental", "karaoke", "off vocal",
+        "现场", "演唱会", "sped up", "slowed",
+        "(live", "（live", "[live", "【live", "- live",
+        " live版", " live 版", "live ver",
+        "(remix", "（remix", "[remix", "【remix", "- remix",
+        " remix版", " remix 版",
+        "(dj", "（dj", "[dj", "【dj", "- dj", " dj版", " dj 版",
     ]
 
     static func score(
@@ -880,10 +890,10 @@ nonisolated enum CyanicLyricMatching {
            candidateDuration > 0 {
             let diff = abs(candidateDuration - song.durationSeconds)
             guard diff <= durationTolerance else { return nil }
-            durationCredit = 0.2 * (1.0 - Double(diff) / Double(durationTolerance + 1))
+            durationCredit = 0.25 * (1.0 - Double(diff) / Double(durationTolerance + 1))
             notes.append("时长差 \(diff)s")
         } else {
-            durationCredit = 0.1
+            durationCredit = 0.125
             notes.append("时长未知")
         }
 
@@ -891,10 +901,10 @@ nonisolated enum CyanicLyricMatching {
         let songAlbumKey = AggregateSearchService.normalized(song.album)
         let candidateAlbumKey = AggregateSearchService.normalized(candidateAlbum)
         if !songAlbumKey.isEmpty && songAlbumKey == candidateAlbumKey {
-            albumCredit = 0.1
+            albumCredit = 0.05
             notes.append("专辑相等")
         } else if songAlbumKey.isEmpty || candidateAlbumKey.isEmpty {
-            albumCredit = 0.05
+            albumCredit = 0.025
         } else {
             albumCredit = 0
             notes.append("专辑不同")
