@@ -57,7 +57,8 @@ struct PlatformGlyph: View {
         case .tx: return "PlatformGlyphTx"
         case .kg: return "PlatformGlyphKg"
         case .kw: return "PlatformGlyphKw"
-        case .aggregate, .qs: return nil
+        case .qs: return "PlatformGlyphQs"
+        case .aggregate: return nil
         }
     }
 
