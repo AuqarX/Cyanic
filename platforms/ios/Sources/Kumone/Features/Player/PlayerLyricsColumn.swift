@@ -486,23 +486,26 @@ extension NowPlayingView {
                         moreMenuOpen = open
                         if !open { lastControlsInteraction = Date() }
                     },
-                    qualityCapsuleOffsetY: -16
+                    qualityCapsuleOffsetY: -24
                 )
                 .transition(.opacity)
                 CompactTransportControls(
                     onInteraction: { noteControlsInteraction() },
                     keySpacing: size.width >= 600 ? 48 : 24
                 )
-                // 三键与音质胶囊整体上移 16，居进度/音量中间（2026-12-30）
-                .offset(y: -16)
+                // 音量上移 24 后三键按新区间居中（总上移 34，胶囊上移 24 防压进度条）
+                .offset(y: -34)
                 .transition(.opacity)
                 CompactVolumeControl(
                     onInteraction: { noteControlsInteraction() },
                     alignTrackToEdges: true
                 )
+                // 音量条与底排整体上移 24，不贴底（2026-12-30）
+                .offset(y: -24)
                 .transition(.opacity)
             }
             padPortraitBottomRow(size: size)
+                .offset(y: -24)
         }
         .padding(.bottom, 8)
         .accessibilityIdentifier("immersiveControls")
