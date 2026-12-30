@@ -4420,7 +4420,7 @@ private struct HomePlatformSectionView: View {
                                        Color(red: 0.36, green: 0.24, blue: 0.62)],
                     platform: model.activePlatform,
                     height: height,
-                    showsPlayGlyph: showsDailyPlayButton
+                    showsPlayGlyph: false
                 )
                 .libraryZoomSource(dailyDest.zoomSourceID)
             }
@@ -4532,7 +4532,7 @@ private struct HomePlatformSectionView: View {
                                        Color(red: 0.98, green: 0.42, blue: 0.34)],
                     platform: model.activePlatform,
                     height: height,
-                    showsPlayGlyph: showsHeartbeatPlayGlyph,
+                    showsPlayGlyph: false,
                     captionTitle: qqHeartbeatDisplayTrack?.name,
                     captionSubtitle: qqHeartbeatDisplayTrack?.artistNames
                 )
@@ -4552,7 +4552,7 @@ private struct HomePlatformSectionView: View {
                                        Color(red: 0.98, green: 0.42, blue: 0.34)],
                     platform: model.activePlatform,
                     height: height,
-                    showsPlayGlyph: showsHeartbeatPlayGlyph
+                    showsPlayGlyph: false
                 )
             }
         }
@@ -4577,7 +4577,7 @@ private struct HomePlatformSectionView: View {
                                    Color(red: 0.36, green: 0.24, blue: 0.62)],
                 platform: model.activePlatform,
                 height: height,
-                showsPlayGlyph: true
+                showsPlayGlyph: false
             )
         }
         .buttonStyle(.interactiveCard)
