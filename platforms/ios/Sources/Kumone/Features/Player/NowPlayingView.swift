@@ -973,10 +973,20 @@ struct NowPlayingView: View {
                         .offset(x: -28)
                         CompactTransportControls(
                             onInteraction: { noteControlsInteraction() },
-                            keySpacing: 36
+                            keySpacing: size.width > size.height ? 66 : 36,
+                            playSymbolSize: size.width > size.height ? 38 : 42,
+                            skipSymbolSize: size.width > size.height ? 39 : 28,
+                            melismaSkipStage: size.width > size.height ? 65 : 47
                         )
-                        // 三键与音质胶囊整体上移 16，居进度/音量中间（2026-12-30）
-                        .offset(y: -16)
+                        // 三键照 AM 横屏量测：与进度/音量条
+                        // 同左移 28 对齐条中心（上一包只移条
+                        // 致三键右偏约 34pt 错位），上移 28
+                        // 使圆心居进度—音量正中间；圆心距
+                        // 52+66=118 与 AM 一致。
+                        .offset(
+                            x: size.width > size.height ? -28 : 0,
+                            y: size.width > size.height ? -28 : -16
+                        )
                         CompactVolumeControl(onInteraction: { noteControlsInteraction() })
                         // 音量轨道长度已与 AM 一致，整体左移
                         // 28 对齐图2端点（喇叭图标随行同移）。
