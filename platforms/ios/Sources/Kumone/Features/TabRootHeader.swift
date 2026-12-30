@@ -98,20 +98,26 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
             let padSidebar = isPad && hasTrailing
                 && proxy.size.width >= 760
                 && proxy.frame(in: .global).minX > 80
-            // iPad 横屏保留 tab 大标题（2026-12-30 用户令）：
-            // 此前 iPad 分支不渲染大标题，横屏侧栏展开时
-            // 内容区顶部直接是正文首项、标题被吃掉。横屏
-            // （内容区宽大于高）钉住大标题行不随滚动折叠，
-            // 正文让出标题行高；竖屏维持原口径不渲染。
-            let padLandscape = isPad && proxy.size.width > proxy.size.height
+            // iPad 横屏大标题（2026-12-30 用户定版三项）：
+            // 横屏按窗口宽判定（内容区 minX+宽），不用内容
+            // 区宽>高——拉宽侧边栏后内容区变窄会误判竖屏、
+            // 大标题消失（真机视频）。侧栏展开（minX>80）
+            // 才渲染大标题且随页面滚动上移、不钉住；收起
+            // 侧栏不渲染大标题、不加标题留白，正文自动
+            // 补位上移。竖屏维持原口径不渲染。
+            let padLandscape = isPad
+                && proxy.frame(in: .global).minX + proxy.size.width > proxy.size.height
+            let padSidebarExpanded = isPad
+                && proxy.frame(in: .global).minX > 80
+            let padShowTitle = padLandscape && padSidebarExpanded
             ZStack(alignment: .top) {
                 content
                     .safeAreaInset(edge: .top, spacing: Theme.Spacing.none) {
                         if !isPad {
                             Color.clear.frame(height: max(0, headerHeight + contentGap - phantom))
-                        } else if padLandscape {
+                        } else if padShowTitle {
                             Color.clear.frame(height: max(0, headerHeight + contentGap - phantom))
-                        } else if padSidebar {
+                        } else if padSidebar && !padLandscape {
                             Color.clear.frame(height: barHeight + contentGap)
                         }
                     }
@@ -126,8 +132,10 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
                 if !isPad {
                     largeTitle(phantom: phantom, progress: progress)
                     collapsedBar(statusTop: statusTop, phantom: phantom, progress: progress)
-                } else if padLandscape {
-                    largeTitle(phantom: phantom, progress: progress, pinned: true)
+                } else if padShowTitle {
+                    // 随滚动上移（pinned=false 走 -scrollOffset），
+                    // 与正文同步，不固定钉住。
+                    largeTitle(phantom: phantom, progress: progress)
                 }
                 // iPad regular（页宽 ≥760，与详情页
                 // DetailPadLayout 同门）：尾随胶囊钉
@@ -137,7 +145,7 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
                 trailingBar(
                     phantom: phantom,
                     progress: progress,
-                    padAligned: isPad && proxy.size.width >= 760,
+                    padAligned: isPad && (proxy.size.width >= 760 || padLandscape),
                     globalTop: proxy.frame(in: .global).minY)
             }
         }
