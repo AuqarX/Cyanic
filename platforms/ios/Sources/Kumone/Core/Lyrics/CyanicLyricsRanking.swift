@@ -272,9 +272,11 @@ nonisolated enum CyanicLyricsRanking {
     // MARK: - Cross-source timeline comparison
 
     /// Median per-line time offset from one candidate to
-    /// another, aligning substantive lines by index.
-    /// Returns nil when the line counts diverge too much
-    /// to be the same edit, or too few lines align.
+    /// another, pairing substantive lines by normalized
+    /// text (occurrence order for repeated lines) so
+    /// credit lines, repeats, and traditional/simplified
+    /// differences do not break the alignment. Returns
+    /// nil when too few lines pair up.
     static func medianLineOffset(
         from winner: CyanicLyricCandidate,
         to other: CyanicLyricCandidate
@@ -284,20 +286,29 @@ nonisolated enum CyanicLyricsRanking {
         guard winnerLines.count >= 8, otherLines.count >= 8 else {
             return nil
         }
-        let ratio = Double(otherLines.count) / Double(winnerLines.count)
-        guard ratio >= 0.8, ratio <= 1.25 else { return nil }
-        let pairCount = min(winnerLines.count, otherLines.count)
+        var otherTimesByText: [String: [TimeInterval]] = [:]
+        for line in otherLines {
+            let key = AggregateSearchService.normalized(line.text)
+            if !key.isEmpty {
+                otherTimesByText[key, default: []].append(line.time)
+            }
+        }
+        var usedCountByText: [String: Int] = [:]
         var offsets: [Double] = []
-        for index in 0..<pairCount {
-            let offset = otherLines[index].time - winnerLines[index].time
+        for line in winnerLines {
+            let key = AggregateSearchService.normalized(line.text)
+            guard !key.isEmpty, let times = otherTimesByText[key] else {
+                continue
+            }
+            let index = usedCountByText[key, default: 0]
+            guard index < times.count else { continue }
+            usedCountByText[key] = index + 1
+            let offset = times[index] - line.time
             if abs(offset) <= 2.0 {
                 offsets.append(offset)
             }
         }
-        guard offsets.count >= 8,
-              Double(offsets.count) >= Double(pairCount) * 0.6 else {
-            return nil
-        }
+        guard offsets.count >= 8 else { return nil }
         return median(offsets)
     }
 
