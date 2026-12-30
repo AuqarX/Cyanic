@@ -1054,6 +1054,15 @@ public struct IOSMainWindow: View {
                     // 强调色，不被底栏蓝覆盖。
                     .tint(Theme.accent)
             }
+            // 各 tab 滚动内容底部留白（2026-12-31）：
+            // 迷你栏常驻悬浮（iPad overlay / iPhone
+            // accessory），滑到底最后一行不被迷你栏
+            // 遮挡。只加 scrollContent 边距，不缩
+            // 非滚动布局，迷你栏常驻口径不变。
+            .contentMargins(
+                .bottom,
+                UIDevice.current.userInterfaceIdiom == .pad ? 88 : 72,
+                for: .scrollContent)
             .environment(\.detailTopBarInset, proxy.safeAreaInsets.top)
             // 背板抵消位移注入栈内（fix186）：页面级
             // 壁纸/封面渐变背板（「我的」页、搜索页）
