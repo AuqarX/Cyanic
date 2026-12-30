@@ -4,6 +4,11 @@ import SwiftUI
 // MARK: - Lyrics panel
 
 struct LyricsPanel: View {
+    /// iPad 迷你栏原地大弹窗复用（2026-12-31）：
+    /// 弹窗形态放宽面板、关闭走回调关弹窗；
+    /// 播放页面板形态保持原宽与 activePanel 关闭。
+    var panelWidth: CGFloat = 320
+    var onClose: (() -> Void)? = nil
     @Environment(PlayerService.self) private var player
 
     @State private var isUserScrolling = false
@@ -15,7 +20,7 @@ struct LyricsPanel: View {
             Divider().opacity(0.3)
             content
         }
-        .frame(width: 320)
+        .frame(width: panelWidth)
         .frame(maxHeight: .infinity)
         .compatGlass(interactive: true, flattenOnWallpaper: false, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
@@ -31,7 +36,7 @@ struct LyricsPanel: View {
                 .font(AppFont.font(.headline))
             Spacer()
             Button {
-                player.activePanel = nil
+                if let onClose { onClose() } else { player.activePanel = nil }
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
@@ -149,6 +154,8 @@ struct LyricsPanel: View {
 // MARK: - Queue panel
 
 struct QueuePanel: View {
+    var panelWidth: CGFloat = 340
+    var onClose: (() -> Void)? = nil
     // F4-18：队列行红心与播放页队列同源同口径。
     private var favorites = FavoritesStore.shared
     private var cloudFavorites = CloudFavoriteStore.shared
@@ -224,7 +231,7 @@ struct QueuePanel: View {
                                subtitle: "播放一些音乐吧")
             }
         }
-        .frame(width: 340)
+        .frame(width: panelWidth)
         .frame(maxHeight: .infinity)
         // fix241-C ②：用户进入队列面即相关面，放行
         // 冷启动延迟的 LX 预热/预解析；面板消失时
@@ -292,7 +299,7 @@ struct QueuePanel: View {
                 .font(AppFont.font(size: 11))
                 .foregroundStyle(.tertiary)
             Button {
-                player.activePanel = nil
+                if let onClose { onClose() } else { player.activePanel = nil }
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
