@@ -1309,12 +1309,14 @@ private struct ReportArtistStat: Identifiable {
 private enum ReportPlatformBucket: String, CaseIterable {
     case netease
     case qq
+    case qishui
     case lx
 
     var label: String {
         switch self {
         case .netease: return "网易云"
         case .qq: return "QQ 音乐"
+        case .qishui: return "汽水音乐"
         case .lx: return "LX"
         }
     }
@@ -1323,6 +1325,7 @@ private enum ReportPlatformBucket: String, CaseIterable {
         switch self {
         case .netease: return Color(red: 0.94, green: 0.16, blue: 0.12)
         case .qq: return Color(red: 0.13, green: 0.78, blue: 0.45)
+        case .qishui: return Color(red: 0.10, green: 0.66, blue: 0.23)
         case .lx: return Color(red: 0.55, green: 0.40, blue: 0.95)
         }
     }
@@ -1333,6 +1336,8 @@ private enum ReportPlatformBucket: String, CaseIterable {
             return .netease
         case "tx", "qq", "qqmusic", "qq-music":
             return .qq
+        case "qs", "qishui", "qishui-music", "soda":
+            return .qishui
         default:
             return .lx
         }
