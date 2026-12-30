@@ -645,6 +645,7 @@ final class PluginModelBridge: @unchecked Sendable {
         case "qq", "qqmusic": return "tx"
         case "kugou": return "kg"
         case "kuwo": return "kw"
+        case "qishui": return "qs"
         default: return nil
         }
     }
@@ -656,6 +657,7 @@ final class PluginModelBridge: @unchecked Sendable {
         case "tx": return "qq"
         case "kg": return "kugou"
         case "kw": return "kuwo"
+        case "qs": return "qishui"
         default: return code.lowercased()
         }
     }
