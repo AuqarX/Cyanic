@@ -52,9 +52,13 @@ final class LyricsService {
     }
 
     func load(
-        for song: LyricsSongMetadata,
+        for inputSong: LyricsSongMetadata,
         onUpdate: @MainActor (ResolvedLyrics) -> Void
     ) async throws -> ResolvedLyrics {
+        // ID-direct first: enrich with mapped counterpart
+        // IDs resolved by an earlier strict search match,
+        // so NetEase/QQ/Kugou/AMLL fetch by exact ID.
+        let song = CyanicLyricIDMapping.shared.enriched(inputSong)
         // fix222 面 C：取词并发计数（电池报告 §3.1-7
         // 峰值上下文）——load 入口 +1、出口 -1（defer
         // 覆盖全部 return/throw 路径，含缓存短路与
@@ -587,6 +591,12 @@ final class LyricsService {
         qqLines: [LyricLine],
         fallbackFrom: LyricSource?
     ) {
+        CyanicLyricIDMapping.shared.record(
+            song: song,
+            neteaseID: ranked.compactMap(\.candidate.resolvedNeteaseID).first,
+            qqMid: ranked.compactMap(\.candidate.resolvedQQMid).first,
+            kugouHash: ranked.compactMap(\.candidate.resolvedKugouHash).first
+        )
         func describe(_ outcome: CyanicSourceOutcome?) -> String {
             switch outcome {
             case .responded: return "有响应"
