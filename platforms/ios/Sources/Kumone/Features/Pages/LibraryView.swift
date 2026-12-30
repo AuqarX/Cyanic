@@ -130,7 +130,7 @@ struct LibraryView: View {
     }
 
     private static let topAnchor = "libraryTop"
-    private static let accountPlatforms: [LXCatalogPlatform] = [.wy, .tx]
+    private static let accountPlatforms: [LXCatalogPlatform] = [.wy, .tx, .qs]
 
     init(isTabRoot: Bool = true, initialSegment: LibrarySegment = .playlists) {
         self.isTabRoot = isTabRoot
@@ -1029,7 +1029,7 @@ struct LibraryView: View {
             case .wy:
                 guard let id = Int(summary.id) else { return [] }
                 return (try? await LXCatalogService.playlistDetail(playlistID: id))?.playlist.tracks ?? []
-            case .tx, .kg, .kw:
+            case .tx, .qs, .kg, .kw:
                 return (try? await LXCatalogService.playlistDetail(source: platform, id: summary.id))?.tracks ?? []
             case .aggregate:
                 return []
@@ -1039,7 +1039,7 @@ struct LibraryView: View {
             case .wy:
                 guard let id = Int(item.id) else { return [] }
                 return (try? await LXCatalogService.playlistDetail(playlistID: id))?.playlist.tracks ?? []
-            case .tx, .kg, .kw:
+            case .tx, .qs, .kg, .kw:
                 return (try? await LXCatalogService.playlistDetail(source: item.source, id: item.id))?.tracks ?? []
             case .aggregate:
                 return []
@@ -2022,16 +2022,18 @@ private enum PlaylistPlatformFilter: String, CaseIterable, Identifiable {
     case local
     case wy
     case tx
+    case qs
 
     var id: String { rawValue }
 
-    /// 菜单顺序：网易云 / QQ / 本地 / 全部。
-    static let menuOrder: [PlaylistPlatformFilter] = [.wy, .tx, .local, .all]
+    /// 菜单顺序：网易云 / QQ / 汽水 / 本地 / 全部。
+    static let menuOrder: [PlaylistPlatformFilter] = [.wy, .tx, .qs, .local, .all]
 
     var platform: LXCatalogPlatform? {
         switch self {
         case .wy: return .wy
         case .tx: return .tx
+        case .qs: return .qs
         case .all, .local: return nil
         }
     }
@@ -2040,7 +2042,7 @@ private enum PlaylistPlatformFilter: String, CaseIterable, Identifiable {
         switch self {
         case .all: return "全部"
         case .local: return "本地"
-        case .wy, .tx: return platform?.displayName ?? rawValue
+        case .wy, .tx, .qs: return platform?.displayName ?? rawValue
         }
     }
 
@@ -2063,7 +2065,7 @@ private enum PlaylistPlatformFilter: String, CaseIterable, Identifiable {
         switch self {
         case .all: return true
         case .local: return entry.platform == nil
-        case .wy, .tx: return entry.platform == platform
+        case .wy, .tx, .qs: return entry.platform == platform
         }
     }
 
@@ -2073,7 +2075,7 @@ private enum PlaylistPlatformFilter: String, CaseIterable, Identifiable {
         switch self {
         case .all: return true
         case .local: return entryPlatform == nil
-        case .wy, .tx: return entryPlatform == platform
+        case .wy, .tx, .qs: return entryPlatform == platform
         }
     }
 
@@ -2082,7 +2084,7 @@ private enum PlaylistPlatformFilter: String, CaseIterable, Identifiable {
     func matchesDownload(platform entryPlatform: LXCatalogPlatform?) -> Bool {
         switch self {
         case .all, .local: return true
-        case .wy, .tx: return entryPlatform == platform
+        case .wy, .tx, .qs: return entryPlatform == platform
         }
     }
 }
