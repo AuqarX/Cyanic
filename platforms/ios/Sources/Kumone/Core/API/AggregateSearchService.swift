@@ -319,6 +319,7 @@ case .wy: return 6
 case .tx: return 5
 case .kg: return 4
 case .kw: return 3
+case .qs: return 2
 case .aggregate: return 0
 }
 }
