@@ -55,38 +55,88 @@ struct QishuiHomeModesView: View {
         .task { await load() }
     }
 
+    /// 顶部三档（默认/熟悉/新鲜，插件 PREFERENCE_SCENES）
+    /// 与下方场景模式宫格分开：三档为偏好模式，
+    /// 宫格为官方场景（sceneId），均以接口返回为准。
+    private var preferenceScenes: [PluginListeningScene] {
+        scenes.filter { ["default", "familiar", "fresh"].contains($0.mode) }
+    }
+
+    private var sceneModes: [PluginListeningScene] {
+        scenes.filter { !["default", "familiar", "fresh"].contains($0.mode) }
+    }
+
+    @ViewBuilder
     private var sceneGrid: some View {
-        LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 104), spacing: Theme.Spacing.md)],
-            spacing: Theme.Spacing.md
-        ) {
-            ForEach(scenes, id: \.mode) { scene in
-                Button {
-                    Task { await playScene(scene) }
-                } label: {
-                    HStack(spacing: Theme.Spacing.sm) {
-                        Image(systemName: "play.circle.fill")
-                            .foregroundStyle(Theme.accent)
-                        Text(scene.title)
-                            .font(AppFont.font(.subheadline, weight: .medium))
-                            .lineLimit(1)
-                        if busyKey == "scene-\(scene.mode)" {
-                            ProgressView().controlSize(.small)
+        if !preferenceScenes.isEmpty {
+            HStack(spacing: Theme.Spacing.md) {
+                ForEach(preferenceScenes, id: \.mode) { scene in
+                    Button {
+                        Task { await playScene(scene) }
+                    } label: {
+                        HStack(spacing: Theme.Spacing.sm) {
+                            Image(systemName: "play.circle.fill")
+                                .foregroundStyle(Theme.accent)
+                            Text(scene.title.replacingOccurrences(
+                                of: "模式", with: "")
+                                .replacingOccurrences(of: "推荐", with: ""))
+                                .font(AppFont.font(.subheadline, weight: .semibold))
+                                .lineLimit(1)
+                            if busyKey == "scene-\(scene.mode)" {
+                                ProgressView().controlSize(.small)
+                            }
                         }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(
+                            Color.primary.opacity(0.05),
+                            in: RoundedRectangle(
+                                cornerRadius: Theme.Radius.standard,
+                                style: .continuous))
                     }
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .padding(.horizontal, Theme.Spacing.md)
-                    .background(
-                        Color.primary.opacity(0.05),
-                        in: RoundedRectangle(
-                            cornerRadius: Theme.Radius.standard,
-                            style: .continuous))
+                    .buttonStyle(.plain)
+                    .disabled(busyKey != nil)
                 }
-                .buttonStyle(.plain)
-                .disabled(busyKey != nil)
             }
+            .padding(.horizontal, Theme.Layout.contentInset)
         }
-        .padding(.horizontal, Theme.Layout.contentInset)
+        if !sceneModes.isEmpty {
+            // 场景宫格横滑分页（4 列 × 3 行一页），
+            // 不是纵向长列表。
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHGrid(
+                    rows: Array(
+                        repeating: GridItem(.fixed(44), spacing: Theme.Spacing.md),
+                        count: 3),
+                    spacing: Theme.Spacing.md
+                ) {
+                    ForEach(sceneModes, id: \.mode) { scene in
+                        Button {
+                            Task { await playScene(scene) }
+                        } label: {
+                            HStack(spacing: Theme.Spacing.sm) {
+                                Text(scene.title)
+                                    .font(AppFont.font(.subheadline, weight: .medium))
+                                    .lineLimit(1)
+                                if busyKey == "scene-\(scene.mode)" {
+                                    ProgressView().controlSize(.small)
+                                }
+                            }
+                            .frame(width: 96, height: 44)
+                            .background(
+                                Color.primary.opacity(0.05),
+                                in: RoundedRectangle(
+                                    cornerRadius: Theme.Radius.standard,
+                                    style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busyKey != nil)
+                    }
+                }
+                .scrollTargetLayout()
+                .padding(.horizontal, Theme.Layout.contentInset)
+            }
+            .scrollTargetBehavior(.viewAligned)
+        }
     }
 
     private var radioRail: some View {
