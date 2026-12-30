@@ -820,7 +820,8 @@ struct NowPlayingView: View {
                         onMenuOpenChange: { open in
                             moreMenuOpen = open
                             if !open { lastControlsInteraction = Date() }
-                        }
+                        },
+                        qualityCapsuleOffsetY: -16
                     )
                         .padding(.horizontal, Theme.Spacing.page)
                         .transition(.opacity)
@@ -833,9 +834,13 @@ struct NowPlayingView: View {
                     HStack(spacing: Theme.Spacing.section) {
                         if !showCommentsOnMobile {
                             CompactTransportControls(onInteraction: { noteControlsInteraction() })
+                                // 三键与音质胶囊整体上移 16，居进度/音量中间（2026-12-30）
+                                .offset(y: -16)
                                 .frame(maxWidth: 320)
                                 .transition(.opacity)
                             CompactVolumeControl(onInteraction: { noteControlsInteraction() })
+                                // 与三键同行同移 16 保持对齐，功能行不动
+                                .offset(y: -16)
                                 .frame(maxWidth: .infinity)
                                 .transition(.opacity)
                         } else {
@@ -957,12 +962,15 @@ struct NowPlayingView: View {
                             onMenuOpenChange: { open in
                                 moreMenuOpen = open
                                 if !open { lastControlsInteraction = Date() }
-                            }
+                            },
+                            qualityCapsuleOffsetY: -16
                         )
                         CompactTransportControls(
                             onInteraction: { noteControlsInteraction() },
                             keySpacing: 36
                         )
+                        // 三键与音质胶囊整体上移 16，居进度/音量中间（2026-12-30）
+                        .offset(y: -16)
                         CompactVolumeControl(onInteraction: { noteControlsInteraction() })
                     }
                 }
