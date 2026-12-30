@@ -290,9 +290,12 @@ struct MusicProvider: RawRepresentable, Hashable, Codable, Identifiable, Sendabl
     static let bodian = MusicProvider(known: "bodian")
 
     /// Platforms whose saved Cyanic account session a plugin may be handed.
-    /// Cyanic's built-in account platforms are NetEase and QQ; Kugou/Kuwo are
-    /// search-only sources with no saved session to hand over.
-    static let legacy: [MusicProvider] = [.netease, .qq]
+    /// NetEase/QQ are the original account platforms; Qishui joined as the
+    /// third login platform (2026-12-31) so its plugin's declared legacy
+    /// handover (`qishui.session.v1`) validates at install instead of
+    /// failing with 没有可承接的旧平台 qishui. Kugou/Kuwo are search-only
+    /// sources with no saved session to hand over.
+    static let legacy: [MusicProvider] = [.netease, .qq, .qishui]
 
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
