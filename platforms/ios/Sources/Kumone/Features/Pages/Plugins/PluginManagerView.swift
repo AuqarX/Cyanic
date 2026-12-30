@@ -17,6 +17,12 @@ enum PluginDefaultSource {
 struct PluginManagerView: View {
     @ObservedObject private var manager = PluginManager.shared
 
+    /// 本地导入接受的包类型：`.cyanicplugin` 与 `.codaplugin`，
+    /// `.item` 保留以兼容目录与无扩展名包。
+    private static var pluginContentTypes: [UTType] {
+        [.item] + PluginArchive.packageExtensions.compactMap { UTType(filenameExtension: $0) }
+    }
+
     @State private var isRefreshing = false
     @State private var isWorking = false
     @State private var showFilePicker = false
@@ -72,12 +78,12 @@ struct PluginManagerView: View {
             }
         }
         .task { await bootstrapAndSeed() }
-        .fileImporter(isPresented: $showFilePicker, allowedContentTypes: [.item],
+        .fileImporter(isPresented: $showFilePicker, allowedContentTypes: Self.pluginContentTypes,
                       allowsMultipleSelection: true) { result in
             handleFilePick(result)
         }
         .alert("从网址安装插件", isPresented: $showURLInstall) {
-            TextField("https://…/plugin.codaplugin", text: $installAddress)
+            TextField("https://…/plugin.cyanicplugin", text: $installAddress)
                 .autocorrectionDisabled()
             Button("取消", role: .cancel) {}
             Button("读取") {
@@ -85,7 +91,7 @@ struct PluginManagerView: View {
                 Task { await stageRemote(address) }
             }
         } message: {
-            Text("输入 .codaplugin 文件的 https 地址")
+            Text("输入 .cyanicplugin 或 .codaplugin 文件的 https 地址")
         }
         .sheet(item: $approvalRequest, onDismiss: handleSheetDismissed) { request in
             PluginApprovalView(request: request) { decision in
