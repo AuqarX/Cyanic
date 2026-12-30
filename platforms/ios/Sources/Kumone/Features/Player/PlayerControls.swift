@@ -680,26 +680,54 @@ struct CompactVolumeControl: View {
     /// AirPlay 是否挂音量行右端：iPad 竖屏版式把
     /// AirPlay 移到底部三键中间，此处关掉。
     var showsRoutePicker = false
+    /// 音量轨道与进度条同宽两端对齐（iPad 竖屏，
+    /// 2026-12-30 用户令）：轨道占满行宽，喇叭图标
+    /// 移到轨道两端外侧。默认关，其余版式不变。
+    var alignTrackToEdges = false
 
-    init(onInteraction: (() -> Void)? = nil, showsRoutePicker: Bool = false) {
+    init(
+        onInteraction: (() -> Void)? = nil,
+        showsRoutePicker: Bool = false,
+        alignTrackToEdges: Bool = false
+    ) {
         self.onInteraction = onInteraction
         self.showsRoutePicker = showsRoutePicker
+        self.alignTrackToEdges = alignTrackToEdges
     }
 
 #if os(iOS)
     var body: some View {
-        HStack(spacing: Theme.Spacing.xxl) {
-            Image(systemName: "speaker.fill")
-                .font(.system(size: 12))
-            MPSystemVolumeSlider(onInteraction: onInteraction)
-                .frame(height: 40)
-            Image(systemName: "speaker.wave.3.fill")
-                .font(.system(size: 15))
-            if showsRoutePicker {
-                // 官方同款：AirPlay 在音量行右端。
-                RoutePickerButton(
-                    diameter: 44, glyphSize: 20, onInteraction: onInteraction
-                )
+        Group {
+            if alignTrackToEdges {
+                // 轨道占满行宽与进度条两端同一竖线，喇叭
+                // 图标挂轨道两端外侧（边距区内，不挤轨道）。
+                MPSystemVolumeSlider(onInteraction: onInteraction)
+                    .frame(height: 40)
+                    .overlay(alignment: .leading) {
+                        Image(systemName: "speaker.fill")
+                            .font(.system(size: 12))
+                            .offset(x: -26)
+                    }
+                    .overlay(alignment: .trailing) {
+                        Image(systemName: "speaker.wave.3.fill")
+                            .font(.system(size: 15))
+                            .offset(x: 30)
+                    }
+            } else {
+                HStack(spacing: Theme.Spacing.xxl) {
+                    Image(systemName: "speaker.fill")
+                        .font(.system(size: 12))
+                    MPSystemVolumeSlider(onInteraction: onInteraction)
+                        .frame(height: 40)
+                    Image(systemName: "speaker.wave.3.fill")
+                        .font(.system(size: 15))
+                    if showsRoutePicker {
+                        // 官方同款：AirPlay 在音量行右端。
+                        RoutePickerButton(
+                            diameter: 44, glyphSize: 20, onInteraction: onInteraction
+                        )
+                    }
+                }
             }
         }
         // 行高钉死 44（与 AirPlay 圆钮直径一致，即改前
