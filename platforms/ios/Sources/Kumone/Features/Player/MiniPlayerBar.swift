@@ -327,6 +327,16 @@ private struct MiniPlayerBarContent: View, Equatable {
     @State private var landingFrozen = false
     /// iPad 迷你栏 ••• 菜单的 sheet 呈现（与播放页同一菜单）。
     @State private var moreSheet: NowPlayingMoreMenuContent.Sheet?
+    /// iPad 迷你栏歌词/队列原地大弹窗（2026-12-31）：
+    /// 点击直接展开简易小页面，不展开播放页、
+    /// 迷你栏不隐藏，关闭回原页、播放不断。
+    @State private var utilitySheet: MiniUtilitySheet?
+
+    private enum MiniUtilitySheet: String, Identifiable {
+        case lyrics
+        case queue
+        var id: String { rawValue }
+    }
     @State private var freezeGeneration = 0
 
     static func == (lhs: MiniPlayerBarContent, rhs: MiniPlayerBarContent) -> Bool {
@@ -489,8 +499,12 @@ private struct MiniPlayerBarContent: View, Equatable {
 
                     HStack(alignment: .center, spacing: 8) {
                         moreMenuButton
-                        accessoryUtilityButton(icon: "quote.bubble", label: "歌词")
-                        accessoryUtilityButton(icon: "list.bullet", label: "播放队列")
+                        accessoryUtilityButton(icon: "quote.bubble", label: "歌词") {
+                            utilitySheet = .lyrics
+                        }
+                        accessoryUtilityButton(icon: "list.bullet", label: "播放队列") {
+                            utilitySheet = .queue
+                        }
                     }
                 }
             } else {
@@ -555,6 +569,9 @@ private struct MiniPlayerBarContent: View, Equatable {
         }
         .sheet(item: $moreSheet) { sheet in
             miniMoreSheetContent(sheet)
+        }
+        .sheet(item: $utilitySheet) { sheet in
+            miniUtilitySheetContent(sheet)
         }
     }
 
@@ -793,8 +810,28 @@ private struct MiniPlayerBarContent: View, Equatable {
         .accessibilityLabel("循环模式")
     }
 
-    private func accessoryUtilityButton(icon: String, label: String) -> some View {
-        Button { Haptics.tap(); guardedTap(onExpand) } label: {
+    @ViewBuilder
+    private func miniUtilitySheetContent(
+        _ sheet: MiniUtilitySheet
+    ) -> some View {
+        switch sheet {
+        case .lyrics:
+            LyricsPanel(panelWidth: 560) { utilitySheet = nil }
+                .environment(PlayerService.shared)
+                .frame(minHeight: 640)
+                .presentationDetents([.large])
+        case .queue:
+            QueuePanel(panelWidth: 560) { utilitySheet = nil }
+                .frame(minHeight: 640)
+                .presentationDetents([.large])
+        }
+    }
+
+    private func accessoryUtilityButton(
+        icon: String, label: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button { Haptics.tap(); guardedTap(action) } label: {
             Image(systemName: icon)
                 .font(.system(size: isPadWideLayout ? 17 : 16, weight: .semibold))
                 .foregroundStyle(ink.opacity(0.82))
