@@ -489,7 +489,7 @@ private final class LXArtistDetailViewModel {
     ) async -> (tracks: [Track], total: Int?, rawCount: Int,
                 exhausted: Bool, failed: Bool) {
         switch source {
-        case .tx, .kg, .kw:
+        case .tx, .qs, .kg, .kw:
             let page = await LXCatalogService.artistSongsPage(
                 source: source, artistID: artistID, offset: offset, limit: 50)
             return (page.tracks, page.total, page.rawCount,
