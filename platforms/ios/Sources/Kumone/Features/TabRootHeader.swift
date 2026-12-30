@@ -98,10 +98,18 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
             let padSidebar = isPad && hasTrailing
                 && proxy.size.width >= 760
                 && proxy.frame(in: .global).minX > 80
+            // iPad 横屏保留 tab 大标题（2026-12-30 用户令）：
+            // 此前 iPad 分支不渲染大标题，横屏侧栏展开时
+            // 内容区顶部直接是正文首项、标题被吃掉。横屏
+            // （内容区宽大于高）钉住大标题行不随滚动折叠，
+            // 正文让出标题行高；竖屏维持原口径不渲染。
+            let padLandscape = isPad && proxy.size.width > proxy.size.height
             ZStack(alignment: .top) {
                 content
                     .safeAreaInset(edge: .top, spacing: Theme.Spacing.none) {
                         if !isPad {
+                            Color.clear.frame(height: max(0, headerHeight + contentGap - phantom))
+                        } else if padLandscape {
                             Color.clear.frame(height: max(0, headerHeight + contentGap - phantom))
                         } else if padSidebar {
                             Color.clear.frame(height: barHeight + contentGap)
@@ -118,6 +126,8 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
                 if !isPad {
                     largeTitle(phantom: phantom, progress: progress)
                     collapsedBar(statusTop: statusTop, phantom: phantom, progress: progress)
+                } else if padLandscape {
+                    largeTitle(phantom: phantom, progress: progress, pinned: true)
                 }
                 // iPad regular（页宽 ≥760，与详情页
                 // DetailPadLayout 同门）：尾随胶囊钉
@@ -146,7 +156,7 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
     /// 大标题行：只有左大标题，随滚动与正文同步上移（含
     /// 下拉回弹），折叠后淡出。尾随控件不在这里渲染——
     /// 见 trailingBar 单实例。
-    private func largeTitle(phantom: CGFloat, progress: CGFloat) -> some View {
+    private func largeTitle(phantom: CGFloat, progress: CGFloat, pinned: Bool = false) -> some View {
         HStack(alignment: .center, spacing: Theme.Spacing.xl) {
             Text(title)
                 // build130：tab 大标题固定系统苹方粗体，
@@ -159,7 +169,7 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
         .padding(.horizontal, Theme.Spacing.page)
         .frame(height: headerHeight)
         .frame(maxWidth: .infinity)
-        .offset(y: -phantom - scrollOffset)
+        .offset(y: pinned ? -phantom : -phantom - scrollOffset)
         .opacity(largeTitleOpacity)
         .allowsHitTesting(false)
         .accessibilityHidden(progress >= 0.5)
