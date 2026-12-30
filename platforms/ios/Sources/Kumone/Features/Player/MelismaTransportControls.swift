@@ -112,12 +112,24 @@ struct MelismaTransportControls: View {
     /// cancel 掉 Melisma 按钮 UIView 的 touches，
     /// touchesEnded 永不送达、动作不提交。
     var onInteraction: (() -> Void)? = nil
-    /// 三键间距，与经典版同口径（iPad 双栏更紧凑）。
+    /// 三键间距，与经典版同口径（iPad 横屏照 AM 传 66）。
     var keySpacing: CGFloat = 48
+    /// 播放字形舞台：默认 42；iPad 横屏照 AM 传 38。
+    var playSymbolSize: CGFloat = 42
+    /// 跳曲字形舞台：默认 47；iPad 横屏传 65 放大到
+    /// AM 量测宽约 43。
+    var melismaSkipStage: CGFloat = 47
 
-    init(onInteraction: (() -> Void)? = nil, keySpacing: CGFloat = 48) {
+    init(
+        onInteraction: (() -> Void)? = nil,
+        keySpacing: CGFloat = 48,
+        playSymbolSize: CGFloat = 42,
+        melismaSkipStage: CGFloat = 47
+    ) {
         self.onInteraction = onInteraction
         self.keySpacing = keySpacing
+        self.playSymbolSize = playSymbolSize
+        self.melismaSkipStage = melismaSkipStage
     }
 
     var body: some View {
@@ -171,8 +183,8 @@ struct MelismaTransportControls: View {
             settings: settings,
             tint: .white,
             hitSize: 56,
-            playSymbolSize: 42,
-            skipSymbolSize: 47,
+            playSymbolSize: playSymbolSize,
+            skipSymbolSize: melismaSkipStage,
             spacing: keySpacing
         )
     }
@@ -184,8 +196,8 @@ struct MelismaTransportControls: View {
             settings: settings,
             tint: .white,
             hitSize: 52,
-            playSymbolSize: 42,
-            skipSymbolSize: 47,
+            playSymbolSize: playSymbolSize,
+            skipSymbolSize: melismaSkipStage,
             spacing: keySpacing
         )
     }
