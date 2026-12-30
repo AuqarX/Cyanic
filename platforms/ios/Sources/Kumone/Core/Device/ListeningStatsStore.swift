@@ -447,6 +447,8 @@ struct ListeningEvent: Codable, Identifiable, Sendable {
             return "wy"
         case "tx", "qq", "qqmusic", "qq-music":
             return "tx"
+        case "qs", "qishui", "qishui-music", "soda":
+            return "qs"
         case "kg", "kugou":
             return "kg"
         case "kw", "kuwo":
