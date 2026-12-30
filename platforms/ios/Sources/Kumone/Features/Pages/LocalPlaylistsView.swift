@@ -114,6 +114,7 @@ struct LikedSongsView: View {
     enum Source: String, CaseIterable, Identifiable {
         case netease = "网易云"
         case qq = "QQ 音乐"
+        case qishui = "汽水音乐"
         case local = "本地"
         var id: String { rawValue }
 
@@ -121,6 +122,7 @@ struct LikedSongsView: View {
             switch self {
             case .netease: return .wy
             case .qq: return .tx
+            case .qishui: return .qs
             case .local: return nil
             }
         }
@@ -163,6 +165,7 @@ struct LikedSongsView: View {
         var result: [Source] = []
         if account.isLoggedIn { result.append(.netease) }
         if qqMusic.isLoggedIn || qqMusic.cookie != nil { result.append(.qq) }
+        if OfficialCollectionsService.isLoggedIn(.qs) { result.append(.qishui) }
         result.append(.local)
         return result
     }
@@ -593,6 +596,8 @@ struct LikedSongsView: View {
                 fetched = try await neteaseTracks()
             case .qq:
                 fetched = try await qqTracks()
+            case .qishui:
+                fetched = try await qishuiTracks()
             case .local:
                 fetched = []
             }
@@ -632,6 +637,22 @@ struct LikedSongsView: View {
                 detail: "歌曲：\(fetched.count) · 分片：\(chunks.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
         }
         return fetched
+    }
+
+    /// 汽水红心：账号歌单里找「我喜欢/喜欢」列表，
+    /// 找不到取第一张自建歌单；未登录抛 notSignedIn，
+    /// 分区呈现失败提示不冒充空列表。
+    @MainActor
+    private func qishuiTracks() async throws -> [Track] {
+        guard OfficialCollectionsService.isLoggedIn(.qs) else {
+            throw FetchError.notSignedIn
+        }
+        let lists = try await OfficialCollectionsService.accountPlaylists(platform: .qs)
+        let likedID = lists.first(where: { $0.name.contains("喜欢") })?.id
+            ?? lists.first?.id
+        guard let likedID else { return [] }
+        likedPlaylistIDs[.qishui] = likedID
+        return try await LXCatalogService.playlistDetail(source: .qs, id: likedID).tracks
     }
 
     /// QQ 音乐's liked songs are the account playlist called 我喜欢 (dirid 201).
