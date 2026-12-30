@@ -244,6 +244,7 @@ struct LXPlaylistDetailView: View {
         switch source {
         case .tx: return PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie)
         case .wy: return PlaylistAccountFingerprint.netease(uid: AccountStore.shared.profile?.userId)
+        case .qs: return "qs:\(OfficialCollectionsService.isLoggedIn(.qs))"
         case .kg, .kw, .aggregate: return "\(source.rawValue):anon"
         }
     }
