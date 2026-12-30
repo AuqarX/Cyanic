@@ -76,7 +76,7 @@ final class DiscoverViewModel {
             // （routeClientSorts，fix182 复核
             // 必挂 5），不在此一刀切。
             return category != "排行榜"
-        case .aggregate, .kg, .kw:
+        case .aggregate, .qs, .kg, .kw:
             return false
         }
     }
@@ -1676,6 +1676,7 @@ struct DiscoverView: View {
         var platforms: [LXCatalogPlatform] = []
         if account.isLoggedIn { platforms.append(.wy) }
         if qqMusic.isLoggedIn { platforms.append(.tx) }
+        if OfficialCollectionsService.isLoggedIn(.qs) { platforms.append(.qs) }
         if platforms.isEmpty { platforms.append(.wy) }
         return platforms
     }
@@ -2739,7 +2740,11 @@ struct DiscoverView: View {
     }
 
     private var plazaPlatformSwitchButton: some View {
-        let nextPlatform: LXCatalogPlatform = model.platform == .tx ? .wy : .tx
+        // 三平台轮换（汽水已登录才入轮，未登录不假装）。
+        let cycle: [LXCatalogPlatform] = [.wy, .tx]
+            + (OfficialCollectionsService.isLoggedIn(.qs) ? [.qs] : [])
+        let nextPlatform: LXCatalogPlatform = cycle[
+            ((cycle.firstIndex(of: model.platform) ?? -1) + 1) % cycle.count]
         return Button {
             Haptics.tap()
             let nextMode = nextPlatform == .wy ? "netease" : "lx"
@@ -2747,7 +2752,7 @@ struct DiscoverView: View {
         } label: {
             HStack(spacing: 4) {
                 PlatformGlyph(platform: nextPlatform, size: 11)
-                Text(nextPlatform == .tx ? "切 QQ" : "切网易")
+                Text("切\(nextPlatform == .tx ? " QQ" : nextPlatform == .qs ? "汽水" : "网易")")
                     .font(AppFont.font(size: 12.5, weight: .medium))
             }
             .foregroundStyle(.secondary)
