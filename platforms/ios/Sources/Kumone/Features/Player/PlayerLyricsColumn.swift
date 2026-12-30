@@ -474,8 +474,8 @@ extension NowPlayingView {
     }
 
     /// iPad 竖屏底部控件簇：进度、传输、音量
-    /// （AirPlay 在音量条行右端）、歌词·评论·
-    /// 队列三键。评论态与 iPhone 同口径只剩三键。
+    /// （轨道与进度条同宽对齐）、歌词·评论·
+    /// AirPlay·队列四键（2026-12-30 用户令）。
     private func padPortraitControls(size: CGSize) -> some View {
         VStack(spacing: 8) {
             if !showCommentsOnMobile {
@@ -498,7 +498,7 @@ extension NowPlayingView {
                 .transition(.opacity)
                 CompactVolumeControl(
                     onInteraction: { noteControlsInteraction() },
-                    showsRoutePicker: true
+                    alignTrackToEdges: true
                 )
                 .transition(.opacity)
             }
@@ -508,12 +508,13 @@ extension NowPlayingView {
         .accessibilityIdentifier("immersiveControls")
     }
 
-    /// 底部三键（圆心距 120pt、居中成簇，位置在
+    /// 底部四键（圆心距 120pt、居中成簇，位置在
     /// 封面/歌词/评论/队列各态恒定）：歌词、评论、
-    /// 队列。歌词键与横屏 padShowsLyrics 同状态
-    /// （点进歌词页、再点回封面页）。激活态白圆
-    /// 深字形，与队列键既有口径一致；队列模式
-    /// 徽标照挂右上。AirPlay 已移音量条行右端。
+    /// AirPlay、队列（2026-12-30 用户令 AirPlay
+    /// 自音量条右端移底排第三）。歌词键与横屏
+    /// padShowsLyrics 同状态（点进歌词页、再点回
+    /// 封面页）。激活态白圆深字形，与队列键既有
+    /// 口径一致；队列模式徽标照挂右上。
     private func padPortraitBottomRow(size: CGSize) -> some View {
         HStack(spacing: size.width >= 600 ? 76 : 40) {
             Button {
@@ -573,6 +574,15 @@ extension NowPlayingView {
             .buttonStyle(.pressable)
             .accessibilityLabel(showCommentsOnMobile ? "关闭评论" : "评论")
             .accessibilityAddTraits(showCommentsOnMobile ? .isSelected : [])
+
+            // AirPlay 底排第三键（2026-12-30）：与邻键
+            // 同 44 框、等距，字形色与未激活键一致。
+            RoutePickerButton(
+                diameter: 44,
+                glyphSize: 20,
+                tint: .white.opacity(0.65),
+                onInteraction: { noteControlsInteraction() }
+            )
 
             Button {
                 noteControlsInteraction()
