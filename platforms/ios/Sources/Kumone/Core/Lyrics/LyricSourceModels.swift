@@ -141,7 +141,11 @@ nonisolated struct LyricsSongMetadata: Hashable, Sendable {
         self.kugouHash = kugouHash
     }
 
-    func withResolvedIDs(neteaseID: Int?, qqMid: String?) -> LyricsSongMetadata {
+    func withResolvedIDs(
+        neteaseID: Int?,
+        qqMid: String?,
+        kugouHash resolvedKugouHash: String? = nil
+    ) -> LyricsSongMetadata {
         LyricsSongMetadata(
             id: id > 0 ? id : (neteaseID ?? id),
             title: title,
@@ -151,7 +155,8 @@ nonisolated struct LyricsSongMetadata: Hashable, Sendable {
             qqSongID: qqSongID,
             qqSongMid: CyanicLyricsFetchers.normalizedText(qqSongMid)
                 ?? CyanicLyricsFetchers.normalizedText(qqMid),
-            kugouHash: kugouHash
+            kugouHash: CyanicLyricsFetchers.normalizedText(kugouHash)
+                ?? CyanicLyricsFetchers.normalizedText(resolvedKugouHash)
         )
     }
 }
