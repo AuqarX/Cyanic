@@ -107,7 +107,8 @@ final class CloudFavoriteStore {
     private func currentPluginFingerprint() -> String {
         let wy = OfficialCollectionsService.pluginPlatform(.wy)
         let tx = OfficialCollectionsService.pluginPlatform(.tx)
-        return "wy:\(wy?.sessionFingerprint ?? "none")|tx:\(tx?.sessionFingerprint ?? "none")"
+        let qs = OfficialCollectionsService.pluginPlatform(.qs)
+        return "wy:\(wy?.sessionFingerprint ?? "none")|tx:\(tx?.sessionFingerprint ?? "none")|qs:\(qs?.sessionFingerprint ?? "none")"
     }
 
     /// Strips the official-mirror shard of every platform that
@@ -116,7 +117,7 @@ final class CloudFavoriteStore {
     /// is gone. Local favorites (`FavoritesStore`) are a
     /// separate store and stay untouched.
     private func stripSignedOutShards() {
-        let signedOut = [LXCatalogPlatform.wy, .tx].filter {
+        let signedOut = [LXCatalogPlatform.wy, .tx, .qs].filter {
             !OfficialCollectionsService.isLoggedIn($0)
         }
         guard !signedOut.isEmpty else { return }
@@ -135,6 +136,7 @@ final class CloudFavoriteStore {
         lastPluginFingerprint = fingerprint
         loadedPlatforms.remove(.wy)
         loadedPlatforms.remove(.tx)
+        loadedPlatforms.remove(.qs)
         stripSignedOutShards()
         await refreshIfNeeded(force: true)
     }
@@ -212,7 +214,7 @@ final class CloudFavoriteStore {
     func refreshPlatform(_ platform: LXCatalogPlatform) async throws {
         let collected: Set<String>
         switch platform {
-        case .wy, .tx:
+        case .wy, .tx, .qs:
             // Single official entry: the platform plugin's
             // `likedSongs`. Throws with the real failure (e.g.
             // QQ's 80105 credential hint) instead of a generic
@@ -298,7 +300,7 @@ final class CloudFavoriteStore {
         // official liked list was genuinely read back through
         // the single official entry; a failed read keeps the
         // previous shard so stars never misreport.
-        for platform in [LXCatalogPlatform.wy, .tx] where OfficialCollectionsService.isLoggedIn(platform) {
+        for platform in [LXCatalogPlatform.wy, .tx, .qs] where OfficialCollectionsService.isLoggedIn(platform) {
             if let until = rateLimitCooldownUntil[platform], Date() < until {
                 continue
             }
