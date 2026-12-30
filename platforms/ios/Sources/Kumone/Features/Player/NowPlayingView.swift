@@ -963,8 +963,14 @@ struct NowPlayingView: View {
                                 moreMenuOpen = open
                                 if !open { lastControlsInteraction = Date() }
                             },
-                            qualityCapsuleOffsetY: -16
+                            qualityCapsuleOffsetY: -16,
+                            trackHeight: 7
                         )
+                        // AM 量测：横屏进度条左端较现状左移
+                        // 约 28、长度收 8（两侧各 4），与图2
+                        // 端点对齐；只移条，标题/封面不动。
+                        .padding(.horizontal, 4)
+                        .offset(x: -28)
                         CompactTransportControls(
                             onInteraction: { noteControlsInteraction() },
                             keySpacing: 36
@@ -972,6 +978,9 @@ struct NowPlayingView: View {
                         // 三键与音质胶囊整体上移 16，居进度/音量中间（2026-12-30）
                         .offset(y: -16)
                         CompactVolumeControl(onInteraction: { noteControlsInteraction() })
+                        // 音量轨道长度已与 AM 一致，整体左移
+                        // 28 对齐图2端点（喇叭图标随行同移）。
+                        .offset(x: -28)
                     }
                 }
             }
