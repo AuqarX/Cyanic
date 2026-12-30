@@ -263,8 +263,14 @@ struct MyProfileView: View {
         switch platform {
         case .wy: return account.isLoggedIn
         case .tx: return qqMusic.isLoggedIn
+        case .qs: return OfficialCollectionsService.isLoggedIn(.qs)
         default: return false
         }
+    }
+
+    /// 汽水插件会话资料（第三登录平台，插件唯一供数）。
+    private var qishuiProfile: UserProfile? {
+        pluginManager.platform(for: .qishui)?.sessionProfile
     }
 
     /// 未登录平台的登录流程（阶段4 插件单路）：插件
@@ -295,6 +301,7 @@ struct MyProfileView: View {
         switch activeProfilePlatform {
         case .wy: raw = account.profile?.avatarUrl
         case .tx: raw = qqMusic.avatarURL
+        case .qs: raw = qishuiProfile?.avatarUrl
         default: raw = nil
         }
         return raw?.resizedImageURL(512)
@@ -345,6 +352,8 @@ struct MyProfileView: View {
             neteaseProfile
         case .tx:
             qqProfile
+        case .qs:
+            qishuiProfileCard
         default:
             MouGlassCard {
                 Text("\(activeProfilePlatform.displayName) 还没有个人主页，下面这些是本机记录。")
@@ -547,39 +556,48 @@ struct MyProfileView: View {
         activePlatform: LXCatalogPlatform,
         avatarAction: @escaping () -> Void
     ) -> some View {
-        let wyActive = activePlatform != .tx
+        // 当前平台压前方，另一已登录平台（无则网易云）
+        // 压暗退后；三平台轮换同此形态。
+        let backPlatform: LXCatalogPlatform = LXCatalogPlatform.switcherCases
+            .first { $0 != activePlatform && isLoggedIn($0) }
+            ?? (activePlatform == .wy ? .tx : .wy)
         ZStack {
             avatarCircle(
-                platform: .wy,
-                avatarURL: account.isLoggedIn ? account.profile?.avatarUrl : nil,
-                loggedIn: account.isLoggedIn,
-                isFront: wyActive
+                platform: backPlatform,
+                avatarURL: platformAvatarURL(backPlatform),
+                loggedIn: isLoggedIn(backPlatform),
+                isFront: false
             )
-            .offset(x: wyActive ? -7 : 11, y: 0)
-            .scaleEffect(wyActive ? 1.0 : 0.80)
-            .rotationEffect(.degrees(wyActive ? 0 : 14))
-            .opacity(wyActive ? 1.0 : 0.60)
-            .brightness(wyActive ? 0 : -0.18)
-            .zIndex(wyActive ? 2 : 1)
+            .offset(x: 11, y: 0)
+            .scaleEffect(0.80)
+            .rotationEffect(.degrees(backPlatform == .wy ? 14 : -14))
+            .opacity(0.60)
+            .brightness(-0.18)
+            .zIndex(1)
 
             avatarCircle(
-                platform: .tx,
-                avatarURL: qqMusic.isLoggedIn ? qqMusic.avatarURL : nil,
-                loggedIn: qqMusic.isLoggedIn,
-                isFront: !wyActive
+                platform: activePlatform,
+                avatarURL: platformAvatarURL(activePlatform),
+                loggedIn: isLoggedIn(activePlatform),
+                isFront: true
             )
-            .offset(x: !wyActive ? -7 : 11, y: 0)
-            .scaleEffect(!wyActive ? 1.0 : 0.80)
-            .rotationEffect(.degrees(!wyActive ? 0 : -14))
-            .opacity(!wyActive ? 1.0 : 0.60)
-            .brightness(!wyActive ? 0 : -0.18)
-            .zIndex(!wyActive ? 2 : 1)
+            .offset(x: -7, y: 0)
+            .zIndex(2)
         }
         .frame(width: 78, height: 60)
         .contentShape(Rectangle())
         .onTapGesture { avatarAction() }
         .animation(.spring(response: 0.48, dampingFraction: 0.78), value: activePlatform)
         .accessibilityLabel("切换音乐平台，当前\(activePlatform.displayName)")
+    }
+
+    private func platformAvatarURL(_ platform: LXCatalogPlatform) -> String? {
+        switch platform {
+        case .wy: return account.isLoggedIn ? account.profile?.avatarUrl : nil
+        case .tx: return qqMusic.isLoggedIn ? qqMusic.avatarURL : nil
+        case .qs: return isLoggedIn(.qs) ? qishuiProfile?.avatarUrl : nil
+        default: return nil
+        }
     }
 
     @ViewBuilder
@@ -717,6 +735,42 @@ struct MyProfileView: View {
             login: { presentLogin(.tx) }
         )
         .task(id: headerLoadKey(.tx)) { await loadHeaderCounts(.tx) }
+    }
+
+    /// 汽水账号卡：资料取插件会话，四格取不到显示
+    /// 「—」不编数；未装插件/未登录明确空态。
+    private var qishuiProfileCard: some View {
+        accountCard(
+            name: qishuiProfile?.nickname,
+            avatar: qishuiProfile?.avatarUrl,
+            platform: .qs,
+            title: "汽水音乐",
+            loggedIn: isLoggedIn(.qs),
+            level: qishuiProfile?.level ?? 0,
+            membershipBadge: nil,
+            membershipText: isLoggedIn(.qs)
+                ? nil
+                : (PluginLoginRouting.isPluginManaged(.qs)
+                    ? "登录后同步这个平台的歌单"
+                    : "汽水音乐插件未启用 · 点击查看"),
+            stats: [
+                CardStat(slot: HeaderSlot(label: "关注", value: qishuiProfile?.follows)),
+                CardStat(slot: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.qs])),
+                CardStat(slot: HeaderSlot(label: "粉丝", value: qishuiProfile?.followeds)),
+                CardStat(slot: HeaderSlot(label: "听歌", value: qishuiProfile?.listenSongs)),
+            ],
+            avatarAction: { cycleLoggedInPlatform() },
+            login: { presentLogin(.qs) }
+        )
+        .task(id: "qs-\(isLoggedIn(.qs))") { await loadQishuiHeaderCount() }
+    }
+
+    @MainActor
+    private func loadQishuiHeaderCount() async {
+        guard isLoggedIn(.qs) else { return }
+        if let lists = try? await OfficialCollectionsService.accountPlaylists(platform: .qs) {
+            headerPlaylistCounts[.qs] = lists.count
+        }
     }
 
     /// QQ 听歌格（fix173）：官方累计时长（小时）优先；
@@ -1741,7 +1795,7 @@ struct MyProfileView: View {
             case .wy:
                 guard let id = Int(summary.id) else { return [] }
                 return (try? await LXCatalogService.playlistDetail(playlistID: id))?.playlist.tracks ?? []
-            case .tx, .kg, .kw:
+            case .tx, .qs, .kg, .kw:
                 return (try? await LXCatalogService.playlistDetail(source: platform, id: summary.id))?.tracks ?? []
             case .aggregate:
                 return []
@@ -1751,7 +1805,7 @@ struct MyProfileView: View {
             case .wy:
                 guard let id = Int(item.id) else { return [] }
                 return (try? await LXCatalogService.playlistDetail(playlistID: id))?.playlist.tracks ?? []
-            case .tx, .kg, .kw:
+            case .tx, .qs, .kg, .kw:
                 return (try? await LXCatalogService.playlistDetail(source: item.source, id: item.id))?.tracks ?? []
             case .aggregate:
                 return []
