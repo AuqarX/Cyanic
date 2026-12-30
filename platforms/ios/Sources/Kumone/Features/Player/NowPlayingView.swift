@@ -939,7 +939,12 @@ struct NowPlayingView: View {
 
         return HStack(alignment: .center, spacing: columnSpacing) {
             VStack(spacing: Theme.Spacing.lg) {
+                // AM 量测：横屏封面/歌名/歌手/星星/•••
+                // 整组与进度条、三键同左移 28 对齐
+                // （此前只移条与三键，封面组右偏约 30pt）；
+                // 星星/••• 44pt 几何不变、只移位置。
                 padSplitArtwork(size: artworkSize)
+                    .offset(x: size.width > size.height ? -28 : 0)
 
                 CompactTrackHeader(
                     showsExpandedArtwork: true,
@@ -950,6 +955,7 @@ struct NowPlayingView: View {
                     morphNamespace: headerMorphNamespace,
                     marqueeFrozen: marqueeMorphFrozen
                 )
+                .offset(x: size.width > size.height ? -28 : 0)
 
                 autoHideControls {
                     // 控件紧凑排布（Apple Music iPad 同款）：
