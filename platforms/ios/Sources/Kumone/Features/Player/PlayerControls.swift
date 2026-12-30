@@ -1213,6 +1213,10 @@ struct NowPlayingScrubber: View {
     /// offset 不动布局：簇总高、进度条与音量条位置
     /// 全不变，胶囊命中区随 offset 同移。
     var qualityCapsuleOffsetY: CGFloat = 0
+    /// 静置轨道粗度：默认 6；iPad 传 7 对齐 Apple
+    /// Music 量测（2026-12-30 四图逐像素：AM 横竖
+    /// 进度/音量轨道均约 7pt）。拖动 9 不变。
+    var trackHeight: CGFloat = 6
 
     @State private var isDragging = false
     @State private var dragProgress: Double = 0
@@ -1221,17 +1225,20 @@ struct NowPlayingScrubber: View {
         onShowQuality: (() -> Void)? = nil,
         onInteraction: (() -> Void)? = nil,
         onMenuOpenChange: ((Bool) -> Void)? = nil,
-        qualityCapsuleOffsetY: CGFloat = 0
+        qualityCapsuleOffsetY: CGFloat = 0,
+        trackHeight: CGFloat = 6
     ) {
         self.onShowQuality = onShowQuality
         self.onInteraction = onInteraction
         self.onMenuOpenChange = onMenuOpenChange
         self.qualityCapsuleOffsetY = qualityCapsuleOffsetY
+        self.trackHeight = trackHeight
     }
 
     var body: some View {
         VStack(spacing: Theme.Spacing.sm) {
             ScrubberTrackView(
+                restingTrackHeight: trackHeight,
                 duration: player.duration,
                 isDragging: $isDragging,
                 dragProgress: $dragProgress,
@@ -1280,6 +1287,7 @@ struct NowPlayingScrubber: View {
 /// 预览/seek）。
 private struct ScrubberTrackView: View {
     @State private var clock = PlayerService.shared.clock
+    var restingTrackHeight: CGFloat = 6
     let duration: TimeInterval
     @Binding var isDragging: Bool
     @Binding var dragProgress: Double
@@ -1305,7 +1313,7 @@ private struct ScrubberTrackView: View {
 
     /// 进度条加粗（#88）：静置 6pt，拖动时 9pt 跟手；拇指
     /// 与命中区（32pt 高）同步放大，拖动不丢手。
-    private var trackHeight: CGFloat { isDragging ? 9 : 6 }
+    private var trackHeight: CGFloat { isDragging ? 9 : restingTrackHeight }
 
     private var thumbDiameter: CGFloat {
         isDragging ? 24 : (isHovering ? 18 : 16)
