@@ -337,20 +337,22 @@ extension NowPlayingView {
         let clusterHeight: CGFloat = showCommentsOnMobile ? 52 : 274
 
         return ZStack(alignment: .top) {
-            // 展开封面锚点（图1量测）：大方封面近满宽
-            // （宽=内容宽，约屏宽81%，左右小边距），
-            // 顶距约屏高7.6%（本层原点在安全区下，
-            // 扣 topSafeInset）。暂停态由形变层绕锚点
-            // 中心缩至0.733倍居中下移（图2），歌名与
-            // 控件两态同位。封面本体由下方
-            // overlayPreferenceValue 的形变层绘制。
+            // 展开封面锚点（2026-12-30 AM 竖屏图3
+            // 量测，1430px 截图÷1.714）：播放态封面
+            // 587pt（内容宽 674 的 0.871）、顶距
+            // 86pt（屏高 7.2%）、中心 380pt；暂停态
+            // 形变层绕中心缩 0.733 得 430pt（图1
+            // 量测 428）。歌名与控件两态同位。封面
+            // 本体由下方 overlayPreferenceValue 的
+            // 形变层绘制。
             Color.clear
-                .frame(width: contentWidth, height: contentWidth)
+                .frame(width: contentWidth * 0.871,
+                       height: contentWidth * 0.871)
                 .anchorPreference(
                     key: ImmersiveArtworkFramePreferenceKey.self,
                     value: .bounds
                 ) { [.expanded: $0] }
-                .offset(y: max(0, size.height * 0.076 - topSafeInset))
+                .offset(y: max(0, size.height * 0.072 - topSafeInset))
                 .accessibilityHidden(true)
 
             VStack(spacing: Theme.Spacing.none) {
@@ -380,9 +382,13 @@ extension NowPlayingView {
                         morphNamespace: headerMorphNamespace,
                         marqueeFrozen: marqueeMorphFrozen,
                         compactArtworkDimension: smallArtwork,
-                        titleFontSize: 24,
-                        artistFontSize: 20
+                        // AM 图1/3 量测：歌名字高约
+                        // 21pt、歌手约 17pt（原 24/20
+                        // 偏大且标题行高 22pt）。
+                        titleFontSize: 21,
+                        artistFontSize: 17
                     )
+                    .offset(y: 12)
                     .contentShape(Rectangle())
                 } else {
                     // 头部顶边距屏顶约 92pt（量测小封面
@@ -492,7 +498,14 @@ extension NowPlayingView {
                 .transition(.opacity)
                 CompactTransportControls(
                     onInteraction: { noteControlsInteraction() },
-                    keySpacing: size.width >= 600 ? 48 : 24
+                    // AM 图1/3 量测：三键圆心距
+                    // 110pt（原 98）、跳曲字形宽约
+                    // 40、播放字形约 36，与横屏同
+                    // 口径传 58/38/39/65。
+                    keySpacing: size.width >= 600 ? 58 : 24,
+                    playSymbolSize: size.width >= 600 ? 38 : 42,
+                    skipSymbolSize: size.width >= 600 ? 39 : 28,
+                    melismaSkipStage: size.width >= 600 ? 65 : 47
                 )
                 // 音量上移 24 后三键按新区间居中（总上移 34，胶囊上移 24 防压进度条）
                 .offset(y: -34)
@@ -535,7 +548,7 @@ extension NowPlayingView {
                         && !showCommentsOnMobile
                         ? "quote.bubble.fill" : "quote.bubble"
                 )
-                .font(.system(size: 22, weight: .medium))
+                .font(.system(size: 20, weight: .medium))
                 .foregroundStyle(
                     showLyricsOnMobile && !showQueueOnMobile
                         && !showCommentsOnMobile
@@ -565,7 +578,7 @@ extension NowPlayingView {
                 padShowsLyrics = showLyricsOnMobile
             } label: {
                 Image(systemName: "text.bubble")
-                    .font(.system(size: 22, weight: .medium))
+                    .font(.system(size: 20, weight: .medium))
                     .foregroundStyle(
                         showCommentsOnMobile
                             ? Color.black.opacity(0.85)
@@ -598,7 +611,7 @@ extension NowPlayingView {
                 padShowsLyrics = showLyricsOnMobile
             } label: {
                 Image(systemName: "list.bullet")
-                    .font(.system(size: 22, weight: .medium))
+                    .font(.system(size: 20, weight: .medium))
                     .foregroundStyle(
                         showQueueOnMobile
                             ? Color.black.opacity(0.85)
