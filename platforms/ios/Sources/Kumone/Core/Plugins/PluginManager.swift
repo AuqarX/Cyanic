@@ -364,6 +364,31 @@ final class PluginManager: ObservableObject {
         return platforms[provider.rawValue]
     }
 
+    /// 宿主写插件 `coda.storage` 约定键（如汽水指纹
+    /// `reportFingerprint`）：插件在跑时走其 runtime 的
+    /// storage 实例（内存与文件同源，不会被插件下一次
+    /// set 覆盖）；未运行时直写数据目录文件，下次启动
+    /// runtime 初始化即读到。插件未安装返回 false。
+    @discardableResult
+    func writePluginStorageValue(_ value: JSONValue?, forSource source: String,
+                                 key: String) -> Bool {
+        guard let plugin = owner(ofSource: source) else { return false }
+        if let runtime = runtimes[plugin.id] {
+            return (try? runtime.storage.set(key, value)) != nil
+        }
+        let storage = PluginStorage(directory: PluginDirectories.data(plugin.id))
+        return (try? storage.set(key, value)) != nil
+    }
+
+    /// 读插件 `coda.storage` 约定键（与上同口径）。
+    func pluginStorageValue(forSource source: String, key: String) -> JSONValue? {
+        guard let plugin = owner(ofSource: source) else { return nil }
+        if let runtime = runtimes[plugin.id] {
+            return runtime.storage.get(key)
+        }
+        return PluginStorage(directory: PluginDirectories.data(plugin.id)).get(key)
+    }
+
     /// Cyanic's diagnostic journal in place of Coda's `RunLog`:
     /// plugin lines land under the 插件 category so they read back
     /// from Settings › 诊断日志 like every other subsystem's.
