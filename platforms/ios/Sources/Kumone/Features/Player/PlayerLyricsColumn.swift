@@ -270,10 +270,13 @@ extension NowPlayingView {
                 onMenuOpenChange: { open in
                     moreMenuOpen = open
                     if !open { lastControlsInteraction = Date() }
-                }
+                },
+                qualityCapsuleOffsetY: -16
             )
             .transition(.opacity)
             CompactTransportControls(onInteraction: { noteControlsInteraction() })
+                // 三键与音质胶囊整体上移 16，居进度/音量中间（2026-12-30）
+                .offset(y: -16)
                 .transition(.opacity)
             CompactVolumeControl(onInteraction: { noteControlsInteraction() })
                 .transition(.opacity)
@@ -482,13 +485,16 @@ extension NowPlayingView {
                     onMenuOpenChange: { open in
                         moreMenuOpen = open
                         if !open { lastControlsInteraction = Date() }
-                    }
+                    },
+                    qualityCapsuleOffsetY: -16
                 )
                 .transition(.opacity)
                 CompactTransportControls(
                     onInteraction: { noteControlsInteraction() },
                     keySpacing: size.width >= 600 ? 48 : 24
                 )
+                // 三键与音质胶囊整体上移 16，居进度/音量中间（2026-12-30）
+                .offset(y: -16)
                 .transition(.opacity)
                 CompactVolumeControl(
                     onInteraction: { noteControlsInteraction() },
