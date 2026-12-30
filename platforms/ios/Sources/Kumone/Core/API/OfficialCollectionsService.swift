@@ -84,7 +84,7 @@ enum OfficialCollectionsService {
 
     static func hasOfficialAccount(_ platform: LXCatalogPlatform) -> Bool {
         switch platform {
-        case .wy, .tx: return true
+        case .wy, .tx, .qs: return true
         case .kg, .kw, .aggregate: return false
         }
     }
@@ -102,6 +102,7 @@ enum OfficialCollectionsService {
         switch platform {
         case .wy: return PluginManager.shared.platform(for: .netease)
         case .tx: return PluginManager.shared.platform(for: .qq)
+        case .qs: return PluginManager.shared.platform(for: .qishui)
         case .kg, .kw, .aggregate: return nil
         }
     }
@@ -180,7 +181,7 @@ enum OfficialCollectionsService {
         platform: LXCatalogPlatform, forceFresh: Bool = false
     ) async throws -> Collections {
         switch platform {
-        case .wy, .tx:
+        case .wy, .tx, .qs:
             guard let plugin = pluginPlatform(platform) else {
                 throw ServiceError.message("请先登录\(platform.displayName)")
             }
@@ -221,7 +222,7 @@ enum OfficialCollectionsService {
         switch platform {
         case .kg, .kw, .aggregate:
             return []
-        case .wy, .tx:
+        case .wy, .tx, .qs:
             break
         }
         guard let plugin = pluginPlatform(platform), plugin.hasSession else {
@@ -605,6 +606,7 @@ enum OfficialCollectionsService {
         switch track.normalizedForLXPlayback().source?.lowercased() {
         case "wy": return .wy
         case "tx": return .tx
+        case "qs": return .qs
         default: return nil
         }
     }
@@ -626,7 +628,7 @@ enum OfficialCollectionsService {
     static func trackLikedState(_ track: Track) -> Bool? {
         guard let platform = trackPlatform(track), isLoggedIn(platform) else { return nil }
         switch platform {
-        case .wy, .tx:
+        case .wy, .tx, .qs:
             guard CloudFavoriteStore.shared.hasLoaded(platform) else { return nil }
             return CloudFavoriteStore.shared.contains(track)
         case .kg, .kw, .aggregate:
@@ -685,7 +687,7 @@ enum OfficialCollectionsService {
     /// in that case.
     static func officialLikedKeys(platform: LXCatalogPlatform) async throws -> Set<String> {
         switch platform {
-        case .wy, .tx:
+        case .wy, .tx, .qs:
             guard let plugin = pluginPlatform(platform), plugin.hasSession else {
                 throw ServiceError.message("请先登录\(platform.displayName)")
             }
