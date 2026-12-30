@@ -75,6 +75,11 @@ final class PluginAccountBridge {
     static let qqKeychainService = ProviderSessionSupport.qqKeychainService
     /// QQ 清单声明的 legacy 钥匙串键（plugin.json legacy.qq.keychain）。
     static let qqLegacyCookieKey = "beans.qqmusic.cookie.v1"
+    /// 汽水凭证宿主钥匙串 service（第三登录平台无旧宿主存储，
+    /// 凭证字典 JSON 存此，单一事实源同网易/QQ 口径）。
+    static var qishuiKeychainService: String {
+        CyanicIdentity.keychainService("account.qishui")
+    }
     static let qqLegacyNicknameKey = "beans.qqmusic.nickname.v1"
 
     /// QQ 插件回传凭证的白名单（按 qq/index.js collectionCredentialOf
@@ -287,6 +292,22 @@ final class PluginAccountBridge {
                 nickname: meta?.nickname ?? profile?.nickname ?? "",
                 avatarURL: meta?.avatarURL ?? profile?.avatarUrl,
                 credentials: credentials)
+        case .qishui:
+            guard let raw = ProviderSessionSupport.readCookie(
+                    service: Self.qishuiKeychainService),
+                  let data = raw.data(using: .utf8),
+                  let credentials = try? JSONDecoder().decode(
+                    [String: String].self, from: data),
+                  !credentials.isEmpty else { return nil }
+            let meta = metadata[provider.rawValue]
+            let userID = credentials["userid"] ?? credentials["userId"]
+                ?? meta?.userID ?? ""
+            return PluginSavedAccount(
+                sourceID: provider.rawValue,
+                userID: userID,
+                nickname: meta?.nickname ?? credentials["nickname"] ?? "",
+                avatarURL: meta?.avatarURL ?? credentials["avatar"],
+                credentials: credentials)
         default:
             return nil
         }
@@ -456,6 +477,25 @@ final class PluginAccountBridge {
                     await AccountStore.shared.bootstrap()
                 }
             }
+        case .qishui:
+            guard !credentials.isEmpty,
+                  let data = try? JSONEncoder().encode(credentials),
+                  let raw = String(data: data, encoding: .utf8) else {
+                journal(.warning, "qishui：回写凭证为空或不可编码，拒绝覆盖宿主凭证")
+                return
+            }
+            do {
+                try ProviderSessionSupport.writeCookie(
+                    raw, service: Self.qishuiKeychainService)
+            } catch {
+                journal(.error, "qishui：回写宿主钥匙串失败（\(error.localizedDescription)）")
+                return
+            }
+            newUserID = credentials["userid"] ?? credentials["userId"]
+                ?? previousUserID
+            updateMetadata(for: provider, userID: newUserID,
+                           nickname: nickname ?? credentials["nickname"],
+                           avatarURL: credentials["avatar"])
         default:
             return
         }
@@ -529,6 +569,8 @@ final class PluginAccountBridge {
             ProviderSessionSupport.deleteCookie(service: Self.qqKeychainService)
         case .netease:
             NeteaseCookieJar.shared.clearAuthCookies()
+        case .qishui:
+            ProviderSessionSupport.deleteCookie(service: Self.qishuiKeychainService)
         default:
             break
         }
@@ -648,7 +690,7 @@ final class PluginAccountBridge {
     }
 
     func maintainSessionsIfNeeded() async {
-        for provider in [MusicProvider.netease, .qq] {
+        for provider in [MusicProvider.netease, .qq, .qishui] {
             guard let platform = PluginManager.shared.platform(for: provider),
                   platform.hasSession else { continue }
             if !startMaintain(for: provider, platform: platform) {
