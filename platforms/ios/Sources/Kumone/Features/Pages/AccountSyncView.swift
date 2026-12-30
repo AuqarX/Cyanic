@@ -45,7 +45,7 @@ struct AccountSyncView: View {
 
     /// 「平台账号」分区内各平台的退出登录确认目标。
     private enum LogoutTarget: String, Identifiable {
-        case netease, qq
+        case netease, qq, qishui
 
         var id: String { rawValue }
 
@@ -53,6 +53,7 @@ struct AccountSyncView: View {
             switch self {
             case .netease: return "网易云音乐"
             case .qq: return "QQ 音乐"
+            case .qishui: return "汽水音乐"
             }
         }
     }
@@ -185,6 +186,20 @@ struct AccountSyncView: View {
                 login: { qqLoginArmed = true; presentLogin(for: .qq) },
                 logoutTarget: .qq
             )
+            Divider().padding(.leading, 52)
+            platformAccountRow(
+                platformName: "汽水音乐",
+                nickname: pluginManager.platform(for: .qishui)?.sessionProfile?.nickname,
+                avatarURL: pluginManager.platform(for: .qishui)?.sessionProfile?.avatarUrl,
+                platform: .qs,
+                loggedInDetail: "已登录 · 同步账号资料",
+                loggedOutDetail: PluginLoginRouting.isPluginManaged(.qishui)
+                    ? "未登录 · 点击登录" : "未启用 · 去插件管理安装",
+                pluginAvailable: PluginLoginRouting.isPluginManaged(.qishui),
+                isLoggedIn: OfficialCollectionsService.isLoggedIn(.qs),
+                login: { presentLogin(for: .qishui) },
+                logoutTarget: .qishui
+            )
         }
         .padding(Theme.Spacing.page)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -298,6 +313,11 @@ struct AccountSyncView: View {
             Task {
                 await PluginLoginRouting.signOut(provider: .qq)
                 FeedbackCenter.shared.show("已退出 QQ 音乐登录", kind: .success)
+            }
+        case .qishui:
+            Task {
+                await PluginLoginRouting.signOut(provider: .qishui)
+                FeedbackCenter.shared.show("已退出汽水音乐登录", kind: .success)
             }
         case nil:
             break
