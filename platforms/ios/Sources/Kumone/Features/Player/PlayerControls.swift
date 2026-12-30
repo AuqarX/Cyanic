@@ -610,12 +610,29 @@ struct CompactTransportControls: View {
     /// 整页 simultaneous TapGesture 已移除，见
     /// MelismaTransportControls 注释）。
     var onInteraction: (() -> Void)? = nil
-    /// 三键间距：iPhone 恒 48；iPad 双栏传更紧凑值。
+    /// 三键间距：iPhone 恒 48；iPad 横屏照 AM 量测传 66。
     var keySpacing: CGFloat = 48
+    /// 播放/跳曲字形尺寸（经典版字号）：默认 42/28；
+    /// iPad 横屏照 AM 量测传 38/39（跳曲字形约 43×24、
+    /// 播放字形约 34×38）。
+    var playSymbolSize: CGFloat = 42
+    var skipSymbolSize: CGFloat = 28
+    /// Melisma 跳曲字形舞台：默认 47；iPad 横屏传 65，
+    /// 使跳曲字形放大到 AM 量测宽约 43。
+    var melismaSkipStage: CGFloat = 47
 
-    init(onInteraction: (() -> Void)? = nil, keySpacing: CGFloat = 48) {
+    init(
+        onInteraction: (() -> Void)? = nil,
+        keySpacing: CGFloat = 48,
+        playSymbolSize: CGFloat = 42,
+        skipSymbolSize: CGFloat = 28,
+        melismaSkipStage: CGFloat = 47
+    ) {
         self.onInteraction = onInteraction
         self.keySpacing = keySpacing
+        self.playSymbolSize = playSymbolSize
+        self.skipSymbolSize = skipSymbolSize
+        self.melismaSkipStage = melismaSkipStage
     }
 
     var body: some View {
@@ -623,7 +640,12 @@ struct CompactTransportControls: View {
         // 三键换形变/接力控件，几何与下方经典版逐项一致；
         // 关闭回退经典字形。
         if settings.melismaControlsEnabled {
-            MelismaTransportControls(onInteraction: onInteraction, keySpacing: keySpacing)
+            MelismaTransportControls(
+                onInteraction: onInteraction,
+                keySpacing: keySpacing,
+                playSymbolSize: playSymbolSize,
+                melismaSkipStage: melismaSkipStage
+            )
         } else {
             classicTransportControls
         }
@@ -642,7 +664,7 @@ struct CompactTransportControls: View {
                 }
             } label: {
                 Image(systemName: player.isFMMode ? "trash" : "backward.fill")
-                    .font(.system(size: 28, weight: .semibold))
+                    .font(.system(size: skipSymbolSize, weight: .semibold))
                     .frame(width: 48, height: 52)
             }
             .accessibilityLabel(player.isFMMode ? "不喜欢" : "上一首")
@@ -652,7 +674,7 @@ struct CompactTransportControls: View {
                 PlayerService.shared.togglePlayPause()
             } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 42, weight: .bold))
+                    .font(.system(size: playSymbolSize, weight: .bold))
                     .contentTransition(.opacity)
                     .frame(width: 56, height: 56)
             }
@@ -663,7 +685,7 @@ struct CompactTransportControls: View {
                 PlayerService.shared.next()
             } label: {
                 Image(systemName: "forward.fill")
-                    .font(.system(size: 28, weight: .semibold))
+                    .font(.system(size: skipSymbolSize, weight: .semibold))
                     .frame(width: 48, height: 52)
             }
             .accessibilityLabel("下一首")
