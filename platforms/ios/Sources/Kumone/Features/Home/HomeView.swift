@@ -7,9 +7,14 @@ final class HomeViewModel {
     /// Shared so the loaded page survives sidebar switches (no skeleton flash).
     static let shared = HomeViewModel(preferredPlatform: .wy)
     static let txShared = HomeViewModel(preferredPlatform: .tx)
+    static let qsShared = HomeViewModel(preferredPlatform: .qs)
 
     static func forPlatform(_ platform: LXCatalogPlatform) -> HomeViewModel {
-        platform == .tx ? txShared : shared
+        switch platform {
+        case .tx: return txShared
+        case .qs: return qsShared
+        default: return shared
+        }
     }
 
     enum State: Equatable {
@@ -114,12 +119,12 @@ final class HomeViewModel {
     /// 搜索源平台）取网易云，与「音乐动态」的
     /// dynamicsPlatform 同一口径。
     var personalPlatform: LXCatalogPlatform {
-        activePlatform == .tx ? .tx : .wy
+        (activePlatform == .tx || activePlatform == .qs) ? activePlatform : .wy
     }
 
     static func personalPlatform(mode: HomeRecommendationMode,
                                  platform: LXCatalogPlatform) -> LXCatalogPlatform {
-        mode == .netease ? .wy : (platform == .tx ? .tx : .wy)
+        mode == .netease ? .wy : ((platform == .tx || platform == .qs) ? platform : .wy)
     }
     /// 部分分区加载失败时的页面提示（整页仍有内容时展示）。
     var lxSectionError: String?
@@ -309,9 +314,9 @@ final class HomeViewModel {
         // 自己平台的快照（tx 模型不走快照预热，等 load 落地），不读
         // 全局 homeRecommendationMode/Platform，避免另一平台的快照或
         // 平台状态串进本分区。
-        if preferredPlatform == .tx {
+        if preferredPlatform == .tx || preferredPlatform == .qs {
             activeMode = .lx
-            activePlatform = .tx
+            activePlatform = preferredPlatform!
             return
         }
         // 冷启动预热：上次会话的磁盘快照在首帧前直接上屏，
@@ -1280,7 +1285,7 @@ final class HomeViewModel {
                 generation: generation,
                 sections: platform == .wy
                     ? [.chartPreviews, .daily, .radar, .likedSimilar, .albums, .artists, .personal]
-                    : (platform == .tx
+                    : (platform == .tx || platform == .qs
                         ? [.chartPreviews, .daily, .radar, .likedSimilar, .albums, .artists, .personal]
                         : [.chartPreviews, .radar, .likedSimilar, .albums, .artists, .personal])
             ) { [weak self] in
@@ -3031,6 +3036,7 @@ struct HomeView: View {
         var platforms: [LXCatalogPlatform] = []
         if account.isLoggedIn { platforms.append(.wy) }
         if qqMusic.isLoggedIn { platforms.append(.tx) }
+        if OfficialCollectionsService.isLoggedIn(.qs) { platforms.append(.qs) }
         if platforms.isEmpty { platforms.append(.wy) }
         return platforms
     }
@@ -3050,13 +3056,21 @@ struct HomeView: View {
                                 .padding(.top, Theme.Spacing.xxl)
                                 .padding(.bottom, Theme.Spacing.md)
                         }
-                        HomePlatformSectionView(
-                            platform: platform,
-                            model: HomeViewModel.forPlatform(platform),
-                            width: proxy.size.width,
-                            showMacPicker: platform == visiblePlatforms.first,
-                            displayMode: .shelvesOnly
-                        )
+                        if platform == .qs {
+                            // 汽水首页定版（2026-12-31）：只要
+                            // Hero 板块（上方合并轨道）+ 官方
+                            // 听歌模式板块，专属推荐/喜爱/重温
+                            // 等货架板块不要。
+                            QishuiHomeModesView()
+                        } else {
+                            HomePlatformSectionView(
+                                platform: platform,
+                                model: HomeViewModel.forPlatform(platform),
+                                width: proxy.size.width,
+                                showMacPicker: platform == visiblePlatforms.first,
+                                displayMode: .shelvesOnly
+                            )
+                        }
                     }
                     PlayerClearanceSpacer()
                 }
@@ -5022,7 +5036,7 @@ private struct HomeRevisitFavoritesSection: View {
             }
         case .tx:
             loaded = await loadQQOfficialRevisitRecords()
-        case .kg, .kw, .aggregate:
+        case .qs, .kg, .kw, .aggregate:
             loaded = []
         }
 
