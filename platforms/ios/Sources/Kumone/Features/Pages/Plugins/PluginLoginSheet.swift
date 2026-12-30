@@ -26,6 +26,7 @@ enum PluginLoginRouting {
         switch platform {
         case .wy: return .netease
         case .tx: return .qq
+        case .qs: return .qishui
         case .aggregate, .kg, .kw: return nil
         }
     }
