@@ -6,14 +6,14 @@ nonisolated struct CyanicRankedCandidate: Sendable {
     let candidate: CyanicLyricCandidate
     /// 0 = true word-timed, 1 = partial word-timed,
     /// 2 = line-timed (or word coverage too low to trust).
-    let tier: Int
+    var tier: Int
     /// Word-timing coverage in 0...1: the lower of the
     /// syllable-line ratio and the syllable-character
     /// ratio over substantive lines.
     let coverage: Double
     let score: Double
     let substantiveLineCount: Int
-    let note: String
+    var note: String
 }
 
 /// Cyanic lyric ranking (fix175). Candidates are tiered
@@ -67,19 +67,61 @@ nonisolated enum CyanicLyricsRanking {
                 note: noteParts.joined(separator: " · ")
             ))
         }
-        ranked.sort { lhs, rhs in
-            if lhs.tier != rhs.tier { return lhs.tier < rhs.tier }
-            if lhs.score != rhs.score { return lhs.score > rhs.score }
-            return lhs.candidate.source.rawValue < rhs.candidate.source.rawValue
+        let sortRanked = { (list: inout [CyanicRankedCandidate]) in
+            list.sort { lhs, rhs in
+                if lhs.tier != rhs.tier { return lhs.tier < rhs.tier }
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.candidate.source.rawValue < rhs.candidate.source.rawValue
+            }
+        }
+        sortRanked(&ranked)
+        // Cross-source validation: a tier0 winner whose
+        // timeline systematically disagrees (>1.5s median)
+        // with two other sources that agree with each other
+        // is likely a wrong-version match; demote one tier
+        // and re-pick instead of trusting its coverage.
+        if let top = ranked.first, top.tier == 0, ranked.count >= 3 {
+            let offsets = ranked.dropFirst().compactMap {
+                medianLineOffset(from: top.candidate, to: $0.candidate)
+            }
+            let dissenting = offsets.filter { abs($0) > 1.5 }
+            if dissenting.count >= 2,
+               let low = dissenting.min(), let high = dissenting.max(),
+               high - low <= 0.5 {
+                ranked[0].tier = 1
+                ranked[0].note += " · 交叉验证偏差降档"
+                sortRanked(&ranked)
+            }
         }
         guard let best = ranked.first else {
             return (winner: nil, ranked: ranked)
         }
         let donor = candidates.first { $0.source == .netease }
-        let completedLines = completeLayers(
+        var completedLines = completeLayers(
             winner: best.candidate,
             neteaseDonor: donor
         )
+        // Whole-timeline offset correction: when at least
+        // two other sources agree the winner runs early or
+        // late by a consistent median amount, shift the
+        // winner onto the consensus timeline (capped at
+        // ±1s so a bad estimate can never wreck a good
+        // timeline). Sources disagreeing with each other
+        // (spread > 0.3s) leave the winner untouched.
+        let consensusOffsets = ranked.dropFirst().compactMap {
+            medianLineOffset(from: best.candidate, to: $0.candidate)
+        }.filter { abs($0) <= 1.0 }
+        if consensusOffsets.count >= 2,
+           let low = consensusOffsets.min(),
+           let high = consensusOffsets.max(),
+           high - low <= 0.3 {
+            let shift = median(consensusOffsets)
+            if abs(shift) >= 0.08 {
+                completedLines = completedLines.map {
+                    shiftedLine($0, by: shift)
+                }
+            }
+        }
         let winner = ResolvedLyrics(
             source: best.candidate.source,
             quality: quality(source: best.candidate.source, tier: best.tier),
@@ -165,6 +207,30 @@ nonisolated enum CyanicLyricsRanking {
         if substantiveLines.contains(where: { $0.hasRomanization }) {
             total += 1
         }
+        // First-line sanity: a first substantive line past
+        // 60s (or before zero) usually means a different
+        // intro/edit than the playing track.
+        if let first = substantiveLines.first,
+           first.time > 60 || first.time < 0 {
+            total -= 8
+        }
+        // Granularity penalty: coarse word chunks (many
+        // characters per syllable) highlight in jumps
+        // compared with true per-character timing.
+        var syllableCount = 0
+        var syllableCharacters = 0
+        for line in substantiveLines {
+            syllableCount += line.syllables.count
+            syllableCharacters += line.syllables.reduce(0) { partial, syllable in
+                partial + syllable.text.filter { !$0.isWhitespace }.count
+            }
+        }
+        if syllableCount > 0 {
+            let average = Double(syllableCharacters) / Double(syllableCount)
+            if average > 2.5 {
+                total -= min((average - 2.5) * 2, 4)
+            }
+        }
         return total
     }
 
@@ -201,6 +267,79 @@ nonisolated enum CyanicLyricsRanking {
         case .echoPlatform:
             return .fallback
         }
+    }
+
+    // MARK: - Cross-source timeline comparison
+
+    /// Median per-line time offset from one candidate to
+    /// another, aligning substantive lines by index.
+    /// Returns nil when the line counts diverge too much
+    /// to be the same edit, or too few lines align.
+    static func medianLineOffset(
+        from winner: CyanicLyricCandidate,
+        to other: CyanicLyricCandidate
+    ) -> Double? {
+        let winnerLines = winner.lines.filter { isSubstantiveLine($0.text) }
+        let otherLines = other.lines.filter { isSubstantiveLine($0.text) }
+        guard winnerLines.count >= 8, otherLines.count >= 8 else {
+            return nil
+        }
+        let ratio = Double(otherLines.count) / Double(winnerLines.count)
+        guard ratio >= 0.8, ratio <= 1.25 else { return nil }
+        let pairCount = min(winnerLines.count, otherLines.count)
+        var offsets: [Double] = []
+        for index in 0..<pairCount {
+            let offset = otherLines[index].time - winnerLines[index].time
+            if abs(offset) <= 2.0 {
+                offsets.append(offset)
+            }
+        }
+        guard offsets.count >= 8,
+              Double(offsets.count) >= Double(pairCount) * 0.6 else {
+            return nil
+        }
+        return median(offsets)
+    }
+
+    static func median(_ values: [Double]) -> Double {
+        let sorted = values.sorted()
+        guard !sorted.isEmpty else { return 0 }
+        let middle = sorted.count / 2
+        if sorted.count % 2 == 1 {
+            return sorted[middle]
+        }
+        return (sorted[middle - 1] + sorted[middle]) / 2
+    }
+
+    /// Shifts a line and every timed layer on it by the
+    /// consensus offset, clamped at zero.
+    private static func shiftedLine(
+        _ line: LyricLine,
+        by shift: Double
+    ) -> LyricLine {
+        func shiftedSyllables(_ syllables: [LyricSyllable]) -> [LyricSyllable] {
+            syllables.map { syllable in
+                LyricSyllable(
+                    text: syllable.text,
+                    startTime: max(syllable.startTime + shift, 0),
+                    endTime: max(syllable.endTime + shift, 0),
+                    ruby: syllable.ruby
+                )
+            }
+        }
+        return LyricLine(
+            id: line.id,
+            time: max(line.time + shift, 0),
+            duration: line.duration,
+            timingKind: line.timingKind,
+            text: line.text,
+            syllables: shiftedSyllables(line.syllables),
+            romanization: line.romanization,
+            romanizationSyllables: shiftedSyllables(line.romanizationSyllables),
+            translation: line.translation,
+            agent: line.agent,
+            backgroundVocal: line.backgroundVocal
+        )
     }
 
     // MARK: - Layer completion
