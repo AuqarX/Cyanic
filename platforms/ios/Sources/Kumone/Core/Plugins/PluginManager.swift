@@ -660,7 +660,8 @@ final class PluginManager: ObservableObject {
 
     // MARK: - Installing
 
-    /// Unpacks and checks a `.codaplugin` without installing it.
+    /// Unpacks and checks a plugin package (`.cyanicplugin` /
+    /// `.codaplugin`) without installing it.
     nonisolated func stage(_ data: Data, origin: InstalledPlugin.Origin, expectedSHA256: String? = nil) async throws -> StagedPlugin {
         if let expectedSHA256, !expectedSHA256.isEmpty {
             guard Data(SHA256.hash(data: data)).hexString == expectedSHA256.lowercased() else { throw InstallError.digestMismatch }
