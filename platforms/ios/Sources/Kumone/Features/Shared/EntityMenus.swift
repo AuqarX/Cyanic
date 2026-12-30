@@ -141,7 +141,7 @@ enum TrackMenuDestinations {
             return .lxAlbum(source: platform, id: albumID, name: name,
                             artistName: track.artists.first?.name ?? "",
                             coverURL: track.album.picUrl)
-        case .kg, .kw:
+        case .qs, .kg, .kw:
             let name = track.album.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { return nil }
             let albumID = [track.sourceMetadata["albumId"]]
@@ -163,7 +163,7 @@ enum TrackMenuDestinations {
         switch platform {
         case .wy:
             return artist.id > 0 ? .artist(artist.id, seedName: artist.name, seedAvatarURL: artist.picUrl?.resizedImageURL(512)) : nil
-        case .tx, .kg, .kw:
+        case .tx, .qs, .kg, .kw:
             return .lxArtist(source: platform, name: artist.name,
                              avatarURL: artist.picUrl,
                              artistID: artist.providerID
@@ -210,7 +210,7 @@ enum TrackRadio {
             }
             fetched = (try? await LXCatalogService.similarSongs(
                 track: seedTrack, limit: 30)) ?? []
-        case .tx:
+        case .tx, .qs:
             let batch = (try? await LXCatalogService.recommendedTracks(
                 platform: platform, limit: 30)) ?? []
             let seedArtists = Set(seed.artists.map(\.name))
