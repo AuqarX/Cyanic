@@ -57,7 +57,7 @@ struct PlatformGlyph: View {
         case .tx: return "PlatformGlyphTx"
         case .kg: return "PlatformGlyphKg"
         case .kw: return "PlatformGlyphKw"
-        case .aggregate: return nil
+        case .aggregate, .qs: return nil
         }
     }
 
@@ -69,7 +69,7 @@ struct PlatformGlyph: View {
         case .aggregate: return "square.stack.3d.up.fill"
         case .kg: return "music.quarternote.3"
         case .kw: return "waveform"
-        case .wy, .tx: return "music.note"
+        case .wy, .tx, .qs: return "music.note"
         }
     }
 }
@@ -93,8 +93,9 @@ struct PlatformMarkPlaceholder: View {
 extension LXCatalogPlatform {
     /// 平台切换入口：汇总不是真实平台，其余都可以选择。
     static var switcherCases: [LXCatalogPlatform] {
-        // 平台切换顺序（用户定版）：网易云、QQ。
-        [.wy, .tx]
+        // 平台切换顺序：网易云、QQ、汽水（第三登录平台，
+        // 插件未装/未登录时各面落明确空态）。
+        [.wy, .tx, .qs]
     }
 }
 
