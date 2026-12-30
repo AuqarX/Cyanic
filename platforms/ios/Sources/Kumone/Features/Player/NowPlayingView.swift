@@ -944,7 +944,8 @@ struct NowPlayingView: View {
                 // （此前只移条与三键，封面组右偏约 30pt）；
                 // 星星/••• 44pt 几何不变、只移位置。
                 padSplitArtwork(size: artworkSize)
-                    .offset(x: size.width > size.height ? -28 : 0)
+                    .offset(x: size.width > size.height ? -28 : 0,
+                        y: size.width > size.height ? -12 : 0)
 
                 CompactTrackHeader(
                     showsExpandedArtwork: true,
@@ -995,8 +996,13 @@ struct NowPlayingView: View {
                         )
                         CompactVolumeControl(onInteraction: { noteControlsInteraction() })
                         // 音量轨道长度已与 AM 一致，整体左移
-                        // 28 对齐图2端点（喇叭图标随行同移）。
-                        .offset(x: -28)
+                        // 28 对齐图2端点（喇叭图标随行同移）；
+                        // 横屏再上移 24 对齐 AM 音量行高
+                        // （量测 Cyanic 低约 31pt）。
+                        .offset(
+                            x: -28,
+                            y: size.width > size.height ? -24 : 0
+                        )
                     }
                 }
             }
@@ -1006,6 +1012,10 @@ struct NowPlayingView: View {
             if showsRightColumn {
                 padSplitLyrics
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // AM 量测：横屏歌词区左缘较 Cyanic
+                    // 左约 55pt，左移 40 靠拢（留列距
+                    // 防压封面组）；竖屏不动。
+                    .offset(x: size.width > size.height ? -40 : 0)
                     .transition(.opacity)
             }
         }
