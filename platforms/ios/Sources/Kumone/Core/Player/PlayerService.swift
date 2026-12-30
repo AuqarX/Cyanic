@@ -3447,6 +3447,12 @@ final class PlayerService {
     @ObservationIgnored private var qqServedOfficialQQ = false
     @ObservationIgnored private var qqStreamIsTrial = false
     @ObservationIgnored private var qqReportedSeconds: Int = 0
+    /// 汽水时长上报段上下文（三边同报）：起播捕获的
+    /// 汽水曲目（本平台直取/跨平台严格匹配/ID 映射
+    /// 缓存），段结算与 NCBL/QQ 并行独立记账。
+    @ObservationIgnored private var qishuiListeningTrack: Track?
+    @ObservationIgnored private var qishuiReportedSeconds: Int = 0
+    @ObservationIgnored private var qishuiContextMatchTask: Task<Void, Never>?
     /// Segments whose NCBL settle failed even after the silent
     /// retry. Each carries its own song payload, so a later flush
     /// can re-send it without touching the then-current session.
@@ -5447,7 +5453,7 @@ final class PlayerService {
                         fetched = try await fetchNetEaseAutoPlayTracks(
                             seed: seed, existing: existing, token: token,
                             source: &fetchSource, window: &windowCount)
-                    case .tx:
+                    case .tx, .qs:
                         if heartbeat == .tx {
                             // QQ 心动续拉（fix170，fix217 主路
                             // 切换）：id=99 猜你喜欢流优先
@@ -7968,6 +7974,10 @@ final class PlayerService {
         qqReportedSeconds = 0
         qqContextMatchTask?.cancel()
         qqContextMatchTask = nil
+        qishuiListeningTrack = nil
+        qishuiReportedSeconds = 0
+        qishuiContextMatchTask?.cancel()
+        qishuiContextMatchTask = nil
     }
 
     /// 起播捕获 QQ 上报上下文（fix170）：QQ 平台曲目
@@ -8125,6 +8135,94 @@ final class PlayerService {
         }
     }
 
+    /// 起播捕获汽水上报上下文（三边同报）：汽水曲目
+    /// 直接取其原生 ID；非汽水曲目且汽水已登录时，
+    /// 先查 ID 映射缓存（命中直接构造汽水曲目），
+    /// 未命中异步严格匹配同录音汽水曲目并写回缓存。
+    /// 匹配不上只报本平台（网易/QQ 照常），不编造。
+    private func captureQishuiListeningContext(track: Track) {
+        let platform = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
+        if ["qs", "qishui"].contains(platform) {
+            applyQishuiListeningContext(from: track, originalTrack: track)
+            return
+        }
+        guard OfficialCollectionsService.isLoggedIn(.qs) else { return }
+        let keys = CyanicLyricIDMapping.reportKeys(
+            source: track.source ?? track.sourceMetadata["source"],
+            songmid: track.sourceMetadata["songmid"],
+            numericID: track.id, title: track.name,
+            artist: track.artists.first?.name ?? "",
+            durationSeconds: max(0, track.durationMS / 1_000))
+        if let cachedID = CyanicLyricIDMapping.shared.qishuiID(forKeys: keys) {
+            var matched = track
+            var metadata = matched.sourceMetadata
+            metadata["songmid"] = cachedID
+            metadata["source"] = "qs"
+            metadata["plugin_source"] = "qishui"
+            matched = matched.withSource("qs", metadata: metadata)
+            applyQishuiListeningContext(from: matched, originalTrack: track)
+            return
+        }
+        qishuiContextMatchTask?.cancel()
+        let playbackKey = track.playbackKey
+        qishuiContextMatchTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: TrackChangeSlice.scrobbleStart)
+            guard !Task.isCancelled, let self,
+                  self.currentTrack?.playbackKey == playbackKey,
+                  self.qishuiListeningTrack == nil else { return }
+            guard let matched = await LXCatalogService.matchingTrack(track, on: "qs")
+            else { return }
+            guard !Task.isCancelled,
+                  self.currentTrack?.playbackKey == playbackKey,
+                  self.qishuiListeningTrack == nil else { return }
+            if let qishuiID = matched.sourceMetadata["songmid"],
+               !qishuiID.isEmpty {
+                CyanicLyricIDMapping.shared.recordQishuiID(qishuiID, forKeys: keys)
+            }
+            self.applyQishuiListeningContext(from: matched, originalTrack: track)
+        }
+    }
+
+    private func applyQishuiListeningContext(from qishuiTrack: Track,
+                                             originalTrack: Track) {
+        let trackID = (qishuiTrack.sourceMetadata["songmid"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trackID.isEmpty else { return }
+        // 同曲只刷新曲目不清账（与 QQ 同口径防双计）。
+        if qishuiListeningTrack?.sourceMetadata["songmid"] != trackID {
+            qishuiReportedSeconds = 0
+        }
+        qishuiListeningTrack = qishuiTrack
+        _ = originalTrack
+    }
+
+    /// 段结算分发汽水上报：增量秒数、段 ID 新生成，
+    /// 上报器内部待补/退避/去重，失败不阻塞播放链。
+    private func dispatchQishuiSegment(cappedPlayed: Int,
+                                       minimumSegment: Int,
+                                       completed: Bool) {
+        guard let qishuiTrack = qishuiListeningTrack else { return }
+        let segmentSeconds = cappedPlayed - qishuiReportedSeconds
+        guard segmentSeconds >= minimumSegment else { return }
+        let firstForSession = qishuiReportedSeconds == 0
+        qishuiReportedSeconds += segmentSeconds
+        let trackID = qishuiTrack.sourceMetadata["songmid"] ?? ""
+        guard !trackID.isEmpty else { return }
+        let segment = QishuiReportSegment(
+            id: UUID(), trackID: trackID, title: qishuiTrack.name,
+            artistNames: qishuiTrack.artists.map(\.name),
+            albumName: qishuiTrack.album.name,
+            albumID: qishuiTrack.sourceMetadata["albumId"],
+            coverURL: qishuiTrack.album.picUrl,
+            durationSeconds: max(0, qishuiTrack.durationMS / 1_000),
+            seconds: segmentSeconds, completed: completed,
+            firstForSession: firstForSession, startSent: false,
+            queuedAt: Date(), attemptCount: 0, nextAttemptAt: .distantPast)
+        Task {
+            await QishuiDurationReporter.shared.reportSegment(segment)
+        }
+    }
+
     private func updateListeningTime() {
         let now = ProcessInfo.processInfo.systemUptime
         if let anchor = listeningAnchor {
@@ -8139,6 +8237,7 @@ final class PlayerService {
         // QQ 上报上下文独立于网易云登录门捕获（fix170）：
         // 只登录 QQ 时 QQ 段照常上报。
         captureQQListeningContext(track: track)
+        captureQishuiListeningContext(track: track)
         guard AccountStore.shared.isLoggedIn else {
             ListeningSyncStore.shared.markSignedOut()
             return
@@ -8297,6 +8396,7 @@ final class PlayerService {
             }
         }
         await QQDurationReporter.shared.flushPendingForTail(deadline: deadline)
+        await QishuiDurationReporter.shared.flushPendingForTail(deadline: deadline)
         // fix223 B2 merge: when this flush accepted a
         // segment, its readback fetches the weekly
         // ranking and applies it to the account page
@@ -8664,6 +8764,10 @@ final class PlayerService {
         // QQ 上报不被网易云额度耗尽连带跳过。
         dispatchQQSegment(cappedPlayed: cappedPlayed,
                           minimumSegment: minimumSegment, completed: completed)
+        // 汽水段分发（三边同报）：与 QQ 同位置，
+        // 不被网易云每日额度门连带跳过。
+        dispatchQishuiSegment(cappedPlayed: cappedPlayed,
+                              minimumSegment: minimumSegment, completed: completed)
         // 官方每日收听时长上限 24 小时：本段按今日剩余额度截断，
         // 额度耗尽则整段不报（只记诊断日志，不阻塞播放）。
         let dailyAllowance = Self.dailyReportedSecondsLimit - dailyReportedSeconds()
