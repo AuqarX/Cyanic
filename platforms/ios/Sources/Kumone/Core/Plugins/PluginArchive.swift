@@ -5,16 +5,26 @@
 // 按字面移植，仅做 Cyanic 命名/目录/日志适配。Coda 以 AGPL-3.0 发布，
 // 本文件保留该许可声明；分发时须遵守 AGPL-3.0（保留声明、源码可得）。
 //
-// `.codaplugin` 包格式与作者签名文件 `coda.sig.json` 按包格式原样保留。
+// 插件包扩展名 `.cyanicplugin` 与 `.codaplugin` 等价（同为 zip 包格式），
+// 作者签名文件 `coda.sig.json` 按包格式原样保留。
 
 import CryptoKit
 import Foundation
 import zlib
 
-/// Reads `.codaplugin` packages (zip, stored or deflated entries) without any
+/// Reads plugin packages (`.cyanicplugin` / `.codaplugin`, zip with stored
+/// or deflated entries) without any
 /// third-party code, and digests an unpacked plugin the same way on every
 /// device, so approval and author signatures do not depend on how it was zipped.
 enum PluginArchive {
+    /// 接受的插件包扩展名：Cyanic 自家源用 `.cyanicplugin`，
+    /// 其他源的 `.codaplugin` 保留兼容，两者包格式相同。
+    static let packageExtensions: Set<String> = ["cyanicplugin", "codaplugin"]
+
+    static func isPluginPackage(_ url: URL) -> Bool {
+        packageExtensions.contains(url.pathExtension.lowercased())
+    }
+
     static let sizeLimit = 32 * 1024 * 1024
     static let signatureFile = "coda.sig.json"
 
