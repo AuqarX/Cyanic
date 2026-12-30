@@ -153,8 +153,7 @@ struct QishuiHomeModesView: View {
                             VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                                 CachedAsyncImage(
                                     url: radio.coverURL?.resizedImageURL(384),
-                                    animated: false, maxPixelSize: 384,
-                                    contentMode: .fill)
+                                    maxPixelSize: 384)
                                     .frame(width: 128, height: 128)
                                     .clipShape(RoundedRectangle(
                                         cornerRadius: Theme.Radius.card,
@@ -218,7 +217,7 @@ struct QishuiHomeModesView: View {
             let page = try await plugin.sceneFeed(request)
             guard !page.songs.isEmpty else {
                 FeedbackCenter.shared.show(
-                    "「\(scene.title)」暂时没有可播放歌曲", kind: .warning)
+                    "「\(scene.title)」暂时没有可播放歌曲", kind: .failure)
                 return
             }
             PlayerService.shared.play(
@@ -226,7 +225,7 @@ struct QishuiHomeModesView: View {
         } catch {
             FeedbackCenter.shared.show(
                 "「\(scene.title)」取流失败：\(error.localizedDescription)",
-                kind: .warning)
+                kind: .failure)
         }
     }
 
@@ -240,7 +239,7 @@ struct QishuiHomeModesView: View {
                 source: .qs, id: String(radio.id))
             guard !detail.tracks.isEmpty else {
                 FeedbackCenter.shared.show(
-                    "电台「\(radio.name)」暂时没有可播放歌曲", kind: .warning)
+                    "电台「\(radio.name)」暂时没有可播放歌曲", kind: .failure)
                 return
             }
             PlayerService.shared.play(
@@ -248,7 +247,7 @@ struct QishuiHomeModesView: View {
         } catch {
             FeedbackCenter.shared.show(
                 "电台「\(radio.name)」取流失败：\(error.localizedDescription)",
-                kind: .warning)
+                kind: .failure)
         }
     }
 }
