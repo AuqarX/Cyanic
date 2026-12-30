@@ -106,7 +106,8 @@ enum OfficialShareLinkBuilder {
             case .artist:
                 return URL(string: "https://www.kuwo.cn/singer_detail/\(trimmed)/")
             }
-        case .aggregate:
+        case .qs, .aggregate:
+            // 汽水官方分享链接形态未核实：诚实降级文本，不编链接。
             return nil
         }
     }
