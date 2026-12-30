@@ -43,6 +43,7 @@ decode "PlatformGlyphWy" "$ASSETS/PlatformGlyphWy.imageset/PlatformGlyphWy.png" 
 decode "PlatformGlyphTx" "$ASSETS/PlatformGlyphTx.imageset/PlatformGlyphTx.png" "6e16930c45f431abce66de9e7631c2659169852a35dadbd601408caf16ea7619"
 decode "PlatformGlyphKg" "$ASSETS/PlatformGlyphKg.imageset/PlatformGlyphKg.png" "d55a18eec5ad3aba009858393d0a72aa0099ceef7709333a32d33a0549badcb9"
 decode "PlatformGlyphKw" "$ASSETS/PlatformGlyphKw.imageset/PlatformGlyphKw.png" "95544a73e1f87ce9334116a17c196106c9cdbf3a3dcfc08df26c91bf3cba9b00"
+decode "PlatformGlyphQs" "$ASSETS/PlatformGlyphQs.imageset/PlatformGlyphQs.png" "be86d34e1c5546aab4f45b968cca859e54c7166c35d65315c06a6d80d5372f67"
 
 # fix192: the home-screen widget extension carries its own copy of
 # the platform glyphs (extension bundles cannot read the app asset
@@ -52,6 +53,7 @@ decode "PlatformGlyphWy" "$WIDGET_ASSETS/PlatformGlyphWy.imageset/PlatformGlyphW
 decode "PlatformGlyphTx" "$WIDGET_ASSETS/PlatformGlyphTx.imageset/PlatformGlyphTx.png" "6e16930c45f431abce66de9e7631c2659169852a35dadbd601408caf16ea7619"
 decode "PlatformGlyphKg" "$WIDGET_ASSETS/PlatformGlyphKg.imageset/PlatformGlyphKg.png" "d55a18eec5ad3aba009858393d0a72aa0099ceef7709333a32d33a0549badcb9"
 decode "PlatformGlyphKw" "$WIDGET_ASSETS/PlatformGlyphKw.imageset/PlatformGlyphKw.png" "95544a73e1f87ce9334116a17c196106c9cdbf3a3dcfc08df26c91bf3cba9b00"
+decode "PlatformGlyphQs" "$WIDGET_ASSETS/PlatformGlyphQs.imageset/PlatformGlyphQs.png" "be86d34e1c5546aab4f45b968cca859e54c7166c35d65315c06a6d80d5372f67"
 
 # Lyrics translation toggle glyphs (192 white-on-transparent template, fix242
 # images extracted from the user's reference screenshot; filled =
