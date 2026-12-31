@@ -2403,7 +2403,9 @@ final class HomeViewModel {
             for chart in charts {
                 group.addTask {
                     let bareID = chart.id.hasPrefix("top:") ? String(chart.id.dropFirst(4)) : chart.id
-                    let detail = try? await LXCatalogService.toplistDetail(source: platform, id: bareID)
+                    let detail = platform == .qs
+                        ? try? await LXCatalogService.playlistDetail(source: .qs, id: bareID)
+                        : try? await LXCatalogService.toplistDetail(source: platform, id: bareID)
                     return (chart.id, detail?.tracks ?? [])
                 }
             }
