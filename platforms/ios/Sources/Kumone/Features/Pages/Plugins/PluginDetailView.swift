@@ -29,6 +29,10 @@ struct PluginDetailView: View {
                     headerCard(plugin)
                     sourcesCard(plugin)
                     permissionsCard(plugin)
+                    if plugin.id == MusicProvider.qishui.rawValue
+                        || plugin.manifest.sources.contains(where: { $0.id == MusicProvider.qishui.rawValue }) {
+                        QishuiFingerprintCard()
+                    }
                     originCard(plugin)
                     logsCard(plugin)
                     dangerCard(plugin)
@@ -469,5 +473,102 @@ struct PluginDetailView: View {
         #else
         Color.clear
         #endif
+    }
+}
+
+
+/// 汽水插件详情页指纹填写块（宿主侧，插件清单无
+/// settings 字段）：与设置页指纹页共用
+/// QishuiFingerprintStore，保存即同步写入插件
+/// storage `reportFingerprint`，两处填写互相同步。
+private struct QishuiFingerprintCard: View {
+    @State private var deviceID = QishuiFingerprintStore.deviceID
+    @State private var installID = QishuiFingerprintStore.installID
+    @State private var savedNote: String?
+    @FocusState private var focused: Bool
+
+    private var bothValid: Bool {
+        QishuiFingerprintStore.isValid(deviceID)
+            && QishuiFingerprintStore.isValid(installID)
+    }
+
+    var body: some View {
+        PluginSectionCard(title: "汽水指纹") {
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                field(title: "device_id", text: $deviceID)
+                field(title: "install_id（iid）", text: $installID)
+                Text("真机指纹由 PC 官方客户端抓包获取（device_id 与 install_id 各 16 位数字），手机端抓不了。未填写时听歌时长上报可能不入账。")
+                    .font(AppFont.font(.footnote))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let savedNote {
+                    Text(savedNote)
+                        .font(AppFont.font(.footnote))
+                        .foregroundStyle(.secondary)
+                }
+                Button {
+                    focused = false
+                    let synced = QishuiFingerprintStore.save(
+                        deviceID: deviceID, installID: installID)
+                    savedNote = synced
+                        ? "已保存并同步写入汽水插件。"
+                        : "已保存到本机，插件启用后保存一次即同步。"
+                    FeedbackCenter.shared.show("汽水指纹已保存", kind: .success)
+                } label: {
+                    Text("保存")
+                        .font(AppFont.font(.body, weight: .semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!bothValid)
+            }
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.vertical, Theme.Spacing.xxl)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        #if os(iOS)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") { focused = false }
+            }
+        }
+        #endif
+    }
+
+    private func field(title: String, text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            HStack {
+                Text(title)
+                    .font(AppFont.font(.subheadline, weight: .medium))
+                Spacer()
+                Text("\(text.wrappedValue.count)/16")
+                    .font(AppFont.font(.caption))
+                    .foregroundStyle(
+                        QishuiFingerprintStore.isValid(text.wrappedValue)
+                            ? Theme.accent : .secondary)
+            }
+            TextField("16 位数字", text: text)
+                .font(AppFont.font(.body))
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .keyboardType(.numberPad)
+                .textContentType(.oneTimeCode)
+                #endif
+                .focused($focused)
+                .padding(.horizontal, Theme.Spacing.md)
+                .frame(minHeight: 44)
+                .background(
+                    Color.primary.opacity(0.06),
+                    in: RoundedRectangle(
+                        cornerRadius: Theme.Radius.standard,
+                        style: .continuous))
+                .onChange(of: text.wrappedValue) { _, newValue in
+                    let cleaned = QishuiFingerprintStore.sanitized(newValue)
+                    if cleaned != newValue {
+                        text.wrappedValue = cleaned
+                    }
+                }
+        }
     }
 }
