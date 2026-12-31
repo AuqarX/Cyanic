@@ -4647,19 +4647,23 @@ private struct HomePlatformSectionView: View {
         // 流），听完由播放链续拉下一批；不再本地
         // 拼凑红心+相似队列。酷狗/酷我无官方个性化
         // 流能力，维持既有本地种子队列。
-        if model.activePlatform == .tx {
-            guard QQMusicSessionStore.shared.isLoggedIn else {
-                FeedbackCenter.shared.show(String(localized: "登录 QQ 后即可使用心动模式"), kind: .failure)
+        if model.activePlatform == .tx || model.activePlatform == .qs {
+            let platform = model.activePlatform
+            let loggedIn = platform == .tx
+                ? QQMusicSessionStore.shared.isLoggedIn
+                : OfficialCollectionsService.isLoggedIn(.qs)
+            guard loggedIn else {
+                FeedbackCenter.shared.show(String(localized: platform == .tx ? "登录 QQ 后即可使用心动模式" : "登录汽水音乐后即可使用心动模式"), kind: .failure)
                 return
             }
             Task {
                 do {
-                    let tracks = try await LXCatalogService.immersiveStreamTracks(platform: .tx)
+                    let tracks = try await LXCatalogService.immersiveStreamTracks(platform: platform)
                     guard !tracks.isEmpty else {
                         FeedbackCenter.shared.show(String(localized: "心动模式暂时不可用"), kind: .failure)
                         return
                     }
-                    player.play(tracks: tracks, source: .none, context: .qqHeartbeat)
+                    player.play(tracks: tracks, source: .none, context: platform == .tx ? .qqHeartbeat : .heartbeat)
                     FeedbackCenter.shared.show(String(localized: "已开启心动模式"), kind: .success)
                 } catch {
                     FeedbackCenter.shared.show(error.localizedDescription, kind: .failure)
