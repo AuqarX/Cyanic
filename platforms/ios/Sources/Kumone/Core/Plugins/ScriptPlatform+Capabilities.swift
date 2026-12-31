@@ -770,6 +770,10 @@ extension ScriptPlatform {
         let hot = value["hotComments"].map {
             PluginModelBridge.items($0).compactMap { bridge.comment($0) }
         } ?? (sort == .hot ? comments : [])
+        DiagnosticLogStore.shared.append(level: .info, category: "评论",
+            message: "插件评论已返回",
+            detail: "歌曲《\(track.name)》sort=\(sort.rawValue) count=\(comments.count) total=\(value["total"]?.int ?? comments.count)",
+            runCategory: .network)
         return PluginCommentsPage(
             comments: comments,
             hotComments: hot,
@@ -899,10 +903,23 @@ extension ScriptPlatform {
     /// card's numbers; absent statistics stay 0, shown as 「—」).
     func enrichedSessionProfile() async -> UserProfile? {
         guard let profile = sessionProfile else { return nil }
-        guard has("coda.stats@1", "getProfileStatistics"),
-              let stats = try? await profileStatistics(userID: activeUserID) else {
+        guard has("coda.stats@1", "getProfileStatistics") else {
+            DiagnosticLogStore.shared.append(level: .warning, category: "账号卡",
+                message: "关注/粉丝未取", detail: "插件未声明 coda.stats@1/getProfileStatistics", runCategory: .network)
             return profile
         }
+        let stats: PluginProfileStatistics
+        do {
+            stats = try await profileStatistics(userID: activeUserID)
+        } catch {
+            DiagnosticLogStore.shared.append(level: .warning, category: "账号卡",
+                message: "关注/粉丝取数失败", detail: "error=\(error.localizedDescription)", runCategory: .network)
+            return profile
+        }
+        DiagnosticLogStore.shared.append(level: .info, category: "账号卡",
+            message: "关注/粉丝已取",
+            detail: "follows=\(stats.follows.map(String.init) ?? "无") followeds=\(stats.followeds.map(String.init) ?? "无")（无=官方字段缺失，显示—）",
+            runCategory: .network)
         return UserProfile(
             userId: profile.userId,
             nickname: profile.nickname,
@@ -947,8 +964,22 @@ extension ScriptPlatform {
     }
 
     func recentPlay(_ track: Track) async {
-        guard has("reports@1", "recentPlay"), hasSession else { return }
-        _ = try? await call("reports@1", "recentPlay", bridge.json(track))
+        guard has("reports@1", "recentPlay"), hasSession else {
+            DiagnosticLogStore.shared.append(level: .warning, category: "最近播放",
+                message: "汽水最近播放未调用",
+                detail: "歌曲《\(track.name)》hasCapability=\(has("reports@1", "recentPlay")) hasSession=\(hasSession)",
+                runCategory: .network)
+            return
+        }
+        do {
+            _ = try await call("reports@1", "recentPlay", bridge.json(track))
+            DiagnosticLogStore.shared.append(level: .info, category: "最近播放",
+                message: "汽水最近播放已写入", detail: "歌曲《\(track.name)》", runCategory: .network)
+        } catch {
+            DiagnosticLogStore.shared.append(level: .warning, category: "最近播放",
+                message: "汽水最近播放写入失败",
+                detail: "歌曲《\(track.name)》error=\(error.localizedDescription)", runCategory: .network)
+        }
     }
 }
 
