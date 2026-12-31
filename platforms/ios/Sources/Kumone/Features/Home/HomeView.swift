@@ -2432,7 +2432,7 @@ final class HomeViewModel {
         lxChartPreviews = lxChartPreviews.merging(
             fetched.mapValues { Array($0.prefix(Self.chartPreviewCount)) }) { _, new in new }
         LXCatalogService.logSection(platform, page: "推荐", section: "排行榜预览",
-            endpoint: "musicToplist.ToplistInfoServer/GetDetail",
+            endpoint: platform == .qs ? "插件 catalog@1/getPlaylistDetail(汽水榜单)" : "musicToplist.ToplistInfoServer/GetDetail",
             count: fetched.values.reduce(0) { $0 + min($1.count, Self.chartPreviewCount) })
         if let newSongChart = charts.first(where: { $0.name.contains("新歌") }),
            let tracks = fetched[newSongChart.id], !tracks.isEmpty {
@@ -2473,7 +2473,7 @@ final class HomeViewModel {
             !NotInterestedStore.shared.isPlaylistFiltered(platform: $0.source, id: $0.id)
         }, by: \.compositeKey), lxHotPlaylists)
         LXCatalogService.logSection(platform, page: "推荐", section: "最新歌单",
-            endpoint: "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=\(hotPage))",
+            endpoint: platform == .qs ? "插件 coda.browse@1/getCategoryPlaylists(全部,new,page=\(hotPage))" : "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=\(hotPage))",
             count: lxHotPlaylists.count)
         return failures
     }
