@@ -1924,13 +1924,12 @@ struct DiscoverView: View {
             refreshFavoriteSnapshots()
             await loadDynamics(force: dynamics.isEmpty)
         }
-        .onChange(of: wyHome.toplists) { _, _ in refreshChartCaches() }
-        .onChange(of: wyHome.chartPreviews) { _, _ in refreshChartCaches() }
-        .onChange(of: txHome.lxToplists) { _, _ in refreshChartCaches() }
-        .onChange(of: txHome.lxChartPreviews) { _, _ in refreshChartCaches() }
-        .onChange(of: qsHome.lxToplists) { _, _ in refreshChartCaches() }
-        .onChange(of: qsHome.lxChartPreviews) { _, _ in refreshChartCaches() }
-        .onChange(of: notInterested.playlistKeys) { _, _ in refreshChartCaches() }
+        .modifier(ChartCacheRefreshModifier(
+            wyToplists: wyHome.toplists, wyPreviews: wyHome.chartPreviews,
+            txToplists: txHome.lxToplists, txPreviews: txHome.lxChartPreviews,
+            qsToplists: qsHome.lxToplists, qsPreviews: qsHome.lxChartPreviews,
+            playlistKeys: notInterested.playlistKeys,
+            refresh: { refreshChartCaches() }))
         .onChange(of: model.contentGeneration) { _, _ in
             refreshFavoriteSnapshots()
             prefetchPlazaCovers()
@@ -3354,5 +3353,31 @@ struct ToplistsView: View {
         }
         hasLoaded = true
         isLoading = false
+    }
+}
+
+
+/// 榜单缓存刷新观察拆分（#442 类型检查超时修复）：
+/// 七路 onChange 从 DiscoverView.body 长链移出，
+/// body 表达式分段推断。
+private struct ChartCacheRefreshModifier: ViewModifier {
+    let wyToplists: [ToplistItem]
+    let wyPreviews: [Int: [Track]]
+    let txToplists: [LXPlaylistSummary]
+    let txPreviews: [String: [Track]]
+    let qsToplists: [LXPlaylistSummary]
+    let qsPreviews: [String: [Track]]
+    let playlistKeys: Set<String>
+    let refresh: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: wyToplists) { _, _ in refresh() }
+            .onChange(of: wyPreviews) { _, _ in refresh() }
+            .onChange(of: txToplists) { _, _ in refresh() }
+            .onChange(of: txPreviews) { _, _ in refresh() }
+            .onChange(of: qsToplists) { _, _ in refresh() }
+            .onChange(of: qsPreviews) { _, _ in refresh() }
+            .onChange(of: playlistKeys) { _, _ in refresh() }
     }
 }
