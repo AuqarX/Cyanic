@@ -7852,6 +7852,25 @@ final class PlayerService {
         let requestID = UUID()
         lyricsRequestID = requestID
         let sourceKey = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
+        // Qishui tracks: plugin word-timed (KRC) lyrics by
+        // exact track ID first, before the five-source race.
+        if sourceKey == "qs" || sourceKey == "qishui",
+           AppSettings.shared.lyricsSourcePreference == .automatic,
+           let native = try? await LXCatalogService.nativeLyrics(for: track) {
+            let lines = EchoPlatformLyricsFallback.parse(native: native)
+            if !lines.isEmpty, !Task.isCancelled, generation == resolveGeneration,
+               currentTrack?.playbackKey == track.playbackKey {
+                lyricsStore.publishExternal(
+                    lines: lines, plainText: nil, source: .echoPlatform,
+                    songID: track.id)
+                updateSystemLyric()
+                #if os(iOS)
+                fetchLyricArtwork(for: track)
+                writeLyricsSidecarIfCached(track: track, lines: lines)
+                #endif
+                return
+            }
+        }
         var neteaseID: Int? = ["wy", "netease", "163", ""].contains(sourceKey) ? track.id : nil
         if neteaseID == nil {
             neteaseID = await LXCatalogService.matchingTrack(track, on: "wy")?.id
