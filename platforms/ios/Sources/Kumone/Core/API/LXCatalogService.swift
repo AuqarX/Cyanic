@@ -499,8 +499,14 @@ enum LXCatalogService {
                         track(fromProviderSong: $0, platform: platform)
                     }
                     if !candidates.isEmpty {
-                        return NeteaseTrackMatcher.bestCandidate(
+                        let best = NeteaseTrackMatcher.bestCandidate(
                             for: sourceTrack, in: candidates)
+                        DiagnosticLogStore.shared.append(
+                            level: best == nil ? .warning : .info, category: "跨平台匹配",
+                            message: best == nil ? "严格匹配未命中" : "严格匹配命中",
+                            detail: "歌曲《\(sourceTrack.name)》→ \(platform.displayName) 候选 \(candidates.count) 首\(best == nil ? "，无同录音候选（歌名/歌手/时长/版本门槛），该平台腿不报" : "")",
+                            runCategory: .network)
+                        return best
                     }
                 } catch is CancellationError {
                     return nil
@@ -1151,6 +1157,11 @@ enum LXCatalogService {
                 provider: provider, song: providerSong(for: track, provider: provider)) else {
                 throw LXCatalogError.platformUnavailable
             }
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "逐字歌词",
+                message: "\(platform.displayName)插件歌词已返回",
+                detail: "歌曲《\(track.name)》逐行 \(response.lrc?.lyric?.count ?? 0) 字 逐字 \(response.yrc?.lyric?.count ?? 0) 字",
+                runCategory: .network)
             guard response.lrc?.lyric?.isEmpty == false || response.yrc?.lyric?.isEmpty == false else {
                 throw LXCatalogError.invalidResponse
             }
@@ -1399,7 +1410,7 @@ enum LXCatalogService {
                                       preferNewest: Bool = false)
         async throws -> (playlists: [LXPlaylistSummary], searchFallback: Bool) {
         let effectivePage = page
-        if platform == .wy || platform == .tx {
+        if platform == .wy || platform == .tx || platform == .qs {
             guard await pluginPlatform(for: platform) != nil else {
                 throw LXCatalogError.platformUnavailable
             }
