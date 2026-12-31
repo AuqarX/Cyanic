@@ -41,6 +41,7 @@ struct AccountSyncView: View {
     /// 冷启动 bootstrap 的翻转不误报。
     @State private var neteaseLoginArmed = false
     @State private var qqLoginArmed = false
+    @State private var qishuiReportEnabled = QishuiDurationReporter.shared.isEnabled
     @State private var logoutTarget: LogoutTarget?
 
     /// 「平台账号」分区内各平台的退出登录确认目标。
@@ -72,13 +73,16 @@ struct AccountSyncView: View {
                 // 的更新检查保留（网易云经 refreshLibrary
                 // 的镜像同步、QQ 经歌单货架打开时的
                 // refreshMirrored），本页不再有选择入口。
-                if account.isLoggedIn || qqMusic.isLoggedIn {
+                if account.isLoggedIn || qqMusic.isLoggedIn || OfficialCollectionsService.isLoggedIn(.qs) {
                     listeningSyncHeading
                     if account.isLoggedIn {
                         syncCard
                     }
                     if qqMusic.isLoggedIn {
                         qqSyncCard
+                    }
+                    if OfficialCollectionsService.isLoggedIn(.qs) {
+                        qishuiSyncCard
                     }
                 }
 
@@ -90,7 +94,7 @@ struct AccountSyncView: View {
         .background { accountPageFill.ignoresSafeArea() }
         .navigationTitle("账号同步")
         .toolbar {
-            if account.isLoggedIn || qqMusic.isLoggedIn {
+            if account.isLoggedIn || qqMusic.isLoggedIn || OfficialCollectionsService.isLoggedIn(.qs) {
                 #if os(iOS)
                 ToolbarItem(placement: .navigationBarTrailing) { refreshToolbarButton }
                 #else
@@ -98,8 +102,8 @@ struct AccountSyncView: View {
                 #endif
             }
         }
-        .task(id: "\(account.isLoggedIn)-\(qqMusic.isLoggedIn)") {
-            if account.isLoggedIn || qqMusic.isLoggedIn { await refresh() }
+        .task(id: "\(account.isLoggedIn)-\(qqMusic.isLoggedIn)-\(OfficialCollectionsService.isLoggedIn(.qs))") {
+            if account.isLoggedIn || qqMusic.isLoggedIn || OfficialCollectionsService.isLoggedIn(.qs) { await refresh() }
         }
         // 登录成功反馈只在本页发起过登录时庆祝：冷启动
         // bootstrap 补齐登录态的翻转不误报。
@@ -432,6 +436,44 @@ struct AccountSyncView: View {
                 .foregroundStyle(.secondary)
 
             if let date = snap.lastSyncedAt {
+                Text("最近上报 " + sharedRelativeDateFormatter.localizedString(for: date, relativeTo: .now))
+                    .font(AppFont.font(.caption2))
+                    .foregroundStyle(.tertiary)
+            } else {
+                Text("播放达到有效时长后会自动上报")
+                    .font(AppFont.font(.caption2))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(Theme.Spacing.page)
+        .background(accountCardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
+    }
+
+    private var qishuiSyncCard: some View {
+        let reporter = QishuiDurationReporter.shared
+        return VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
+            HStack(spacing: Theme.Spacing.sm) {
+                PlatformGlyph(platform: .qs, size: 14)
+                    .foregroundStyle(.primary)
+                Text("汽水音乐")
+                    .font(AppFont.font(.subheadline, weight: .semibold))
+                Spacer()
+                Toggle("听歌时长上报", isOn: $qishuiReportEnabled)
+                    .labelsHidden()
+                    .onChange(of: qishuiReportEnabled) { _, on in
+                        reporter.isEnabled = on
+                        if on { Task { await reporter.flushPendingForTail(deadline: nil) } }
+                    }
+            }
+            HStack(spacing: Theme.Spacing.lg) {
+                syncMetric(title: "今日已上报", value: Self.formatSyncDuration(reporter.todaySeconds))
+                syncMetric(title: "本机累计", value: Self.formatSyncDuration(reporter.totalSeconds))
+                syncMetric(title: "状态", value: qishuiReportEnabled ? "已连接" : "已暂停")
+            }
+            Text("任一平台听歌匹配同曲时，汽水与网易云、QQ 三边同时上报。指纹\(QishuiFingerprintStore.isComplete ? "已填" : "未填，未填可能不入账（设置里填写）")；待补 \(reporter.pendingCount) 段。官方总时长以汽水 App 为准。")
+                .font(AppFont.font(.caption))
+                .foregroundStyle(.secondary)
+            if let date = reporter.lastReportedAt {
                 Text("最近上报 " + sharedRelativeDateFormatter.localizedString(for: date, relativeTo: .now))
                     .font(AppFont.font(.caption2))
                     .foregroundStyle(.tertiary)
