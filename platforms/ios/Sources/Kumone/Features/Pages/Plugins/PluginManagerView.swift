@@ -667,7 +667,7 @@ struct PluginIndexesView: View {
             .layoutPriority(1)
             .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
             .contentShape(Rectangle())
-            .disabled(isWorking || entryActionTitle(entry) == "已安装")
+            .disabled(isWorking)
         }
         .padding(.horizontal, Theme.Spacing.page)
         .padding(.vertical, Theme.Spacing.xxl)
@@ -676,7 +676,9 @@ struct PluginIndexesView: View {
 
     private func entryActionTitle(_ entry: PluginIndex.Entry) -> String {
         guard let installed = manager.plugin(entry.id) else { return "安装" }
-        if installed.manifest.version == entry.version { return "已安装" }
+        // 同版本包内容可已更新（sha 变化）：允许重装覆盖，
+        // 否则旧包能力缺失时无入口更新。
+        if installed.manifest.version == entry.version { return "重装" }
         return "更新"
     }
 
