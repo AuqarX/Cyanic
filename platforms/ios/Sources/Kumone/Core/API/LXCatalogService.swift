@@ -4393,6 +4393,32 @@ extension LXCatalogService {
     /// 个性化连续流；都无货时抛错，宿主不本地拼凑
     /// 队列。
     static func immersiveStreamTracks(platform: LXCatalogPlatform) async throws -> [Track] {
+        if platform == .qs {
+            guard let plugin = await pluginPlatform(for: .qs) else {
+                throw LXCatalogError.platformUnavailable
+            }
+            // 汽水心动：官方默认推荐流 song-tab（插件
+            // getPersonalFm）；流空时以官方喜欢歌曲作种子
+            // 队列，不再只认本地收藏。
+            do {
+                let tracks = pluginTracks(try await plugin.personalFM(), platform: .qs)
+                if !tracks.isEmpty {
+                    logSection(.qs, page: "心动模式", section: "官方推荐流",
+                               endpoint: "插件 recommendations@1/getPersonalFm（song-tab）",
+                               count: tracks.count)
+                    return tracks
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logPluginFailure(platform: .qs, surface: "personalFM", error: error)
+            }
+            let liked = pluginTracks(try await plugin.likedSongs(), platform: .qs)
+            logSection(.qs, page: "心动模式", section: "喜欢种子",
+                       endpoint: "插件 library@1/getLikedSongs", count: liked.count)
+            guard !liked.isEmpty else { throw LXCatalogError.platformUnavailable }
+            return liked.shuffled()
+        }
         guard platform == .tx else { throw LXCatalogError.platformUnavailable }
         guard let plugin = await pluginPlatform(for: .tx) else {
             throw LXCatalogError.platformUnavailable
