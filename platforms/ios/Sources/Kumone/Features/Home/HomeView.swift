@@ -3447,12 +3447,16 @@ private struct HomePlatformSectionView: View {
     /// 空回退封面池）；失败保留上一首不闪空。心动
     /// 播放中卡面改跟正在播曲目，本预拉只供未播态。
     private func loadQQHeartbeatPreview() async {
-        guard model.activePlatform == .tx,
-              QQMusicSessionStore.shared.isLoggedIn else { return }
+        let platform = model.activePlatform
+        guard platform == .tx || platform == .qs else { return }
+        let loggedIn = platform == .tx
+            ? QQMusicSessionStore.shared.isLoggedIn
+            : OfficialCollectionsService.isLoggedIn(.qs)
+        guard loggedIn else { return }
         let token = UUID()
         qqHeartbeatPreviewToken = token
         do {
-            let tracks = try await LXCatalogService.immersiveStreamTracks(platform: .tx)
+            let tracks = try await LXCatalogService.immersiveStreamTracks(platform: platform)
             guard qqHeartbeatPreviewToken == token else { return }
             qqHeartbeatPreviewTrack = tracks.first
         } catch is CancellationError {
@@ -4418,7 +4422,7 @@ private struct HomePlatformSectionView: View {
         if isNetEaseHome { return account.isLoggedIn }
         // QQ 每日 30 首已落地时播放键作用于每日曲目
         // （fix170）；其余 LX 平台沿用推荐流口径。
-        if model.activePlatform == .tx, !model.dailyTracks.isEmpty { return true }
+        if (model.activePlatform == .tx || model.activePlatform == .qs), !model.dailyTracks.isEmpty { return true }
         return !model.recommendTracks.isEmpty
     }
 
@@ -4460,7 +4464,7 @@ private struct HomePlatformSectionView: View {
     }
 
     private func playDaily() {
-        if isNetEaseHome || model.activePlatform == .tx {
+        if isNetEaseHome || model.activePlatform == .tx || model.activePlatform == .qs {
             // 每日卡播放本平台官方每日曲目（fix170：
             // 网易云 dailySongs / QQ 每日 30 首）。
             Task {
@@ -4497,6 +4501,10 @@ private struct HomePlatformSectionView: View {
             return QQMusicSessionStore.shared.isLoggedIn
                 ? "官方猜你喜欢沉浸刷歌" : "登录后开启"
         }
+        if model.activePlatform == .qs {
+            return OfficialCollectionsService.isLoggedIn(.qs)
+                ? "官方推荐流" : "登录后开启"
+        }
         return lxHeartbeatHasSeeds ? "你的红心歌曲和相似推荐" : "先红心几首歌吧"
     }
 
@@ -4504,6 +4512,9 @@ private struct HomePlatformSectionView: View {
         if isNetEaseHome { return account.isLoggedIn }
         if model.activePlatform == .tx {
             return QQMusicSessionStore.shared.isLoggedIn
+        }
+        if model.activePlatform == .qs {
+            return OfficialCollectionsService.isLoggedIn(.qs)
         }
         return lxHeartbeatHasSeeds
     }
@@ -4529,7 +4540,7 @@ private struct HomePlatformSectionView: View {
                 startLXHeartbeatMode()
             }
         } label: {
-            if model.activePlatform == .tx {
+            if model.activePlatform == .tx || model.activePlatform == .qs {
                 // QQ 心动卡改版（fix217）：照官方 For You
                 // 卡——左上「For You / 猜你喜欢-沉浸刷歌」
                 // 两行，封面作底图取展示曲封面，左下
@@ -4539,8 +4550,8 @@ private struct HomePlatformSectionView: View {
                 HeroPlayCard(
                     eyebrow: nil,
                     title: "心动模式",
-                    subtitle: QQMusicSessionStore.shared.isLoggedIn ? "" : "登录后开启",
-                    topLines: ["For You", "猜你喜欢-沉浸刷歌"],
+                    subtitle: heartbeatSubtitle == "登录后开启" ? "登录后开启" : "",
+                    topLines: model.activePlatform == .qs ? ["心动模式", "官方推荐流"] : ["For You", "猜你喜欢-沉浸刷歌"],
                     coverURL: qqHeartbeatDisplayTrack?.album.picUrl?.resizedImageURL(1024)
                         ?? heartbeatCovers.first
                         ?? likedSimilarDisplayTracks.first?.album.picUrl?.resizedImageURL(512),
