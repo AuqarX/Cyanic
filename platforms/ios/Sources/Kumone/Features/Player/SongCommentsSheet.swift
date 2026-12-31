@@ -123,7 +123,7 @@ struct SongCommentsView: View {
     }
 
     private var composerAvatarURL: String? {
-        commentPlatform == .tx ? qqMusic.avatarURL : account.profile?.avatarUrl
+        commentPlatform == .tx ? qqMusic.avatarURL : (commentPlatform == .qs ? PluginManager.shared.platform(for: .qishui)?.sessionProfile?.avatarUrl : account.profile?.avatarUrl)
     }
 
     var body: some View {
@@ -825,10 +825,15 @@ struct SongCommentsView: View {
             let source = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
             let sourceIsNetease = source.isEmpty || source == "wy" || source == "netease" || source == "163"
             let trackIsQQ = source == "tx" || source == "qq" || source == "qqmusic"
+            let trackIsQishui = source == "qs" || source == "qishui"
 
             var resolvedTrack = track
             var routePlatform: LXCatalogPlatform = .wy
-            if trackIsQQ {
+            if trackIsQishui {
+                // Qishui comments read through the qishui
+                // plugin (coda.comments@1 getComments).
+                routePlatform = .qs
+            } else if trackIsQQ {
                 // QQ comments read through the host official
                 // read side (fix173), which needs no QQ
                 // plugin: the plugin only gates posting.
@@ -946,7 +951,9 @@ struct SongCommentsView: View {
         }
         let ownUserID = routePlatform == .wy
             ? (PluginManager.shared.platform(for: .netease)?.activeUserID ?? "")
-            : (PluginManager.shared.platform(for: .qq)?.activeUserID ?? "")
+            : (routePlatform == .qs
+                ? (PluginManager.shared.platform(for: .qishui)?.activeUserID ?? "")
+                : (PluginManager.shared.platform(for: .qq)?.activeUserID ?? ""))
         do {
             let page = try await LXCatalogService.comments(
                 track: track, sort: segment.pluginSort,
@@ -1016,7 +1023,7 @@ struct SongCommentsView: View {
     /// 且会话在场 → 可发，会话不在场 → 登录引导。
     @MainActor
     private func alignPostingState() async {
-        let provider: MusicProvider = commentPlatform == .wy ? .netease : .qq
+        let provider: MusicProvider = commentPlatform == .wy ? .netease : (commentPlatform == .qs ? .qishui : .qq)
         _ = await PluginAccountBridge.shared.restoreDerivedSession(for: provider)
         if commentPlatform == .tx {
             // QQ 写走宿主官方通道（fix184）：门控看宿主
