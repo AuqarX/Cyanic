@@ -60,11 +60,15 @@ enum PlatformPlaylistLoader {
     /// request is missing, or when the official request fails.
     static func loadSummaries(platform: LXCatalogPlatform) async throws -> [CachedPlaylistSummary] {
         guard isLoggedIn(platform) else { return [] }
-        return try await PlatformPlaylistListCache.shared.load(
+        let summaries = try await PlatformPlaylistListCache.shared.load(
             platform: platform, account: accountFingerprint(platform)
         ) {
             try await fetchSummaries(platform: platform)
         }
+        DiagnosticLogStore.shared.append(level: .info, category: "资料库",
+            message: "\(platform.displayName)云端歌单已加载",
+            detail: "count=\(summaries.count)", runCategory: .network)
+        return summaries
     }
 
     /// Official playlist list for the platform, normalised to cache
