@@ -16,6 +16,7 @@ enum PlatformPlaylistLoader {
         switch platform {
         case .wy: return AccountStore.shared.isLoggedIn
         case .tx: return QQMusicSessionStore.shared.isLoggedIn
+        case .qs: return OfficialCollectionsService.isLoggedIn(.qs)
         default: return false
         }
     }
@@ -31,6 +32,9 @@ enum PlatformPlaylistLoader {
         case .tx:
             return PlaylistAccountFingerprint.cookie(
                 platform: .tx, cookie: QQMusicSessionStore.shared.cookie)
+        case .qs:
+            let uid = PluginManager.shared.platform(for: .qishui)?.sessionProfile?.userId
+            return "qs:\(uid.map(String.init) ?? "anon")"
         default:
             return "\(platform.rawValue):anon"
         }
@@ -84,11 +88,11 @@ enum PlatformPlaylistLoader {
             // Same id de-duplication as the tx leg: a plugin
             // repeating an id must not duplicate ForEach rows.
             return unique(lists.map(summary(from:)), by: \.id)
-        case .tx:
+        case .tx, .qs:
             // 经收藏门面的插件账号歌单（自建歌单口径，
             // bridge id 已映射回原生 id）；无会话由
             // 门面抛错上抛，落调用方失败态。
-            let lists = try await OfficialCollectionsService.accountPlaylists(platform: .tx)
+            let lists = try await OfficialCollectionsService.accountPlaylists(platform: platform)
             return unique(lists, by: \.id).map {
                 CachedPlaylistSummary(id: $0.id, name: $0.name,
                                       coverURL: $0.coverURL, trackCount: $0.trackCount)
@@ -129,6 +133,8 @@ struct AccountPlaylistDestinationView: View {
         switch route.platform {
         case .wy:
             PlaylistDetailView(playlistID: Int(route.id) ?? 0)
+        case .qs:
+            LXPlaylistDetailView(source: .qs, playlistID: route.id)
         case .tx:
             #if os(iOS)
             AccountPlaylistTracksView(
