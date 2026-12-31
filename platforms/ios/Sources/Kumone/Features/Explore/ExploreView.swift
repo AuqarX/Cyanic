@@ -1155,7 +1155,7 @@ final class DiscoverViewModel {
         }
         next.lxPage = batchPage
         LXCatalogService.logSection(platform, page: "发现", section: "推荐歌单",
-            endpoint: "playlist.PlayListPlazaServer/get_playlist_by_tag(order=\(sort == .newest ? 2 : 5),page=\(batchPage))",
+            endpoint: platform == .qs ? "插件 recommendations@1/getRecommendedCollections(page=\(batchPage))" : "playlist.PlayListPlazaServer/get_playlist_by_tag(order=\(sort == .newest ? 2 : 5),page=\(batchPage))",
             count: playlists.count)
         // build130 分页：QQ 推荐续页走广场同接口
         // page 推进（recommendedSonglists 既有分页
@@ -1199,7 +1199,7 @@ final class DiscoverViewModel {
         }
         next.lxPage = batchPage
         LXCatalogService.logSection(platform, page: "发现", section: "精品歌单",
-            endpoint: "QQ 官方精品分类(page=\(batchPage))",
+            endpoint: platform == .qs ? "插件 coda.browse@1/getCategoryPlaylists(精品歌单,page=\(batchPage))" : "QQ 官方精品分类(page=\(batchPage))",
             count: routed.playlists.count)
         // build130 分页：QQ 精品续页走同分类
         // page 推进。
