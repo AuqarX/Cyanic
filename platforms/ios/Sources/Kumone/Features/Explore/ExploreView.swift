@@ -1628,6 +1628,7 @@ struct DiscoverView: View {
     @State private var model = DiscoverViewModel.shared
     @State private var wyHome = HomeViewModel.shared
     @State private var txHome = HomeViewModel.txShared
+    @State private var qsHome = HomeViewModel.qsShared
     /// 订阅插件 bootstrap 翻转（与推荐页同口径）：task id
     /// 里的 isBootstrapped 读数靠此订阅在落定时重算，
     /// 冷启动落定后自动重跑加载、不等其他失效顺带。
@@ -1647,6 +1648,7 @@ struct DiscoverView: View {
     /// body 不现算筛选。
     @State private var netEaseCharts: [ToplistItem] = []
     @State private var lxCharts: [LXPlaylistSummary] = []
+    @State private var qsCharts: [LXPlaylistSummary] = []
     /// 官方榜全量歌曲缓存（点行播放时拉一次，之后直接用）。
     @State private var chartFullTracks: [Int: [Track]] = [:]
     @State private var lxChartFullTracks: [String: [Track]] = [:]
@@ -1683,12 +1685,14 @@ struct DiscoverView: View {
 
     private var showsNetEase: Bool { visiblePlatforms.contains(.wy) }
     private var showsQQ: Bool { visiblePlatforms.contains(.tx) }
+    private var showsQishui: Bool { visiblePlatforms.contains(.qs) }
 
     // 分区级占位判据：各板块只等已登录平台里自己分区的 pending。
     private var chartsPending: Bool {
         !sectionsMounted
             || (showsNetEase && (wyHome.isPending(.toplists) || wyHome.isPending(.chartPreviews)))
             || (showsQQ && (txHome.isPending(.toplists) || txHome.isPending(.chartPreviews)))
+            || (showsQishui && (qsHome.isPending(.toplists) || qsHome.isPending(.chartPreviews)))
     }
 
     private var newReleasesPending: Bool {
@@ -1839,6 +1843,8 @@ struct DiscoverView: View {
             let loggedIn = account.isLoggedIn
             let includeWY = showsNetEase
             let includeTX = showsQQ
+            let includeQS = showsQishui
+            let qsModel = qsHome
             async let dynamics: Void = loadDynamics(force: true)
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { await plazaModel.refresh() }
@@ -1856,10 +1862,17 @@ struct DiscoverView: View {
                                                        platform: .tx)
                     }
                 }
+                if includeQS {
+                    group.addTask {
+                        await qsModel.reloadForRefresh(loggedIn: loggedIn,
+                                                       mode: .lx,
+                                                       platform: .qs)
+                    }
+                }
             }
             await dynamics
         }
-        .task(id: "\(account.isLoggedIn)-\(qqMusic.isLoggedIn)-\(LXCatalogPlatform.wy.isPluginAvailable)-\(LXCatalogPlatform.tx.isPluginAvailable)-\(pluginManager.isBootstrapped)") {
+        .task(id: "\(account.isLoggedIn)-\(qqMusic.isLoggedIn)-\(OfficialCollectionsService.isLoggedIn(.qs))-\(LXCatalogPlatform.wy.isPluginAvailable)-\(LXCatalogPlatform.tx.isPluginAvailable)-\(LXCatalogPlatform.qs.isPluginAvailable)-\(pluginManager.isBootstrapped)") {
             // 首帧只渲染占位，下一帧挂载重板块（#123）：
             // 切 tab 时旧页即时让位，不等整页构建。
             await Task.yield()
@@ -1881,6 +1894,8 @@ struct DiscoverView: View {
             let loggedIn = account.isLoggedIn
             let includeWY = showsNetEase
             let includeTX = showsQQ
+            let includeQS = showsQishui
+            let qsModel = qsHome
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { await plazaModel.load(category: plazaCategory) }
                 if includeWY {
@@ -1897,6 +1912,13 @@ struct DiscoverView: View {
                                            platform: .tx)
                     }
                 }
+                if includeQS {
+                    group.addTask {
+                        await qsModel.load(loggedIn: loggedIn,
+                                           mode: .lx,
+                                           platform: .qs)
+                    }
+                }
             }
             refreshChartCaches()
             refreshFavoriteSnapshots()
@@ -1906,6 +1928,8 @@ struct DiscoverView: View {
         .onChange(of: wyHome.chartPreviews) { _, _ in refreshChartCaches() }
         .onChange(of: txHome.lxToplists) { _, _ in refreshChartCaches() }
         .onChange(of: txHome.lxChartPreviews) { _, _ in refreshChartCaches() }
+        .onChange(of: qsHome.lxToplists) { _, _ in refreshChartCaches() }
+        .onChange(of: qsHome.lxChartPreviews) { _, _ in refreshChartCaches() }
         .onChange(of: notInterested.playlistKeys) { _, _ in refreshChartCaches() }
         .onChange(of: model.contentGeneration) { _, _ in
             refreshFavoriteSnapshots()
@@ -2336,7 +2360,7 @@ struct DiscoverView: View {
     // MARK: - 排行榜（三卡横滑）
 
     private var hasCharts: Bool {
-        (showsNetEase && !netEaseCharts.isEmpty) || (showsQQ && !lxCharts.isEmpty)
+        (showsNetEase && !netEaseCharts.isEmpty) || (showsQQ && !lxCharts.isEmpty) || (showsQishui && !qsCharts.isEmpty)
     }
 
     private var chartsSection: some View {
@@ -2345,7 +2369,7 @@ struct DiscoverView: View {
             containerWidth: chartRailWidth > 0 ? chartRailWidth : UIScreen.main.bounds.width)
         return VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "排行榜", platforms: visiblePlatforms) {
-                if showsNetEase {
+                if !visiblePlatforms.isEmpty {
                     NavigationLink(value: Destination.toplists) {
                         Text("查看全部")
                             .font(AppFont.font(size: 13, weight: .medium))
@@ -2373,6 +2397,11 @@ struct DiscoverView: View {
                     }
                     if showsQQ {
                         ForEach(lxCharts, id: \.compositeKey) { chart in
+                            lxChartCard(chart, width: columnWidth)
+                        }
+                    }
+                    if showsQishui {
+                        ForEach(qsCharts, id: \.compositeKey) { chart in
                             lxChartCard(chart, width: columnWidth)
                         }
                     }
@@ -2444,7 +2473,7 @@ struct DiscoverView: View {
     }
 
     private func lxChartCard(_ chart: LXPlaylistSummary, width: CGFloat) -> some View {
-        let previews = Array((txHome.lxChartPreviews[chart.id] ?? []).prefix(5))
+        let previews = Array(((chart.source == .qs ? qsHome : txHome).lxChartPreviews[chart.id] ?? []).prefix(5))
         let currentKey = player.currentTrack?.playbackKey
         return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             NavigationLink(value: Destination.lxPlaylist(source: chart.source, id: chart.id)) {
@@ -2491,6 +2520,7 @@ struct DiscoverView: View {
         }
         netEaseCharts = charts
         lxCharts = Array(txHome.lxOfficialCharts.prefix(3))
+        qsCharts = Array(qsHome.lxOfficialCharts.prefix(3))
         prefetchChartCovers()
     }
 
@@ -2498,6 +2528,7 @@ struct DiscoverView: View {
         var rowURLs: [URL] = []
         rowURLs += wyHome.chartPreviews.values.flatMap { $0 }.prefix(15).compactMap { $0.album.picUrl?.resizedImageURL(256) }
         rowURLs += txHome.lxChartPreviews.values.flatMap { $0 }.prefix(15).compactMap { $0.album.picUrl?.resizedImageURL(256) }
+        rowURLs += qsHome.lxChartPreviews.values.flatMap { $0 }.prefix(15).compactMap { $0.album.picUrl?.resizedImageURL(256) }
         ImageCache.prefetch(urls: rowURLs, maxPixelSize: 256)
     }
 
@@ -2536,13 +2567,17 @@ struct DiscoverView: View {
         if let cached = lxChartFullTracks[chart.id], !cached.isEmpty { return cached }
         var tracks: [Track] = []
         let bareID = chart.id.hasPrefix("top:") ? String(chart.id.dropFirst(4)) : chart.id
-        if let detail = try? await LXCatalogService.toplistDetail(source: chart.source, id: bareID) {
+        if chart.source == .qs {
+            if let detail = try? await LXCatalogService.playlistDetail(source: .qs, id: bareID) {
+                tracks = detail.tracks
+            }
+        } else if let detail = try? await LXCatalogService.toplistDetail(source: chart.source, id: bareID) {
             tracks = detail.tracks
         }
         if !tracks.isEmpty {
             lxChartFullTracks[chart.id] = tracks
         }
-        return tracks.isEmpty ? (txHome.lxChartPreviews[chart.id] ?? []) : tracks
+        return tracks.isEmpty ? ((chart.source == .qs ? qsHome : txHome).lxChartPreviews[chart.id] ?? []) : tracks
     }
 
     // MARK: - 新歌首发
@@ -3182,6 +3217,8 @@ private struct ToplistCard: View {
 struct ToplistsView: View {
     @ObservedObject private var pluginManager = PluginManager.shared
     @State private var toplists: [ToplistItem] = []
+    @State private var qqCharts: [LXPlaylistSummary] = []
+    @State private var qishuiCharts: [LXPlaylistSummary] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var hasLoaded = false
@@ -3192,9 +3229,22 @@ struct ToplistsView: View {
             VStack(spacing: Theme.Spacing.none) {
                 // 加载/错误/空态兜底（#137 A11）：接口
                 // 失败不再整页空白，错误态给重试入口。
-                if !toplists.isEmpty {
-                    ToplistGrid(toplists: toplists)
-                        .padding(Theme.Layout.contentInset)
+                if !toplists.isEmpty || !qqCharts.isEmpty || !qishuiCharts.isEmpty {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.wide) {
+                        if !toplists.isEmpty {
+                            platformHeader("网易云音乐")
+                            ToplistGrid(toplists: toplists)
+                        }
+                        if !qqCharts.isEmpty {
+                            platformHeader("QQ 音乐")
+                            lxChartGrid(qqCharts)
+                        }
+                        if !qishuiCharts.isEmpty {
+                            platformHeader("汽水音乐")
+                            lxChartGrid(qishuiCharts)
+                        }
+                    }
+                    .padding(Theme.Layout.contentInset)
                 } else if isLoading || !hasLoaded {
                     VStack(spacing: Theme.Spacing.xl) {
                         ProgressView()
@@ -3224,10 +3274,43 @@ struct ToplistsView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .task(id: "\(LXCatalogPlatform.wy.isPluginAvailable)-\(pluginManager.isBootstrapped)") {
+        .task(id: "\(LXCatalogPlatform.wy.isPluginAvailable)-\(LXCatalogPlatform.tx.isPluginAvailable)-\(LXCatalogPlatform.qs.isPluginAvailable)-\(pluginManager.isBootstrapped)") {
             await loadToplists()
         }
         .refreshable { await loadToplists() }
+    }
+
+    private func platformHeader(_ title: String) -> some View {
+        Text(title)
+            .font(AppFont.font(size: 22, weight: .bold))
+    }
+
+    private func lxChartGrid(_ charts: [LXPlaylistSummary]) -> some View {
+        LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: 160, maximum: 220), spacing: Theme.Spacing.page)],
+            alignment: .leading, spacing: Theme.Spacing.section
+        ) {
+            ForEach(charts, id: \.compositeKey) { chart in
+                NavigationLink(value: Destination.lxPlaylist(source: chart.source, id: chart.id)) {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                        CachedAsyncImage(url: chart.coverURL?.resizedImageURL(384)) { Color.secondary.opacity(0.15) }
+                            .aspectRatio(1, contentMode: .fit)
+                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
+                        Text(chart.name)
+                            .font(AppFont.font(size: 14, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if chart.trackCount > 0 {
+                            Text("\(chart.trackCount) 首")
+                                .font(AppFont.font(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
     }
 
     @MainActor
@@ -3236,17 +3319,20 @@ struct ToplistsView: View {
         // 「暂无排行榜」；插件在场但榜单真空时
         // 保留「暂无排行榜」。
         guard PluginManager.shared.isBootstrapped else { return }
+        pluginUnavailable = false
+        isLoading = true
+        errorMessage = nil
+        async let qqTask = LXCatalogService.officialToplists(platform: .tx)
+        async let qsTask = LXCatalogService.officialToplists(platform: .qs)
+        qqCharts = await qqTask
+        qishuiCharts = await qsTask
         guard LXCatalogPlatform.wy.isPluginAvailable else {
-            pluginUnavailable = true
+            pluginUnavailable = qqCharts.isEmpty && qishuiCharts.isEmpty
             toplists = []
-            errorMessage = nil
             hasLoaded = true
             isLoading = false
             return
         }
-        pluginUnavailable = false
-        isLoading = true
-        errorMessage = nil
         do {
             toplists = try await LXCatalogService.toplists(platform: .wy)
         } catch is CancellationError {
