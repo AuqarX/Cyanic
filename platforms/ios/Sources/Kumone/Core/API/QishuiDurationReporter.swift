@@ -104,6 +104,38 @@ final class QishuiDurationReporter {
     static let shared = QishuiDurationReporter()
 
     private static let pendingKey = "qishui.pendingReportSegments.v1"
+    private static let enabledKey = "qishui.reportEnabled.v1"
+    private static let todayKey = "qishui.reportToday.v1"
+    private static let todayDateKey = "qishui.reportTodayDate.v1"
+    private static let totalKey = "qishui.reportTotal.v1"
+    private static let lastKey = "qishui.reportLastAt.v1"
+
+    /// 听歌同步卡开关（默认开）；关时段保留待补不派发。
+    var isEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: Self.enabledKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: Self.enabledKey) }
+    }
+    var todaySeconds: Int {
+        UserDefaults.standard.string(forKey: Self.todayDateKey) == Self.todayStamp
+            ? UserDefaults.standard.integer(forKey: Self.todayKey) : 0
+    }
+    var totalSeconds: Int { UserDefaults.standard.integer(forKey: Self.totalKey) }
+    var lastReportedAt: Date? {
+        let t = UserDefaults.standard.double(forKey: Self.lastKey)
+        return t > 0 ? Date(timeIntervalSince1970: t) : nil
+    }
+    private static var todayStamp: String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f.string(from: Date())
+    }
+    private func recordSent(seconds: Int) {
+        let d = UserDefaults.standard
+        let today = (d.string(forKey: Self.todayDateKey) == Self.todayStamp
+            ? d.integer(forKey: Self.todayKey) : 0) + seconds
+        d.set(today, forKey: Self.todayKey)
+        d.set(Self.todayStamp, forKey: Self.todayDateKey)
+        d.set(d.integer(forKey: Self.totalKey) + seconds, forKey: Self.totalKey)
+        d.set(Date().timeIntervalSince1970, forKey: Self.lastKey)
+    }
     private static let pendingLimit = 100
     private var pending: [QishuiReportSegment] = []
     private var loaded = false
@@ -147,7 +179,7 @@ final class QishuiDurationReporter {
     }
 
     private func flushPending(deadline: Date?) async {
-        guard !flushing else { return }
+        guard isEnabled, !flushing else { return }
         flushing = true
         defer { flushing = false }
         // 指纹先同步进插件 storage，插件本段即读到。
@@ -174,6 +206,7 @@ final class QishuiDurationReporter {
             }
             let sent = await dispatch(&segment)
             if sent {
+                recordSent(seconds: segment.seconds)
                 pending.removeAll { $0.id == segment.id }
                 persist()
                 log(.info, "汽水上报已派发",
