@@ -31,6 +31,7 @@ struct MyProfileView: View {
     /// the header 歌单 number matches the account's real playlists.
     /// Missing = not loaded / failed.
     @State private var headerPlaylistCounts: [LXCatalogPlatform: Int] = [:]
+    @State private var qishuiEnrichedProfile: UserProfile?
     private enum SignedInTarget: String, Identifiable { case qq; var id: String { rawValue } }
 
     // MARK: - #123 A 个人主页式新增状态
@@ -270,7 +271,7 @@ struct MyProfileView: View {
 
     /// 汽水插件会话资料（第三登录平台，插件唯一供数）。
     private var qishuiProfile: UserProfile? {
-        pluginManager.platform(for: .qishui)?.sessionProfile
+        qishuiEnrichedProfile ?? pluginManager.platform(for: .qishui)?.sessionProfile
     }
 
     /// 未登录平台的登录流程（阶段4 插件单路）：插件
@@ -754,10 +755,10 @@ struct MyProfileView: View {
                     ? "登录后同步这个平台的歌单"
                     : "汽水音乐插件未启用 · 点击查看"),
             stats: [
-                CardStat(slot: HeaderSlot(label: "关注", value: qishuiProfile?.follows)),
+                CardStat(slot: HeaderSlot(label: "关注", value: qishuiProfile.flatMap { $0.follows > 0 ? $0.follows : nil })),
                 CardStat(slot: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.qs])),
-                CardStat(slot: HeaderSlot(label: "粉丝", value: qishuiProfile?.followeds)),
-                CardStat(slot: HeaderSlot(label: "听歌", value: qishuiProfile?.listenSongs)),
+                CardStat(slot: HeaderSlot(label: "粉丝", value: qishuiProfile.flatMap { $0.followeds > 0 ? $0.followeds : nil })),
+                CardStat(slot: HeaderSlot(label: "听歌", value: qishuiProfile.flatMap { $0.listenSongs > 0 ? $0.listenSongs : nil })),
             ],
             avatarAction: { cycleLoggedInPlatform() },
             login: { presentLogin(.qs) }
@@ -768,6 +769,10 @@ struct MyProfileView: View {
     @MainActor
     private func loadQishuiHeaderCount() async {
         guard isLoggedIn(.qs) else { return }
+        if let plugin = pluginManager.platform(for: .qishui),
+           let enriched = await plugin.enrichedSessionProfile() {
+            qishuiEnrichedProfile = enriched
+        }
         if let lists = try? await OfficialCollectionsService.accountPlaylists(platform: .qs) {
             headerPlaylistCounts[.qs] = lists.count
         }
