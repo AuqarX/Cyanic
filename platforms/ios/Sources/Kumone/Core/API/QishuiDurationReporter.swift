@@ -237,6 +237,8 @@ final class QishuiDurationReporter {
               plugin.hasSession else { return false }
         let track = Self.track(for: segment)
         if segment.firstForSession, !segment.startSent {
+            // 最近播放写入（reports@1 recentPlay 此前宿主从未调用）。
+            await plugin.recentPlay(track)
             segment.startSent = await plugin.reportPlayback(PluginPlaybackEvent(
                 kind: .start, track: track, position: 0,
                 progress: 0, duration: Double(segment.durationSeconds),
