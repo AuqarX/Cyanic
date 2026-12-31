@@ -383,7 +383,12 @@ extension ScriptPlatform {
         if has("recommendations@1", "getRecommendedSongs") {
             return bridge.tracks(try await call("recommendations@1", "getRecommendedSongs"))
         }
-        return bridge.tracks(try await call("recommendations@1", "getDailySongs"))
+        if has("recommendations@1", "getDailySongs") {
+            return bridge.tracks(try await call("recommendations@1", "getDailySongs"))
+        }
+        // 旧版插件未实现 getDailySongs 时回退官方推荐流，
+        // 不再报 unsupported（重装新版插件后走每日推荐）。
+        return try await personalFM()
     }
 
     func personalFM() async throws -> [Track] {
