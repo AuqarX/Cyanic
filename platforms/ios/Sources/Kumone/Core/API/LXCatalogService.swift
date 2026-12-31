@@ -2701,14 +2701,14 @@ extension LXCatalogService {
             let charts = try await pluginToplists(plugin, bypassCache: fresh)
             return charts.map { summary in
                 var mapped = lxPlaylistSummary(summary, bridge: bridge, platform: platform)
-                if platform == .tx {
-                    // QQ chart ids route through the
+                if platform == .tx || platform == .qs {
+                    // QQ/Qishui chart ids route through the
                     // top: prefix into toplistDetail.
                     mapped = LXPlaylistSummary(
                         id: "top:\(mapped.id)", name: mapped.name,
                         coverURL: mapped.coverURL, playCount: mapped.playCount,
                         trackCount: mapped.trackCount, description: mapped.description,
-                        author: mapped.author, source: .tx, sortTime: mapped.sortTime)
+                        author: mapped.author, source: platform, sortTime: mapped.sortTime)
                 }
                 return mapped
             }
@@ -2722,7 +2722,7 @@ extension LXCatalogService {
 
     /// Songs of one official chart (`id` without the `top:` prefix).
     static func toplistDetail(source: LXCatalogPlatform, id: String) async throws -> LXPlaylistDetail {
-        guard source == .tx else { throw LXCatalogError.unsupported }
+        guard source == .tx || source == .qs else { throw LXCatalogError.unsupported }
         guard let plugin = await pluginPlatform(for: source) else {
             throw LXCatalogError.platformUnavailable
         }
@@ -2733,19 +2733,19 @@ extension LXCatalogService {
             if !detail.tracks.isEmpty {
                 return LXPlaylistDetail(
                     id: "top:\(id)",
-                    name: detail.name.isEmpty ? "QQ 音乐榜单" : detail.name,
+                    name: detail.name.isEmpty ? "\(source.displayName)榜单" : detail.name,
                     coverURL: detail.coverImgUrl,
                     description: detail.description, author: nil,
                     playCount: detail.playCount,
-                    tracks: pluginTracks(detail.tracks, platform: .tx), source: .tx)
+                    tracks: pluginTracks(detail.tracks, platform: source), source: source)
             }
             if let preview = try await plugin.toplistPreview(id: chartID),
                !preview.songs.isEmpty {
                 return LXPlaylistDetail(
-                    id: "top:\(id)", name: "QQ 音乐榜单",
+                    id: "top:\(id)", name: "\(source.displayName)榜单",
                     coverURL: preview.songs.first?.album.picUrl,
                     description: nil, author: nil, playCount: 0,
-                    tracks: pluginTracks(preview.songs, platform: .tx), source: .tx)
+                    tracks: pluginTracks(preview.songs, platform: source), source: source)
             }
             throw LXCatalogError.invalidResponse
         } catch is CancellationError {
