@@ -451,6 +451,10 @@ struct AccountSyncView: View {
 
     private var qishuiSyncCard: some View {
         let reporter = QishuiDurationReporter.shared
+        let _ = DiagnosticLogStore.shared.append(level: .info, category: "账号同步",
+            message: "汽水同步卡已展示",
+            detail: "enabled=\(qishuiReportEnabled) today=\(reporter.todaySeconds) total=\(reporter.totalSeconds) pending=\(reporter.pendingCount) fingerprint=\(QishuiFingerprintStore.isComplete)",
+            runCategory: .network)
         return VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
             HStack(spacing: Theme.Spacing.sm) {
                 PlatformGlyph(platform: .qs, size: 14)
