@@ -226,6 +226,21 @@ public struct IOSMainWindow: View {
             .onChange(of: scenePhase) { phase in
                 if phase != .active {
                     player.savePlaybackProgress()
+                    // Sheet 析构崩溃防护（build-262 .ips）：
+                    // Scene 销毁时 SheetBridge 析构连带
+                    // UIKit assertion 访问已释放 unowned
+                    // 对象 abort。转入 background 即主动
+                    // 收起全部呈现并置空根绑定，不让
+                    // 呈现状态活到 scene teardown。
+                    // inactive 不收（控制中心/Face ID 等
+                    // 短暂失活误关 sheet），background
+                    // 必在 scene 销毁之前到达。
+                    if phase == .background {
+                        showSettingsSheet = false
+                        showPluginManagerSheet = false
+                        player.showNowPlaying = false
+                        PresentationTeardownGuard.dismissAllPresented()
+                    }
                     return
                 }
                 Task { @MainActor in
@@ -233,6 +248,12 @@ public struct IOSMainWindow: View {
                     await MusicSessionRefreshCoordinator.shared.refreshIfNeeded()
                     await CloudFavoriteStore.shared.refreshIfNeeded()
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIScene.willDisconnectNotification)) { _ in
+                showSettingsSheet = false
+                showPluginManagerSheet = false
+                player.showNowPlaying = false
+                PresentationTeardownGuard.dismissAllPresented()
             }
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsSheetView()
@@ -2119,6 +2140,35 @@ private struct TabSnapshotView: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
         coordinator.registry.unregisterOverlay(uiView)
+    }
+}
+
+/// Scene 拆除前收起全部 UIKit 呈现（sheet /
+/// fullScreenCover / alert 均为 presented VC）：
+/// 自每个 window 的 root 起沿 presented 链递归
+/// 无动画 dismiss，最深层先关，避免 SheetBridge
+/// 在 scene teardown 析构时连带 assertion abort。
+enum PresentationTeardownGuard {
+    @MainActor
+    static func dismissAllPresented() {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                dismissPresentedChain(from: window.rootViewController)
+            }
+        }
+    }
+
+    @MainActor
+    private static func dismissPresentedChain(from viewController: UIViewController?) {
+        guard let viewController else { return }
+        if let presented = viewController.presentedViewController {
+            dismissPresentedChain(from: presented)
+            presented.dismiss(animated: false)
+        }
+        for child in viewController.children {
+            dismissPresentedChain(from: child)
+        }
     }
 }
 
