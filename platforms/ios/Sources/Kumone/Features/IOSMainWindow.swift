@@ -249,7 +249,7 @@ public struct IOSMainWindow: View {
                     await CloudFavoriteStore.shared.refreshIfNeeded()
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: UIScene.willDisconnectNotification)) { _ in
+            .onReceive(NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)) { _ in
                 showSettingsSheet = false
                 showPluginManagerSheet = false
                 player.showNowPlaying = false
