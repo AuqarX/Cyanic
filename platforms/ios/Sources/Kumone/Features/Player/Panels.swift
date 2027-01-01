@@ -156,6 +156,9 @@ struct LyricsPanel: View {
 struct QueuePanel: View {
     var panelWidth: CGFloat = 340
     var onClose: (() -> Void)? = nil
+    /// iPad 右侧抽屉形态：系统液态玻璃（compatGlass
+    /// 即 iOS 26 glassEffect）；播放页面板保持静态材质。
+    var drawerGlass: Bool = false
     // F4-18：队列行红心与播放页队列同源同口径。
     private var favorites = FavoritesStore.shared
     private var cloudFavorites = CloudFavoriteStore.shared
@@ -238,7 +241,16 @@ struct QueuePanel: View {
         // 结算未松手的拖动重排（手势被打断兜底）。
         .onAppear { player.notePlaybackSurfaceEntered() }
         .onDisappear { player.settleQueueDragReorder() }
-        .background(Theme.Glass.staticMaterial)
+        .background {
+            if drawerGlass {
+                Color.clear.compatGlass(
+                    interactive: true, flattenOnWallpaper: false,
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+            } else {
+                RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
+                    .fill(Theme.Glass.staticMaterial)
+            }
+        }
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
