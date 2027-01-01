@@ -811,6 +811,10 @@ final class PlayerService {
         lastProgressPublishAt = Date()
     }
     var activePanel: RightPanel?
+    /// iPad 迷你栏歌词/队列右侧抽屉（2027-01-02 定版：
+    /// 右侧滑出、无压暗、在迷你栏上方不挡栏、系统液态
+    /// 玻璃）。根窗口 overlay 呈现，迷你栏按钮切换。
+    var miniUtilityDrawer: RightPanel?
     var showNowPlaying = false
     /// 用户主动点播计数：play(tracks:)/playTrack/playQueueIndex
     /// 等用户入口每次真正开始播放时递增；自动切歌
