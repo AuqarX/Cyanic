@@ -236,6 +236,7 @@ public struct IOSMainWindow: View {
                     // 短暂失活误关 sheet），background
                     // 必在 scene 销毁之前到达。
                     if phase == .background {
+                        CrashCatcher.mark("存活确认（转后台）")
                         showSettingsSheet = false
                         showPluginManagerSheet = false
                         player.showNowPlaying = false
@@ -321,6 +322,30 @@ public struct IOSMainWindow: View {
         guard !didWarmUp else { return }
         didWarmUp = true
 
+        // 启动降载档（2027-01-02 冷启动闪退）：低内存
+        // 设备（3GB iPad 档位低，启动几秒即内存警告）
+        // 或上次运行启动 25 秒内无存活确认就结束时，
+        // 2 档非必需任务整体延后到首屏峰值之后，避免
+        // 会话刷新/收藏同步/备份编码/缓存清扫与插件、
+        // 账号、首页加载叠峰被 jetsam 杀掉。高档且上次
+        // 正常结束时延时与原口径逐项一致。
+        let degradedStartup = DeviceMemoryTier.current == .low
+            || CrashCatcher.previousRunEndedEarly
+        if degradedStartup {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "启动耗时",
+                message: "启动降载档：非必需启动任务延后",
+                detail: "内存档位 \(DeviceMemoryTier.current.label) · 上次启动早期结束 \(CrashCatcher.previousRunEndedEarly)",
+                runCategory: .system, importance: .important)
+            CrashCatcher.mark("启动降载档")
+        }
+        // 存活确认：活满 30 秒写面包屑，下次启动不误判
+        // 早期死亡。
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(30))
+            CrashCatcher.mark("存活确认（30秒）")
+        }
+
         // 0 档（fix166）：播放器运行时激活与听歌统计
         // 订阅移首帧后——startRuntime 同步前缀只启动
         // 续播后台解码并排队激活（见 PlayerService）；
@@ -400,22 +425,22 @@ public struct IOSMainWindow: View {
         }
 
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(800))
+            try? await Task.sleep(for: .milliseconds(degradedStartup ? 8000 : 800))
             await MusicSessionRefreshCoordinator.shared.refreshIfNeeded()
         }
 
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(1000))
+            try? await Task.sleep(for: .milliseconds(degradedStartup ? 12000 : 1000))
             await CloudFavoriteStore.shared.refreshIfNeeded()
         }
 
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(1200))
+            try? await Task.sleep(for: .milliseconds(degradedStartup ? 20000 : 1200))
             AppDataBackupManager.shared.startAutomaticBackup()
         }
 
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(1800))
+            try? await Task.sleep(for: .milliseconds(degradedStartup ? 15000 : 1800))
             MetricKitDiagnostics.shared.start()
         }
 
@@ -424,14 +449,14 @@ public struct IOSMainWindow: View {
         // 歌词/抓取结果）并复查音乐缓存上限；全程
         // utility 分离任务，不与首帧及续播恢复抢资源。
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(2500))
+            try? await Task.sleep(for: .milliseconds(degradedStartup ? 30000 : 2500))
             await CacheMaintenance.runLaunchSweep()
         }
 
         // 电池用量归因（fix204）：与缓存维护同档启动，
         // 计数器只记数不记内容，启动不与首帧抢资源。
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(2500))
+            try? await Task.sleep(for: .milliseconds(degradedStartup ? 10000 : 2500))
             BatteryUsageStore.shared.start()
         }
     }
