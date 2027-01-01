@@ -8,6 +8,11 @@ import Foundation
 /// `Documents/EchoLogs/Cyanic-crash.log`，下一次启动时导入诊断日志，就能看到崩溃前
 /// 最后执行到哪一步。
 public enum CrashCatcher {
+    /// 上次运行是否在启动后 25 秒内、未写存活确认就
+    /// 结束（冷启动闪退/jetsam 嫌疑）。下一次启动据此
+    /// 进入降载档：非必需启动任务整体延后，避免死亡
+    /// 循环。手动划掉同样触发，只延后不禁用功能。
+    static var previousRunEndedEarly = false
     private static var installed = false
     private static var logURL: URL?
 
@@ -75,6 +80,17 @@ public enum CrashCatcher {
               let text = String(data: data, encoding: .utf8),
               !text.isEmpty else { return }
         let lastLine = text.split(separator: "\n").last.map(String.init) ?? ""
+        // 启动早期死亡判定：首末面包屑间隔 <25 秒且
+        // 无存活确认（存活 30 秒或正常转后台时写入）。
+        if !text.contains("存活确认") {
+            let stamps = text.split(separator: "\n").compactMap { line -> Date? in
+                formatter.date(from: String(line.prefix(23)))
+            }
+            if let first = stamps.first, let last = stamps.last,
+               last.timeIntervalSince(first) < 25 {
+                previousRunEndedEarly = true
+            }
+        }
         try? FileManager.default.removeItem(at: url)
         Task { @MainActor in
             DiagnosticLogStore.shared.append(
