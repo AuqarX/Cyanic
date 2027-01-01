@@ -450,6 +450,15 @@ actor DataCacheBudget {
 
     func noteWrite() async {
         guard DataCacheSettings.autoCleanEnabled else { return }
+        // 低内存档启动窗口内不做写入触发的预算淘汰：
+        // 全容器枚举+批量删除与首屏加载叠峰（2027-01-02
+        // 冷启动闪退第一次独有动作即删 70 文件/134MB）。
+        // 启动清扫档（低档延后 30 秒）会统一复查预算，
+        // 这里跳过不丢清理，只是不在启动峰值期做。
+        if DeviceMemoryTier.current == .low,
+           StartupTiming.secondsSinceProcessStart < 30 {
+            return
+        }
         guard Date().timeIntervalSince(lastCheck) >= 60 else { return }
         lastCheck = Date()
         await CacheMaintenance.enforceDataCacheBudget(reason: "写入")
