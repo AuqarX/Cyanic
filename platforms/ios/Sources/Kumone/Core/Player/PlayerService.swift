@@ -3863,9 +3863,30 @@ final class PlayerService {
                 guard let self else { return }
                 guard SettingsManager.shared.autoPauseOnRouteChange,
                       let reasonValue = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
-                      let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue),
-                      reason == .oldDeviceUnavailable, self.isPlaying else { return }
-                self.pause()
+                      let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue)
+                else { return }
+                switch reason {
+                case .oldDeviceUnavailable:
+                    // 拔出耳机/断开输出：自动暂停并打标记，
+                    // 重新戴上时自动续播。
+                    guard self.isPlaying else { return }
+                    self.pausedByRouteDisconnect = true
+                    self.pause()
+                    // pause() 按手动暂停清标记，自动暂停
+                    // 须在调用后重新置位。
+                    self.pausedByRouteDisconnect = true
+                case .newDeviceAvailable:
+                    // 重新戴上耳机/新输出可用：只续播被
+                    // 拔出自动暂停的那一次；手动暂停已清
+                    // 标记，不会误开播。
+                    guard self.pausedByRouteDisconnect,
+                          !self.isPlaying,
+                          self.currentTrack != nil else { return }
+                    self.pausedByRouteDisconnect = false
+                    self.togglePlayPause()
+                default:
+                    break
+                }
             }
         }
         // Route perception (Coda's AirPlay small print,
@@ -4221,6 +4242,10 @@ final class PlayerService {
     @ObservationIgnored var isScrubbing = false
     /// 最近一次拖动预览的时间：手势被打断时靠它识别残留的 isScrubbing。
     @ObservationIgnored private var lastScrubPreviewAt = Date.distantPast
+    /// 拔出耳机/断开输出设备自动暂停的标记：新设备可用
+    /// （重新戴上）时据此自动续播；用户手动暂停清掉，
+    /// 手动暂停后戴上耳机不自作主张开播。
+    @ObservationIgnored private var pausedByRouteDisconnect = false
 
     #if os(iOS)
     @ObservationIgnored private var wasPlayingBeforeInterruption = false
@@ -4776,6 +4801,7 @@ final class PlayerService {
             return
         }
         if isPlaying {
+            pausedByRouteDisconnect = false
             pauseWithFade()
             handoffAwaitingFirstAudio = false
             endHandoffBackgroundTask(reason: "用户暂停")
@@ -4800,6 +4826,7 @@ final class PlayerService {
     }
 
     func pause() {
+        pausedByRouteDisconnect = false
         pauseWithFade()
         NowPlayingManager.shared.updateElapsed(nowPlayingAnchorElapsed, rate: nowPlayingAnchorRate)
         // A user pause abandons any in-flight handoff; the prepared
