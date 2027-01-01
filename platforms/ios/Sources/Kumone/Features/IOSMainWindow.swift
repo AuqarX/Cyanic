@@ -299,6 +299,54 @@ public struct IOSMainWindow: View {
             .overlay(alignment: .top) {
                 dynamicIslandRingOverlay
             }
+            // iPad 迷你栏歌词/队列右侧抽屉（2027-01-02
+            // 定版）：右侧滑出、无压暗背景（不铺 dimming
+            // 层、抽屉外区域照常可点）、底边停在迷你栏
+            // 上方不挡栏、系统液态玻璃材质。关闭走面板
+            // ✕、迷你栏同键再点或右滑抽屉。
+            .overlay(alignment: .bottomTrailing) {
+                if let drawer = player.miniUtilityDrawer {
+                    miniUtilityDrawer(drawer)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+            .animation(.spring(response: 0.38, dampingFraction: 0.86),
+                       value: player.miniUtilityDrawer)
+    }
+
+    @ViewBuilder
+    private func miniUtilityDrawer(_ drawer: RightPanel) -> some View {
+        Group {
+            switch drawer {
+            case .lyrics:
+                LyricsPanel(panelWidth: 420) {
+                    withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                        player.miniUtilityDrawer = nil
+                    }
+                }
+            case .queue:
+                QueuePanel(panelWidth: 420, onClose: {
+                    withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                        player.miniUtilityDrawer = nil
+                    }
+                }, drawerGlass: true)
+            }
+        }
+        .frame(maxHeight: 640)
+        .shadow(color: .black.opacity(0.18), radius: 24, x: -6, y: 8)
+        .padding(.trailing, 16)
+        // 迷你栏上方：底距 96 高于迷你栏顶边，不挡栏。
+        .padding(.bottom, 96)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { value in
+                    if value.translation.width > 60 {
+                        withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                            player.miniUtilityDrawer = nil
+                        }
+                    }
+                }
+        )
     }
 
     /// 冷启动错峰（#137 P6）：原启动 6 项 + warmUp
