@@ -2122,7 +2122,7 @@ final class PlayerService {
         switch outcome {
         case .opened(let loaded):
             recordResolveDuration(Date().timeIntervalSince(resolveStartedAt))
-            streamFailureRounds = 0
+            // 不在此清 streamFailureRounds：坏链能装载成功、播一段再卡住，清零会让换源上限永不触发、反复选中同类坏链。轮次只在切歌/手动点播清（startPlaying）。
             consecutiveFailures = 0
             publishLoadedSource(loaded, track: track, generation: generation,
                                 basis: "音源解析档")
@@ -2588,10 +2588,7 @@ final class PlayerService {
             return
         }
 #if os(iOS)
-        if let resolved = currentResolvedSource {
-            Task { await CodaChainSourceResolver.shared.streamFailed(
-                resolved, track: track, error: error) }
-        }
+        let failedResolved = currentResolvedSource
         if let url = currentResolvedURL, url.isFileURL {
             Task { await MusicCacheManager.shared.removeEntry(forFileURL: url) }
         }
@@ -2605,9 +2602,26 @@ final class PlayerService {
             : error.localizedDescription
         FeedbackCenter.shared.show(
             "音源地址无法播放（\(shortReason)），正在换源重试", kind: .failure)
-        let resumeAt = progress > 3 ? progress : nil
+        let resumePosition = max(progress, position)
+        let resumeAt = resumePosition > 3 ? resumePosition : nil
+        let autoAdvance = currentStartWasAutoAdvance
+#if os(iOS)
+        // 先等坏候选排除落账再重新解析，否则新一轮解析
+        // 可能抢在 markUnplayable 前又选中同一条坏链。
+        Task { @MainActor [weak self] in
+            if let failedResolved {
+                await CodaChainSourceResolver.shared.streamFailed(
+                    failedResolved, track: track, error: error)
+            }
+            guard let self, self.currentTrack?.playbackKey == track.playbackKey,
+                  self.isPlaying else { return }
+            self.startPlaying(track, indexUnchanged: true, resumeAt: resumeAt,
+                              autoAdvance: autoAdvance)
+        }
+#else
         startPlaying(track, indexUnchanged: true, resumeAt: resumeAt,
-                     autoAdvance: currentStartWasAutoAdvance)
+                     autoAdvance: autoAdvance)
+#endif
     }
 
     /// Stops the chain and releases its per-track resources
@@ -7540,10 +7554,14 @@ final class PlayerService {
         scrobbleIfNeeded(completed: false)
         listeningAnchor = nil
         stopChain()
-        streamFailureRounds = 0
-        // 切歌或用户重新点播清零卡住换源轮次；同曲换源
-        // 续播（indexUnchanged）不清（复核 M2/N1）。
-        if currentTrack?.playbackKey != track.playbackKey || !indexUnchanged {
+        // 切歌或用户重新点播清零换源轮次与已拒绝候选；同曲
+        // 换源续播（indexUnchanged）必须保留，否则坏候选
+        // （加密 .mflac/.mgg 无密钥、IP 直链卡死）被反复
+        // 选中，卡住→换源→同链→再卡住/从头播循环。
+        let sameTrackRecovery = indexUnchanged
+            && currentTrack?.playbackKey == track.playbackKey
+        if !sameTrackRecovery {
+            streamFailureRounds = 0
             stallRecoveryRounds = 0
             stallHealthyAdvance = 0
         }
@@ -7551,8 +7569,11 @@ final class PlayerService {
             BatteryUsageStore.shared.noteTrackChange()
         }
 #if os(iOS)
-        // A new song starts with every source available.
-        CodaChainSourceResolver.shared.resetStreamAttempts()
+        // A new song starts with every source available;
+        // same-track recovery keeps exclusions.
+        if !sameTrackRecovery {
+            CodaChainSourceResolver.shared.resetStreamAttempts()
+        }
 #endif
         currentTrack = track
         if resumeAt == nil || !indexUnchanged {
