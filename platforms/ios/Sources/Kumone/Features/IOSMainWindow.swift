@@ -125,6 +125,14 @@ public struct IOSMainWindow: View {
     /// 时机不影响悬浮歌词功能（monitor 任务照常运行，
     /// 源层在首帧后约一帧内补挂）。
     @State private var floatingLyricsSourceReady = false
+    /// 首帧壳门（2027-01-02 scene-create 看门狗 .ips
+    /// 465）：首个 scene 提交只出系统底色壳，完整根图
+    /// （TabView 全 tab + 迷你栏 Menu 等深嵌套泛型）
+    /// 在壳提交后的下一轮 runloop 再挂。原首帧
+    /// _firstCommitBlock 内 Menu.body 触发 opaque type
+    /// metadata 深解码 + dyld 协议一致性全扫描，iPad
+    /// 19.52 秒超限被看门狗杀（无 jetsam、无自有帧）。
+    @State private var rootContentReady = false
     /// 屏幕常亮协调器（#131）：根视图 @State 持有单例式实例再
     /// 注入环境，视图重建不丢常亮请求集合。
     @State private var screenAwakeCoordinator = ScreenAwakeCoordinator()
@@ -132,7 +140,7 @@ public struct IOSMainWindow: View {
     public init() {}
 
     public var body: some View {
-        presentationRoot
+        rootContent
             .scrollIndicators(.hidden)
             .environment(player)
             .environment(AccountStore.shared)
@@ -458,6 +466,30 @@ public struct IOSMainWindow: View {
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(degradedStartup ? 10000 : 2500))
             BatteryUsageStore.shared.start()
+        }
+    }
+
+    /// 首帧壳与完整根图二选一：壳只含底色，scene-create
+    /// 首提交不求值任何 Menu/Tab 内容类型；壳 onAppear
+    /// 后双 async 确保首提交已落屏再换完整图，换图提交
+    /// 不再受 scene-create 19.52 秒线约束。完整图经
+    /// AnyView 切断根层 opaque type 链，metadata 解码
+    /// 不再自根一路递归到各 tab 深层泛型。
+    @ViewBuilder
+    private var rootContent: some View {
+        if rootContentReady {
+            AnyView(presentationRoot)
+        } else {
+            Color(uiColor: .systemBackground)
+                .ignoresSafeArea()
+                .onAppear {
+                    DispatchQueue.main.async {
+                        DispatchQueue.main.async {
+                            CrashCatcher.mark("首帧壳已提交，挂完整根图")
+                            rootContentReady = true
+                        }
+                    }
+                }
         }
     }
 
@@ -1082,7 +1114,15 @@ public struct IOSMainWindow: View {
         // 状态栏（与底栏的底部 inset），不含导航栏贡献。
         GeometryReader { proxy in
             NavigationStack(path: binding(for: tab)) {
-                content()
+                // 非首屏 tab 懒建（scene-create 看门狗修）：
+                // 未选中过的 tab 只出占位，不调用 content
+                // 闭包、不求值其页面/Menu 类型；首次选中
+                // 同帧激活并常驻（状态保留口径不变）。
+                // 首页恒激活。深链先切 tab 再 append
+                // destination，激活与 path 同帧落定。
+                DeferredTabContent(isActive: tab == .home || selectedTab == tab) {
+                    content()
+                }
                     .appDestinations()
                     .background(FullScreenPopGestureInstaller())
                     .containerBackground(for: .navigation) {
@@ -1826,6 +1866,32 @@ private struct MiniPlayerAccessoryView: View {
         .tint(Theme.accent)
         .animation(Theme.Animation.smooth, value: miniPlayerInk)
         .animation(Theme.Animation.smooth, value: miniPlayerColorScheme)
+    }
+}
+
+/// 非首屏 tab 懒建容器：未激活只出透明占位，content
+/// 闭包不调用；激活后常驻。body 经 AnyView 擦除，
+/// 切断 tab 页面深嵌套 opaque type 向根图的传播
+/// （scene-create 看门狗 metadata 解码链）。
+private struct DeferredTabContent<Content: View>: View {
+    let isActive: Bool
+    @ViewBuilder let content: () -> Content
+    @State private var activated = false
+
+    var body: some View {
+        Group {
+            if activated || isActive {
+                AnyView(content())
+            } else {
+                Color.clear
+            }
+        }
+        .onChange(of: isActive) { _, active in
+            if active { activated = true }
+        }
+        .onAppear {
+            if isActive { activated = true }
+        }
     }
 }
 
