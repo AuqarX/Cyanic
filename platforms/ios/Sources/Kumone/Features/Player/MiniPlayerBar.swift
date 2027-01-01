@@ -338,6 +338,11 @@ private struct MiniPlayerBarContent: View, Equatable {
         var id: String { rawValue }
     }
     @State private var freezeGeneration = 0
+    /// ••• Menu 延后首帧后挂（scene-create 看门狗修）：
+    /// Menu.body 是 .ips 465 首帧 metadata 深解码的
+    /// 直接触发点；首帧前只出同尺寸裸字形占位，
+    /// 首页首帧落定后换真 Menu，点按语义不变。
+    @State private var moreMenuReady = false
 
     static func == (lhs: MiniPlayerBarContent, rhs: MiniPlayerBarContent) -> Bool {
         lhs.fontVersion == rhs.fontVersion
@@ -577,22 +582,37 @@ private struct MiniPlayerBarContent: View, Equatable {
 
     /// iPad 迷你栏 •••：直接展开与播放页同一菜单，
     /// 不展开播放页；sheet 项由迷你栏宿主呈现。
+    @ViewBuilder
     private var moreMenuButton: some View {
-        Menu {
-            if let track = PlayerService.shared.currentTrack {
-                NowPlayingMoreMenuContent(track: track) { sheet in
-                    moreSheet = sheet
+        if moreMenuReady {
+            Menu {
+                if let track = PlayerService.shared.currentTrack {
+                    NowPlayingMoreMenuContent(track: track) { sheet in
+                        moreSheet = sheet
+                    }
                 }
+            } label: {
+                moreMenuLabel
             }
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(ink.opacity(0.82))
-                .frame(width: 36, height: controlButtonHeight)
-                .contentShape(.circle)
+            .buttonStyle(.plain)
+            .accessibilityLabel("更多")
+        } else {
+            // 首帧前占位：同字形同尺寸，不求值 Menu 类型。
+            moreMenuLabel
+                .accessibilityLabel("更多")
+                .task {
+                    await StartupTiming.waitForFirstFrame()
+                    moreMenuReady = true
+                }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("更多")
+    }
+
+    private var moreMenuLabel: some View {
+        Image(systemName: "ellipsis")
+            .font(.system(size: 17, weight: .semibold))
+            .foregroundStyle(ink.opacity(0.82))
+            .frame(width: 36, height: controlButtonHeight)
+            .contentShape(.circle)
     }
 
     @ViewBuilder
