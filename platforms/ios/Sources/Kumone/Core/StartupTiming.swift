@@ -20,6 +20,15 @@ public enum StartupTiming {
 
     /// 进程启动锚点（systemUptime 域）；首次 anchor/mark 时落定。
     private static var processStartUptime: TimeInterval?
+
+    /// 首次访问时刻（启动入口 anchor 时落定，近似进程
+    /// 启动点）；非隔离，供后台任务做启动窗口门控。
+    nonisolated static let firstAccessUptime = ProcessInfo.processInfo.systemUptime
+
+    /// 距进程启动的秒数（近似，误差为入口前段）。
+    nonisolated static var secondsSinceProcessStart: TimeInterval {
+        ProcessInfo.processInfo.systemUptime - firstAccessUptime
+    }
     private static var firstFrameUptime: TimeInterval?
     private static var homeDataReadyUptime: TimeInterval?
     private static var pluginReadyUptime: TimeInterval?
@@ -141,7 +150,18 @@ public enum StartupTiming {
         await withCheckedContinuation { continuation in
             firstFrameWaiters.append(
                 FirstFrameWaiter(id: waiterID, continuation: continuation))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            // 低内存档首帧可达 1.8 秒（2027-01-02 日志），
+            // 600ms 超时把插件/账号/首页档位提前放行与
+            // 首帧布局叠峰，疑似 jetsam 闪退放大器。低档
+            // 等满 3 秒、中档 1.5 秒，高档保持 600ms 不变；
+            // 首帧真到时仍立即放行，超时只兜底无首帧场景。
+            let timeout: TimeInterval
+            switch DeviceMemoryTier.current {
+            case .low: timeout = 3.0
+            case .medium: timeout = 1.5
+            case .high: timeout = 0.6
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
                 MainActor.assumeIsolated {
                     resumeFirstFrameWaiter(id: waiterID)
                 }
@@ -168,6 +188,11 @@ public enum StartupTiming {
         guard let processStartUptime, let uptime else { return }
         let elapsedMS = Int(((uptime - processStartUptime) * 1000).rounded())
         logger.info("[启动耗时] \(label, privacy: .public) +\(elapsedMS, privacy: .public)ms")
+#if os(iOS)
+        // 同步面包屑：进程在启动窗口消失时，下次启动
+        // 的运行现场能定位到最后完成的启动段。
+        CrashCatcher.mark("启动段 \(label) +\(elapsedMS)ms")
+#endif
         Task { @MainActor in
             DiagnosticLogStore.shared.append(
                 level: .info, category: "启动耗时",
