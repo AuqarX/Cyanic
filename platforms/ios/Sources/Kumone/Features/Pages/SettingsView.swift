@@ -736,7 +736,7 @@ struct SettingsView: View {
             Toggle("拔出耳机自动暂停", isOn: $settings.autoPauseOnRouteChange)
                 .settingFeedback(of: settings.autoPauseOnRouteChange, name: "拔出耳机自动暂停")
             Text(settings.autoPauseOnRouteChange
-                 ? "断开耳机、车载或蓝牙输出时自动暂停当前歌曲。"
+                 ? "断开耳机、车载或蓝牙输出时自动暂停，重新连接后自动继续播放。"
                  : "断开输出设备时继续播放，请确认周围环境适合播放。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
