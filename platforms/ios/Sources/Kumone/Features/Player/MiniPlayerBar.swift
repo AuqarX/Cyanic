@@ -327,16 +327,6 @@ private struct MiniPlayerBarContent: View, Equatable {
     @State private var landingFrozen = false
     /// iPad 迷你栏 ••• 菜单的 sheet 呈现（与播放页同一菜单）。
     @State private var moreSheet: NowPlayingMoreMenuContent.Sheet?
-    /// iPad 迷你栏歌词/队列原地大弹窗（2026-12-31）：
-    /// 点击直接展开简易小页面，不展开播放页、
-    /// 迷你栏不隐藏，关闭回原页、播放不断。
-    @State private var utilitySheet: MiniUtilitySheet?
-
-    private enum MiniUtilitySheet: String, Identifiable {
-        case lyrics
-        case queue
-        var id: String { rawValue }
-    }
     @State private var freezeGeneration = 0
     /// ••• Menu 延后首帧后挂（scene-create 看门狗修）：
     /// Menu.body 是 .ips 465 首帧 metadata 深解码的
@@ -505,10 +495,10 @@ private struct MiniPlayerBarContent: View, Equatable {
                     HStack(alignment: .center, spacing: 8) {
                         moreMenuButton
                         accessoryUtilityButton(icon: "quote.bubble", label: "歌词") {
-                            utilitySheet = .lyrics
+                            toggleUtilityDrawer(.lyrics)
                         }
                         accessoryUtilityButton(icon: "list.bullet", label: "播放队列") {
-                            utilitySheet = .queue
+                            toggleUtilityDrawer(.queue)
                         }
                     }
                 }
@@ -574,9 +564,6 @@ private struct MiniPlayerBarContent: View, Equatable {
         }
         .sheet(item: $moreSheet) { sheet in
             miniMoreSheetContent(sheet)
-        }
-        .sheet(item: $utilitySheet) { sheet in
-            miniUtilitySheetContent(sheet)
         }
     }
 
@@ -830,20 +817,13 @@ private struct MiniPlayerBarContent: View, Equatable {
         .accessibilityLabel("循环模式")
     }
 
-    @ViewBuilder
-    private func miniUtilitySheetContent(
-        _ sheet: MiniUtilitySheet
-    ) -> some View {
-        switch sheet {
-        case .lyrics:
-            LyricsPanel(panelWidth: 560) { utilitySheet = nil }
-                .environment(PlayerService.shared)
-                .frame(minHeight: 640)
-                .presentationDetents([.large])
-        case .queue:
-            QueuePanel(panelWidth: 560) { utilitySheet = nil }
-                .frame(minHeight: 640)
-                .presentationDetents([.large])
+    /// iPad 迷你栏歌词/队列：右侧抽屉滑出（根窗口
+    /// overlay 呈现，无压暗、在迷你栏上方）；再点
+    /// 同键收起，点另一键直接切换内容。
+    private func toggleUtilityDrawer(_ panel: RightPanel) {
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+            PlayerService.shared.miniUtilityDrawer =
+                PlayerService.shared.miniUtilityDrawer == panel ? nil : panel
         }
     }
 
