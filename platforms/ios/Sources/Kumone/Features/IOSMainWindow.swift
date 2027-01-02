@@ -310,6 +310,13 @@ public struct IOSMainWindow: View {
                     // （build-270 点歌词键崩，MetricKit 全
                     // 系统帧）；固定高度见 miniUtilityDrawer。
                     AnyView(miniUtilityDrawer(drawer))
+                        // overlay 内容不继承链上 .environment
+                        // 注入（.ips 476 EnvironmentValues 断言
+                        // 根因），抽屉子树在此显式补齐。
+                        .environment(player)
+                        .environment(AppSettings.shared)
+                        .environment(SettingsManager.shared)
+                        .environment(AccountStore.shared)
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
@@ -320,10 +327,18 @@ public struct IOSMainWindow: View {
         Group {
             switch drawer {
             case .lyrics:
-                // 保命（build-273）：歌词抽屉三版点开即崩，
-                // 歌词键已改展开播放页，此分支永不挂载
-                // LyricsPanel，防旧状态残留触发。
-                EmptyView()
+                // .ips 476 定案：EnvironmentValues 断言崩。
+                // LyricsPanel 用 @Environment(PlayerService.self)，
+                // 而抽屉 overlay 挂在 .environment(player) 修饰
+                // 链之后，overlay 内容是兄弟子树、拿不到注入，
+                // 点开即 assertionFailure。QueuePanel 用
+                // PlayerService.shared 故不崩。修法见 overlay
+                // 处补注入，抽屉恢复。
+                LyricsPanel(panelWidth: 420, drawerMode: true) {
+                    withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                        player.miniUtilityDrawer = nil
+                    }
+                }
             case .queue:
                 QueuePanel(panelWidth: 420, onClose: {
                     withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
