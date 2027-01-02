@@ -495,11 +495,7 @@ private struct MiniPlayerBarContent: View, Equatable {
                     HStack(alignment: .center, spacing: 8) {
                         moreMenuButton
                         accessoryUtilityButton(icon: "quote.bubble", label: "歌词") {
-                            // 保命（build-273）：歌词抽屉 270/271/272
-                            // 三版点开即崩（MetricKit 全系统帧），
-                            // 歌词键改展开播放页歌词态，不再挂抽屉。
-                            PlayerService.shared.miniUtilityDrawer = nil
-                            PlayerService.shared.showNowPlaying = true
+                            toggleUtilityDrawer(.lyrics)
                         }
                         accessoryUtilityButton(icon: "list.bullet", label: "播放队列") {
                             toggleUtilityDrawer(.queue)
@@ -821,9 +817,9 @@ private struct MiniPlayerBarContent: View, Equatable {
         .accessibilityLabel("循环模式")
     }
 
-    /// iPad 迷你栏队列：右侧抽屉滑出（根窗口
+    /// iPad 迷你栏歌词/队列：右侧抽屉滑出（根窗口
     /// overlay 呈现，无压暗、在迷你栏上方）；再点
-    /// 同键收起。歌词键已改展开播放页（见上）。
+    /// 同键收起。
     private func toggleUtilityDrawer(_ panel: RightPanel) {
         withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
             PlayerService.shared.miniUtilityDrawer =
