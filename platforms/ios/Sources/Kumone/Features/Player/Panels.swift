@@ -8,17 +8,45 @@ struct LyricsPanel: View {
     /// 弹窗形态放宽面板、关闭走回调关弹窗；
     /// 播放页面板形态保持原宽与 activePanel 关闭。
     var panelWidth: CGFloat = 320
+    /// iPad 右侧抽屉形态（build-272 换实现）：270/271
+    /// 点歌词键同栈崩（MetricKit 全系统帧、内存警告
+    /// 93 次峰值 1.6GB），隔离修法（AnyView/固定尺寸/
+    /// 玻璃改背景层）未治。抽屉形态改简化面板：内容
+    /// 延后到滑入动画落定后挂载、静态列表无
+    /// ScrollViewReader 自动滚动、无逐行 blur/动画、
+    /// 玻璃非交互。播放页面板保持原形态不变。
+    var drawerMode: Bool = false
     var onClose: (() -> Void)? = nil
     @Environment(PlayerService.self) private var player
 
     @State private var isUserScrolling = false
+    @State private var drawerContentReady = false
     @State private var resumeTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: Theme.Spacing.none) {
             header
             Divider().opacity(0.3)
-            content
+            if drawerMode && !drawerContentReady {
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if drawerMode {
+                drawerContent
+            } else {
+                content
+            }
+        }
+        .task {
+            guard drawerMode, !drawerContentReady else { return }
+#if os(iOS)
+            CrashCatcher.mark("抽屉歌词面板挂载")
+#endif
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            drawerContentReady = true
+#if os(iOS)
+            CrashCatcher.mark("抽屉歌词内容挂载")
+#endif
         }
         .frame(width: panelWidth)
         .frame(maxHeight: .infinity)
@@ -27,7 +55,7 @@ struct LyricsPanel: View {
         // build-270 抽屉点歌词键崩的隔离修法）。
         .background {
             Color.clear.compatGlass(
-                interactive: true, flattenOnWallpaper: false,
+                interactive: !drawerMode, flattenOnWallpaper: false,
                 in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         }
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
@@ -35,6 +63,45 @@ struct LyricsPanel: View {
             RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
                 .strokeBorder(.primary.opacity(0.06), lineWidth: 0.5)
         )
+    }
+
+    /// 抽屉简化歌词列表：静态行、无自动滚动跟随、
+    /// 无逐行 blur/动画；当前行只换字重与不透明度。
+    @ViewBuilder
+    private var drawerContent: some View {
+        let lines = player.lyricsStore.lyrics
+        if !lines.isEmpty {
+            ScrollView(showsIndicators: false) {
+                LazyVStack(alignment: .leading, spacing: Theme.Spacing.page) {
+                    ForEach(lines) { line in
+                        let isActive = line.id == player.highlightedLyricID
+                        Button {
+                            player.seek(toLyricLine: line)
+                        } label: {
+                            Text(line.text)
+                                .font(AppFont.font(size: 20, weight: isActive ? .bold : .medium))
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                                .opacity(isActive ? 1 : 0.6)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, Theme.Spacing.section)
+                .padding(.vertical, Theme.Spacing.section)
+            }
+        } else if let plain = player.lyricsStore.plainText {
+            ScrollView(showsIndicators: false) {
+                Text(plain)
+                    .font(AppFont.font(size: 15))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(Theme.Spacing.section)
+            }
+        } else {
+            EmptyStateView(icon: "quote.bubble", title: "暂无歌词")
+        }
     }
 
     private var header: some View {
