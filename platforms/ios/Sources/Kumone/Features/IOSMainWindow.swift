@@ -320,11 +320,10 @@ public struct IOSMainWindow: View {
         Group {
             switch drawer {
             case .lyrics:
-                LyricsPanel(panelWidth: 420, drawerMode: true) {
-                    withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
-                        player.miniUtilityDrawer = nil
-                    }
-                }
+                // 保命（build-273）：歌词抽屉三版点开即崩，
+                // 歌词键已改展开播放页，此分支永不挂载
+                // LyricsPanel，防旧状态残留触发。
+                EmptyView()
             case .queue:
                 QueuePanel(panelWidth: 420, onClose: {
                     withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
