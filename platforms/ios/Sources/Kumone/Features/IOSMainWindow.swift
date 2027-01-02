@@ -313,8 +313,6 @@ public struct IOSMainWindow: View {
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
-            .animation(.spring(response: 0.38, dampingFraction: 0.86),
-                       value: player.miniUtilityDrawer)
     }
 
     @ViewBuilder
@@ -322,7 +320,7 @@ public struct IOSMainWindow: View {
         Group {
             switch drawer {
             case .lyrics:
-                LyricsPanel(panelWidth: 420) {
+                LyricsPanel(panelWidth: 420, drawerMode: true) {
                     withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
                         player.miniUtilityDrawer = nil
                     }
