@@ -22,7 +22,14 @@ struct LyricsPanel: View {
         }
         .frame(width: panelWidth)
         .frame(maxHeight: .infinity)
-        .compatGlass(interactive: true, flattenOnWallpaper: false, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+        // 玻璃只挂背景形状、不挂滚动内容本体
+        // （与 QueuePanel drawerGlass 同口径；
+        // build-270 抽屉点歌词键崩的隔离修法）。
+        .background {
+            Color.clear.compatGlass(
+                interactive: true, flattenOnWallpaper: false,
+                in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+        }
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)

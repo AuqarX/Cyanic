@@ -306,7 +306,10 @@ public struct IOSMainWindow: View {
             // ✕、迷你栏同键再点或右滑抽屉。
             .overlay(alignment: .bottomTrailing) {
                 if let drawer = player.miniUtilityDrawer {
-                    miniUtilityDrawer(drawer)
+                    // AnyView 切断抽屉深嵌套泛型向根图传播
+                    // （build-270 点歌词键崩，MetricKit 全
+                    // 系统帧）；固定高度见 miniUtilityDrawer。
+                    AnyView(miniUtilityDrawer(drawer))
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
@@ -332,21 +335,11 @@ public struct IOSMainWindow: View {
                 }, drawerGlass: true)
             }
         }
-        .frame(maxHeight: 640)
+        .frame(width: 420, height: 640)
         .shadow(color: .black.opacity(0.18), radius: 24, x: -6, y: 8)
         .padding(.trailing, 16)
         // 迷你栏上方：底距 96 高于迷你栏顶边，不挡栏。
         .padding(.bottom, 96)
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 24)
-                .onEnded { value in
-                    if value.translation.width > 60 {
-                        withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
-                            player.miniUtilityDrawer = nil
-                        }
-                    }
-                }
-        )
     }
 
     /// 冷启动错峰（#137 P6）：原启动 6 项 + warmUp
